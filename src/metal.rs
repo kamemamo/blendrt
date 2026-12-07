@@ -8,8 +8,11 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 const SHADER: &str = include_str!("shaders/pathtrace.metal");
 /// ノードプログラムの実行器（pathtrace.metal の `// @NODES@` の所に入れる）
@@ -201,6 +204,102 @@ struct Snapshot {
     uniforms: Vec<u8>,
 }
 
+/// 今のシーンのインスタンス（シーンの順）と、それを GPU に並べるのに要るもの。
+/// 合わせた形状ができたときに、シーンを受け取り直さずに並べ直すために持っておく
+struct Frame {
+    ginsts: Vec<GInstance>,
+    descs: Vec<InstDesc>,
+    /// インスタンスごとの中身（形状の識別子・行列・スロット・オブジェクト）。合わせた形状と突き合わせる
+    keys: Vec<Vec<u8>>,
+    slots: Vec<u32>,
+    gobjs: Vec<GObject>,
+    gmats: Vec<GMaterial>,
+    mat_emit: Vec<Option<V3>>,
+    prog_code: Vec<[u32; crate::scene::INST_WORDS]>,
+    prog_consts: Vec<[f32; 4]>,
+    glights: Vec<GLight>,
+    /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
+    direct: bool,
+}
+
+/// 止まっているインスタンスをワールド座標の 1 つの形状に合わせたもの（段階 5）。
+/// インスタンス AS は 2 段をたどるぶん遅いので、動いていないものはこれ 1 つにまとめて置く。
+/// 三角形ごとに（何番目のメンバーか, 元の三角形番号）を持ち、当たったら元のインスタンスで陰影を計算する
+struct Merged {
+    /// メンバーの中身（Frame::keys と同じもの）。この順に GInstance を並べる
+    members: Vec<Vec<u8>>,
+    /// ワールド座標の頂点 | （メンバー番号, 三角形番号）
+    buf: Buf,
+    blas: Accel,
+    table: GMesh,
+}
+
+/// 裏のスレッドで作っている合わせた形状
+struct MergeJob {
+    members: Vec<Vec<u8>>,
+    handle: std::thread::JoinHandle<Result<SendBox<(Buf, Accel, GMesh)>>>,
+}
+
+/// Metal のデバイスとバッファはどのスレッドから使ってもよい
+struct SendBox<T>(T);
+unsafe impl<T> Send for SendBox<T> {}
+
+/// 合わせた形状を作る: メンバーの頂点をワールド座標にして 1 つのバッファに詰め、BLAS を作る
+fn merge_geometry(
+    device: &ProtocolObject<dyn MTLDevice>,
+    items: &[(Buf, usize, [[f32; 4]; 3])],
+) -> Result<(Buf, Accel, GMesh)> {
+    let ntri: usize = items.iter().map(|i| i.1).sum();
+    let pos_bytes = (ntri * 36).div_ceil(16) * 16;
+    let buf = device
+        .newBufferWithLength_options((pos_bytes + ntri * 8).max(16), MTLResourceOptions::StorageModeShared)
+        .context("GPU バッファを確保できません")?;
+    let base = buf.contents().as_ptr() as *mut u8;
+    let pos = unsafe { std::slice::from_raw_parts_mut(base as *mut [f32; 3], ntri * 3) };
+    let map = unsafe { std::slice::from_raw_parts_mut(base.add(pos_bytes) as *mut [u32; 2], ntri) };
+    // メンバーごとに書き込む場所を切り分けて、並列に変換する
+    let mut parts = Vec::with_capacity(items.len());
+    let (mut pos_rest, mut map_rest) = (pos, map);
+    for (k, it) in items.iter().enumerate() {
+        let (p, pr) = pos_rest.split_at_mut(it.1 * 3);
+        let (m, mr) = map_rest.split_at_mut(it.1);
+        pos_rest = pr;
+        map_rest = mr;
+        parts.push(SendBox((k as u32, it, p, m)));
+    }
+    parts.into_par_iter().for_each(|part| {
+        let (k, (src, n, m), p, mp) = part.0;
+        let src = unsafe { std::slice::from_raw_parts(src.contents().as_ptr() as *const [f32; 3], n * 3) };
+        for (d, s) in p.iter_mut().zip(src) {
+            *d = std::array::from_fn(|r| m[r][0] * s[0] + m[r][1] * s[1] + m[r][2] * s[2] + m[r][3]);
+        }
+        for (t, e) in mp.iter_mut().enumerate() {
+            *e = [k, t as u32];
+        }
+    });
+    let queue = device.newCommandQueue().context("コマンドキューを作れません")?;
+    let blas = build_blas(device, &queue, &[(&buf, ntri)])?.pop().context("BLAS を作れません")?;
+    let a = buf.gpuAddress();
+    let table = GMesh { pos: a, nrm: 0, uv: 0, tan: 0, slot: 0, src: a + pos_bytes as u64, ntri: ntri as u32, flags: 2 };
+    Ok((buf, blas, table))
+}
+
+/// 合わせた形状のメンバーを、今のシーンのインスタンスに 1 つずつ当てる（シーンの番号をメンバーの順に返す）。
+/// 1 つでも見つからなければ None（動いた・消えた）
+fn match_members(members: &[Vec<u8>], keys: &[Vec<u8>]) -> Option<Vec<usize>> {
+    let mut by: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate().rev() {
+        by.entry(k.as_slice()).or_default().push(i);
+    }
+    members.iter().map(|m| by.get_mut(m.as_slice()).and_then(|v| v.pop())).collect()
+}
+
+fn sorted_keys(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut v = keys.to_vec();
+    v.sort_unstable();
+    v
+}
+
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
@@ -215,9 +314,9 @@ pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    /// [BLAS を直接たどる版, インスタンス AS 版]（使うときに作る）
-    pipelines: [Option<Pipeline>; 2],
-    /// 今使う版（0 = BLAS を直接, 1 = インスタンス AS）
+    /// [BLAS を直接たどる版, インスタンス AS 版, 合わせた形状の BLAS を直接たどる版]（使うときに作る）
+    pipelines: [Option<Pipeline>; 3],
+    /// 今使う版（0 = BLAS を直接, 1 = インスタンス AS, 2 = 合わせた形状の BLAS を直接）
     mode: usize,
     /// たどる AS（BLAS そのもの、またはインスタンス AS）
     accel: Option<Accel>,
@@ -237,6 +336,20 @@ pub struct Renderer {
     height: usize,
     /// 累積バッファに入っているサンプル数
     samples_done: u32,
+    /// 今のシーン（並べ直し用）
+    frame: Option<Frame>,
+    /// 止まっているインスタンスを合わせた形状（今のシーンで使えるとは限らない）
+    merged: Option<Merged>,
+    /// 合わせた形状を今のインスタンス AS に入れている
+    merged_in_use: bool,
+    /// 合わせた形状に入っていないインスタンスの数
+    n_loose: usize,
+    /// 裏で作っている合わせた形状
+    job: Option<MergeJob>,
+    /// 最後に作り始めた合わせた形状のメンバー（整列済み。同じものを何度も作らない）
+    last_job: Option<Vec<Vec<u8>>>,
+    /// 最後にシーンが変わった時刻
+    changed_at: Instant,
 }
 
 /// カメラを GPU の値（位置・右・上・前・シフト・焦点）にする
@@ -334,7 +447,7 @@ impl Renderer {
             device,
             queue,
             library: lib,
-            pipelines: [None, None],
+            pipelines: [None, None, None],
             mode: 0,
             accel: None,
             meshes: Vec::new(),
@@ -349,18 +462,25 @@ impl Renderer {
             width: st.width as usize,
             height: st.height as usize,
             samples_done: 0,
+            frame: None,
+            merged: None,
+            merged_in_use: false,
+            n_loose: 0,
+            job: None,
+            last_job: None,
+            changed_at: Instant::now(),
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.set_scene(sc)?;
         Ok(r)
     }
 
-    /// カーネルのパイプライン（0 = BLAS を直接たどる版, 1 = インスタンス AS 版）
+    /// カーネルのパイプライン（0 = BLAS を直接たどる版, 1 = インスタンス AS 版, 2 = 合わせた形状の BLAS を直接たどる版）
     fn pipeline(&mut self, mode: usize) -> Result<Pipeline> {
         if let Some(p) = &self.pipelines[mode] {
             return Ok(p.clone());
         }
-        let name = if mode == 0 { "render_prim" } else { "render_inst" };
+        let name = ["render_prim", "render_inst", "render_merged"][mode];
         let func = self.library.newFunctionWithName(&NSString::from_str(name)).with_context(|| format!("{name} 関数がありません"))?;
         let p = self
             .device
@@ -501,12 +621,161 @@ impl Renderer {
             bail!("レンダリングできる三角形がありません");
         }
 
+        // --- ライト ---
+        let mut glights = build_lights(sc);
+        let nlights = glights.len() as u32;
+        if glights.is_empty() {
+            glights.push(GLight::default());
+        }
+
+        // --- 定数（視点と画像の大きさは今のまま） ---
+        let st = &sc.settings;
+        let w = &sc.world;
+        let mut u = self.uniforms;
+        u.dims[2] = 0;
+        u.dims[3] = nlights;
+        u.bounces = [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces];
+        // misc.z（発光三角形の数）は並べるとき（layout）に入れる
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, any_alpha as u32];
+        u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
+        u.clampv = [
+            st.clamp_direct,
+            st.clamp_indirect,
+            st.filter_width * 2.0,
+            if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
+        ];
+        let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
+        u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
+
+        // --- 前回と同じなら何もしない ---
+        let mut inst_keys: Vec<Vec<u8>> = ginsts
+            .iter()
+            .map(|gi| {
+                let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
+                k.extend_from_slice(bytes_of(&gi.m));
+                k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
+                k.extend_from_slice(bytes_of(std::slice::from_ref(&gobjs[gi.emit[1] as usize])));
+                k
+            })
+            .collect();
+        let scene_keys = inst_keys.clone();
+        inst_keys.sort_unstable();
+        let mut light_keys: Vec<Vec<u8>> = glights.iter().map(|l| bytes_of(std::slice::from_ref(l)).to_vec()).collect();
+        light_keys.sort_unstable();
+        let snap = Snapshot {
+            insts: inst_keys,
+            mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
+            lights: light_keys,
+            uniforms: {
+                // 視点と画像の大きさは set_view で変わるので比べない
+                let mut k = u;
+                k.cam_pos = [0.0; 4];
+                k.cam_right = [0.0; 4];
+                k.cam_up = [0.0; 4];
+                k.cam_fwd = [0.0; 4];
+                k.cam_shift = [0.0; 4];
+                k.cam_focus = [0.0; 4];
+                k.dims[0] = 0;
+                k.dims[1] = 0;
+                bytes_of(std::slice::from_ref(&k)).to_vec()
+            },
+        };
+        // 形状を送ってきたとき（識別子の無い形状は毎回送られてくる）は中身が同じか分からないので作り直す
+        let same = !uploaded && new_tex.is_none() && self.last.as_ref() == Some(&snap);
+        if same {
+            return Ok(false);
+        }
+
+        // --- たどる AS: 単位行列のインスタンス 1 つなら BLAS を直接、それ以外はインスタンス AS ---
+        let direct = sc.instances.len() == 1 && ginsts.len() == 1 && sc.instances[0].matrix == identity();
+        let tex = new_tex.clone().or_else(|| self.tex.clone()).unwrap();
+        // 前回のシーンのインスタンス（変わらなかったものを、合わせた形状の候補にする）
+        let prev_keys = self.frame.as_ref().map(|f| f.keys.clone());
+        self.frame = Some(Frame {
+            ginsts,
+            descs,
+            keys: scene_keys,
+            slots,
+            gobjs,
+            gmats,
+            mat_emit,
+            prog_code,
+            prog_consts,
+            glights,
+            direct,
+        });
+        self.meshes = gpu;
+        self.tex = Some(tex);
+        self.uniforms = u;
+        self.last = Some(snap);
+        self.triangles = triangles;
+        self.layout()?;
+        self.reset();
+        self.changed_at = Instant::now();
+        self.schedule_merge(prev_keys);
+        Ok(true)
+    }
+
+    /// 今のシーン（frame）を GPU に並べる: 合わせた形状が使えればそれ 1 つと残りのインスタンスで
+    /// インスタンス AS を作り、発光三角形の表とバッファを作る。累積には触らない
+    fn layout(&mut self) -> Result<()> {
+        let device_rc = self.device.clone();
+        let device = &*device_rc;
+        let f = self.frame.as_ref().context("シーンがありません")?;
+        let gpu = &self.meshes;
+        let n = f.ginsts.len();
+
+        // --- 並べ方: [合わせた形状, 残りのインスタンス…, 合わせたメンバー…]（合わせた形状が使えるとき） ---
+        let stat = if f.direct { None } else { self.merged.as_ref().and_then(|m| match_members(&m.members, &f.keys)) };
+        let mut accels: Vec<Accel> = gpu.iter().map(|g| g.blas.clone()).collect();
+        let mut gmesh: Vec<GMesh> = gpu.iter().map(|g| g.table).collect();
+        let (mut ginsts, descs, n_loose) = match &stat {
+            Some(stat) => {
+                let m = self.merged.as_ref().unwrap();
+                let mut is_stat = vec![false; n];
+                for &i in stat {
+                    is_stat[i] = true;
+                }
+                let loose: Vec<usize> = (0..n).filter(|&i| !is_stat[i]).collect();
+                let mut pseudo = GInstance::default();
+                for r in 0..3 {
+                    pseudo.m[r][r] = 1.0;
+                    pseudo.n[r][r] = 1.0;
+                }
+                // info: x 形状（合わせた形状）, y メンバーの先頭のインスタンス番号, w bit1 合わせた形状
+                pseudo.info = [gpu.len() as u32, (1 + loose.len()) as u32, 0, 2];
+                pseudo.emit = [u32::MAX, 0, 0, 0];
+                let mut gi = vec![pseudo];
+                let mut ds = vec![InstDesc {
+                    m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]],
+                    options: MTLAccelerationStructureInstanceOptions::Opaque.0,
+                    mask: 0xff,
+                    ift_offset: 0,
+                    accel_index: gpu.len() as u32,
+                }];
+                for &i in &loose {
+                    gi.push(f.ginsts[i]);
+                    ds.push(f.descs[i]);
+                }
+                gi.extend(stat.iter().map(|&i| f.ginsts[i]));
+                accels.push(m.blas.clone());
+                gmesh.push(m.table);
+                (gi, ds, loose.len())
+            }
+            None => (f.ginsts.clone(), f.descs.clone(), n),
+        };
+
         // --- 発光三角形（メッシュライト）。面積はワールド座標で測る ---
+        let slots = &f.slots;
+        let mat_emit = &f.mat_emit;
         let mut emit_list: Vec<[u32; 2]> = Vec::new();
         let mut emit_pow: Vec<f32> = Vec::new();
         let mut emit_area: Vec<f32> = Vec::new();
         let mut emit_pdf: Vec<f32> = Vec::new();
         for (ii, gi) in ginsts.iter_mut().enumerate() {
+            if gi.info[3] & 2 != 0 {
+                continue; // 合わせた形状（発光はメンバーのほうで数える）
+            }
             let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
             if !ms.iter().any(|&k| mat_emit[k as usize].is_some()) {
                 continue;
@@ -554,92 +823,26 @@ impl Renderer {
             emit_pdf.push(0.0);
         }
 
-        // --- ライト ---
-        let mut glights = build_lights(sc);
-        let nlights = glights.len() as u32;
-        if glights.is_empty() {
-            glights.push(GLight::default());
-        }
-
-        // --- 定数（視点と画像の大きさは今のまま） ---
-        let st = &sc.settings;
-        let w = &sc.world;
-        let mut u = self.uniforms;
-        u.dims[2] = 0;
-        u.dims[3] = nlights;
-        u.bounces = [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces];
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, n_emit, any_alpha as u32];
-        u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
-        u.clampv = [
-            st.clamp_direct,
-            st.clamp_indirect,
-            st.filter_width * 2.0,
-            if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
-        ];
-        let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
-        u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
-
-        // --- 前回と同じなら何もしない ---
-        let mut inst_keys: Vec<Vec<u8>> = ginsts
-            .iter()
-            .map(|gi| {
-                let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
-                k.extend_from_slice(bytes_of(&gi.m));
-                k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
-                k.extend_from_slice(bytes_of(std::slice::from_ref(&gobjs[gi.emit[1] as usize])));
-                k
-            })
-            .collect();
-        inst_keys.sort_unstable();
-        let mut light_keys: Vec<Vec<u8>> = glights.iter().map(|l| bytes_of(std::slice::from_ref(l)).to_vec()).collect();
-        light_keys.sort_unstable();
-        let snap = Snapshot {
-            insts: inst_keys,
-            mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
-            lights: light_keys,
-            uniforms: {
-                // 視点と画像の大きさは set_view で変わるので比べない
-                let mut k = u;
-                k.cam_pos = [0.0; 4];
-                k.cam_right = [0.0; 4];
-                k.cam_up = [0.0; 4];
-                k.cam_fwd = [0.0; 4];
-                k.cam_shift = [0.0; 4];
-                k.cam_focus = [0.0; 4];
-                k.dims[0] = 0;
-                k.dims[1] = 0;
-                bytes_of(std::slice::from_ref(&k)).to_vec()
-            },
-        };
-        // 形状を送ってきたとき（識別子の無い形状は毎回送られてくる）は中身が同じか分からないので作り直す
-        let same = !uploaded && new_tex.is_none() && self.last.as_ref() == Some(&snap);
-        if same {
-            return Ok(false);
-        }
-
-        // --- たどる AS: 単位行列のインスタンス 1 つなら BLAS を直接、それ以外はインスタンス AS ---
-        let direct = sc.instances.len() == 1 && ginsts.len() == 1 && sc.instances[0].matrix == identity();
-        let accel = if direct {
-            gpu[ginsts[0].info[0] as usize].blas.clone()
+        // --- たどる AS: 全部が合わせた形状に入っていれば、その BLAS を直接たどる ---
+        let (accel, mode) = if f.direct {
+            (gpu[f.ginsts[0].info[0] as usize].blas.clone(), 0)
+        } else if stat.is_some() && n_loose == 0 {
+            (self.merged.as_ref().unwrap().blas.clone(), 2)
         } else {
-            let blas: Vec<Accel> = gpu.iter().map(|g| g.blas.clone()).collect();
-            build_tlas(device, &self.queue, &blas, &descs)?
+            (build_tlas(device, &self.queue, &accels, &descs)?, 1)
         };
-        let mode = if direct { 0 } else { 1 };
-        self.pipeline(mode)?;
 
         // --- バッファ（シェーダーの Scene の順） ---
-        let gmesh: Vec<GMesh> = gpu.iter().map(|g| g.table).collect();
-        let tex = new_tex.clone().or_else(|| self.tex.clone()).unwrap();
+        let tex = self.tex.as_ref().context("テクスチャがまだ GPU にありません")?;
         let bufs = vec![
             new_buffer(device, &gmesh)?,
             new_buffer(device, &ginsts)?,
-            new_buffer(device, &slots)?,
-            new_buffer(device, &gmats)?,
+            new_buffer(device, &f.slots)?,
+            new_buffer(device, &f.gmats)?,
             tex.texs.clone(),
             tex.ldr.clone(),
             tex.hdr.clone(),
-            new_buffer(device, &glights)?,
+            new_buffer(device, &f.glights)?,
             new_buffer(device, &emit_list)?,
             new_buffer(device, &emit_cdf)?,
             new_buffer(device, &emit_pdf)?,
@@ -647,26 +850,129 @@ impl Renderer {
             tex.cond.clone(),
             tex.env_pdf.clone(),
             self.filter.clone(),
-            new_buffer(device, &prog_code)?,
-            new_buffer(device, &prog_consts)?,
-            new_buffer(device, &gobjs)?,
+            new_buffer(device, &f.prog_code)?,
+            new_buffer(device, &f.prog_consts)?,
+            new_buffer(device, &f.gobjs)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
             table.ptrs[i] = b.gpuAddress();
         }
-
+        let in_use = stat.is_some();
+        self.pipeline(mode)?;
         self.accel = Some(accel);
         self.mode = mode;
-        self.meshes = gpu;
-        self.tex = Some(tex);
         self.scene_bufs = bufs;
         self.table = table;
-        self.uniforms = u;
-        self.last = Some(snap);
-        self.triangles = triangles;
-        self.reset();
-        Ok(true)
+        self.uniforms.misc[2] = n_emit;
+        self.merged_in_use = in_use;
+        self.n_loose = n_loose;
+        Ok(())
+    }
+
+    /// シーンが変わったあと: 前回から変わらなかったインスタンスを合わせた形状を裏で作り始める
+    /// （動かし始めたオブジェクトだけを外す。前回が無ければ全部）
+    fn schedule_merge(&mut self, prev_keys: Option<Vec<Vec<u8>>>) {
+        let Some(f) = &self.frame else { return };
+        if f.direct {
+            self.merged = None;
+            self.merged_in_use = false;
+            self.job = None;
+            self.last_job = None;
+            return;
+        }
+        let cands: Vec<usize> = match prev_keys {
+            None => (0..f.keys.len()).collect(),
+            Some(prev) => {
+                let mut count: HashMap<&[u8], usize> = HashMap::new();
+                for k in &prev {
+                    *count.entry(k.as_slice()).or_default() += 1;
+                }
+                (0..f.keys.len())
+                    .filter(|&i| match count.get_mut(f.keys[i].as_slice()) {
+                        Some(c) if *c > 0 => {
+                            *c -= 1;
+                            true
+                        }
+                        _ => false,
+                    })
+                    .collect()
+            }
+        };
+        self.start_merge(cands);
+    }
+
+    /// 合わせた形状を裏のスレッドで作り始める（cands はシーンのインスタンス番号）
+    fn start_merge(&mut self, mut cands: Vec<usize>) {
+        /// 合わせた形状の三角形がこれを超え、しかも複製で 1.25 倍以上に増えるときは、複製されている形状を外す
+        const SMALL: usize = 4_000_000;
+        let Some(f) = &self.frame else { return };
+        let gpu = &self.meshes;
+        let mesh_of = |i: usize| f.ginsts[i].info[0] as usize;
+        // 識別子の無い形状（毎回送られてくる）は中身が同じか分からないので入れない
+        cands.retain(|&i| gpu[mesh_of(i)].key != 0);
+        let placed: usize = cands.iter().map(|&i| gpu[mesh_of(i)].ntri).sum();
+        let mut uses: HashMap<usize, usize> = HashMap::new();
+        for &i in &cands {
+            *uses.entry(mesh_of(i)).or_default() += 1;
+        }
+        let unique: usize = uses.keys().map(|&m| gpu[m].ntri).sum();
+        if placed > SMALL && placed * 4 > unique * 5 {
+            cands.retain(|&i| uses[&mesh_of(i)] == 1);
+        }
+        let members: Vec<Vec<u8>> = cands.iter().map(|&i| f.keys[i].clone()).collect();
+        let sorted = sorted_keys(&members);
+        if self.last_job.as_ref() == Some(&sorted) {
+            return; // 同じものを作っている（作った・作れなかった）
+        }
+        let same_as_merged = self.merged.as_ref().is_some_and(|m| sorted_keys(&m.members) == sorted);
+        self.last_job = Some(sorted);
+        let placed: usize = cands.iter().map(|&i| gpu[mesh_of(i)].ntri).sum();
+        // 1 つだけなら合わせても速くならない。BLAS 1 つに入りきらないものは合わせない
+        if same_as_merged || cands.len() < 2 || placed >= (1 << 24) {
+            return;
+        }
+        let items: Vec<(Buf, usize, [[f32; 4]; 3])> =
+            cands.iter().map(|&i| (gpu[mesh_of(i)].buf.clone(), gpu[mesh_of(i)].ntri, f.ginsts[i].m)).collect();
+        let input = SendBox((self.device.clone(), items));
+        let handle = std::thread::spawn(move || {
+            let input = input; // 包みごと持っていく（中身だけを取り込むと Send にならない）
+            let (device, items) = &input.0;
+            merge_geometry(device, items).map(SendBox)
+        });
+        // 前のものを作っている途中なら、終わるのを待たずに捨てる（スレッドは終われば消える）
+        self.job = Some(MergeJob { members, handle });
+    }
+
+    /// 裏で作っていた合わせた形状ができていれば使う。シーンがしばらく変わっていなければ、
+    /// 動いていたオブジェクトも含めて合わせ直す。並べ直しても絵は変わらないので累積は続ける
+    fn poll_merge(&mut self) -> Result<()> {
+        if self.job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            let job = self.job.take().unwrap();
+            match job.handle.join() {
+                Ok(Ok(SendBox((buf, blas, table)))) => {
+                    self.merged = Some(Merged { members: job.members, buf, blas, table });
+                    let usable = self.frame.as_ref().is_some_and(|f| {
+                        !f.direct && match_members(&self.merged.as_ref().unwrap().members, &f.keys).is_some()
+                    });
+                    if usable {
+                        self.layout()?;
+                    }
+                }
+                Ok(Err(e)) => eprintln!("合わせた形状を作れません: {e}"),
+                Err(_) => eprintln!("合わせた形状を作るスレッドが落ちました"),
+            }
+        }
+        const SETTLE: Duration = Duration::from_millis(500);
+        if self.job.is_none() && self.n_loose > 0 && self.changed_at.elapsed() >= SETTLE {
+            if let Some(f) = &self.frame {
+                if !f.direct {
+                    let all = (0..f.keys.len()).collect();
+                    self.start_merge(all);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 視点と画像の大きさを変える（ビューポート用）。変わったら累積をやり直して true を返す
@@ -715,6 +1021,7 @@ impl Renderer {
     /// 今の累積に n サンプル足す。progress には累計のサンプル数が渡る
     pub fn render_more(&mut self, n: u32, mut progress: impl FnMut(u32)) -> Result<()> {
         const CHUNK: u32 = 8;
+        self.poll_merge()?;
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
@@ -744,6 +1051,10 @@ impl Renderer {
                 res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
             }
             for m in &self.meshes {
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
+            }
+            if let Some(m) = self.merged.as_ref().filter(|_| self.merged_in_use) {
                 res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
                 res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
             }

@@ -83,6 +83,7 @@ struct GMesh {
     device const float4*        tan;
     device const uint*          slot;   // 三角形ごとのマテリアルスロット
     device const uint*          src;    // 三角形ごとの元のオブジェクト（flags bit0 のときだけ）
+                                        // 合わせた形状（flags bit1）では、三角形ごとの（メンバー番号, 元の三角形番号）
     uint ntri;
     uint flags;
 };
@@ -99,7 +100,8 @@ struct GObject {
 struct GInstance {
     float4 m0, m1, m2;   // ローカル → ワールド（行）
     float4 n0, n1, n2;   // 法線の変換（逆転置 × 行列式の符号。行）
-    uint4  info;         // x 形状番号, y スロット表の先頭, z スロット数, w フラグ(bit0 鏡像)
+    uint4  info;         // x 形状番号, y スロット表の先頭, z スロット数, w フラグ(bit0 鏡像, bit1 合わせた形状)
+                         // 合わせた形状では y = メンバーの先頭のインスタンス番号
     uint4  emit;         // x 発光三角形の pdf 表の先頭（0xffffffff = 発光なし）
 };
 
@@ -886,9 +888,23 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
     return sf;
 }
 
-// 交差結果のインスタンス番号（BLAS を直接たどるときは 0 番のインスタンスだけ）
-inline uint hit_instance(intersection_result<triangle_data> r) { return 0u; }
-inline uint hit_instance(intersection_result<triangle_data, instancing> r) { return r.instance_id; }
+// 止まっているオブジェクトを合わせた形状に当たったときは、元のインスタンスと三角形に戻す
+inline uint2 resolve_hit(constant Scene& s, uint ii, uint t) {
+    device const GInstance& I = s.insts[ii];
+    if ((I.info.w & 2u) == 0u) return uint2(ii, t);
+    uint2 m = ((device const uint2*)s.meshes[I.info.x].src)[t];
+    return uint2(I.info.y + m.x, m.y);
+}
+// 交差結果の（インスタンス番号, 三角形番号）。
+// BLAS を直接たどるときは 0 番のインスタンスだけ（Inst なら、それが合わせた形状のこともある）
+template <bool Inst>
+inline uint2 hit_id(constant Scene& s, intersection_result<triangle_data> r) {
+    return Inst ? resolve_hit(s, 0u, r.primitive_id) : uint2(0u, r.primitive_id);
+}
+template <bool Inst>
+inline uint2 hit_id(constant Scene& s, intersection_result<triangle_data, instancing> r) {
+    return resolve_hit(s, r.instance_id, r.primitive_id);
+}
 
 // 影レイ: 光源まで遮られていなければ透過率（アルファ）を返す
 template <typename Accel, typename Isect, bool Inst>
@@ -910,12 +926,12 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
     for (uint i = 0; i < 16u; i++) {
         auto res = isect.intersect(r, accel);
         if (res.type == intersection_type::none) return tr;
-        uint ii = hit_instance(res);
-        device const GInstance& I = s.insts[ii];
-        uint mi = tri_material(s, I, s.meshes[I.info.x], res.primitive_id);
+        uint2 id = hit_id<Inst>(s, res);
+        device const GInstance& I = s.insts[id.x];
+        uint mi = tri_material(s, I, s.meshes[I.info.x], id.y);
         GMaterial m = s.mats[mi];
         if ((m.tex1.w & 1) == 0) return 0.0f;
-        Hit h = make_hit<Inst>(s, ii, res.primitive_id, res.triangle_barycentric_coord);
+        Hit h = make_hit<Inst>(s, id.x, id.y, res.triangle_barycentric_coord);
         float op;
         if (m.reg0.w != OPD_NONE && m.prog.y > 0u) {
             PathInfo spi = shadow_path_info();
@@ -1203,7 +1219,8 @@ inline void render_impl(
             break;
         }
 
-        Hit h = make_hit<Inst>(S, hit_instance(res), res.primitive_id, res.triangle_barycentric_coord);
+        uint2 id = hit_id<Inst>(S, res);
+        Hit h = make_hit<Inst>(S, id.x, id.y, res.triangle_barycentric_coord);
         path_len += res.distance;
         PathInfo pi;
         pi.path = pflags;
@@ -1433,4 +1450,18 @@ kernel void render_inst(
     device float4* acc_normal [[buffer(5)]])
 {
     render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
+}
+
+// 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
+// 当たったら元のインスタンスと三角形に戻して陰影を計算する（インスタンス AS は 1 つでも 2 割ほど遅い）
+kernel void render_merged(
+    uint2 gid [[thread_position_in_grid]],
+    constant Uniforms& U [[buffer(0)]],
+    primitive_acceleration_structure accel [[buffer(1)]],
+    constant Scene& S [[buffer(2)]],
+    device float4* acc_color [[buffer(3)]],
+    device float4* acc_albedo [[buffer(4)]],
+    device float4* acc_normal [[buffer(5)]])
+{
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
 }
