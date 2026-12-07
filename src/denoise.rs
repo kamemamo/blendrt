@@ -39,14 +39,19 @@ pub fn run(
 // OIDN（dlopen）
 // ----------------------------------------------------------------------------
 mod oidn {
+    //! ライブラリとデバイスは 1 回だけ作って使い回す。フィルタも画像の大きさごとに作って取っておく
+    //! （作り直すと 0.1 秒ほどかかる。ビューポートは途中の絵も毎回デノイズし、操作中と止めたあとで大きさが変わる）
     use anyhow::{bail, Context, Result};
-    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::Mutex;
 
     type Dev = *mut c_void;
     type Filt = *mut c_void;
     type Buf = *mut c_void;
 
     const FORMAT_FLOAT3: i32 = 3;
+    /// 取っておくフィルタの数（大きさの種類）
+    const MAX_FILTERS: usize = 3;
 
     fn candidates() -> Vec<String> {
         let mut v = Vec::new();
@@ -60,93 +65,189 @@ mod oidn {
         v
     }
 
-    pub fn denoise(w: usize, h: usize, color: &mut [[f32; 4]], albedo: &[[f32; 4]], normal: &[[f32; 4]]) -> Result<String> {
-        let mut lib = None;
-        let mut path_used = String::new();
+    /// 使う関数（ライブラリは読み込んだまま手放さない）
+    struct Api {
+        get_error: unsafe extern "C" fn(Dev, *mut *const c_char) -> i32,
+        new_buffer: unsafe extern "C" fn(Dev, usize) -> Buf,
+        write_buffer: unsafe extern "C" fn(Buf, usize, usize, *const c_void),
+        read_buffer: unsafe extern "C" fn(Buf, usize, usize, *mut c_void),
+        release_buffer: unsafe extern "C" fn(Buf),
+        new_filter: unsafe extern "C" fn(Dev, *const c_char) -> Filt,
+        set_image: unsafe extern "C" fn(Filt, *const c_char, Buf, i32, usize, usize, usize, usize, usize),
+        set_bool: unsafe extern "C" fn(Filt, *const c_char, bool),
+        commit_filter: unsafe extern "C" fn(Filt),
+        execute: unsafe extern "C" fn(Filt),
+        release_filter: unsafe extern "C" fn(Filt),
+        release_device: unsafe extern "C" fn(Dev),
+        label: String,
+    }
+
+    /// ある大きさ用のフィルタとバッファ（color / albedo / normal / output）
+    struct Slot {
+        size: (usize, usize),
+        filt: Filt,
+        bufs: [Buf; 4],
+    }
+
+    /// デバイスと、大きさごとのフィルタ（最近使った順）
+    struct State {
+        api: Api,
+        dev: Dev,
+        slots: Vec<Slot>,
+    }
+
+    // OIDN のオブジェクトはどのスレッドから使ってもよい。同時に使わないよう Mutex で守る
+    unsafe impl Send for State {}
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    impl State {
+        fn check(&self) -> Result<()> {
+            let mut msg: *const c_char = std::ptr::null();
+            let e = unsafe { (self.api.get_error)(self.dev, &mut msg) };
+            if e != 0 {
+                let m = if msg.is_null() { "".into() } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
+                bail!("OIDN エラー {e}: {m}");
+            }
+            Ok(())
+        }
+
+        fn release(&self, s: Slot) {
+            unsafe {
+                (self.api.release_filter)(s.filt);
+                for b in s.bufs {
+                    (self.api.release_buffer)(b);
+                }
+            }
+        }
+
+        /// この大きさのフィルタを先頭に持ってくる（無ければ作る。多すぎたら古いものを捨てる）
+        fn slot(&mut self, w: usize, h: usize) -> Result<&Slot> {
+            if let Some(i) = self.slots.iter().position(|s| s.size == (w, h)) {
+                let s = self.slots.remove(i);
+                self.slots.insert(0, s);
+                return Ok(&self.slots[0]);
+            }
+            while self.slots.len() >= MAX_FILTERS {
+                let s = self.slots.pop().unwrap();
+                self.release(s);
+            }
+            let a = &self.api;
+            let bytes = w * h * 12;
+            let s = unsafe {
+                let bufs = [
+                    (a.new_buffer)(self.dev, bytes),
+                    (a.new_buffer)(self.dev, bytes),
+                    (a.new_buffer)(self.dev, bytes),
+                    (a.new_buffer)(self.dev, bytes),
+                ];
+                let filt = (a.new_filter)(self.dev, c"RT".as_ptr());
+                for (name, b) in [(c"color", bufs[0]), (c"albedo", bufs[1]), (c"normal", bufs[2]), (c"output", bufs[3])] {
+                    (a.set_image)(filt, name.as_ptr(), b, FORMAT_FLOAT3, w, h, 0, 0, 0);
+                }
+                (a.set_bool)(filt, c"hdr".as_ptr(), true);
+                (a.commit_filter)(filt);
+                Slot { size: (w, h), filt, bufs }
+            };
+            self.slots.insert(0, s);
+            self.check()?;
+            Ok(&self.slots[0])
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            for s in std::mem::take(&mut self.slots) {
+                self.release(s);
+            }
+            unsafe { (self.api.release_device)(self.dev) };
+        }
+    }
+
+    fn create() -> Result<State> {
+        let mut found = None;
         for p in candidates() {
             if let Ok(l) = unsafe { libloading::Library::new(&p) } {
-                lib = Some(l);
-                path_used = p;
+                found = Some((l, p));
                 break;
             }
         }
-        let lib = lib.context("libOpenImageDenoise が見つかりません（BLENDRT_OIDN でパスを指定できます）")?;
-        unsafe {
-            let new_device: libloading::Symbol<unsafe extern "C" fn(i32) -> Dev> = lib.get(b"oidnNewDevice")?;
-            let commit_device: libloading::Symbol<unsafe extern "C" fn(Dev)> = lib.get(b"oidnCommitDevice")?;
-            let get_error: libloading::Symbol<unsafe extern "C" fn(Dev, *mut *const c_char) -> i32> = lib.get(b"oidnGetDeviceError")?;
-            let new_buffer: libloading::Symbol<unsafe extern "C" fn(Dev, usize) -> Buf> = lib.get(b"oidnNewBuffer")?;
-            let write_buffer: libloading::Symbol<unsafe extern "C" fn(Buf, usize, usize, *const c_void)> = lib.get(b"oidnWriteBuffer")?;
-            let read_buffer: libloading::Symbol<unsafe extern "C" fn(Buf, usize, usize, *mut c_void)> = lib.get(b"oidnReadBuffer")?;
-            let release_buffer: libloading::Symbol<unsafe extern "C" fn(Buf)> = lib.get(b"oidnReleaseBuffer")?;
-            let new_filter: libloading::Symbol<unsafe extern "C" fn(Dev, *const c_char) -> Filt> = lib.get(b"oidnNewFilter")?;
-            let set_image: libloading::Symbol<
-                unsafe extern "C" fn(Filt, *const c_char, Buf, i32, usize, usize, usize, usize, usize),
-            > = lib.get(b"oidnSetFilterImage")?;
-            let set_bool: libloading::Symbol<unsafe extern "C" fn(Filt, *const c_char, bool)> = lib.get(b"oidnSetFilterBool")?;
-            let commit_filter: libloading::Symbol<unsafe extern "C" fn(Filt)> = lib.get(b"oidnCommitFilter")?;
-            let execute: libloading::Symbol<unsafe extern "C" fn(Filt)> = lib.get(b"oidnExecuteFilter")?;
-            let release_filter: libloading::Symbol<unsafe extern "C" fn(Filt)> = lib.get(b"oidnReleaseFilter")?;
-            let release_device: libloading::Symbol<unsafe extern "C" fn(Dev)> = lib.get(b"oidnReleaseDevice")?;
-
-            let check = |dev: Dev| -> Result<()> {
-                let mut msg: *const c_char = std::ptr::null();
-                let e = get_error(dev, &mut msg);
-                if e != 0 {
-                    let m = if msg.is_null() { "".into() } else { CStr::from_ptr(msg).to_string_lossy().into_owned() };
-                    bail!("OIDN エラー {e}: {m}");
-                }
-                Ok(())
+        let (lib, path) = found.context("libOpenImageDenoise が見つかりません（BLENDRT_OIDN でパスを指定できます）")?;
+        macro_rules! sym {
+            ($n:literal) => {
+                *unsafe { lib.get($n) }?
             };
+        }
+        let new_device: unsafe extern "C" fn(i32) -> Dev = sym!(b"oidnNewDevice");
+        let commit_device: unsafe extern "C" fn(Dev) = sym!(b"oidnCommitDevice");
+        let short = path.rsplit('/').nth(2).unwrap_or("").to_string();
+        let api = Api {
+            get_error: sym!(b"oidnGetDeviceError"),
+            new_buffer: sym!(b"oidnNewBuffer"),
+            write_buffer: sym!(b"oidnWriteBuffer"),
+            read_buffer: sym!(b"oidnReadBuffer"),
+            release_buffer: sym!(b"oidnReleaseBuffer"),
+            new_filter: sym!(b"oidnNewFilter"),
+            set_image: sym!(b"oidnSetFilterImage"),
+            set_bool: sym!(b"oidnSetFilterBool"),
+            commit_filter: sym!(b"oidnCommitFilter"),
+            execute: sym!(b"oidnExecuteFilter"),
+            release_filter: sym!(b"oidnReleaseFilter"),
+            release_device: sym!(b"oidnReleaseDevice"),
+            label: format!("OIDN（{}）", if short.is_empty() { path.clone() } else { short }),
+        };
+        // 関数ポインタを持ち続けるので、ライブラリはプロセスの終わりまで閉じない
+        std::mem::forget(lib);
 
-            let dev = new_device(0);
-            if dev.is_null() {
-                bail!("OIDN デバイスを作れません");
-            }
-            commit_device(dev);
-            check(dev)?;
+        let dev = unsafe { new_device(0) };
+        if dev.is_null() {
+            bail!("OIDN デバイスを作れません");
+        }
+        unsafe { commit_device(dev) };
+        let st = State { api, dev, slots: Vec::new() };
+        st.check()?;
+        Ok(st)
+    }
 
-            let n = w * h;
-            let bytes = n * 12;
-            let pack = |src: &[[f32; 4]]| -> Vec<f32> { src.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() };
-            let c = pack(color);
-            let a = pack(albedo);
-            let nn = pack(normal);
-            let bc = new_buffer(dev, bytes);
-            let ba = new_buffer(dev, bytes);
-            let bn = new_buffer(dev, bytes);
-            let bo = new_buffer(dev, bytes);
-            check(dev)?;
-            write_buffer(bc, 0, bytes, c.as_ptr() as *const c_void);
-            write_buffer(ba, 0, bytes, a.as_ptr() as *const c_void);
-            write_buffer(bn, 0, bytes, nn.as_ptr() as *const c_void);
+    fn run(st: &mut State, w: usize, h: usize, color: &mut [[f32; 4]], albedo: &[[f32; 4]], normal: &[[f32; 4]]) -> Result<()> {
+        let n = w * h;
+        let bytes = n * 12;
+        let (filt, bufs) = {
+            let s = st.slot(w, h)?;
+            (s.filt, s.bufs)
+        };
+        let a = &st.api;
+        let pack = |src: &[[f32; 4]]| -> Vec<f32> { src.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() };
+        for (src, b) in [(&*color, bufs[0]), (albedo, bufs[1]), (normal, bufs[2])] {
+            let v = pack(src);
+            unsafe { (a.write_buffer)(b, 0, bytes, v.as_ptr() as *const c_void) };
+        }
+        unsafe { (a.execute)(filt) };
+        st.check()?;
+        let mut out = vec![0f32; n * 3];
+        unsafe { (a.read_buffer)(bufs[3], 0, bytes, out.as_mut_ptr() as *mut c_void) };
+        st.check()?;
+        for (i, p) in color.iter_mut().enumerate() {
+            p[0] = out[i * 3];
+            p[1] = out[i * 3 + 1];
+            p[2] = out[i * 3 + 2];
+        }
+        Ok(())
+    }
 
-            let f = new_filter(dev, c"RT".as_ptr());
-            let name = |s: &str| CString::new(s).unwrap();
-            set_image(f, name("color").as_ptr(), bc, FORMAT_FLOAT3, w, h, 0, 0, 0);
-            set_image(f, name("albedo").as_ptr(), ba, FORMAT_FLOAT3, w, h, 0, 0, 0);
-            set_image(f, name("normal").as_ptr(), bn, FORMAT_FLOAT3, w, h, 0, 0, 0);
-            set_image(f, name("output").as_ptr(), bo, FORMAT_FLOAT3, w, h, 0, 0, 0);
-            set_bool(f, name("hdr").as_ptr(), true);
-            commit_filter(f);
-            check(dev)?;
-            execute(f);
-            check(dev)?;
-            let mut out = vec![0f32; n * 3];
-            read_buffer(bo, 0, bytes, out.as_mut_ptr() as *mut c_void);
-            check(dev)?;
-            for (i, p) in color.iter_mut().enumerate() {
-                p[0] = out[i * 3];
-                p[1] = out[i * 3 + 1];
-                p[2] = out[i * 3 + 2];
+    pub fn denoise(w: usize, h: usize, color: &mut [[f32; 4]], albedo: &[[f32; 4]], normal: &[[f32; 4]]) -> Result<String> {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(create()?);
+        }
+        let st = guard.as_mut().unwrap();
+        match run(st, w, h, color, albedo, normal) {
+            Ok(()) => Ok(st.api.label.clone()),
+            Err(e) => {
+                // 失敗したら作り直す（次の呼び出しでもう一度試す）
+                *guard = None;
+                Err(e)
             }
-            release_filter(f);
-            for b in [bc, ba, bn, bo] {
-                release_buffer(b);
-            }
-            release_device(dev);
-            let short = path_used.rsplit('/').nth(2).unwrap_or("").to_string();
-            Ok(format!("OIDN（{}）", if short.is_empty() { path_used } else { short }))
         }
     }
 }

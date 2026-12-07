@@ -236,7 +236,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 vp.key = None
         if new_scene is not None or key != vp.key:
             vp.key = key
-            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise)
+            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving)
 
         vp.upload()
         self.update_stats("blendrt", vp.status)
@@ -331,15 +331,16 @@ class ViewportSession:
         if changed:
             self.last_change = time.monotonic()
 
-    def start(self, scene_data, view, w, h, target, denoise):
-        """描き直しを始める。scene_data があれば GPU のシーンも更新する"""
+    def start(self, scene_data, view, w, h, target, denoise, moving=False):
+        """描き直しを始める。scene_data があれば GPU のシーンも更新する。
+        moving: 操作中。最初の 1 枚はデノイズせずにすぐ出す"""
         self.gen += 1
         prev = self.thread
         self.thread = threading.Thread(
-            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise), daemon=True)
+            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise, moving), daemon=True)
         self.thread.start()
 
-    def _run(self, prev, gen, scene_data, view, w, h, target, denoise):
+    def _run(self, prev, gen, scene_data, view, w, h, target, denoise, moving):
         # 前のスレッドが今の 1 回分を終えるのを待つ（レンダラーは同時に使えない）
         if prev is not None:
             prev.join()
@@ -375,15 +376,20 @@ class ViewportSession:
                 if done < target:
                     done = r.render(min(step, target - done))
                     step = min(step * 2, 16)
+                    if gen != self.gen and not first:
+                        return  # 描いている間に次の描き直しが来た。デノイズする前にやめる
                 last = done >= target
-                px = r.read(denoise if last else "off")
+                # 途中の絵もデノイズして出す（Cycles と同じ。止めたあとに解像度を上げて描き直しても、ノイズの多い絵に戻らない）。
+                # ただし操作中の最初の 1 枚は、操作についていけるようにデノイズせずに出す
+                dn = "off" if moving and first and not last else denoise
+                px = r.read(dn)
                 if gen != self.gen and not first:
                     return
                 first = False
                 arr = np.frombuffer(px, dtype=np.float32).reshape(h, w, 4)[::-1]
                 with self.lock:
                     self.pending = (w, h, np.ascontiguousarray(arr))
-                self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if last and denoise != "off" else "")
+                self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if dn != "off" else "")
                 self.needs_redraw = True
                 if last:
                     self.final_denoise = denoise
