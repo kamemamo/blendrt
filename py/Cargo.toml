@@ -1,0 +1,18 @@
+[package]
+name = "blendrt_py"
+version = "0.1.0"
+edition = "2024"
+description = "blendrt を Blender の Python から呼ぶためのモジュール"
+
+[lib]
+name = "blendrt_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+blendrt = { path = ".." }
+anyhow = "1"
+# abi3: Blender の Python が 3.11 以降ならどの版でも同じ .so を使える
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
+
+[build-dependencies]
+pyo3-build-config = "0.30"

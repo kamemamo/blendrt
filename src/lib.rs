@@ -1,0 +1,12 @@
+//! blendrt: .blend を Metal レイトレーシングで描く Cycles 風パストレーサー。
+//! CLI（main.rs）と Blender アドオン用の Python モジュール（py/）から使う。
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+pub mod blend;
+pub mod denoise;
+pub mod host;
+pub mod math;
+#[cfg(target_os = "macos")]
+pub mod metal;
+pub mod post;
+pub mod scene;

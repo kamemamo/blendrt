@@ -12,8 +12,8 @@ blender_version_min = "4.2.0"
 # Blender のエクステンションは GPL 互換のライセンスが必要
 license = ["SPDX:GPL-3.0-or-later"]
 
-# 同梱の実行ファイルは Apple Silicon の macOS 用
+# 同梱の Python モジュール（blendrt_core）は Apple Silicon の macOS 用
 platforms = ["macos-arm64"]
 
 [permissions]
-files = "描画のためにシーンを一時フォルダに書き出し、blendrt の実行ファイルを起動する"
+files = "描画のためにマテリアルとワールドを一時フォルダに書き出す"

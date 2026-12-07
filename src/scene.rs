@@ -489,6 +489,40 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     })
 }
 
+/// .blend から読んだマテリアルとワールド（アドオン用。形状は別に Blender から受け取る）
+pub struct MaterialLib {
+    /// 0 番は既定のマテリアル
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    /// マテリアル名 → materials の番号
+    pub by_name: HashMap<String, u32>,
+    pub world: World,
+    pub warnings: Vec<String>,
+}
+
+/// .blend の全マテリアルと、名前で指定したワールドを読む
+pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib {
+    let mut ld = Loader {
+        f,
+        materials: vec![Material::default()],
+        mat_index: HashMap::new(),
+        textures: Vec::new(),
+        tex_index: HashMap::new(),
+        warnings: Vec::new(),
+        warned: HashSet::new(),
+    };
+    let mut by_name = HashMap::new();
+    for ma in f.ids("MA") {
+        let i = material_index(&mut ld, &ma);
+        by_name.insert(ma.id_name(), i);
+    }
+    let world = world_name
+        .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
+        .map(|w| read_world(&mut ld, &w))
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0 });
+    MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
+}
+
 /// Scene の Cycles 設定（IDProperty "cycles"）を数値として読む
 fn cycles_props(sc: &View) -> HashMap<String, f64> {
     let mut out = HashMap::new();
@@ -671,29 +705,61 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
             return None;
         }
     };
+    let shape = la.i32_or("area_shape", 0);
+    let sx = la.f32_or("area_size", 1.0);
+    let sy = if shape == 1 || shape == 3 { la.f32_or("area_sizey", 1.0) } else { sx };
+    Some(make_light(
+        ob.id_name(),
+        kind,
+        m,
+        LightShape {
+            strength,
+            radius: la.f32_or("radius", 0.0),
+            spot_size: la.f32_or("spotsize", 0.785),
+            spot_blend: la.f32_or("spotblend", 0.15),
+            sun_angle: la.f32_or("sun_angle", 0.00918),
+            size_x: sx,
+            size_y: sy,
+            ellipse: shape == 2 || shape == 3,
+        },
+    ))
+}
+
+/// ライトの形と強さ（Blender の UI の値）
+pub struct LightShape {
+    /// 色 × 強さ × 2^露出
+    pub strength: V3,
+    pub radius: f32,
+    pub spot_size: f32,
+    pub spot_blend: f32,
+    pub sun_angle: f32,
+    pub size_x: f32,
+    pub size_y: f32,
+    pub ellipse: bool,
+}
+
+/// ワールド行列 m（列ごと）とライトの値から Light を作る
+pub fn make_light(name: String, kind: LightKind, m: &M4, s: LightShape) -> Light {
     let pos = [m[3][0], m[3][1], m[3][2]];
     let xa = xform_dir(m, [1.0, 0.0, 0.0]);
     let ya = xform_dir(m, [0.0, 1.0, 0.0]);
     let dir = normalize(xform_dir(m, [0.0, 0.0, -1.0]));
-    let shape = la.i32_or("area_shape", 0);
-    let sx = la.f32_or("area_size", 1.0);
-    let sy = if shape == 1 || shape == 3 { la.f32_or("area_sizey", 1.0) } else { sx };
-    Some(Light {
-        name: ob.id_name(),
+    Light {
+        name,
         kind,
         pos,
         dir,
         axis_u: normalize(xa),
         axis_v: normalize(ya),
-        size_u: sx * length(xa),
-        size_v: sy * length(ya),
-        ellipse: shape == 2 || shape == 3,
-        strength,
-        radius: la.f32_or("radius", 0.0).max(0.0),
-        spot_size: la.f32_or("spotsize", 0.785),
-        spot_blend: la.f32_or("spotblend", 0.15),
-        sun_angle: la.f32_or("sun_angle", 0.00918),
-    })
+        size_u: s.size_x * length(xa),
+        size_v: s.size_y * length(ya),
+        ellipse: s.ellipse,
+        strength: s.strength,
+        radius: s.radius.max(0.0),
+        spot_size: s.spot_size,
+        spot_blend: s.spot_blend,
+        sun_angle: s.sun_angle,
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -960,7 +1026,12 @@ fn add_mesh_object(ld: &mut Loader, ob: &View, m: &M4, geo: &mut Geometry) {
             geo.tri_material.push(mat);
         }
     }
-    // タンジェント（ノーマルマップ用。三角形ごとに UV から求め、法線に直交化）
+    compute_tangents(geo, start, has_uv);
+}
+
+/// geo の start 以降の三角形にタンジェントを付ける（ノーマルマップ用。
+/// 三角形ごとに UV から求め、法線に直交化）
+pub fn compute_tangents(geo: &mut Geometry, start: usize, has_uv: bool) {
     let end = geo.positions.len();
     for t in (start..end).step_by(3) {
         let mut tan = [1.0, 0.0, 0.0, 1.0];

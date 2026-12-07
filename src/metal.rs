@@ -2,7 +2,7 @@
 //! パストレーサーのカーネルをサンプル数ぶん実行する。
 
 use crate::math::*;
-use crate::scene::{Input, LightKind, Scene, TexData};
+use crate::scene::{Camera, Input, LightKind, Scene, TexData};
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -89,6 +89,46 @@ pub struct Renderer {
     acc: [Buf; 3],
     width: usize,
     height: usize,
+    /// 累積バッファに入っているサンプル数
+    samples_done: u32,
+}
+
+/// カメラを GPU の値（位置・右・上・前・シフト・焦点）にする
+fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
+    let (wf, hf) = (width as f32, height as f32);
+    let right = normalize([cam.world[0][0], cam.world[0][1], cam.world[0][2]]);
+    let up = normalize([cam.world[1][0], cam.world[1][1], cam.world[1][2]]);
+    let fwd = normalize(mul([cam.world[2][0], cam.world[2][1], cam.world[2][2]], -1.0));
+    let pos = [cam.world[3][0], cam.world[3][1], cam.world[3][2]];
+    // センサーフィット
+    let horizontal = match cam.sensor_fit {
+        1 => true,
+        2 => false,
+        _ => wf >= hf,
+    };
+    let (half_w, half_h, half_max) = if cam.ortho {
+        let s = cam.ortho_scale * 0.5;
+        if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
+    } else {
+        let sensor = if cam.sensor_fit == 2 { cam.sensor_y } else { cam.sensor_x };
+        let t = 0.5 * sensor / cam.lens_mm;
+        if horizontal { (t, t * hf / wf, t) } else { (t * wf / hf, t, t) }
+    };
+    // シフトは長い辺に対する割合
+    let shift = [cam.shift[0] * 2.0 * half_max / half_w, cam.shift[1] * 2.0 * half_max / half_h];
+    u.cam_pos = [pos[0], pos[1], pos[2], 0.0];
+    u.cam_right = [right[0] * half_w, right[1] * half_w, right[2] * half_w, 0.0];
+    u.cam_up = [up[0] * half_h, up[1] * half_h, up[2] * half_h, 0.0];
+    u.cam_fwd = [fwd[0], fwd[1], fwd[2], if cam.ortho { 0.0 } else { cam.clip_start }];
+    u.cam_shift = [shift[0], shift[1], if cam.ortho { 1.0 } else { 0.0 }, cam.aperture_radius];
+    u.cam_focus = [cam.focus_distance, 0.0, 0.0, 0.0];
+    u.dims[0] = width;
+    u.dims[1] = height;
+}
+
+fn new_acc(device: &ProtocolObject<dyn MTLDevice>, npx: usize) -> Result<[Buf; 3]> {
+    let zeros = vec![[0f32; 4]; npx.max(1)];
+    Ok([new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?])
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -400,38 +440,8 @@ impl Renderer {
             bufs.push(b);
         }
 
-        // --- カメラ ---
         let st = &sc.settings;
-        let cam = &sc.camera;
-        let (wf, hf) = (st.width as f32, st.height as f32);
-        let right = normalize([cam.world[0][0], cam.world[0][1], cam.world[0][2]]);
-        let up = normalize([cam.world[1][0], cam.world[1][1], cam.world[1][2]]);
-        let fwd = normalize(mul([cam.world[2][0], cam.world[2][1], cam.world[2][2]], -1.0));
-        let pos = [cam.world[3][0], cam.world[3][1], cam.world[3][2]];
-        // センサーフィット
-        let horizontal = match cam.sensor_fit {
-            1 => true,
-            2 => false,
-            _ => wf >= hf,
-        };
-        let (half_w, half_h, half_max) = if cam.ortho {
-            let s = cam.ortho_scale * 0.5;
-            if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
-        } else {
-            let sensor = if cam.sensor_fit == 2 { cam.sensor_y } else { cam.sensor_x };
-            let t = 0.5 * sensor / cam.lens_mm;
-            if horizontal { (t, t * hf / wf, t) } else { (t * wf / hf, t, t) }
-        };
-        // シフトは長い辺に対する割合
-        let shift = [cam.shift[0] * 2.0 * half_max / half_w, cam.shift[1] * 2.0 * half_max / half_h];
-
-        let uniforms = Uniforms {
-            cam_pos: [pos[0], pos[1], pos[2], 0.0],
-            cam_right: [right[0] * half_w, right[1] * half_w, right[2] * half_w, 0.0],
-            cam_up: [up[0] * half_h, up[1] * half_h, up[2] * half_h, 0.0],
-            cam_fwd: [fwd[0], fwd[1], fwd[2], if cam.ortho { 0.0 } else { cam.clip_start }],
-            cam_shift: [shift[0], shift[1], if cam.ortho { 1.0 } else { 0.0 }, cam.aperture_radius],
-            cam_focus: [cam.focus_distance, 0.0, 0.0, 0.0],
+        let mut uniforms = Uniforms {
             dims: [st.width, st.height, 0, nlights],
             bounces: [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces],
             misc: [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, n_emit, any_alpha as u32],
@@ -443,11 +453,11 @@ impl Renderer {
                 if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
             ],
             env: [env_info[0], env_info[1], env_info[2], std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0)],
+            ..Default::default()
         };
+        camera_uniforms(&mut uniforms, &sc.camera, st.width, st.height);
 
-        let npx = (st.width * st.height) as usize;
-        let zeros = vec![[0f32; 4]; npx];
-        let acc = [new_buffer(&device, &zeros)?, new_buffer(&device, &zeros)?, new_buffer(&device, &zeros)?];
+        let acc = new_acc(&device, (st.width * st.height) as usize)?;
 
         Ok(Renderer {
             device,
@@ -460,11 +470,52 @@ impl Renderer {
             acc,
             width: st.width as usize,
             height: st.height as usize,
+            samples_done: 0,
         })
     }
 
+    /// 視点と画像の大きさを変える（ビューポート用）。累積はやり直しになる
+    pub fn set_view(&mut self, cam: &Camera, width: u32, height: u32) -> Result<()> {
+        let (width, height) = (width.max(1), height.max(1));
+        camera_uniforms(&mut self.uniforms, cam, width, height);
+        if width as usize != self.width || height as usize != self.height {
+            self.acc = new_acc(&self.device, (width * height) as usize)?;
+            self.width = width as usize;
+            self.height = height as usize;
+        }
+        self.reset();
+        Ok(())
+    }
+
+    /// 累積を捨てて最初のサンプルからやり直す
+    pub fn reset(&mut self) {
+        let npx = self.width * self.height;
+        for b in &self.acc {
+            unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut [f32; 4], 0, npx) };
+        }
+        self.samples_done = 0;
+    }
+
+    pub fn samples_done(&self) -> u32 {
+        self.samples_done
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// 最初から spp サンプル描いて結果を返す（CLI 用）
     pub fn render(&mut self, spp: u32, mut progress: impl FnMut(u32, u32)) -> Result<Output> {
+        self.reset();
+        self.render_more(spp, |done| progress(done, spp))?;
+        Ok(self.read())
+    }
+
+    /// 今の累積に n サンプル足す。progress には累計のサンプル数が渡る
+    pub fn render_more(&mut self, n: u32, mut progress: impl FnMut(u32)) -> Result<()> {
         const CHUNK: u32 = 8;
+        let base = self.samples_done;
+        let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
         let grid = MTLSize { width: self.width, height: self.height, depth: 1 };
         let mut pending: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
@@ -490,7 +541,7 @@ impl Renderer {
             }
             for k in 0..n {
                 let mut u = self.uniforms;
-                u.dims[2] = s + k;
+                u.dims[2] = base + s + k;
                 unsafe {
                     enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
                 }
@@ -504,13 +555,18 @@ impl Renderer {
             }
             pending = Some(cb);
             s += n;
-            progress(s, spp);
+            self.samples_done = base + s;
+            progress(base + s);
         }
         if let Some(p) = pending.take() {
             p.waitUntilCompleted();
             check_cb(&p)?;
         }
+        Ok(())
+    }
 
+    /// 今の累積の平均（色・アルベド・法線）を読む
+    pub fn read(&self) -> Output {
         let npx = self.width * self.height;
         let read = |b: &Buf| -> Vec<[f32; 4]> {
             let p = b.contents().as_ptr() as *const [f32; 4];
@@ -522,7 +578,7 @@ impl Renderer {
                 })
                 .collect()
         };
-        Ok(Output { color: read(&self.acc[0]), albedo: read(&self.acc[1]), normal: read(&self.acc[2]) })
+        Output { color: read(&self.acc[0]), albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
     }
 }
 

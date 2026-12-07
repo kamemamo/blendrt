@@ -2,5 +2,6 @@
 /out
 /dist
 /addon/blendrt/bin
+/addon/blendrt/*.so
 __pycache__/
 *.blend1

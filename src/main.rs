@@ -1,11 +1,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod blend;
-mod denoise;
-mod math;
-mod post;
-mod scene;
 #[cfg(target_os = "macos")]
-mod metal;
+use blendrt::metal;
+use blendrt::{blend, denoise, post, scene};
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
