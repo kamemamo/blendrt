@@ -9,6 +9,10 @@ use crate::math::*;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+mod nodes;
+pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP};
+use nodes::{Cx, Src, Ty};
+
 // ----------------------------------------------------------------------------
 // 出力データ
 // ----------------------------------------------------------------------------
@@ -20,11 +24,13 @@ pub struct TexRef {
     pub channel: u32,
 }
 
-/// マテリアル入力: 定数かテクスチャ
+/// マテリアル入力: 定数、UV で読むテクスチャ、ノードプログラムの値
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
     Const([f32; 4]),
     Tex(TexRef),
+    /// マテリアルのノードプログラム（Material::prog）が求める値のオペランド
+    Reg(u32),
 }
 
 impl Input {
@@ -34,28 +40,36 @@ impl Input {
     fn rgb(v: V3) -> Self {
         Input::Const([v[0], v[1], v[2], 1.0])
     }
+    /// 定数の値（場所で変わるものは大まかな見積もり）
     pub fn scalar(&self) -> f32 {
         match self {
             Input::Const(v) => v[0],
-            Input::Tex(_) => 0.5,
+            _ => 0.5,
         }
     }
     pub fn color(&self) -> V3 {
         match self {
             Input::Const(v) => [v[0], v[1], v[2]],
-            Input::Tex(_) => [0.5, 0.5, 0.5],
+            _ => [0.5, 0.5, 0.5],
         }
     }
     pub fn tex(&self) -> i32 {
         match self {
-            Input::Const(_) => -1,
             Input::Tex(t) => t.tex,
+            _ => -1,
         }
     }
     pub fn channel(&self) -> u32 {
         match self {
-            Input::Const(_) => 0,
             Input::Tex(t) => t.channel,
+            _ => 0,
+        }
+    }
+    /// ノードプログラムのオペランド（なければ OPD_NONE）
+    pub fn reg(&self) -> u32 {
+        match self {
+            Input::Reg(o) => *o,
+            _ => OPD_NONE,
         }
     }
     fn lerp(a: Input, b: Input, t: f32) -> Input {
@@ -79,7 +93,7 @@ pub struct Material {
     pub roughness: Input,
     pub ior: f32,
     pub alpha: Input,
-    pub transmission: f32,
+    pub transmission: Input,
     pub specular_level: f32,
     pub specular_tint: V3,
     pub coat_weight: f32,
@@ -93,6 +107,10 @@ pub struct Material {
     /// ノーマルマップ（Normal Map ノード経由のテクスチャ）
     pub normal_map: i32,
     pub normal_strength: f32,
+    /// ノードプログラムが求めるシェーディング法線（ワールド座標）のオペランド
+    pub normal: Option<u32>,
+    /// 場所で変わる入力（Input::Reg）を求めるノードプログラム
+    pub prog: Option<Prog>,
 }
 
 impl Default for Material {
@@ -104,7 +122,7 @@ impl Default for Material {
             roughness: Input::c(0.5),
             ior: 1.5,
             alpha: Input::c(1.0),
-            transmission: 0.0,
+            transmission: Input::c(0.0),
             specular_level: 0.5,
             specular_tint: [1.0; 3],
             coat_weight: 0.0,
@@ -117,6 +135,8 @@ impl Default for Material {
             emission_strength: 0.0,
             normal_map: -1,
             normal_strength: 1.0,
+            normal: None,
+            prog: None,
         }
     }
 }
@@ -157,7 +177,7 @@ impl Material {
             roughness: Input::lerp(a.roughness, b.roughness, t),
             ior: l(a.ior, b.ior),
             alpha: Input::lerp(a.alpha, b.alpha, t),
-            transmission: l(a.transmission, b.transmission),
+            transmission: Input::lerp(a.transmission, b.transmission, t),
             specular_level: l(a.specular_level, b.specular_level),
             specular_tint: lv(a.specular_tint, b.specular_tint),
             coat_weight: l(a.coat_weight, b.coat_weight),
@@ -170,6 +190,8 @@ impl Material {
             emission_strength,
             normal_map: if t < 0.5 { a.normal_map } else { b.normal_map },
             normal_strength: l(a.normal_strength, b.normal_strength),
+            normal: if t < 0.5 { a.normal } else { b.normal },
+            prog: None,
         }
     }
 }
@@ -300,6 +322,81 @@ pub struct Geometry {
     pub uvs: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
     pub tri_material: Vec<u32>,
+    /// 三角形ごとの元のオブジェクト（Scene::objects の番号）。展開した形状だけが持つ
+    pub tri_object: Vec<u32>,
+}
+
+/// 展開した形状の元のオブジェクト（Object 座標・Generated 座標・Object Info に使う）
+#[derive(Clone, Debug)]
+pub struct ObjectInfo {
+    /// ローカル → ワールド（列ごと）
+    pub matrix: M4,
+    /// テクスチャ空間（Generated 座標の範囲）の中心と半径
+    pub tex_loc: V3,
+    pub tex_size: V3,
+    /// Object Info の Random の元（Cycles の random_id）
+    pub random: u32,
+}
+
+/// 形状の範囲から Blender の自動テクスチャ空間（中心・半径）を求める（BKE_mesh_texspace_calc）
+pub fn texspace_of(points: impl Iterator<Item = V3>) -> (V3, V3) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in points {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    if lo[0] > hi[0] {
+        return ([0.0; 3], [1.0; 3]);
+    }
+    let loc = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5);
+    let size = std::array::from_fn(|k| {
+        let s = (hi[k] - lo[k]) * 0.5;
+        if s == 0.0 {
+            1.0
+        } else if s > 0.0 && s < 1e-5 {
+            1e-5
+        } else {
+            s
+        }
+    });
+    (loc, size)
+}
+
+/// Cycles と同じオブジェクトの random_id（hash_uint2(hash_string(名前), 0)）
+pub fn object_random_id(name: &str) -> u32 {
+    let mut h: u32 = 0;
+    for c in name.bytes() {
+        h = h.wrapping_mul(37).wrapping_add(c as u32);
+    }
+    hash_uint2(h, 0)
+}
+
+/// Jenkins lookup3（Cycles の hash_uint2）
+pub fn hash_uint2(kx: u32, ky: u32) -> u32 {
+    let rot = |x: u32, k: u32| x.rotate_left(k);
+    let mut a = 0xdeadbeefu32.wrapping_add(2 << 2).wrapping_add(13);
+    let mut b = a;
+    let mut c = a;
+    b = b.wrapping_add(ky);
+    a = a.wrapping_add(kx);
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 14));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 11));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 25));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 16));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 4));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 14));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 24));
+    c
 }
 
 impl Geometry {
@@ -333,8 +430,14 @@ impl Scene {
         geo.uvs.reserve(placed * 3);
         geo.tangents.reserve(placed * 3);
         geo.tri_material.reserve(placed);
+        geo.tri_object.reserve(placed);
+        let mut objects = Vec::with_capacity(self.instances.len());
+        let mut texspaces: HashMap<usize, (V3, V3)> = HashMap::new();
         for inst in &self.instances {
             let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
+            let (tex_loc, tex_size) = *texspaces.entry(inst.mesh).or_insert_with(|| texspace_of(src.positions.iter().copied()));
+            let oi = objects.len() as u32;
+            objects.push(ObjectInfo { matrix: inst.matrix, tex_loc, tex_size, random: inst.random });
             let m = &inst.matrix;
             // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
             let det = determinant3(m);
@@ -361,11 +464,13 @@ impl Scene {
                 }
                 let slot = (src.tri_material[t] as usize).min(ns - 1);
                 geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
+                geo.tri_object.push(oi);
             }
         }
         let nmat = self.materials.len().max(1) as u32;
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect() }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0 }];
+        self.objects = objects;
         true
     }
 
@@ -413,11 +518,15 @@ pub struct SceneInstance {
     pub matrix: M4,
     /// スロットごとのマテリアル番号（1 個以上）
     pub materials: Vec<u32>,
+    /// Object Info の Random の元（Cycles の random_id）
+    pub random: u32,
 }
 
 pub struct Scene {
     pub meshes: Vec<SceneMesh>,
     pub instances: Vec<SceneInstance>,
+    /// 展開した形状の元のオブジェクト（Geometry::tri_object の指す先。展開していなければ空）
+    pub objects: Vec<ObjectInfo>,
     /// テクスチャ（とワールドの環境マップ）は前回レンダラーに載せたものを使う（ビューポートの更新用）
     pub keep_textures: bool,
     pub materials: Vec<Material>,
@@ -536,6 +645,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
 
     // --- メッシュ・ライト ---
     let mut geo = Geometry::default();
+    let mut objects = Vec::new();
     let mut lights = Vec::new();
     let mut object_count = 0;
     for (ob, m) in &instances {
@@ -543,7 +653,10 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         match ty {
             OB_MESH => {
                 object_count += 1;
-                add_mesh_object(&mut ld, ob, m, &mut geo);
+                let oi = objects.len() as u32;
+                if let Some((tex_loc, tex_size)) = add_mesh_object(&mut ld, ob, m, &mut geo, oi) {
+                    objects.push(ObjectInfo { matrix: *m, tex_loc, tex_size, random: object_random_id(&ob.id_name()) });
+                }
             }
             OB_LAMP => {
                 if let Some(l) = read_light(&mut ld, ob, m) {
@@ -570,7 +683,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
         meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect() }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0 }],
+        objects,
         keep_textures: false,
         materials: ld.materials,
         textures: ld.textures,
@@ -973,11 +1087,13 @@ impl<'a> MeshAttrs<'a> {
     }
 }
 
-fn add_mesh_object(ld: &mut Loader, ob: &View, m: &M4, geo: &mut Geometry) {
+/// メッシュのオブジェクトをワールド座標で geo に足す（三角形の元のオブジェクトは obj）。
+/// 足したらテクスチャ空間（中心・半径）を返す
+fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geometry, obj: u32) -> Option<(V3, V3)> {
     let name = ob.id_name();
-    let Some(me) = ob.deref("data") else { return };
+    let me = ob.deref("data")?;
     if me.type_name() != "Mesh" {
-        return;
+        return None;
     }
     let mods = ob.listbase("modifiers");
     if !mods.is_empty() {
@@ -993,20 +1109,18 @@ fn add_mesh_object(ld: &mut Loader, ob: &View, m: &M4, geo: &mut Geometry) {
     let nf = me.i32_or("totpoly", me.i32_or("faces_num", 0)).max(0) as usize;
     let nl = me.i32_or("totloop", me.i32_or("corners_num", 0)).max(0) as usize;
     if nv == 0 || nf == 0 {
-        return;
+        return None;
     }
     let attrs = MeshAttrs { me };
     let Some(pos) = attrs.get("position") else {
         ld.warn(format!("メッシュ「{}」: 頂点位置が読めません（Blender 3.4 より古い形式？）", me.id_name()));
-        return;
+        return None;
     };
     let Some(cv) = attrs.get(".corner_vert") else {
         ld.warn(format!("メッシュ「{}」: 面の頂点が読めません", me.id_name()));
-        return;
+        return None;
     };
-    let Some(offs) = me.deref_bytes("poly_offset_indices").or_else(|| me.deref_bytes("face_offset_indices")) else {
-        return;
-    };
+    let offs = me.deref_bytes("poly_offset_indices").or_else(|| me.deref_bytes("face_offset_indices"))?;
     let face_off = |i: usize| -> usize {
         if i == nf {
             return nl;
@@ -1119,9 +1233,12 @@ fn add_mesh_object(ld: &mut Loader, ob: &View, m: &M4, geo: &mut Geometry) {
                 geo.uvs.push(u);
             }
             geo.tri_material.push(mat);
+            geo.tri_object.push(obj);
         }
     }
     compute_tangents(geo, start, has_uv);
+    // 自動のテクスチャ空間（ローカル座標の頂点の範囲）
+    Some(texspace_of((0..nv).map(|i| [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)])))
 }
 
 /// geo の start 以降の三角形にタンジェントを付ける（ノーマルマップ用。
@@ -1222,7 +1339,7 @@ fn triangulate(pts: &[V3], n: V3, out: &mut Vec<[usize; 3]>) {
 // マテリアル（ノードツリー）
 // ----------------------------------------------------------------------------
 
-fn material_index(ld: &mut Loader, ma: &View) -> u32 {
+fn material_index<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> u32 {
     if let Some(&i) = ld.mat_index.get(&ma.off) {
         return i;
     }
@@ -1266,18 +1383,6 @@ impl<'a> Graph<'a> {
     fn node(&self, off: usize) -> Option<View<'a>> {
         self.nodes.iter().find(|n| n.off == off).copied()
     }
-    /// 入力ソケットに繋がっている (ノード, 出力ソケット名)
-    fn link_into(&self, node: &View<'a>, sock: &str) -> Option<(View<'a>, String)> {
-        let l = self.links.iter().find(|l| l.2 == node.off && l.3 == sock)?;
-        let n = self.node(l.0)?;
-        // リルートはたどる
-        if n.string("idname").as_deref() == Some("NodeReroute") {
-            let ins = n.listbase("inputs");
-            let id = ins.first()?.string("identifier")?;
-            return self.link_into(&n, &id);
-        }
-        Some((n, l.1.clone()))
-    }
     fn output_node(&self, idnames: &[&str]) -> Option<View<'a>> {
         // NODE_DO_OUTPUT = 1 << 6 のものを優先
         let cands: Vec<_> = self
@@ -1312,63 +1417,115 @@ fn node_idname(n: &View) -> String {
     n.string("idname").unwrap_or_default()
 }
 
-/// 入力ソケットの値（定数かテクスチャ）を求める
-fn eval_input(ld: &mut Loader, g: &Graph, node: &View, sock: &str, default: [f32; 4]) -> Input {
-    if let Some((src, out)) = g.link_into(node, sock) {
-        let id = node_idname(&src);
-        match id.as_str() {
-            "ShaderNodeTexImage" => {
-                if let Some(t) = image_node_texture(ld, &src) {
+/// 入力ソケットの値（定数・UV で読むテクスチャ・ノードプログラムの値）を求める
+fn eval_input<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, default: [f32; 4]) -> Input {
+    match cx.resolve(fr, node, sock) {
+        Src::Default(n, s) => Input::Const(socket_default(&n, &s, false).unwrap_or(default)),
+        Src::Out(sfr, src, out) => {
+            // 速い経路: UV でそのまま読む画像テクスチャ
+            if node_idname(&src) == "ShaderNodeTexImage"
+                && !cx.linked(sfr, &src, "Vector")
+                && src.deref("storage").map(|s| s.i32_or("projection", 0)).unwrap_or(0) == 0
+            {
+                if let Some(t) = image_node_texture(cx.ld, &src) {
                     return Input::Tex(TexRef { tex: t, channel: if out == "Alpha" { 1 } else { 0 } });
                 }
             }
-            "ShaderNodeRGB" | "ShaderNodeValue" => {
-                if let Some(v) = socket_default(&src, &out, true) {
-                    return Input::Const(v);
-                }
-            }
-            _ => {
-                ld.warn(format!("ノード「{}」は未対応のため、入力の値をそのまま使います", id));
+            let want = nodes::sock_ty(node, sock, false);
+            let v = cx.value(Src::Out(sfr, src, out));
+            let o = cx.conv(v, want);
+            match cx.b.const_value(o) {
+                Some(c) => Input::Const(c),
+                None => Input::Reg(o),
             }
         }
     }
-    Input::Const(socket_default(node, sock, false).unwrap_or(default))
 }
 
-fn eval_float(ld: &mut Loader, g: &Graph, node: &View, sock: &str, default: f32) -> f32 {
-    match eval_input(ld, g, node, sock, [default; 4]) {
+/// 定数で読みたい入力。場所で変わる値がつながっていたら警告して既定値
+fn eval_float<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, default: f32) -> f32 {
+    match eval_input(cx, fr, node, sock, [default; 4]) {
         Input::Const(v) => v[0],
-        Input::Tex(_) => {
-            ld.warn(format!("ソケット「{}」へのテクスチャ接続は未対応です（既定値を使います）", sock));
+        _ => {
+            cx.warn(format!("ソケット「{}」の値が場所で変わるのは未対応です（既定値を使います）", sock));
             socket_default(node, sock, false).map(|v| v[0]).unwrap_or(default)
         }
     }
 }
 
-fn eval_rgb(ld: &mut Loader, g: &Graph, node: &View, sock: &str, default: V3) -> V3 {
-    match eval_input(ld, g, node, sock, [default[0], default[1], default[2], 1.0]) {
+fn eval_rgb<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, default: V3) -> V3 {
+    match eval_input(cx, fr, node, sock, [default[0], default[1], default[2], 1.0]) {
         Input::Const(v) => [v[0], v[1], v[2]],
-        Input::Tex(_) => default,
+        _ => {
+            cx.warn(format!("ソケット「{}」の値が場所で変わるのは未対応です（既定値を使います）", sock));
+            socket_default(node, sock, false).map(|v| [v[0], v[1], v[2]]).unwrap_or(default)
+        }
     }
 }
 
-fn read_normal_map(ld: &mut Loader, g: &Graph, node: &View, m: &mut Material) {
-    let Some((src, _)) = g.link_into(node, "Normal") else { return };
-    if node_idname(&src) != "ShaderNodeNormalMap" {
-        ld.warn(format!("Normal 入力への「{}」は未対応です", node_idname(&src)));
-        return;
-    }
-    if src.i32_or("custom1", 0) != 0 {
-        // space != tangent
-        ld.warn("ノーマルマップはタンジェント空間のみ対応です".into());
-    }
-    if let Input::Tex(t) = eval_input(ld, g, &src, "Color", [0.5, 0.5, 1.0, 1.0]) {
-        m.normal_map = t.tex;
-        m.normal_strength = eval_float(ld, g, &src, "Strength", 1.0);
+/// 入力をノードプログラムのオペランドにする（ミックスシェーダーなどで混ぜるとき）
+fn input_opd(cx: &mut Cx, i: Input) -> u32 {
+    match i {
+        Input::Const(v) => cx.b.konst(v),
+        Input::Tex(t) => cx.image_uv(t.tex, t.channel),
+        Input::Reg(o) => o,
     }
 }
 
-fn eval_shader(ld: &mut Loader, g: &Graph, node: &View, depth: u32) -> Material {
+/// 発光（色 × 強さ）のオペランド
+fn emission_opd(cx: &mut Cx, m: &Material) -> u32 {
+    let c = input_opd(cx, m.emission_color);
+    if m.emission_strength == 1.0 {
+        return c;
+    }
+    let s = cx.b.kf(m.emission_strength);
+    cx.vmul(c, s)
+}
+
+/// 法線のオペランド（ノーマルマップのテクスチャも命令にする）
+fn normal_opd(cx: &mut Cx, m: &Material) -> u32 {
+    if let Some(n) = m.normal {
+        return n;
+    }
+    if m.normal_map >= 0 {
+        let c = cx.image_uv(m.normal_map, 0);
+        let s = cx.b.kf(m.normal_strength);
+        return cx.b_emit_normal_map(s, c);
+    }
+    cx.shading_normal()
+}
+
+fn read_normal<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, m: &mut Material) {
+    let Src::Out(sfr, src, out) = cx.resolve(fr, node, "Normal") else { return };
+    // 速い経路: 画像をそのままつないだタンジェント空間（OpenGL）のノーマルマップ
+    if node_idname(&src) == "ShaderNodeNormalMap" {
+        let st = src.deref("storage");
+        let space = st.map(|s| s.i32_or("space", 0)).unwrap_or(0);
+        let dx = st.map(|s| s.i32_or("convention", 0)).unwrap_or(0) == 1;
+        if space == 0 && !dx {
+            if let (Input::Tex(t), Input::Const(s)) =
+                (eval_input(cx, sfr, &src, "Color", [0.5, 0.5, 1.0, 1.0]), eval_input(cx, sfr, &src, "Strength", [1.0; 4]))
+            {
+                m.normal_map = t.tex;
+                m.normal_strength = s[0];
+                return;
+            }
+        }
+    }
+    let v = cx.value(Src::Out(sfr, src, out));
+    let o = cx.conv(v, Ty::V);
+    if cx.b.const_value(o).is_none() {
+        m.normal = Some(o);
+    }
+}
+
+fn black_material() -> Material {
+    let mut m = Material::default();
+    m.black_diffuse_off();
+    m
+}
+
+fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) -> Material {
     let mut m = Material::default();
     if depth > 8 {
         return m;
@@ -1376,104 +1533,158 @@ fn eval_shader(ld: &mut Loader, g: &Graph, node: &View, depth: u32) -> Material 
     let id = node_idname(node);
     match id.as_str() {
         "ShaderNodeBsdfPrincipled" => {
-            m.base_color = eval_input(ld, g, node, "Base Color", [0.8, 0.8, 0.8, 1.0]);
-            m.metallic = eval_input(ld, g, node, "Metallic", [0.0; 4]);
-            m.roughness = eval_input(ld, g, node, "Roughness", [0.5; 4]);
-            m.ior = eval_float(ld, g, node, "IOR", 1.5);
-            m.alpha = eval_input(ld, g, node, "Alpha", [1.0; 4]);
-            m.transmission = eval_float(ld, g, node, "Transmission Weight", 0.0);
-            m.specular_level = eval_float(ld, g, node, "Specular IOR Level", 0.5);
-            m.specular_tint = eval_rgb(ld, g, node, "Specular Tint", [1.0; 3]);
-            m.coat_weight = eval_float(ld, g, node, "Coat Weight", 0.0);
-            m.coat_roughness = eval_float(ld, g, node, "Coat Roughness", 0.03);
-            m.coat_ior = eval_float(ld, g, node, "Coat IOR", 1.5);
-            m.coat_tint = eval_rgb(ld, g, node, "Coat Tint", [1.0; 3]);
-            m.sheen_weight = eval_float(ld, g, node, "Sheen Weight", 0.0);
-            m.sheen_tint = eval_rgb(ld, g, node, "Sheen Tint", [1.0; 3]);
-            m.emission_color = eval_input(ld, g, node, "Emission Color", [1.0; 4]);
-            m.emission_strength = eval_float(ld, g, node, "Emission Strength", 0.0);
-            if eval_float(ld, g, node, "Subsurface Weight", 0.0) > 0.0 {
-                ld.warn("サブサーフェスは拡散反射として扱います".into());
+            m.base_color = eval_input(cx, fr, node, "Base Color", [0.8, 0.8, 0.8, 1.0]);
+            m.metallic = eval_input(cx, fr, node, "Metallic", [0.0; 4]);
+            m.roughness = eval_input(cx, fr, node, "Roughness", [0.5; 4]);
+            m.ior = eval_float(cx, fr, node, "IOR", 1.5);
+            m.alpha = eval_input(cx, fr, node, "Alpha", [1.0; 4]);
+            m.transmission = eval_input(cx, fr, node, "Transmission Weight", [0.0; 4]);
+            m.specular_level = eval_float(cx, fr, node, "Specular IOR Level", 0.5);
+            m.specular_tint = eval_rgb(cx, fr, node, "Specular Tint", [1.0; 3]);
+            m.coat_weight = eval_float(cx, fr, node, "Coat Weight", 0.0);
+            m.coat_roughness = eval_float(cx, fr, node, "Coat Roughness", 0.03);
+            m.coat_ior = eval_float(cx, fr, node, "Coat IOR", 1.5);
+            m.coat_tint = eval_rgb(cx, fr, node, "Coat Tint", [1.0; 3]);
+            m.sheen_weight = eval_float(cx, fr, node, "Sheen Weight", 0.0);
+            m.sheen_tint = eval_rgb(cx, fr, node, "Sheen Tint", [1.0; 3]);
+            m.emission_color = eval_input(cx, fr, node, "Emission Color", [1.0; 4]);
+            match eval_input(cx, fr, node, "Emission Strength", [0.0; 4]) {
+                Input::Const(v) => m.emission_strength = v[0],
+                es => {
+                    // 場所で変わる強さ: 色 × 強さを命令で求める
+                    let c = input_opd(cx, m.emission_color);
+                    let s = input_opd(cx, es);
+                    m.emission_color = Input::Reg(cx.vmul(c, s));
+                    m.emission_strength = 1.0;
+                }
             }
-            read_normal_map(ld, g, node, &mut m);
+            if !matches!(eval_input(cx, fr, node, "Subsurface Weight", [0.0; 4]), Input::Const(v) if v[0] <= 0.0) {
+                cx.warn("サブサーフェスは拡散反射として扱います".into());
+            }
+            read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfDiffuse" => {
-            m.base_color = eval_input(ld, g, node, "Color", [0.8, 0.8, 0.8, 1.0]);
+            m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
             m.specular_level = 0.0;
             m.roughness = Input::c(1.0);
-            read_normal_map(ld, g, node, &mut m);
+            read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => {
-            m.base_color = eval_input(ld, g, node, "Color", [0.8, 0.8, 0.8, 1.0]);
+            m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
             m.metallic = Input::c(1.0);
-            m.roughness = eval_input(ld, g, node, "Roughness", [0.5; 4]);
-            read_normal_map(ld, g, node, &mut m);
+            m.roughness = eval_input(cx, fr, node, "Roughness", [0.5; 4]);
+            read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => {
-            m.base_color = eval_input(ld, g, node, "Color", [1.0; 4]);
-            m.roughness = eval_input(ld, g, node, "Roughness", [0.0; 4]);
-            m.ior = eval_float(ld, g, node, "IOR", 1.45);
-            m.transmission = 1.0;
-            read_normal_map(ld, g, node, &mut m);
+            m.base_color = eval_input(cx, fr, node, "Color", [1.0; 4]);
+            m.roughness = eval_input(cx, fr, node, "Roughness", [0.0; 4]);
+            m.ior = eval_float(cx, fr, node, "IOR", 1.45);
+            m.transmission = Input::c(1.0);
+            read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeEmission" => {
             m.black_diffuse_off();
-            m.emission_color = eval_input(ld, g, node, "Color", [1.0; 4]);
-            m.emission_strength = eval_float(ld, g, node, "Strength", 1.0);
+            m.emission_color = eval_input(cx, fr, node, "Color", [1.0; 4]);
+            match eval_input(cx, fr, node, "Strength", [1.0; 4]) {
+                Input::Const(v) => m.emission_strength = v[0],
+                es => {
+                    let c = input_opd(cx, m.emission_color);
+                    let s = input_opd(cx, es);
+                    m.emission_color = Input::Reg(cx.vmul(c, s));
+                    m.emission_strength = 1.0;
+                }
+            }
         }
         "ShaderNodeBsdfTransparent" => {
             m.alpha = Input::c(0.0);
         }
         "ShaderNodeMixShader" => {
-            let fac = eval_float(ld, g, node, "Fac", 0.5).clamp(0.0, 1.0);
-            let a = match g.link_into(node, "Shader") {
-                Some((n, _)) => eval_shader(ld, g, &n, depth + 1),
-                None => {
-                    let mut x = Material::default();
-                    x.black_diffuse_off();
-                    x
-                }
+            let fac_in = eval_input(cx, fr, node, "Fac", [0.5; 4]);
+            let a = match cx.resolve(fr, node, "Shader") {
+                Src::Out(f2, n, _) => eval_shader(cx, f2, &n, depth + 1),
+                Src::Default(..) => black_material(),
             };
-            let b = match g.link_into(node, "Shader_001") {
-                Some((n, _)) => eval_shader(ld, g, &n, depth + 1),
-                None => {
-                    let mut x = Material::default();
-                    x.black_diffuse_off();
-                    x
-                }
+            let b = match cx.resolve(fr, node, "Shader_001") {
+                Src::Out(f2, n, _) => eval_shader(cx, f2, &n, depth + 1),
+                Src::Default(..) => black_material(),
             };
             // 透明 BSDF との混合はアルファとして扱う
-            let at = node_is(g, node, "Shader", "ShaderNodeBsdfTransparent");
-            let bt = node_is(g, node, "Shader_001", "ShaderNodeBsdfTransparent");
+            let at = shader_is(cx, fr, node, "Shader", "ShaderNodeBsdfTransparent");
+            let bt = shader_is(cx, fr, node, "Shader_001", "ShaderNodeBsdfTransparent");
+            let fac = match fac_in {
+                Input::Const(v) => v[0].clamp(0.0, 1.0),
+                _ => {
+                    // 場所で変わる係数: 入力を命令で混ぜる
+                    let f = input_opd(cx, fac_in);
+                    let f = cx.saturate(f);
+                    if at && !bt {
+                        let mut r = b;
+                        let al = input_opd(cx, r.alpha);
+                        r.alpha = Input::Reg(cx.math(2, al, f));
+                        return r;
+                    }
+                    if bt && !at {
+                        let mut r = a;
+                        let one = cx.b.kf(1.0);
+                        let inv = cx.math(1, one, f);
+                        let al = input_opd(cx, r.alpha);
+                        r.alpha = Input::Reg(cx.math(2, al, inv));
+                        return r;
+                    }
+                    return lerp_prog(cx, &a, &b, f);
+                }
+            };
             if at && !bt {
                 let mut r = b;
-                r.alpha = Input::c(r.alpha.scalar() * fac);
+                r.alpha = scale_input(cx, r.alpha, fac);
                 return r;
             }
             if bt && !at {
                 let mut r = a;
-                r.alpha = Input::c(r.alpha.scalar() * (1.0 - fac));
+                r.alpha = scale_input(cx, r.alpha, 1.0 - fac);
                 return r;
             }
             if !(0.02..=0.98).contains(&fac) {
                 return if fac < 0.5 { a } else { b };
             }
-            ld.warn("Mix Shader はパラメータの線形補間で近似します".into());
+            // 定数の係数: 定数どうしはそのまま補間し、場所で変わる入力は命令で混ぜる
+            if has_prog_inputs(&a) || has_prog_inputs(&b) {
+                let f = cx.b.kf(fac);
+                return lerp_prog(cx, &a, &b, f);
+            }
+            cx.warn("Mix Shader はパラメータの線形補間で近似します".into());
             return Material::lerp(&a, &b, fac);
         }
         "ShaderNodeAddShader" => {
-            let a = g.link_into(node, "Shader").map(|(n, _)| eval_shader(ld, g, &n, depth + 1));
-            let b = g.link_into(node, "Shader_001").map(|(n, _)| eval_shader(ld, g, &n, depth + 1));
+            let a = match cx.resolve(fr, node, "Shader") {
+                Src::Out(f2, n, _) => Some(eval_shader(cx, f2, &n, depth + 1)),
+                Src::Default(..) => None,
+            };
+            let b = match cx.resolve(fr, node, "Shader_001") {
+                Src::Out(f2, n, _) => Some(eval_shader(cx, f2, &n, depth + 1)),
+                Src::Default(..) => None,
+            };
             return match (a, b) {
                 (Some(a), Some(b)) => {
                     // よくある「BSDF + 発光」は発光を足す
                     let (base, emit) = if a.emission_strength > 0.0 && is_black(&a) { (b, a) } else { (a, b) };
                     let mut r = base;
                     if emit.emission_strength > 0.0 {
-                        let e = add(mul(r.emission_color.color(), r.emission_strength), mul(emit.emission_color.color(), emit.emission_strength));
-                        let mx = e[0].max(e[1]).max(e[2]).max(1e-8);
-                        r.emission_color = if let Input::Tex(_) = emit.emission_color { emit.emission_color } else { Input::rgb(mul(e, 1.0 / mx)) };
-                        r.emission_strength = if let Input::Tex(_) = emit.emission_color { emit.emission_strength } else { mx };
+                        let consts = matches!(r.emission_color, Input::Const(_)) && matches!(emit.emission_color, Input::Const(_));
+                        if consts {
+                            let e = add(mul(r.emission_color.color(), r.emission_strength), mul(emit.emission_color.color(), emit.emission_strength));
+                            let mx = e[0].max(e[1]).max(e[2]).max(1e-8);
+                            r.emission_color = Input::rgb(mul(e, 1.0 / mx));
+                            r.emission_strength = mx;
+                        } else if r.emission_strength <= 0.0 {
+                            r.emission_color = emit.emission_color;
+                            r.emission_strength = emit.emission_strength;
+                        } else {
+                            let ea = emission_opd(cx, &r);
+                            let eb = emission_opd(cx, &emit);
+                            r.emission_color = Input::Reg(cx.vadd(ea, eb));
+                            r.emission_strength = 1.0;
+                        }
                     }
                     r
                 }
@@ -1482,30 +1693,95 @@ fn eval_shader(ld: &mut Loader, g: &Graph, node: &View, depth: u32) -> Material 
             };
         }
         other => {
-            ld.warn(format!("シェーダー「{}」は未対応のため、灰色の拡散反射にします", other));
+            cx.warn(format!("シェーダー「{}」は未対応のため、灰色の拡散反射にします", other));
         }
     }
     m
+}
+
+/// 入力に定数を掛ける
+fn scale_input(cx: &mut Cx, i: Input, k: f32) -> Input {
+    match i {
+        Input::Const(v) => Input::c(v[0] * k),
+        _ => {
+            let o = input_opd(cx, i);
+            let kk = cx.b.kf(k);
+            Input::Reg(cx.math(2, o, kk))
+        }
+    }
+}
+
+fn has_prog_inputs(m: &Material) -> bool {
+    [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color]
+        .iter()
+        .any(|i| matches!(i, Input::Reg(_)))
+        || m.normal.is_some()
+}
+
+/// 係数 f（オペランド）でマテリアルを混ぜる。場所で変わる入力は命令で、数値のパラメータは平均で
+fn lerp_prog(cx: &mut Cx, a: &Material, b: &Material, f: u32) -> Material {
+    let mut r = Material::lerp(a, b, 0.5);
+    let differs = |x: f32, y: f32| (x - y).abs() > 1e-6;
+    if differs(a.ior, b.ior)
+        || differs(a.specular_level, b.specular_level)
+        || differs(a.coat_weight, b.coat_weight)
+        || differs(a.coat_roughness, b.coat_roughness)
+        || differs(a.sheen_weight, b.sheen_weight)
+    {
+        cx.warn("場所で変わる係数の Mix Shader では、IOR・スペキュラー・コートなどの数値は平均で近似します".into());
+    }
+    let mix = |cx: &mut Cx, x: Input, y: Input| -> Input {
+        if let (Input::Const(p), Input::Const(q)) = (x, y) {
+            if p == q {
+                return x;
+            }
+        }
+        let ox = input_opd(cx, x);
+        let oy = input_opd(cx, y);
+        Input::Reg(cx.lerp(f, ox, oy))
+    };
+    r.base_color = mix(cx, a.base_color, b.base_color);
+    r.metallic = mix(cx, a.metallic, b.metallic);
+    r.roughness = mix(cx, a.roughness, b.roughness);
+    r.alpha = mix(cx, a.alpha, b.alpha);
+    r.transmission = mix(cx, a.transmission, b.transmission);
+    if a.emission_strength > 0.0 || b.emission_strength > 0.0 {
+        let ea = emission_opd(cx, a);
+        let eb = emission_opd(cx, b);
+        r.emission_color = Input::Reg(cx.lerp(f, ea, eb));
+        r.emission_strength = 1.0;
+    }
+    if a.normal.is_some() || b.normal.is_some() || a.normal_map >= 0 || b.normal_map >= 0 {
+        let na = normal_opd(cx, a);
+        let nb = normal_opd(cx, b);
+        r.normal = Some(cx.lerp(f, na, nb));
+        r.normal_map = -1;
+    }
+    r
 }
 
 fn is_black(m: &Material) -> bool {
     matches!(m.base_color, Input::Const(c) if c[0] + c[1] + c[2] < 1e-6) && m.specular_level == 0.0
 }
 
-fn node_is(g: &Graph, node: &View, sock: &str, idname: &str) -> bool {
-    g.link_into(node, sock).map(|(n, _)| node_idname(&n) == idname).unwrap_or(false)
+fn shader_is<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, idname: &str) -> bool {
+    match cx.resolve(fr, node, sock) {
+        Src::Out(_, n, _) => node_idname(&n) == idname,
+        Src::Default(..) => false,
+    }
 }
 
-fn read_material(ld: &mut Loader, ma: &View) -> Material {
+fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     if let Some(nt) = ma.deref("nodetree") {
         let g = Graph::new(&nt);
         if let Some(out) = g.output_node(&["ShaderNodeOutputMaterial"]) {
-            if let Some((sh, _)) = g.link_into(&out, "Surface") {
-                return eval_shader(ld, &g, &sh, 0);
-            }
-            // サーフェス未接続 = 黒
-            let mut m = Material::default();
-            m.black_diffuse_off();
+            let mut cx = Cx::new(ld, g);
+            let mut m = match cx.resolve(0, &out, "Surface") {
+                Src::Out(fr, sh, _) => eval_shader(&mut cx, fr, &sh, 0),
+                // サーフェス未接続 = 黒
+                Src::Default(..) => black_material(),
+            };
+            finish_program(cx, &mut m, &ma.id_name());
             return m;
         }
     }
@@ -1517,7 +1793,43 @@ fn read_material(ld: &mut Loader, ma: &View) -> Material {
     m
 }
 
-fn read_world(ld: &mut Loader, w: &View) -> World {
+/// マテリアルの命令列を仕上げて、場所で変わる入力を実際のレジスタにする
+fn finish_program(cx: Cx, m: &mut Material, name: &str) {
+    let mut outs: Vec<u32> = [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color]
+        .iter()
+        .map(|i| i.reg())
+        .filter(|&o| o != OPD_NONE)
+        .collect();
+    if let Some(n) = m.normal {
+        outs.push(n);
+    }
+    if outs.is_empty() {
+        return;
+    }
+    let Cx { ld, b, .. } = cx;
+    match b.finish(&outs) {
+        Some((prog, phys)) => {
+            for i in [&mut m.base_color, &mut m.metallic, &mut m.roughness, &mut m.alpha, &mut m.transmission, &mut m.emission_color] {
+                if let Input::Reg(o) = *i {
+                    *i = Input::Reg(nodes::remap(o, &phys));
+                }
+            }
+            m.normal = m.normal.map(|o| nodes::remap(o, &phys));
+            m.prog = Some(prog);
+        }
+        None => {
+            ld.warn(format!("マテリアル「{}」のノードが複雑すぎて GPU で評価できません（場所で変わる値は平均的な値にします）", name));
+            for i in [&mut m.base_color, &mut m.metallic, &mut m.roughness, &mut m.alpha, &mut m.transmission, &mut m.emission_color] {
+                if let Input::Reg(_) = *i {
+                    *i = Input::Const([0.5, 0.5, 0.5, 1.0]);
+                }
+            }
+            m.normal = None;
+        }
+    }
+}
+
+fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     let mut world = World {
         color: [w.f32_or("horr", 0.05), w.f32_or("horg", 0.05), w.f32_or("horb", 0.05)],
         strength: 1.0,
@@ -1527,23 +1839,24 @@ fn read_world(ld: &mut Loader, w: &View) -> World {
     let Some(nt) = w.deref("nodetree") else { return world };
     let g = Graph::new(&nt);
     let Some(out) = g.output_node(&["ShaderNodeOutputWorld"]) else { return world };
-    let Some((bg, _)) = g.link_into(&out, "Surface") else {
+    let mut cx = Cx::new(ld, g);
+    let Src::Out(fr, bg, _) = cx.resolve(0, &out, "Surface") else {
         world.color = [0.0; 3];
         return world;
     };
     if node_idname(&bg) != "ShaderNodeBackground" {
-        ld.warn(format!("ワールドの「{}」は未対応です（Background ノードのみ）", node_idname(&bg)));
+        cx.warn(format!("ワールドの「{}」は未対応です（Background ノードのみ）", node_idname(&bg)));
         return world;
     }
-    world.strength = eval_float(ld, &g, &bg, "Strength", 1.0);
-    match g.link_into(&bg, "Color") {
-        Some((src, _)) if node_idname(&src) == "ShaderNodeTexEnvironment" => {
-            if let Some(t) = image_node_texture(ld, &src) {
+    world.strength = eval_float(&mut cx, fr, &bg, "Strength", 1.0);
+    match cx.resolve(fr, &bg, "Color") {
+        Src::Out(efr, src, _) if node_idname(&src) == "ShaderNodeTexEnvironment" => {
+            if let Some(t) = image_node_texture(cx.ld, &src) {
                 world.env_tex = t;
                 world.color = [1.0; 3];
             }
             // Mapping ノードの Z 回転だけ拾う
-            if let Some((mp, _)) = g.link_into(&src, "Vector") {
+            if let Src::Out(_, mp, _) = cx.resolve(efr, &src, "Vector") {
                 if node_idname(&mp) == "ShaderNodeMapping" {
                     if let Some(r) = socket_default(&mp, "Rotation", false) {
                         world.rotation_z = r[2];
@@ -1552,7 +1865,7 @@ fn read_world(ld: &mut Loader, w: &View) -> World {
             }
         }
         _ => {
-            world.color = eval_rgb(ld, &g, &bg, "Color", world.color);
+            world.color = eval_rgb(&mut cx, fr, &bg, "Color", world.color);
         }
     }
     world

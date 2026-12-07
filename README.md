@@ -161,7 +161,9 @@ src/
   math.rs                 行列・ベクトル
   metal.rs                GPU バッファ、メッシュごとの BLAS とインスタンス AS、変わったところだけの更新、
                           ライトの単位換算、ディスパッチ
-  shaders/pathtrace.metal パストレーサー本体（MSL、約 1,200 行）
+  scene/nodes.rs          マテリアルのノード → ノードプログラム（命令列）のコンパイラ
+  shaders/pathtrace.metal パストレーサー本体（MSL、約 1,400 行）
+  shaders/nodes.metal     ノード実行器と、Cycles のシェーダーノードの移植（約 1,300 行）
   denoise.rs              OIDN（dlopen）と À-Trous
   post.rs                 表示変換（AgX / Standard / PBR Neutral）と PNG/EXR 保存
   host.rs                 アドオンから受け取った形状・ライト・カメラでシーンを組み立てる
@@ -177,6 +179,7 @@ scenes/
   make_test_scene.py      検証用シーンを Blender で作るスクリプト
   make_features_scene.py  機能テスト用シーン
   make_heavy_scene.py     速度比較用シーン
+  make_nodes_scene.py     ノード（手続き型テクスチャなど）の検証用シーン
   make_calib.py           光源の単位校正用シーン（Cycles の画像も出す）
   render_cycles.py        Cycles で参考画像を出し、時間を測る
 ```
@@ -242,9 +245,59 @@ zstd 圧縮された .blend もそのまま読めます。
 | Mix Shader | 透明 BSDF との混合はアルファに、それ以外はパラメータの線形補間で近似 |
 | Add Shader | 「BSDF + 発光」の形を正しく扱う |
 | Image Texture | ベースカラー・メタリック・ラフネス・アルファ・発光色に接続可。パック画像・sRGB/Non-Color・補間（最近傍/線形）・拡張（繰り返し/延長/クリップ/ミラー） |
-| Normal Map | タンジェント空間 |
-| RGB / Value / Reroute | 値として評価 |
+| Normal Map | タンジェント空間（OpenGL / DirectX） |
+| RGB / Value / Reroute / Node Group | 値として評価。ノードグループの中もたどる |
+| 手続き型テクスチャなど（下記） | **GPU 上のノード実行器**で、当たった点ごとに評価（段階 4） |
 | World: Background + Environment Texture | 正距円筒 HDRI、Mapping ノードの Z 回転 |
+
+### ノード実行器（段階 4、`src/scene/nodes.rs` + `src/shaders/nodes.metal`）
+
+場所で変わる値（手続き型テクスチャ、Math、Mix、カラーランプ…）は、マテリアルごとに
+**小さな命令列（ノードプログラム）**にコンパイルし、GPU が当たった点ごとに実行します。
+
+- コンパイル（Rust）: Principled BSDF の入力からノードを逆にたどり、1 つの値を 1 命令にする
+  （SSA）。定数どうしの計算は畳み込み、使われない命令を消し、最大 32 個の float4 レジスタに
+  割り当てます（線形走査）。命令は 16 個の u32（`[op | mode<<8, 結果, 結果2, 引数 × 13]`）で、
+  引数は「レジスタ / 定数表 / その 1 成分」を 1 つの u32 で表します。
+- 実行（Metal）: 全マテリアルの命令と定数を 1 本のバッファにまとめ、`run_prog` が順に実行して、
+  結果でベースカラー・メタリック・ラフネス・アルファ・透過・発光・法線を上書きします。
+  プログラムの無いマテリアルは今までと同じ経路を通るので、**今までのシーンの出力はビット単位で同じ**、
+  速さも変わりません。
+- ノードの計算は **Cycles の SVM（`kernel/svm/*.h`）をそのまま移植**しています（ハッシュ、パーリン
+  ノイズ、フラクタル、ボロノイ、色の混合、Math など。Apache-2.0、`nodes.metal` の先頭に出典）。
+  なので模様は Cycles と同じ位置に同じ形で出ます。
+
+| 種類 | 対応ノード |
+|---|---|
+| テクスチャ | Noise（1〜4D、fBM / Multifractal / Hybrid / Ridged / Hetero Terrain、Distortion）、Voronoi（2D / 3D、F1 / F2 / Smooth F1 / 辺までの距離 / 球の半径、4 種類の距離）、Gradient、Checker、Wave、Magic、White Noise、Brick、Image（任意の座標で） |
+| 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma |
+| 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Random）、Light Path、Fresnel、Layer Weight |
+| 法線 | Bump（高さを 3 点で評価）、Normal Map |
+| シェーダー | Mix Shader の係数が場所で変わる場合（数値の入力は点ごとに混ぜる）、Emission の強さが場所で変わる場合 |
+
+- **Generated 座標**: オブジェクトのテクスチャ空間（Blender の自動テクスチャ空間と同じ範囲）で求めます。
+  CLI はワールド座標に展開した形状でも、三角形ごとに元のオブジェクトを覚えておいて使います。
+- **Object Info の Random**: Cycles と同じく、オブジェクト名のハッシュ（複製はインスタンスの乱数）。
+- **Bump**: Cycles は光線の微分で「少しずらした点」を決めます。blendrt は光線の微分を持たないので、
+  光路長 × 1 画素の角度で同じ大きさの微分を作り、高さのノードを 3 回（その点・x 方向・y 方向）
+  コンパイルして評価します。UV の微分は三角形の辺から求めます。
+- 近似・未対応: Voronoi の 1D / 4D は 3D で代用、カラーランプの B スプライン / カーディナル・HSV 補間は線形、
+  Geometry の Pointiness / Random Per Island、Object Info の Color / Alpha / Material Index、
+  Texture Coordinate の Window（Camera で代用）、Mix Shader の IOR・スペキュラー・コートなどの数値（平均）。
+  どれも警告を出します。レジスタが足りない複雑なノードは、場所で変わる値を 0.5 にして警告します。
+
+検証シーン `scenes/nodes.blend`（`scenes/make_nodes_scene.py`、960×540・256 spp・デノイズなし）:
+
+| | blendrt | Cycles |
+|---|---|---|
+| 描画時間 | 2.33 秒 | 2.07 秒（2 回目の計測） |
+| 平均絶対誤差（0〜255） | 3.84（ほぼノイズ分。一番大きいのは Mix Shader の球） | — |
+
+![上: Cycles / 下: blendrt](docs/nodes_compare.png)
+
+このシーンでは Cycles より 1 割ほど遅くなります。Cycles はシェーダーごとに並べ替えてから評価する
+（波面方式）のに対し、blendrt は 1 つのカーネルの中で画素ごとに違うプログラムを実行するので、
+GPU のスレッドが分岐で待たされるためです。
 
 ---
 
@@ -351,8 +404,9 @@ Standard 変換のリニア値を比較しました:
   しか入っていないため。読み込み時に警告を出します → Blender で適用してから保存するか、アドオンを使ってください
   （アドオンは評価後の形状を受け取るので効きます）。
 - CLI ではカーブ・テキスト・メタボールも未対応（アドオンでは描ける）。ポイントクラウド・ボリューム・ヘアはどちらも未対応
-- 未対応のシェーダー: SSS（拡散として扱う）、シーン、異方性、薄膜、ボリューム、OSL、
-  ベイク以外の手続き型テクスチャ（Noise / Voronoi / Mix など）。ノードの値は既定値で代用します。
+- 未対応のシェーダー: SSS（拡散として扱う）、シーン、異方性、薄膜、ボリューム、OSL。
+  未対応のノード（Gabor、Sky、Attribute、Vector Rotate / Transform、Displacement など）は出力の既定値で代用します。
+- Mix Shader は BSDF そのものを混ぜずに、パラメータを混ぜて 1 つの BSDF にする近似です。
 - CLI ではシャープ辺・カスタム法線は無視（面ごとのスムーズ設定のみ）。アドオンでは Blender が解決したコーナー法線を使う
 - タンジェントは三角形ごとに UV から計算（MikkTSpace ではない）
 - ライトの Soft Falloff、ライトリンク、ライトグループ、モーションブラー、パノラマカメラは未対応
@@ -365,7 +419,8 @@ Standard 変換のリニア値を比較しました:
 ## 10. これから足すなら
 
 - **サブディビジョンサーフェスの実装**（Catmull-Clark。実ファイルで一番効く）
-- 手続き型テクスチャ（Noise / Voronoi / Gradient）と Mix / Math ノードを GPU 側の小さなノード VM に
+- ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
+- Attribute ノード（頂点カラーなど）、Vector Rotate / Transform、Displacement
 - ライトツリー（多光源）
 - MikkTSpace タンジェント
 - ビューポートでも、しばらく動かないオブジェクトは 1 つの BLAS にまとめる（インスタンス AS の遅さを減らす）

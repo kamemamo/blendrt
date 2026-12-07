@@ -46,6 +46,9 @@ struct GMaterial {
     int4   tex0;        // ベースカラー, メタリック, ラフネス, アルファ のテクスチャ番号（-1 なし）
     int4   tex1;        // 発光, ノーマルマップ, -, フラグ(bit0 アルファあり, bit1 発光)
     int4   chan;        // 上の 4 つのテクスチャチャンネル（0 カラー, 1 アルファ）
+    uint4  reg0;        // ノードプログラムの値（0xffffffff = 使わない）: ベースカラー, メタリック, ラフネス, アルファ
+    uint4  reg1;        // 発光, 法線, 透過, -
+    uint4  prog;        // x 命令の先頭, y 命令数（0 = プログラムなし）, z 定数の先頭, w フラグ
 };
 
 struct GTexture {
@@ -79,8 +82,17 @@ struct GMesh {
     device const float2*        uv;
     device const float4*        tan;
     device const uint*          slot;   // 三角形ごとのマテリアルスロット
+    device const uint*          src;    // 三角形ごとの元のオブジェクト（flags bit0 のときだけ）
     uint ntri;
-    uint pad;
+    uint flags;
+};
+
+// Texture Coordinate / Object Info が使うオブジェクトの情報
+struct GObject {
+    float4 m0, m1, m2;   // ローカル → ワールド（行）
+    float4 i0, i1, i2;   // ワールド → ローカル（行）
+    float4 gmul;         // xyz Generated の倍率, w Random
+    float4 gsub;         // xyz Generated の引く量
 };
 
 // 形状を置くインスタンス
@@ -93,7 +105,7 @@ struct GInstance {
 
 struct Scene {
     device const GMesh*         meshes;
-    device const GInstance*     insts;
+    device const GInstance*     insts;      // emit.y = オブジェクト（GObject）の番号
     device const uint*          slot_mat;   // スロット → マテリアル番号
     device const GMaterial*     mats;
     device const GTexture*      texs;
@@ -107,6 +119,9 @@ struct Scene {
     device const float*         env_cond;
     device const float*         env_pdf;
     device const float*         filter_tab;
+    device const uint*          prog_code;  // ノードプログラムの命令（16 個ずつ）
+    device const float4*        prog_consts;
+    device const GObject*       objects;
 };
 
 // ---------------------------------------------------------------------------
@@ -395,6 +410,8 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
     o.metallic = clamp(o.metallic, 0.0f, 1.0f);
     return o;
 }
+
+// @NODES@
 
 // ---------------------------------------------------------------------------
 // GGX（Trowbridge-Reitz）
@@ -759,13 +776,114 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
 
 inline void apply_normal_map(constant Scene& s, thread Hit& h) {
     GMaterial m = s.mats[h.mat];
-    if (m.tex1.y < 0) return;
+    if (m.tex1.y < 0 || m.reg1.y != OPD_NONE) return;
     float3 c = tex_sample(s, m.tex1.y, h.uv).xyz * 2.0f - 1.0f;
     float3 n = h.ns;
     float3 t = normalize(h.tangent.xyz - n * dot(n, h.tangent.xyz));
     float3 b = cross(n, t) * h.tangent.w;
     float3 nm = normalize(t * c.x + b * c.y + n * c.z);
     h.ns = normalize(mix(n, nm, m.p1.w));
+}
+
+// ノードプログラムに渡すパスの情報
+struct PathInfo {
+    uint   path;        // ShadeCtx.path と同じ
+    float  ray_length;
+    uint4  depth;       // x 全体, y 拡散, z 光沢, w 透明
+    uint   trans_depth;
+    float  foot;        // バンプ用の微分の大きさ（光線の広がり）
+};
+
+inline PathInfo shadow_path_info() {
+    PathInfo pi;
+    pi.path = 2u; pi.ray_length = 0.0f; pi.depth = 0u; pi.trans_depth = 0u; pi.foot = 0.0f;
+    return pi;
+}
+
+// 当たった点で、ノードプログラムが読む情報を作る
+template <bool Inst>
+inline ShadeCtx make_ctx(constant Scene& s, thread const Hit& h, float3 wo, thread const PathInfo& pi, float bump_fw) {
+    ShadeCtx C;
+    device const GInstance& I = s.insts[h.inst];
+    device const GMesh& M = s.meshes[I.info.x];
+    bool back = dot(wo, h.ng) < 0.0f;
+    C.P = h.p;
+    C.backfacing = back ? 1u : 0u;
+    C.Ng = back ? -h.ng : h.ng;
+    C.N = back ? -h.ns : h.ns;
+    C.I = wo;
+    C.Ns = h.ns;
+    C.T = h.tangent;
+    C.uv = h.uv;
+    C.obj = (M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y;
+    C.path = pi.path;
+    C.ray_length = pi.ray_length;
+    C.depth = pi.depth;
+    C.trans_depth = pi.trans_depth;
+    C.dPdx = 0.0f; C.dPdy = 0.0f; C.duvdx = 0.0f; C.duvdy = 0.0f;
+    if (bump_fw > 0.0f) {
+        // Cycles と同じく幾何法線の接平面に広がりの大きさの微分を作り、フィルタ幅だけずらす
+        float3 a, b;
+        orthonormals_c(C.Ng, a, b);
+        float d = max(pi.foot, 1e-6f) * bump_fw;
+        C.dPdx = a * d; C.dPdy = b * d;
+        // UV の微分: 三角形の辺から位置のずれを UV のずれにする
+        uint t = h.tri;
+        float3 p0 = xf_point<Inst>(I, float3(M.pos[3 * t]));
+        float3 e1 = xf_point<Inst>(I, float3(M.pos[3 * t + 1])) - p0;
+        float3 e2 = xf_point<Inst>(I, float3(M.pos[3 * t + 2])) - p0;
+        float2 t1 = M.uv[3 * t + 1] - M.uv[3 * t], t2 = M.uv[3 * t + 2] - M.uv[3 * t];
+        float a11 = dot(e1, e1), a12 = dot(e1, e2), a22 = dot(e2, e2);
+        float det = a11 * a22 - a12 * a12;
+        if (abs(det) > 1e-30f) {
+            float inv = 1.0f / det;
+            float b1 = dot(C.dPdx, e1), b2 = dot(C.dPdx, e2);
+            C.duvdx = t1 * ((a22 * b1 - a12 * b2) * inv) + t2 * ((a11 * b2 - a12 * b1) * inv);
+            b1 = dot(C.dPdy, e1); b2 = dot(C.dPdy, e2);
+            C.duvdy = t1 * ((a22 * b1 - a12 * b2) * inv) + t2 * ((a11 * b2 - a12 * b1) * inv);
+        }
+    }
+    return C;
+}
+
+// マテリアルを評価する。ノードプログラムがあれば実行して、その値で上書きする（法線は h.ns に入れる）
+template <bool Inst>
+inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi) {
+    Surf sf = eval_material(s, h.mat, h.uv);
+    GMaterial m = s.mats[h.mat];
+    if (m.prog.y == 0u) return sf;
+    // バンプのフィルタ幅（高さを求める前にずらす量が要る）
+    float fw = 0.0f;
+    if ((m.prog.w & PROG_BUMP) != 0u) {
+        fw = 0.1f;
+        device const uint* code = s.prog_code + m.prog.x * 16u;
+        for (uint pc = 0; pc < m.prog.y; pc++) {
+            if ((code[pc * 16u] & 0xffu) == uint(OP_BUMP)) {
+                uint o = code[pc * 16u + 5u];
+                if (o != OPD_NONE && (o & 0x80000000u) != 0u) fw = s.prog_consts[m.prog.z + (o & 0x0fffffffu)].x;
+                break;
+            }
+        }
+    }
+    ShadeCtx C = make_ctx<Inst>(s, h, wo, pi, fw);
+    float4 R[MAX_REGS];
+    run_prog(s, U, C, m.prog, R);
+    device const float4* K = s.prog_consts + m.prog.z;
+    if (m.reg0.x != OPD_NONE) sf.base = nd_fetch(R, K, m.reg0.x).xyz;
+    if (m.reg0.y != OPD_NONE) sf.metallic = saturate(nd_fetch(R, K, m.reg0.y).x);
+    if (m.reg0.z != OPD_NONE) {
+        float r = saturate(nd_fetch(R, K, m.reg0.z).x);
+        sf.alpha_r = max(r * r, ALPHA_MIN);
+    }
+    if (m.reg0.w != OPD_NONE) sf.opacity = nd_fetch(R, K, m.reg0.w).x;
+    if (m.reg1.x != OPD_NONE) sf.emission = m.emission.xyz * max(nd_fetch(R, K, m.reg1.x).xyz, 0.0f);
+    if (m.reg1.z != OPD_NONE) sf.trans = saturate(nd_fetch(R, K, m.reg1.z).x);
+    if (m.reg1.y != OPD_NONE) {
+        float3 n = nd_fetch(R, K, m.reg1.y).xyz;
+        float ln = length(n);
+        if (ln > 0.0f && isfinite(ln)) h.ns = n / ln;
+    }
+    return sf;
 }
 
 // 交差結果のインスタンス番号（BLAS を直接たどるときは 0 番のインスタンスだけ）
@@ -798,7 +916,14 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
         GMaterial m = s.mats[mi];
         if ((m.tex1.w & 1) == 0) return 0.0f;
         Hit h = make_hit<Inst>(s, ii, res.primitive_id, res.triangle_barycentric_coord);
-        float op = m.tex0.w >= 0 ? tex_scalar(s, m.tex0.w, m.chan.w, h.uv) : m.p0.w;
+        float op;
+        if (m.reg0.w != OPD_NONE && m.prog.y > 0u) {
+            PathInfo spi = shadow_path_info();
+            spi.ray_length = res.distance;
+            op = eval_surface<Inst>(s, U, h, -d, spi).opacity;
+        } else {
+            op = m.tex0.w >= 0 ? tex_scalar(s, m.tex0.w, m.chan.w, h.uv) : m.p0.w;
+        }
         tr *= 1.0f - clamp(op, 0.0f, 1.0f);
         if (max3(tr) <= 0.0f) return 0.0f;
         float3 np = offset_ray(h.p, dot(d, h.ng) > 0.0f ? h.ng : -h.ng);
@@ -1022,6 +1147,11 @@ inline void render_impl(
     uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
     float n_light_inv = nlights > 8u ? 1.0f / float(nlights) : 1.0f;
+    // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
+    uint pflags = 1u;
+    float path_len = 0.0f;
+    float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
+    bool ortho = U.cam_shift.z > 0.5f;
 
     for (uint guard = 0; guard < 256u; guard++) {
         ray r(ro, rd, tmin, INFINITY);
@@ -1074,7 +1204,14 @@ inline void render_impl(
         }
 
         Hit h = make_hit<Inst>(S, hit_instance(res), res.primitive_id, res.triangle_barycentric_coord);
-        Surf sf = eval_material(S, h.mat, h.uv);
+        path_len += res.distance;
+        PathInfo pi;
+        pi.path = pflags;
+        pi.ray_length = res.distance;
+        pi.depth = uint4(bounce, nd, ng, ntr);
+        pi.trans_depth = nt;
+        pi.foot = ortho ? pix_k : path_len * pix_k;
+        Surf sf = eval_surface<Inst>(S, U, h, -rd, pi);
         GMaterial gm = S.mats[h.mat];
 
         // アルファ（確率的に通り抜ける）
@@ -1207,8 +1344,15 @@ inline void render_impl(
                         float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
                         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, dist * 0.999f);
                         if (max3(vis) > 0.0f) {
-                            Surf ls = eval_material(S, tri_material(S, EI, EM, t), uvl);
-                            L += clamp_contrib(thr * f * cosi * ls.emission * vis * power_heuristic(pl, pb) / pl, limit);
+                            uint emi = tri_material(S, EI, EM, t);
+                            float3 le;
+                            if (S.mats[emi].prog.y > 0u) {
+                                Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
+                                le = eval_surface<Inst>(S, U, eh, -wi, pi).emission;
+                            } else {
+                                le = eval_material(S, emi, uvl).emission;
+                            }
+                            L += clamp_contrib(thr * f * cosi * le * vis * power_heuristic(pl, pb) / pl, limit);
                         }
                     }
                 }
@@ -1224,6 +1368,13 @@ inline void render_impl(
         if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { term = 1; break; }
         float cosi = abs(dot(wi, bc.n));
         bool transmit = dot(wi, bc.ng) < 0.0f;
+        {
+            uint nf = lobe == L_DIFFUSE ? 4u : transmit ? 64u : 8u;
+            if (!transmit) nf |= 32u;
+            float la = lobe == L_COAT ? sf.coat_alpha : sf.alpha_r;
+            if (lobe != L_DIFFUSE && la <= 2.0f * ALPHA_MIN) nf |= 16u;
+            pflags = nf;
+        }
         float3 wgt = f * cosi / pdf;
         thr *= wgt;
         if (!aov_done) aov_thr *= clamp(wgt, 0.0f, 1.0f);

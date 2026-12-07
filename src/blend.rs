@@ -425,6 +425,17 @@ impl<'a> View<'a> {
         Some(View { file: self.file, st, off: self.off + f.offset, owner: self.owner, end: self.end })
     }
 
+    /// 埋め込み構造体の配列フィールドの i 番目
+    pub fn sub_at(&self, name: &str, i: usize) -> Option<View<'a>> {
+        let f = self.def().field(name)?;
+        if f.is_ptr || i >= f.count {
+            return None;
+        }
+        let st = self.file.sdna.index(&f.ty)?;
+        let es = f.size / f.count.max(1);
+        Some(View { file: self.file, st, off: self.off + f.offset + i * es, owner: self.owner, end: self.end })
+    }
+
     pub fn block_of(&self, ptr: u64) -> Option<&'a Block> {
         self.file.find_block(ptr, self.owner)
     }

@@ -111,10 +111,13 @@ impl PyScene {
         self.with(|h| h.add_mesh_ref(key).map_err(err))
     }
 
-    /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名
-    fn add_instance(&self, mesh: usize, matrix: Vec<f32>, slots: Vec<Option<String>>) -> PyResult<()> {
+    /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名。
+    /// random_id は複製のインスタンスの乱数（DepsgraphObjectInstance.random_id）。無ければ name から Cycles と同じく作る
+    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None))]
+    fn add_instance(&self, mesh: usize, matrix: Vec<f32>, slots: Vec<Option<String>>, random_id: Option<u32>, name: Option<String>) -> PyResult<()> {
         let m = mat16(matrix, "matrix")?;
-        self.with(|h| h.add_instance(mesh, &m, slots).map_err(err))
+        let random = random_id.unwrap_or_else(|| name.as_deref().map(blendrt::scene::object_random_id).unwrap_or(0));
+        self.with(|h| h.add_instance(mesh, &m, slots, random).map_err(err))
     }
 
     /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）

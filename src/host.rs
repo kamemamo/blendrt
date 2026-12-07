@@ -33,6 +33,8 @@ struct Instance {
     matrix: M4,
     /// スロットごとのマテリアル名
     slots: Vec<Option<String>>,
+    /// Object Info の Random の元
+    random: u32,
 }
 
 /// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
@@ -142,11 +144,12 @@ impl HostScene {
         Ok(self.meshes.len() - 1)
     }
 
-    pub fn add_instance(&mut self, mesh: usize, matrix_row_major: &[f32; 16], slots: Vec<Option<String>>) -> Result<()> {
+    /// random は Object Info の Random の元（Cycles の random_id）
+    pub fn add_instance(&mut self, mesh: usize, matrix_row_major: &[f32; 16], slots: Vec<Option<String>>, random: u32) -> Result<()> {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random });
         Ok(())
     }
 
@@ -262,7 +265,7 @@ impl HostScene {
                 if materials.is_empty() {
                     materials.push(0);
                 }
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random }
             })
             .collect();
 
@@ -270,6 +273,7 @@ impl HostScene {
         Ok(Scene {
             meshes,
             instances,
+            objects: Vec::new(),
             keep_textures: self.keep_textures,
             materials: lib.materials.clone(),
             textures: Vec::new(), // into_scene で移す

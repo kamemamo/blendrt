@@ -2,7 +2,7 @@
 //! パストレーサーのカーネルをサンプル数ぶん実行する。
 
 use crate::math::*;
-use crate::scene::{Camera, Input, LightKind, Scene, TexData};
+use crate::scene::{invert_affine, texspace_of, Camera, Input, LightKind, Scene, TexData, OPD_NONE};
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -12,6 +12,8 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 const SHADER: &str = include_str!("shaders/pathtrace.metal");
+/// ノードプログラムの実行器（pathtrace.metal の `// @NODES@` の所に入れる）
+const NODES: &str = include_str!("shaders/nodes.metal");
 
 type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -46,6 +48,39 @@ struct GMaterial {
     tex0: [i32; 4],
     tex1: [i32; 4],
     chan: [i32; 4],
+    /// ノードプログラムのレジスタ（OPD_NONE = 使わない）: ベースカラー, メタリック, ラフネス, アルファ
+    reg0: [u32; 4],
+    /// 発光, 法線, 透過, -
+    reg1: [u32; 4],
+    /// x 命令の先頭, y 命令数, z 定数の先頭, w フラグ
+    prog: [u32; 4],
+}
+
+/// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GObject {
+    /// ローカル → ワールド（3 行）
+    m: [[f32; 4]; 3],
+    /// ワールド → ローカル（3 行）
+    i: [[f32; 4]; 3],
+    /// xyz Generated の倍率, w Random（0..1）
+    gmul: [f32; 4],
+    /// xyz Generated の引く量
+    gsub: [f32; 4],
+}
+
+fn make_object(m: &M4, loc: V3, size: V3, random: u32) -> GObject {
+    let inv = invert_affine(m);
+    let mut o = GObject::default();
+    for r in 0..3 {
+        o.m[r] = [m[0][r], m[1][r], m[2][r], m[3][r]];
+        o.i[r] = [inv[0][r], inv[1][r], inv[2][r], inv[3][r]];
+    }
+    let mul: V3 = std::array::from_fn(|k| 0.5 / size[k]);
+    o.gmul = [mul[0], mul[1], mul[2], random as f32 * (1.0 / u32::MAX as f32)];
+    o.gsub = [loc[0] * mul[0] - 0.5, loc[1] * mul[1] - 0.5, loc[2] * mul[2] - 0.5, 0.0];
+    o
 }
 
 #[repr(C)]
@@ -69,7 +104,7 @@ struct GLight {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 15],
+    ptrs: [u64; 18],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -81,8 +116,11 @@ struct GMesh {
     uv: u64,
     tan: u64,
     slot: u64,
+    /// 三角形ごとの元のオブジェクト（GObject の番号）。無ければ 0
+    src: u64,
     ntri: u32,
-    _pad: u32,
+    /// bit0 src あり
+    flags: u32,
 }
 
 /// シェーダーの `GInstance`: 形状を置く行列とマテリアル
@@ -95,7 +133,7 @@ struct GInstance {
     n: [[f32; 4]; 3],
     /// x 形状の番号, y スロット表の先頭, z スロット数, w フラグ（bit0 鏡像）
     info: [u32; 4],
-    /// x 発光三角形の pdf 表の先頭（u32::MAX = 発光なし）
+    /// x 発光三角形の pdf 表の先頭（u32::MAX = 発光なし）, y オブジェクト（GObject）の番号
     emit: [u32; 4],
 }
 
@@ -122,6 +160,8 @@ struct GpuMesh {
     buf: Buf,
     blas: Accel,
     table: GMesh,
+    /// テクスチャ空間（中心, 半径）。展開していない形状の Generated 座標に使う
+    texspace: (V3, V3),
 }
 
 impl GpuMesh {
@@ -283,7 +323,7 @@ impl Renderer {
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
         opts.setMathMode(if std::env::var("BLENDRT_FASTMATH").is_ok() { MTLMathMode::Fast } else { MTLMathMode::Safe });
         let lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES)), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
         let filter = new_buffer(&device, &filter_table())?;
@@ -354,7 +394,8 @@ impl Renderer {
             match &m.geo {
                 Some(g) if g.tri_count() > 0 => {
                     let (buf, table) = upload_mesh(device, g)?;
-                    uploads.push((m.key, buf, table, g.tri_count()));
+                    let ts = texspace_of(g.positions.iter().copied());
+                    uploads.push((m.key, buf, table, g.tri_count(), ts));
                     srcs.push(Some(Src::New(uploads.len() - 1)));
                 }
                 Some(_) => srcs.push(None),
@@ -370,13 +411,13 @@ impl Renderer {
         }
         let uploaded = !uploads.is_empty();
         let blas = {
-            let items: Vec<(&Buf, usize)> = uploads.iter().map(|(_, b, _, n)| (b, *n)).collect();
+            let items: Vec<(&Buf, usize)> = uploads.iter().map(|(_, b, _, n, _)| (b, *n)).collect();
             build_blas(device, &self.queue, &items)?
         };
         let mut fresh: Vec<Option<GpuMesh>> = uploads
             .into_iter()
             .zip(blas)
-            .map(|((key, buf, table, ntri), blas)| Some(GpuMesh { key, ntri, buf, blas, table }))
+            .map(|((key, buf, table, ntri, texspace), blas)| Some(GpuMesh { key, ntri, buf, blas, table, texspace }))
             .collect();
         // Scene の形状 → GPU の形状番号
         let mut gpu: Vec<GpuMesh> = Vec::new();
@@ -402,7 +443,7 @@ impl Renderer {
         };
 
         // --- マテリアル ---
-        let (gmats, mat_emit, any_alpha) = build_materials(sc, &tex.avg);
+        let (gmats, mat_emit, any_alpha, prog_code, prog_consts) = build_materials(sc, &tex.avg);
         let nmat = gmats.len() as u32;
 
         // --- インスタンス ---
@@ -410,6 +451,8 @@ impl Renderer {
         let mut descs = Vec::with_capacity(sc.instances.len());
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
+        // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -436,7 +479,9 @@ impl Renderer {
                 gi.n[r] = [cof[r][0] * sgn, cof[r][1] * sgn, cof[r][2] * sgn, 0.0];
             }
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
-            gi.emit = [u32::MAX, 0, 0, 0];
+            let (tl, ts) = gpu[mi as usize].texspace;
+            gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
+            gobjs.push(make_object(m, tl, ts, inst.random));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -541,6 +586,7 @@ impl Renderer {
                 let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
                 k.extend_from_slice(bytes_of(&gi.m));
                 k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
+                k.extend_from_slice(bytes_of(std::slice::from_ref(&gobjs[gi.emit[1] as usize])));
                 k
             })
             .collect();
@@ -549,7 +595,7 @@ impl Renderer {
         light_keys.sort_unstable();
         let snap = Snapshot {
             insts: inst_keys,
-            mats: bytes_of(&gmats).to_vec(),
+            mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
             lights: light_keys,
             uniforms: {
                 // 視点と画像の大きさは set_view で変わるので比べない
@@ -601,6 +647,9 @@ impl Renderer {
             tex.cond.clone(),
             tex.env_pdf.clone(),
             self.filter.clone(),
+            new_buffer(device, &prog_code)?,
+            new_buffer(device, &prog_consts)?,
+            new_buffer(device, &gobjs)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -768,27 +817,31 @@ fn new_buffer<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) -> Re
     b.context("GPU バッファを確保できません")
 }
 
-/// 形状を 1 つのバッファ（頂点 | 法線 | UV | 接線 | スロット番号）に載せる
+/// 形状を 1 つのバッファ（頂点 | 法線 | UV | 接線 | スロット番号 | 元のオブジェクト）に載せる
 fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometry) -> Result<(Buf, GMesh)> {
     let n = g.tri_count();
     let nc = n * 3;
     if g.positions.len() != nc || g.normals.len() != nc || g.uvs.len() != nc || g.tangents.len() != nc {
         bail!("形状の配列の長さがそろっていません");
     }
-    // 各部分の先頭は 16 バイト境界にそろう（36n, 72n, 96n, 144n）
-    let parts: [&[u8]; 5] = [
+    let has_src = g.tri_object.len() == n && n > 0;
+    // 各部分の先頭は 16 バイト境界にそろう（36n, 72n, 96n, 144n）。最後の 2 つは 4 バイト境界
+    let mut parts: Vec<&[u8]> = vec![
         bytes_of(&g.positions),
         bytes_of(&g.normals),
         bytes_of(&g.uvs),
         bytes_of(&g.tangents),
         bytes_of(&g.tri_material),
     ];
+    if has_src {
+        parts.push(bytes_of(&g.tri_object));
+    }
     let total: usize = parts.iter().map(|p| p.len()).sum();
     let buf = device
         .newBufferWithLength_options(total.max(16), MTLResourceOptions::StorageModeShared)
         .context("GPU バッファを確保できません")?;
     let base = buf.contents().as_ptr() as *mut u8;
-    let mut offs = [0u64; 5];
+    let mut offs = [0u64; 6];
     let mut off = 0usize;
     for (i, p) in parts.iter().enumerate() {
         offs[i] = off as u64;
@@ -802,8 +855,9 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
         uv: a + offs[2],
         tan: a + offs[3],
         slot: a + offs[4],
+        src: if has_src { a + offs[5] } else { 0 },
         ntri: n as u32,
-        _pad: 0,
+        flags: has_src as u32,
     };
     Ok((buf, table))
 }
@@ -987,18 +1041,23 @@ fn upload_textures(device: &ProtocolObject<dyn MTLDevice>, sc: &Scene) -> Result
     })
 }
 
-/// マテリアルを GPU の形にする。戻り値: (マテリアル, 発光するものの平均の発光色, アルファを使うものがあるか)
-fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3>>, bool) {
+/// マテリアルを GPU の形にする。
+/// 戻り値: (マテリアル, 発光するものの平均の発光色, アルファを使うものがあるか, 全マテリアルの命令, 全マテリアルの定数)
+#[allow(clippy::type_complexity)]
+fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3>>, bool, Vec<[u32; crate::scene::INST_WORDS]>, Vec<[f32; 4]>) {
     let mut any_alpha = false;
     let mut gmats = Vec::new();
     let mut emit = Vec::new();
+    let mut code = Vec::new();
+    let mut consts = Vec::new();
     for m in &sc.materials {
         let tex = |i: &Input| i.tex();
         let ch = |i: &Input| i.channel() as i32;
-        let has_alpha = matches!(m.alpha, Input::Tex(_)) || m.alpha.scalar() < 0.999;
+        let has_alpha = matches!(m.alpha, Input::Tex(_) | Input::Reg(_)) || m.alpha.scalar() < 0.999;
         any_alpha |= has_alpha;
         let emit_tex = m.emission_color.tex();
-        let emission = if emit_tex >= 0 {
+        let emit_reg = matches!(m.emission_color, Input::Reg(_));
+        let emission = if emit_tex >= 0 || emit_reg {
             [m.emission_strength; 3]
         } else {
             m.emission_estimate()
@@ -1011,19 +1070,33 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         if emissive {
             flags |= 2;
         }
-        // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色）
+        // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色、ノードは強さだけ）
         emit.push(emissive.then(|| {
             if emit_tex >= 0 {
                 let a = tex_avg.get(emit_tex as usize).copied().unwrap_or([0.5; 3]);
                 mul(a, m.emission_strength)
+            } else if emit_reg {
+                [m.emission_strength * 0.5; 3]
             } else {
                 m.emission_estimate()
             }
         }));
+        // ノードプログラム（命令と定数は全マテリアルで 1 つの表にまとめる）
+        let prog = match &m.prog {
+            Some(p) if !p.code.is_empty() => {
+                let r = [code.len() as u32, p.code.len() as u32, consts.len() as u32, p.flags | (p.nregs << 8)];
+                code.extend_from_slice(&p.code);
+                consts.extend_from_slice(&p.consts);
+                r
+            }
+            _ => [0; 4],
+        };
+        let reg = |i: &Input| if prog[1] > 0 { i.reg() } else { OPD_NONE };
+        let nrm = if prog[1] > 0 { m.normal.unwrap_or(OPD_NONE) } else { OPD_NONE };
         let bc = m.base_color.color();
         gmats.push(GMaterial {
             base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
-            p0: [m.roughness.scalar(), m.ior, m.transmission, m.alpha.scalar()],
+            p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],
             spec: [m.specular_tint[0], m.specular_tint[1], m.specular_tint[2], m.specular_level],
             coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
             p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
@@ -1031,13 +1104,22 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
             tex1: [emit_tex, m.normal_map, 0, flags],
             chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
+            reg0: [reg(&m.base_color), reg(&m.metallic), reg(&m.roughness), reg(&m.alpha)],
+            reg1: [reg(&m.emission_color), nrm, reg(&m.transmission), OPD_NONE],
+            prog,
         });
     }
     if gmats.is_empty() {
-        gmats.push(GMaterial::default());
+        gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], ..Default::default() });
         emit.push(None);
     }
-    (gmats, emit, any_alpha)
+    if code.is_empty() {
+        code.push([0; crate::scene::INST_WORDS]);
+    }
+    if consts.is_empty() {
+        consts.push([0.0; 4]);
+    }
+    (gmats, emit, any_alpha, code, consts)
 }
 
 /// ライトを GPU の形にする（Cycles と同じ単位換算）
