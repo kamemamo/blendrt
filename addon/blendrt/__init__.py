@@ -235,8 +235,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 new_scene = None
                 vp.key = None
         if new_scene is not None or key != vp.key:
+            # 操作をやめて解像度だけが上がった（視点もシーンも同じ）
+            upgrade = (new_scene is None and vp.key is not None and key[0] == vp.key[0] and key[3:] == vp.key[3:]
+                       and rw * rh > vp.key[1] * vp.key[2])
             vp.key = key
-            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving)
+            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving, upgrade)
 
         vp.upload()
         self.update_stats("blendrt", vp.status)
@@ -310,6 +313,7 @@ class ViewportSession:
         self.last_change = 0.0  # 最後に視点やシーンが変わった時刻
         self.moving = False  # 操作中として解像度を下げている
         self.final_denoise = None  # 描き終えた画像を出したときのデノイズ（None = まだ）
+        self.shown = None  # 最後に出した画像の (サンプル数, 幅, 高さ)
 
     def note_updates(self, updates):
         """depsgraph の更新を見て、何を作り直すかを決める"""
@@ -331,16 +335,17 @@ class ViewportSession:
         if changed:
             self.last_change = time.monotonic()
 
-    def start(self, scene_data, view, w, h, target, denoise, moving=False):
+    def start(self, scene_data, view, w, h, target, denoise, moving=False, upgrade=False):
         """描き直しを始める。scene_data があれば GPU のシーンも更新する。
-        moving: 操作中。最初の 1 枚はデノイズせずにすぐ出す"""
+        moving: 操作中。最初の 1 枚はデノイズせずにすぐ出す
+        upgrade: 解像度だけが上がった。今の画像と同じくらいきれいになるまで出さない"""
         self.gen += 1
         prev = self.thread
         self.thread = threading.Thread(
-            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise, moving), daemon=True)
+            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise, moving, upgrade), daemon=True)
         self.thread.start()
 
-    def _run(self, prev, gen, scene_data, view, w, h, target, denoise, moving):
+    def _run(self, prev, gen, scene_data, view, w, h, target, denoise, moving, upgrade):
         # 前のスレッドが今の 1 回分を終えるのを待つ（レンダラーは同時に使えない）
         if prev is not None:
             prev.join()
@@ -369,6 +374,13 @@ class ViewportSession:
                 return  # 何も変わっていない。出している画像のまま
             step = 1 if done == 0 else 16
             first = True
+            # 操作をやめて解像度を上げたときは、低い解像度で描き進めた画像を出したままにし、
+            # 面積あたりのサンプル数がその 1/4 に届いてから差し替える（1 サンプルをデノイズした絵は
+            # ボワッとしたむらが出るので、すぐに差し替えると一瞬きたなくなる）
+            hold = 0
+            if upgrade and self.shown is not None:
+                spp, sw, sh = self.shown
+                hold = min(target, int(spp * sw * sh / (w * h) / 4))
             while True:
                 # 最初の 1 枚は、次の描き直しが来ていても出す（操作が続いても絵が止まらないように）
                 if gen != self.gen and not first:
@@ -379,6 +391,9 @@ class ViewportSession:
                     if gen != self.gen and not first:
                         return  # 描いている間に次の描き直しが来た。デノイズする前にやめる
                 last = done >= target
+                if done < hold and not last:
+                    first = False  # 前の画像が出ているので、次の描き直しが来たらすぐやめてよい
+                    continue
                 # 途中の絵もデノイズして出す（Cycles と同じ。止めたあとに解像度を上げて描き直しても、ノイズの多い絵に戻らない）。
                 # ただし操作中の最初の 1 枚は、操作についていけるようにデノイズせずに出す
                 dn = "off" if moving and first and not last else denoise
@@ -389,6 +404,7 @@ class ViewportSession:
                 arr = np.frombuffer(px, dtype=np.float32).reshape(h, w, 4)[::-1]
                 with self.lock:
                     self.pending = (w, h, np.ascontiguousarray(arr))
+                self.shown = (done, w, h)
                 self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if dn != "off" else "")
                 self.needs_redraw = True
                 if last:
