@@ -1,0 +1,280 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod blend;
+mod denoise;
+mod math;
+mod post;
+mod scene;
+#[cfg(target_os = "macos")]
+mod metal;
+
+use anyhow::{bail, Context, Result};
+use std::path::PathBuf;
+use std::time::Instant;
+
+struct Args {
+    input: PathBuf,
+    output: PathBuf,
+    spp: Option<u32>,
+    scale: Option<f32>,
+    denoise: String,
+    info: bool,
+    exr: Option<PathBuf>,
+    scene: Option<String>,
+    progress: bool,
+    no_png: bool,
+    size: Option<(u32, u32)>,
+    view: Option<View>,
+    raw: Option<PathBuf>,
+}
+
+/// --view で渡すビューポートの視点
+struct View {
+    view_to_world: [[f32; 4]; 4],
+    proj: [[f32; 4]; 4],
+    clip_start: f32,
+}
+
+fn parse_view(s: &str) -> Result<View> {
+    let v: Vec<f32> = s.split(',').map(|t| t.trim().parse::<f32>()).collect::<Result<_, _>>().context("--view の数値")?;
+    if v.len() != 33 {
+        bail!("--view には 33 個の数（視点→ワールド行列 16、投影行列 16、ニアクリップ）が必要です（{} 個）", v.len());
+    }
+    let m = |o: usize| {
+        let mut a = [[0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                a[r][c] = v[o + r * 4 + c];
+            }
+        }
+        a
+    };
+    Ok(View { view_to_world: m(0), proj: m(16), clip_start: v[32] })
+}
+
+const USAGE: &str = "\
+blendrt — .blend を Metal レイトレーシングでレンダリングする Cycles 風パストレーサー
+
+使い方:
+  blendrt <scene.blend> [-o out.png] [オプション]
+
+オプション:
+  -o, --output <file>    出力 PNG（既定: render.png）
+  -s, --samples <n>      サンプル数（既定: .blend の Cycles 設定。未設定なら 4096 → 上限 1024）
+      --scale <pct>      解像度の倍率（%）。例: --scale 50
+      --denoise <mode>   auto | oidn | atrous | off（既定: auto = OIDN があれば OIDN）
+      --exr <file>       トーンマップ前のリニア画像も保存（.exr）
+      --info             シーンの中身を表示するだけ（レンダリングしない）
+      --scene <name>     描画するシーンの名前（既定: ファイル内の最初のシーン）
+      --progress         進捗を「PROGRESS 済み 全体」の行で標準エラーに出す（アドオン用）
+      --no-png           PNG を保存しない（--exr か --raw と一緒に使う）
+      --size <w> <h>     出力のピクセル数を直接指定
+      --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
+                         視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
+      --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
+  -h, --help             このヘルプ
+";
+
+fn parse_args() -> Result<Args> {
+    let mut it = std::env::args().skip(1);
+    let mut a = Args {
+        input: PathBuf::new(),
+        output: PathBuf::from("render.png"),
+        spp: None,
+        scale: None,
+        denoise: "auto".into(),
+        info: false,
+        exr: None,
+        scene: None,
+        progress: false,
+        no_png: false,
+        size: None,
+        view: None,
+        raw: None,
+    };
+    let mut have_input = false;
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "-o" | "--output" => a.output = it.next().context("-o の後にファイル名")?.into(),
+            "-s" | "--samples" => a.spp = Some(it.next().context("-s の後に数")?.parse()?),
+            "--scale" => a.scale = Some(it.next().context("--scale の後に数")?.parse()?),
+            "--denoise" => a.denoise = it.next().context("--denoise の後にモード")?,
+            "--exr" => a.exr = Some(it.next().context("--exr の後にファイル名")?.into()),
+            "--info" => a.info = true,
+            "--scene" => a.scene = Some(it.next().context("--scene の後にシーン名")?),
+            "--progress" => a.progress = true,
+            "--no-png" => a.no_png = true,
+            "--size" => {
+                let w = it.next().context("--size の後に幅")?.parse()?;
+                let h = it.next().context("--size の後に高さ")?.parse()?;
+                a.size = Some((w, h));
+            }
+            "--view" => a.view = Some(parse_view(&it.next().context("--view の後に数値")?)?),
+            "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            _ if !s.starts_with('-') && !have_input => {
+                a.input = s.into();
+                have_input = true;
+            }
+            _ => bail!("不明な引数: {s}\n\n{USAGE}"),
+        }
+    }
+    if !have_input {
+        bail!("{USAGE}");
+    }
+    if a.no_png && a.exr.is_none() && a.raw.is_none() && !a.info {
+        bail!("--no-png のときは --exr か --raw で出力先を指定してください");
+    }
+    Ok(a)
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("エラー: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args = parse_args()?;
+    let t0 = Instant::now();
+    let file = blend::BlendFile::open(&args.input)?;
+    let mut sc = scene::load(&file, args.scene.as_deref())?;
+    drop(file);
+    let t_load = t0.elapsed();
+
+    if let Some(p) = args.scale {
+        sc.settings.width = ((sc.settings.width as f32) * p / 100.0).round().max(1.0) as u32;
+        sc.settings.height = ((sc.settings.height as f32) * p / 100.0).round().max(1.0) as u32;
+    }
+    if let Some((w, h)) = args.size {
+        sc.settings.width = w.max(1);
+        sc.settings.height = h.max(1);
+    }
+    match &args.view {
+        Some(v) => sc.camera.set_viewport(&v.view_to_world, &v.proj, v.clip_start),
+        None if !sc.has_camera => bail!("シーンにアクティブカメラがありません"),
+        None => {}
+    }
+    match args.spp {
+        Some(n) => sc.settings.samples = n.max(1),
+        None => sc.settings.samples = sc.settings.samples.min(1024),
+    }
+
+    print_summary(&sc, t_load.as_secs_f64());
+    for w in &sc.warnings {
+        eprintln!("警告: {w}");
+    }
+    if args.info {
+        return Ok(());
+    }
+
+    render(&sc, &args)
+}
+
+fn print_summary(sc: &scene::Scene, load_s: f64) {
+    let s = &sc.settings;
+    println!(
+        "シーン: {} オブジェクト, {} 三角形, {} マテリアル, {} テクスチャ, {} ライト（読み込み {:.2} 秒）",
+        sc.object_count,
+        sc.geometry.tri_count(),
+        sc.materials.len(),
+        sc.textures.len(),
+        sc.lights.len(),
+        load_s
+    );
+    println!(
+        "出力: {}x{}, {} spp, 表示変換 {}{}",
+        s.width,
+        s.height,
+        s.samples,
+        s.view_transform,
+        if s.look.is_empty() || s.look == "None" { String::new() } else { format!(" / {}", s.look) }
+    );
+    if std::env::var("BLENDRT_VERBOSE").is_ok() {
+        for m in &sc.materials {
+            println!("  マテリアル {:?}", m);
+        }
+        for l in &sc.lights {
+            println!("  ライト {:?}", l);
+        }
+        for t in &sc.textures {
+            println!("  テクスチャ {} {}x{} srgb={}", t.name, t.width, t.height, t.srgb);
+        }
+        println!("  カメラ {:?}", sc.camera);
+        println!("  ワールド {:?}", sc.world);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
+    let t0 = Instant::now();
+    let mut r = metal::Renderer::new(sc)?;
+    let t_build = t0.elapsed();
+    println!("GPU: {}（準備 {:.2} 秒）", r.device_name(), t_build.as_secs_f64());
+
+    let t1 = Instant::now();
+    let out = r.render(sc.settings.samples, |done, total| {
+        if args.progress {
+            eprintln!("PROGRESS {done} {total}");
+        } else if done % 32 == 0 || done == total {
+            eprint!("\r  サンプル {done}/{total}");
+        }
+    })?;
+    let t_render = t1.elapsed();
+    if !args.progress {
+        eprintln!();
+    }
+    println!(
+        "レンダリング: {:.2} 秒（{:.1} M サンプル/秒）",
+        t_render.as_secs_f64(),
+        (sc.settings.width as f64 * sc.settings.height as f64 * sc.settings.samples as f64) / t_render.as_secs_f64() / 1e6
+    );
+
+    if std::env::var("BLENDRT_DEBUG").is_ok() {
+        // 領域 x0,y0,x1,y1 の終了理由の割合を表示
+        let reg: Vec<usize> = std::env::var("BLENDRT_REGION").unwrap_or("0,0,99999,99999".into()).split(',').map(|v| v.parse().unwrap()).collect();
+        let w = sc.settings.width as usize;
+        let h = sc.settings.height as usize;
+        let mut sum = [0f64; 6];
+        let mut n = 0f64;
+        for y in reg[1]..reg[3].min(h) {
+            for x in reg[0]..reg[2].min(w) {
+                let a = out.albedo[y * w + x];
+                let b = out.normal[y * w + x];
+                for k in 0..3 { sum[k] += a[k] as f64; sum[3 + k] += b[k] as f64; }
+                n += 1.0;
+            }
+        }
+        let names = ["BSDF 失敗", "非有限", "ロシアンルーレット", "種類別上限", "最大バウンス", "光源/環境に到達"];
+        for k in 0..6 { println!("  {}: {:.1}%", names[k], sum[k] / n * 100.0); }
+    }
+    let t2 = Instant::now();
+    let w = sc.settings.width as usize;
+    let h = sc.settings.height as usize;
+    let mut color = out.color;
+    let used = denoise::run(&args.denoise, w, h, &mut color, &out.albedo, &out.normal)?;
+    if let Some(u) = used {
+        println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
+    }
+    if let Some(p) = &args.exr {
+        post::save_exr(p, w, h, &color)?;
+        println!("リニア画像: {}", p.display());
+    }
+    if let Some(p) = &args.raw {
+        post::save_raw(p, &color)?;
+    }
+    if !args.no_png {
+        post::save_png(&args.output, w, h, &color, &sc.settings)?;
+        println!("保存: {}", args.output.display());
+    }
+    println!("合計 {:.2} 秒", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render(_sc: &scene::Scene, _args: &Args) -> Result<()> {
+    bail!("レンダリングは macOS（Metal）でのみ動きます。--info でシーンの確認だけできます")
+}

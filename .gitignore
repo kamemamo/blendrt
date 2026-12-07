@@ -1,0 +1,6 @@
+/target
+/out
+/dist
+/addon/blendrt/bin
+__pycache__/
+*.blend1
