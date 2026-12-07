@@ -113,11 +113,20 @@ impl PyScene {
 
     /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名。
     /// random_id は複製のインスタンスの乱数（DepsgraphObjectInstance.random_id）。無ければ name から Cycles と同じく作る
-    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None))]
-    fn add_instance(&self, mesh: usize, matrix: Vec<f32>, slots: Vec<Option<String>>, random_id: Option<u32>, name: Option<String>) -> PyResult<()> {
+    /// pass_index はオブジェクトのパスインデックス（Object Index パス用）
+    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0))]
+    fn add_instance(
+        &self,
+        mesh: usize,
+        matrix: Vec<f32>,
+        slots: Vec<Option<String>>,
+        random_id: Option<u32>,
+        name: Option<String>,
+        pass_index: u32,
+    ) -> PyResult<()> {
         let m = mat16(matrix, "matrix")?;
         let random = random_id.unwrap_or_else(|| name.as_deref().map(blendrt::scene::object_random_id).unwrap_or(0));
-        self.with(|h| h.add_instance(mesh, &m, slots, random).map_err(err))
+        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index).map_err(err))
     }
 
     /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）
@@ -361,6 +370,73 @@ impl PyRenderer {
             post::save_exr(&path, w, h, &color)
         })
         .map_err(err)
+    }
+
+    /// 全体の画像のうち、左上 (x, y)（上の行から数える）から w × h だけを描く（ボーダー描画）。累積はやり直す
+    fn set_window(&self, x: u32, y: u32, w: u32, h: u32) -> PyResult<()> {
+        lock(&self.inner).r.set_window(x, y, w, h).map_err(err)
+    }
+
+    /// フィルムの設定（F12 用）。mist_falloff は指数（Quadratic 2, Linear 1, Inverse Quadratic 0.5）。累積はやり直す
+    #[pyo3(signature = (transparent=false, data_passes=false, mist_start=5.0, mist_depth=25.0, mist_falloff=2.0, alpha_threshold=0.5))]
+    fn set_film(
+        &self,
+        transparent: bool,
+        data_passes: bool,
+        mist_start: f32,
+        mist_depth: f32,
+        mist_falloff: f32,
+        alpha_threshold: f32,
+    ) -> PyResult<()> {
+        let film = blendrt::metal::Film { transparent, data_passes, mist_start, mist_depth, mist_falloff, alpha_threshold };
+        lock(&self.inner).r.set_film(&film).map_err(err)
+    }
+
+    /// 今の累積をパスごとの float32（上の行から）の bytes にして、パス名 → bytes の dict で返す。
+    /// Combined（RGBA）は denoise でデノイズする。データパスを有効にしていれば
+    /// Depth, Mist（1 個）, Normal, Position, UV（3 個）, Object Index, Material Index（1 個）も入る。
+    /// Denoising Albedo / Denoising Normal（3 個）もいつも入る
+    #[pyo3(signature = (denoise="auto"))]
+    fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let p = py
+            .detach(|| -> anyhow::Result<_> {
+                let (mut p, w, h) = {
+                    let g = lock(&self.inner);
+                    let (w, h) = g.r.size();
+                    (g.r.read_passes(), w, h)
+                };
+                if denoise != "off" {
+                    // アルファはデノイズしない（色は乗算済みのまま）
+                    let alpha: Vec<f32> = p.combined.iter().map(|c| c[3]).collect();
+                    denoise::run(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal)?;
+                    for (c, a) in p.combined.iter_mut().zip(alpha) {
+                        c[3] = a;
+                    }
+                }
+                Ok(p)
+            })
+            .map_err(err)?;
+        fn to_bytes<const N: usize>(v: &[[f32; N]]) -> Vec<u8> {
+            v.iter().flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes())).collect()
+        }
+        fn to_bytes1(v: &[f32]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        }
+        let rgb = |v: &[[f32; 4]]| -> Vec<u8> { v.iter().flat_map(|p| p[..3].iter().flat_map(|x| x.to_le_bytes())).collect() };
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("Combined", PyBytes::new(py, &to_bytes(&p.combined)))?;
+        d.set_item("Denoising Albedo", PyBytes::new(py, &rgb(&p.albedo)))?;
+        d.set_item("Denoising Normal", PyBytes::new(py, &rgb(&p.denoise_normal)))?;
+        if !p.depth.is_empty() {
+            d.set_item("Depth", PyBytes::new(py, &to_bytes1(&p.depth)))?;
+            d.set_item("Mist", PyBytes::new(py, &to_bytes1(&p.mist)))?;
+            d.set_item("Normal", PyBytes::new(py, &to_bytes(&p.normal)))?;
+            d.set_item("Position", PyBytes::new(py, &to_bytes(&p.position)))?;
+            d.set_item("UV", PyBytes::new(py, &to_bytes(&p.uv)))?;
+            d.set_item("Object Index", PyBytes::new(py, &to_bytes1(&p.object_index)))?;
+            d.set_item("Material Index", PyBytes::new(py, &to_bytes1(&p.material_index)))?;
+        }
+        Ok(d)
     }
 
     fn warnings(&self) -> Vec<String> {

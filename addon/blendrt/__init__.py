@@ -4,7 +4,9 @@ Rust で書いた blendrt を Python モジュール（blendrt_core）として 
 形状・ライト・カメラは Blender が評価した後のもの（モディファイア・ジオメトリノード・
 アニメーション込み）を numpy 配列で渡し、マテリアルとワールドは小さな .blend に書き出して読む。
 
-- F12: 描いたリニア画像を EXR にして描画結果に読み込む。表示変換は Blender の色管理がかける。
+- F12: ビューレイヤーごとに描き、Combined（アルファ込み）と有効にしたデータパス（深度・ミスト・
+  法線・位置・UV・インデックス）を描画結果に書き込む。ボーダー描画と透過フィルムにも対応する。
+  表示変換は Blender の色管理がかける。
 - レンダープレビュー: GPU のシーンを持ち続け、視点が変わったら累積だけやり直して
   1, 2, 4, 8 … サンプルと少しずつ足しながら表示する。形状はオブジェクトごとに GPU に載せて
   インスタンス AS で置くので、オブジェクトを動かしたときは置き場所だけを更新する。
@@ -107,9 +109,45 @@ def render_size(scene):
     return max(1, r.resolution_x * r.resolution_percentage // 100), max(1, r.resolution_y * r.resolution_percentage // 100)
 
 
-def final_samples(scene):
+def final_samples(scene, view_layer=None):
+    if view_layer is not None and view_layer.samples > 0:
+        return view_layer.samples
     c = getattr(scene, "cycles", None)
     return c.samples if c is not None else 1024
+
+
+# Cycles と同じパス名・チャンネル（use_pass_* の名前, パス名, チャンネル数, チャンネル名, 種類）
+DATA_PASSES = (
+    ("use_pass_z", "Depth", 1, "Z", "VALUE"),
+    ("use_pass_mist", "Mist", 1, "Z", "VALUE"),
+    ("use_pass_normal", "Normal", 3, "XYZ", "VECTOR"),
+    ("use_pass_position", "Position", 3, "XYZ", "VECTOR"),
+    ("use_pass_uv", "UV", 3, "UVA", "VECTOR"),
+    ("use_pass_object_index", "Object Index", 1, "X", "VALUE"),
+    ("use_pass_material_index", "Material Index", 1, "X", "VALUE"),
+)
+DENOISE_PASSES = (
+    ("Denoising Normal", 3, "XYZ", "VECTOR"),
+    ("Denoising Albedo", 3, "RGB", "COLOR"),
+)
+MIST_FALLOFF = {"QUADRATIC": 2.0, "LINEAR": 1.0, "INVERSE_QUADRATIC": 0.5}
+
+
+def store_denoise_passes(view_layer):
+    c = getattr(view_layer, "cycles", None)
+    return bool(c is not None and getattr(c, "denoising_store_passes", False))
+
+
+def render_window(scene, w, h):
+    """ボーダー描画の窓（左上 x, y は上の行から数える。幅, 高さ）。ボーダーが無ければ全体"""
+    r = scene.render
+    if not r.use_border:
+        return 0, 0, w, h
+    # Blender と同じく端は切り捨て（RE_InitState の disprect）
+    x0, x1 = int(r.border_min_x * w), int(r.border_max_x * w)
+    y0, y1 = int(r.border_min_y * h), int(r.border_max_y * h)
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    return x0, h - y0 - bh, bw, bh
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +172,6 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             self.report({"ERROR"}, f"blendrt: blendrt_core を読み込めません（{CORE_ERROR}）")
             return
         scene = depsgraph.scene
-        if scene.render.use_border:
-            self.report({"WARNING"}, "blendrt: ボーダー描画には未対応なので全体を描きます")
         tmpdir = tempfile.mkdtemp(prefix="blendrt_")
         try:
             self._render(depsgraph, scene, tmpdir)
@@ -144,9 +180,20 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def update_render_passes(self, scene=None, renderlayer=None):
+        """描画結果に作るパス（コンポジターの Render Layers ノードの出力になる）"""
+        self.register_pass(scene, renderlayer, "Combined", 4, "RGBA", "COLOR")
+        for prop, name, n, chans, kind in DATA_PASSES:
+            if getattr(renderlayer, prop, False):
+                self.register_pass(scene, renderlayer, name, n, chans, kind)
+        if store_denoise_passes(renderlayer):
+            for name, n, chans, kind in DENOISE_PASSES:
+                self.register_pass(scene, renderlayer, name, n, chans, kind)
+
     def _render(self, depsgraph, scene, tmpdir):
         w, h = render_size(scene)
-        spp = final_samples(scene)
+        view_layer = depsgraph.view_layer
+        spp = final_samples(scene, view_layer)
         t0 = time.perf_counter()
         self.update_stats("blendrt", "シーンを集めています")
         sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp)
@@ -157,6 +204,23 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         t2 = time.perf_counter()
         for msg in r.warnings():
             self.report({"WARNING"}, "blendrt: " + msg)
+
+        # ボーダー描画: 全体のカメラのまま窓の中だけを描く（描画結果は窓の大きさになる）
+        wx, wy, ww, wh = render_window(scene, w, h)
+        if (wx, wy, ww, wh) != (0, 0, w, h):
+            r.set_window(wx, wy, ww, wh)
+        # フィルム: 透過背景とデータパス
+        data = any(getattr(view_layer, prop, False) for prop, *_ in DATA_PASSES)
+        world = view_layer.world_override or scene.world
+        mist = world.mist_settings if world is not None else None
+        r.set_film(
+            transparent=scene.render.film_transparent,
+            data_passes=data,
+            mist_start=mist.start if mist else 5.0,
+            mist_depth=mist.depth if mist else 25.0,
+            mist_falloff=MIST_FALLOFF.get(mist.falloff, 2.0) if mist else 2.0,
+            alpha_threshold=view_layer.pass_alpha_threshold,
+        )
 
         done = 0
         while done < spp:
@@ -170,11 +234,20 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             return
 
         self.update_stats("blendrt", "デノイズ中")
-        exr = os.path.join(tmpdir, "render.exr")
-        r.save_exr(exr, scene.blendrt.denoise)
-        result = self.begin_result(0, 0, w, h)
+        passes = r.read_passes(scene.blendrt.denoise)
+        result = self.begin_result(0, 0, w, h, layer=view_layer.name)
         try:
-            result.layers[0].load_from_file(exr)
+            rw, rh = result.resolution_x, result.resolution_y
+            if (rw, rh) != (ww, wh):
+                raise RuntimeError(f"描画結果の大きさ {rw}×{rh} が描いた窓 {ww}×{wh} と違います")
+            for rp in result.layers[0].passes:
+                buf = passes.get(rp.name)
+                if buf is None:
+                    continue
+                n = rp.channels
+                # 上の行から → Blender の行の順（下から）
+                a = np.frombuffer(buf, np.float32).reshape(wh, ww, n)[::-1]
+                rp.rect.foreach_set(np.ascontiguousarray(a).ravel())
         finally:
             self.end_result(result)
         t4 = time.perf_counter()
@@ -569,6 +642,64 @@ class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
         draw_node_view(self.layout, context.world, "ShaderNodeOutputWorld", "Surface")
 
 
+class RENDER_PT_blendrt_film(BlendrtPanel, bpy.types.Panel):
+    bl_label = "フィルム"
+    bl_context = "render"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(context.scene.render, "film_transparent", text="透過")
+
+
+class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
+    bl_label = "パス"
+    bl_context = "view_layer"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        vl = context.view_layer
+        col = layout.column(heading="データ", align=True)
+        col.prop(vl, "use_pass_combined", text="Combined")
+        col.prop(vl, "use_pass_z", text="深度（Z）")
+        col.prop(vl, "use_pass_mist", text="ミスト")
+        col.prop(vl, "use_pass_position", text="位置")
+        col.prop(vl, "use_pass_normal", text="法線")
+        col.prop(vl, "use_pass_uv", text="UV")
+        col = layout.column(heading="インデックス", align=True)
+        col.prop(vl, "use_pass_object_index", text="オブジェクト")
+        col.prop(vl, "use_pass_material_index", text="マテリアル")
+        layout.prop(vl, "pass_alpha_threshold", text="アルファの閾値")
+        c = getattr(vl, "cycles", None)
+        if c is not None and hasattr(c, "denoising_store_passes"):
+            layout.prop(c, "denoising_store_passes", text="デノイズ用データ")
+        layout.label(text="ライトのパス（拡散・光沢など）は未対応です", icon="INFO")
+
+
+class WORLD_PT_blendrt_mist(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ミストパス"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        mist = context.world.mist_settings
+        col = layout.column(align=True)
+        col.prop(mist, "start", text="開始")
+        col.prop(mist, "depth", text="深さ")
+        layout.prop(mist, "falloff", text="減衰")
+
+
 class DATA_PT_blendrt_light(BlendrtPanel, bpy.types.Panel):
     bl_label = "ライト"
     bl_context = "data"
@@ -614,7 +745,6 @@ EXCLUDE_PANELS = {
     "DATA_PT_preview",
     "MATERIAL_PT_preview",
     "WORLD_PT_preview",
-    "VIEWLAYER_PT_layer_passes",
 }
 
 
@@ -622,6 +752,7 @@ EXCLUDE_PANELS = {
 # エンジンごと（EEVEE 用と Cycles 用）になったので、これが無いとマテリアルタブが空になる
 EXTRA_PANELS = {
     "EEVEE_MATERIAL_PT_context_material",
+    "VIEWLAYER_PT_override",
 }
 
 
@@ -657,8 +788,11 @@ classes = (
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
     RENDER_PT_blendrt_light_paths,
+    RENDER_PT_blendrt_film,
+    VIEWLAYER_PT_blendrt_passes,
     MATERIAL_PT_blendrt_surface,
     WORLD_PT_blendrt_surface,
+    WORLD_PT_blendrt_mist,
     DATA_PT_blendrt_light,
 )
 

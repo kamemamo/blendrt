@@ -37,6 +37,12 @@ struct Uniforms {
     world: [f32; 4],
     clampv: [f32; 4],
     env: [u32; 4],
+    /// x, y 描く窓の左上（全体の画素）, z, w 全体の幅・高さ（ボーダー描画用）
+    win: [u32; 4],
+    /// x ミストの開始, y 1/ミストの深さ, z ミストの減衰の指数, w アルファの閾値（データパス用）
+    film: [f32; 4],
+    /// x フラグ（bit0 透過フィルム, bit1 データパス）
+    pass: [u32; 4],
 }
 
 #[repr(C)]
@@ -71,9 +77,11 @@ struct GObject {
     gmul: [f32; 4],
     /// xyz Generated の引く量
     gsub: [f32; 4],
+    /// x パスインデックス, y UV マップあり（1 / 0）
+    pass: [f32; 4],
 }
 
-fn make_object(m: &M4, loc: V3, size: V3, random: u32) -> GObject {
+fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool) -> GObject {
     let inv = invert_affine(m);
     let mut o = GObject::default();
     for r in 0..3 {
@@ -83,6 +91,7 @@ fn make_object(m: &M4, loc: V3, size: V3, random: u32) -> GObject {
     let mul: V3 = std::array::from_fn(|k| 0.5 / size[k]);
     o.gmul = [mul[0], mul[1], mul[2], random as f32 * (1.0 / u32::MAX as f32)];
     o.gsub = [loc[0] * mul[0] - 0.5, loc[1] * mul[1] - 0.5, loc[2] * mul[2] - 0.5, 0.0];
+    o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, 0.0, 0.0];
     o
 }
 
@@ -165,6 +174,8 @@ struct GpuMesh {
     table: GMesh,
     /// テクスチャ空間（中心, 半径）。展開していない形状の Generated 座標に使う
     texspace: (V3, V3),
+    /// UV マップがある（UV パス用）
+    has_uv: bool,
 }
 
 impl GpuMesh {
@@ -310,6 +321,39 @@ pub struct Output {
     pub normal: Vec<[f32; 4]>,
 }
 
+/// F12 の描画結果のパス（どれも窓の大きさ、上の行から）
+pub struct Passes {
+    /// 色（透過フィルムならアルファで乗算済み）と アルファ
+    pub combined: Vec<[f32; 4]>,
+    pub albedo: Vec<[f32; 4]>,
+    /// デノイズ用の法線
+    pub denoise_normal: Vec<[f32; 4]>,
+    /// 以下はデータパスを有効にしたときだけ（無ければ空）
+    pub depth: Vec<f32>,
+    pub mist: Vec<f32>,
+    pub position: Vec<[f32; 3]>,
+    pub normal: Vec<[f32; 3]>,
+    /// u, v, 当たった割合
+    pub uv: Vec<[f32; 3]>,
+    pub object_index: Vec<f32>,
+    pub material_index: Vec<f32>,
+}
+
+/// フィルムの設定（F12 用）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Film {
+    /// 背景を透明にする
+    pub transparent: bool,
+    /// 深度・ミスト・位置・法線・UV・インデックスのパスを作る
+    pub data_passes: bool,
+    pub mist_start: f32,
+    pub mist_depth: f32,
+    /// ミストの減衰の指数（Quadratic 2, Linear 1, Inverse Quadratic 0.5）
+    pub mist_falloff: f32,
+    /// これより不透明な面でデータパスを取る（Cycles の pass_alpha_threshold）
+    pub alpha_threshold: f32,
+}
+
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -331,7 +375,9 @@ pub struct Renderer {
     /// 置かれている三角形の数
     triangles: usize,
     uniforms: Uniforms,
-    acc: [Buf; 3],
+    /// 累積バッファ: 色, アルベド, 法線, (アルファ, ミスト), データパス（4 面）
+    acc: [Buf; 5],
+    /// 描く窓の大きさ
     width: usize,
     height: usize,
     /// 累積バッファに入っているサンプル数
@@ -383,11 +429,14 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     u.cam_focus = [cam.focus_distance, 0.0, 0.0, 0.0];
     u.dims[0] = width;
     u.dims[1] = height;
+    u.win = [0, 0, width, height];
 }
 
-fn new_acc(device: &ProtocolObject<dyn MTLDevice>, npx: usize) -> Result<[Buf; 3]> {
+/// 累積バッファを作る。データパスの面は使うときだけ画素数ぶん取る
+fn new_acc(device: &ProtocolObject<dyn MTLDevice>, npx: usize, data: bool) -> Result<[Buf; 5]> {
     let zeros = vec![[0f32; 4]; npx.max(1)];
-    Ok([new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?])
+    let data_buf = if data { new_buffer(device, &vec![[0f32; 4]; 4 * npx.max(1)])? } else { new_buffer(device, &[[0f32; 4]])? };
+    Ok([new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, data_buf])
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -442,7 +491,7 @@ impl Renderer {
         let filter = new_buffer(&device, &filter_table())?;
 
         let st = &sc.settings;
-        let acc = new_acc(&device, (st.width * st.height) as usize)?;
+        let acc = new_acc(&device, (st.width * st.height) as usize, false)?;
         let mut r = Renderer {
             device,
             queue,
@@ -515,7 +564,7 @@ impl Renderer {
                 Some(g) if g.tri_count() > 0 => {
                     let (buf, table) = upload_mesh(device, g)?;
                     let ts = texspace_of(g.positions.iter().copied());
-                    uploads.push((m.key, buf, table, g.tri_count(), ts));
+                    uploads.push((m.key, buf, table, g.tri_count(), (ts, g.has_uv)));
                     srcs.push(Some(Src::New(uploads.len() - 1)));
                 }
                 Some(_) => srcs.push(None),
@@ -537,7 +586,7 @@ impl Renderer {
         let mut fresh: Vec<Option<GpuMesh>> = uploads
             .into_iter()
             .zip(blas)
-            .map(|((key, buf, table, ntri, texspace), blas)| Some(GpuMesh { key, ntri, buf, blas, table, texspace }))
+            .map(|((key, buf, table, ntri, (texspace, has_uv)), blas)| Some(GpuMesh { key, ntri, buf, blas, table, texspace, has_uv }))
             .collect();
         // Scene の形状 → GPU の形状番号
         let mut gpu: Vec<GpuMesh> = Vec::new();
@@ -572,7 +621,7 @@ impl Renderer {
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
-        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random)).collect();
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -601,7 +650,7 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
-            gobjs.push(make_object(m, tl, ts, inst.random));
+            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -986,7 +1035,7 @@ impl Renderer {
         }
         self.uniforms = u;
         if !same_size {
-            self.acc = new_acc(&self.device, (width * height) as usize)?;
+            self.acc = new_acc(&self.device, (width * height) as usize, self.data_passes())?;
             self.width = width as usize;
             self.height = height as usize;
         }
@@ -994,11 +1043,55 @@ impl Renderer {
         Ok(true)
     }
 
+    fn data_passes(&self) -> bool {
+        self.uniforms.pass[0] & 2 != 0
+    }
+
+    /// 全体（カメラの画像）のうち、左上 (x, y) から w × h の窓だけを描く（ボーダー描画）。
+    /// 窓の外にはみ出す分は切り詰める。累積はやり直す
+    pub fn set_window(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<()> {
+        let (fw, fh) = (self.uniforms.win[2], self.uniforms.win[3]);
+        let x = x.min(fw - 1);
+        let y = y.min(fh - 1);
+        let w = w.clamp(1, fw - x);
+        let h = h.clamp(1, fh - y);
+        self.uniforms.win[0] = x;
+        self.uniforms.win[1] = y;
+        self.uniforms.dims[0] = w;
+        self.uniforms.dims[1] = h;
+        if w as usize != self.width || h as usize != self.height {
+            self.acc = new_acc(&self.device, (w * h) as usize, self.data_passes())?;
+            self.width = w as usize;
+            self.height = h as usize;
+        }
+        self.reset();
+        Ok(())
+    }
+
+    /// フィルムの設定（透過・データパス）を変える。累積はやり直す
+    pub fn set_film(&mut self, film: &Film) -> Result<()> {
+        let had = self.data_passes();
+        let mut flags = 0;
+        if film.transparent {
+            flags |= 1;
+        }
+        if film.data_passes {
+            flags |= 2;
+        }
+        self.uniforms.pass[0] = flags;
+        let inv_depth = if film.mist_depth > 0.0 { 1.0 / film.mist_depth } else { 0.0 };
+        self.uniforms.film = [film.mist_start, inv_depth, film.mist_falloff, film.alpha_threshold];
+        if had != film.data_passes {
+            self.acc = new_acc(&self.device, self.width * self.height, film.data_passes)?;
+        }
+        self.reset();
+        Ok(())
+    }
+
     /// 累積を捨てて最初のサンプルからやり直す
     pub fn reset(&mut self) {
-        let npx = self.width * self.height;
         for b in &self.acc {
-            unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut [f32; 4], 0, npx) };
+            unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, b.length()) };
         }
         self.samples_done = 0;
     }
@@ -1101,6 +1194,46 @@ impl Renderer {
                 .collect()
         };
         Output { color: read(&self.acc[0]), albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
+    }
+
+    /// 今の累積から F12 用のパスを読む
+    pub fn read_passes(&self) -> Passes {
+        let npx = self.width * self.height;
+        let view = |b: &Buf, n: usize| -> &[[f32; 4]] {
+            unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], n) }
+        };
+        let out = self.read();
+        let aux = view(&self.acc[3], npx);
+        let cnt = view(&self.acc[0], npx);
+        let inv = |i: usize| 1.0 / cnt[i][3].max(1.0);
+        let combined = out.color.iter().enumerate().map(|(i, c)| [c[0], c[1], c[2], aux[i][0] * inv(i)]).collect();
+        let mut p = Passes {
+            combined,
+            albedo: out.albedo,
+            denoise_normal: out.normal,
+            depth: Vec::new(),
+            mist: Vec::new(),
+            position: Vec::new(),
+            normal: Vec::new(),
+            uv: Vec::new(),
+            object_index: Vec::new(),
+            material_index: Vec::new(),
+        };
+        if self.data_passes() {
+            let d = view(&self.acc[4], 4 * npx);
+            let (nrm, rest) = d.split_at(npx);
+            let (uv, rest) = rest.split_at(npx);
+            let (pos, ids) = rest.split_at(npx);
+            // ミストは「1 − ミスト」をアルファで重み付けして足してあるので、裏返して戻す（Cycles と同じ）
+            p.mist = (0..npx).map(|i| (1.0 - aux[i][1] * inv(i)).clamp(0.0, 1.0)).collect();
+            p.normal = (0..npx).map(|i| std::array::from_fn(|k| nrm[i][k] * inv(i))).collect();
+            p.uv = (0..npx).map(|i| std::array::from_fn(|k| uv[i][k] * inv(i))).collect();
+            p.position = pos.iter().map(|v| [v[0], v[1], v[2]]).collect();
+            p.depth = pos.iter().map(|v| v[3]).collect();
+            p.object_index = ids.iter().map(|v| v[0]).collect();
+            p.material_index = ids.iter().map(|v| v[1]).collect();
+        }
+        p
     }
 }
 
@@ -1413,7 +1546,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
             emission: [emission[0], emission[1], emission[2], 0.0],
             tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
-            tex1: [emit_tex, m.normal_map, 0, flags],
+            tex1: [emit_tex, m.normal_map, m.pass_index as i32, flags],
             chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
             reg0: [reg(&m.base_color), reg(&m.metallic), reg(&m.roughness), reg(&m.alpha)],
             reg1: [reg(&m.emission_color), nrm, reg(&m.transmission), OPD_NONE],

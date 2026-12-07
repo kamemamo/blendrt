@@ -182,6 +182,9 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
     """
     scene = depsgraph.scene
+    view_layer = depsgraph.view_layer
+    # ビューレイヤーのマテリアル・ワールドの上書き
+    override = view_layer.material_override
     sc = core.Scene()
     mesh_ids = {}  # このシーン内でのメッシュ番号
     used = set()
@@ -242,10 +245,19 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
         if mid < 0:
             continue
         slots = object_slots(ob)
+        if override is not None:
+            slots = [override.original] * max(1, len(slots))
         used.update(m for m in slots if m is not None)
         # Object Info の Random: 複製はインスタンスの乱数、それ以外はオブジェクト名から（Cycles と同じ）
         rid = (inst.random_id & 0xFFFFFFFF) if inst.is_instance else None
-        sc.add_instance(mid, flat(inst.matrix_world), [m.name if m else None for m in slots] or [None], random_id=rid, name=ob.original.name)
+        sc.add_instance(
+            mid,
+            flat(inst.matrix_world),
+            [m.name if m else None for m in slots] or [None],
+            random_id=rid,
+            name=ob.original.name,
+            pass_index=ob.pass_index,
+        )
 
     for what, name in skipped.items():
         sc.add_warning(f"{what}（「{name}」など）は未対応なので描きません")
@@ -256,7 +268,7 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
 
     # マテリアル: ビューポートでは、変わったときと新しいマテリアルが増えたときだけ書き出して読む
     # （読まなければレンダラーは前回のマテリアルとテクスチャを使う）
-    world = scene.world
+    world = view_layer.world_override or scene.world
     names = {m.name for m in used}
     wname = world.name if world else None
     if cache is None or cache.materials_dirty or cache.materials is None or not names <= cache.materials or cache.world != wname:

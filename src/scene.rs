@@ -111,6 +111,8 @@ pub struct Material {
     pub normal: Option<u32>,
     /// 場所で変わる入力（Input::Reg）を求めるノードプログラム
     pub prog: Option<Prog>,
+    /// パスインデックス（Material Index パス用）
+    pub pass_index: u32,
 }
 
 impl Default for Material {
@@ -137,6 +139,7 @@ impl Default for Material {
             normal_strength: 1.0,
             normal: None,
             prog: None,
+            pass_index: 0,
         }
     }
 }
@@ -192,6 +195,7 @@ impl Material {
             normal_strength: l(a.normal_strength, b.normal_strength),
             normal: if t < 0.5 { a.normal } else { b.normal },
             prog: None,
+            pass_index: a.pass_index,
         }
     }
 }
@@ -324,6 +328,8 @@ pub struct Geometry {
     pub tri_material: Vec<u32>,
     /// 三角形ごとの元のオブジェクト（Scene::objects の番号）。展開した形状だけが持つ
     pub tri_object: Vec<u32>,
+    /// UV マップがある（無ければ UV パスは 0）
+    pub has_uv: bool,
 }
 
 /// 展開した形状の元のオブジェクト（Object 座標・Generated 座標・Object Info に使う）
@@ -336,6 +342,10 @@ pub struct ObjectInfo {
     pub tex_size: V3,
     /// Object Info の Random の元（Cycles の random_id）
     pub random: u32,
+    /// パスインデックス（Object Index パス用）
+    pub pass_index: u32,
+    /// UV マップがある
+    pub has_uv: bool,
 }
 
 /// 形状の範囲から Blender の自動テクスチャ空間（中心・半径）を求める（BKE_mesh_texspace_calc）
@@ -437,7 +447,14 @@ impl Scene {
             let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
             let (tex_loc, tex_size) = *texspaces.entry(inst.mesh).or_insert_with(|| texspace_of(src.positions.iter().copied()));
             let oi = objects.len() as u32;
-            objects.push(ObjectInfo { matrix: inst.matrix, tex_loc, tex_size, random: inst.random });
+            objects.push(ObjectInfo {
+                matrix: inst.matrix,
+                tex_loc,
+                tex_size,
+                random: inst.random,
+                pass_index: inst.pass_index,
+                has_uv: src.has_uv,
+            });
             let m = &inst.matrix;
             // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
             let det = determinant3(m);
@@ -469,7 +486,7 @@ impl Scene {
         }
         let nmat = self.materials.len().max(1) as u32;
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0 }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0 }];
         self.objects = objects;
         true
     }
@@ -520,6 +537,8 @@ pub struct SceneInstance {
     pub materials: Vec<u32>,
     /// Object Info の Random の元（Cycles の random_id）
     pub random: u32,
+    /// パスインデックス（Object Index パス用）
+    pub pass_index: u32,
 }
 
 pub struct Scene {
@@ -654,8 +673,15 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
             OB_MESH => {
                 object_count += 1;
                 let oi = objects.len() as u32;
-                if let Some((tex_loc, tex_size)) = add_mesh_object(&mut ld, ob, m, &mut geo, oi) {
-                    objects.push(ObjectInfo { matrix: *m, tex_loc, tex_size, random: object_random_id(&ob.id_name()) });
+                if let Some((tex_loc, tex_size, has_uv)) = add_mesh_object(&mut ld, ob, m, &mut geo, oi) {
+                    objects.push(ObjectInfo {
+                        matrix: *m,
+                        tex_loc,
+                        tex_size,
+                        random: object_random_id(&ob.id_name()),
+                        pass_index: ob.i32_or("index", 0).max(0) as u32,
+                        has_uv,
+                    });
                 }
             }
             OB_LAMP => {
@@ -683,7 +709,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
         meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0 }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0 }],
         objects,
         keep_textures: false,
         materials: ld.materials,
@@ -1089,7 +1115,7 @@ impl<'a> MeshAttrs<'a> {
 
 /// メッシュのオブジェクトをワールド座標で geo に足す（三角形の元のオブジェクトは obj）。
 /// 足したらテクスチャ空間（中心・半径）を返す
-fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geometry, obj: u32) -> Option<(V3, V3)> {
+fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geometry, obj: u32) -> Option<(V3, V3, bool)> {
     let name = ob.id_name();
     let me = ob.deref("data")?;
     if me.type_name() != "Mesh" {
@@ -1238,7 +1264,8 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     }
     compute_tangents(geo, start, has_uv);
     // 自動のテクスチャ空間（ローカル座標の頂点の範囲）
-    Some(texspace_of((0..nv).map(|i| [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)])))
+    let (loc, size) = texspace_of((0..nv).map(|i| [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)]));
+    Some((loc, size, has_uv))
 }
 
 /// geo の start 以降の三角形にタンジェントを付ける（ノーマルマップ用。
@@ -1345,6 +1372,7 @@ fn material_index<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> u32 {
     }
     let mut mat = read_material(ld, ma);
     mat.name = ma.id_name();
+    mat.pass_index = ma.i32_or("index", 0).max(0) as u32;
     let i = ld.materials.len() as u32;
     ld.materials.push(mat);
     ld.mat_index.insert(ma.off, i);

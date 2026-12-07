@@ -34,6 +34,9 @@ struct Uniforms {
     float4 world;        // rgb ワールド色×強さ, w 環境の Z 回転
     float4 clampv;       // x 直接光クランプ, y 間接光クランプ, z フィルタ幅, w 1/Filter Glossy（0 = 無効）
     uint4  env;          // x 重点マップ幅, y 高さ, z 重点マップあり
+    uint4  win;          // x, y 描く窓の左上（全体の画素）, z, w 全体の幅・高さ
+    float4 film;         // x ミストの開始, y 1/ミストの深さ, z ミストの減衰の指数, w アルファの閾値
+    uint4  pass;         // x フラグ（bit0 透過フィルム, bit1 データパス）
 };
 
 struct GMaterial {
@@ -44,7 +47,7 @@ struct GMaterial {
     float4 p1;          // x コートラフネス, y コート IOR, z シーン, w ノーマル強さ
     float4 emission;    // rgb 発光（色×強さ）
     int4   tex0;        // ベースカラー, メタリック, ラフネス, アルファ のテクスチャ番号（-1 なし）
-    int4   tex1;        // 発光, ノーマルマップ, -, フラグ(bit0 アルファあり, bit1 発光)
+    int4   tex1;        // 発光, ノーマルマップ, パスインデックス, フラグ(bit0 アルファあり, bit1 発光)
     int4   chan;        // 上の 4 つのテクスチャチャンネル（0 カラー, 1 アルファ）
     uint4  reg0;        // ノードプログラムの値（0xffffffff = 使わない）: ベースカラー, メタリック, ラフネス, アルファ
     uint4  reg1;        // 発光, 法線, 透過, -
@@ -94,6 +97,7 @@ struct GObject {
     float4 i0, i1, i2;   // ワールド → ローカル（行）
     float4 gmul;         // xyz Generated の倍率, w Random
     float4 gsub;         // xyz Generated の引く量
+    float4 pass;         // x パスインデックス, y UV マップあり（1 / 0）
 };
 
 // 形状を置くインスタンス
@@ -1112,21 +1116,27 @@ inline void render_impl(
     constant Scene& S,
     device float4* acc_color,
     device float4* acc_albedo,
-    device float4* acc_normal)
+    device float4* acc_normal,
+    device float4* acc_aux,
+    device float4* acc_data)
 {
-    uint W = U.dims.x, H = U.dims.y;
-    if (gid.x >= W || gid.y >= H) return;
-    uint pix = gid.y * W + gid.x;
+    // dims は描く窓の大きさ。カメラと乱数は全体（win.zw）の画素で決める（ボーダー描画でも同じ絵になる）
+    uint WW = U.dims.x, WH = U.dims.y;
+    if (gid.x >= WW || gid.y >= WH) return;
+    uint pix = gid.y * WW + gid.x;
+    uint2 fpx = gid + U.win.xy;
+    uint W = U.win.z, H = U.win.w;
+    uint fpix = fpx.y * W + fpx.x;
 
     Sampler sp;
-    sp.pixel_seed = hash_u(pix * 0x9e3779b1u + 0x85ebca6bu);
+    sp.pixel_seed = hash_u(fpix * 0x9e3779b1u + 0x85ebca6bu);
     sp.index = U.dims.z;
     sp.dim = 0;
 
     // ピクセルフィルタ（Blackman-Harris を重点サンプリング）
     float2 uf = sp.next();
     float2 off = float2(filter_offset(S, uf.x), filter_offset(S, uf.y)) * U.clampv.z;
-    float2 px = float2(gid) + 0.5f + off;
+    float2 px = float2(fpx) + 0.5f + off;
     float sx = (px.x / float(W)) * 2.0f - 1.0f + U.cam_shift.x;
     float sy = 1.0f - (px.y / float(H)) * 2.0f + U.cam_shift.y;
 
@@ -1168,6 +1178,14 @@ inline void render_impl(
     float path_len = 0.0f;
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
+    // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）
+    bool film_transparent = (U.pass.x & 1u) != 0u;
+    bool data_on = (U.pass.x & 2u) != 0u;
+    float alpha_out = 1.0f;     // 透過フィルムで背景が見えたら 0
+    float mist_acc = 0.0f;      // Σ (1 − ミスト) × 不透明度
+    bool data_done = false;
+    float4 d_normal = 0.0f, d_uv = 0.0f, d_pos = 0.0f, d_ids = 0.0f;
+    if (data_on) d_pos.w = 1e10f;   // 背景の深度
 
     for (uint guard = 0; guard < 256u; guard++) {
         ray r(ro, rd, tmin, INFINITY);
@@ -1199,6 +1217,13 @@ inline void render_impl(
         }
 
         if (res.type == intersection_type::none) {
+            if (bounce == 0u && film_transparent) {
+                // カメラから（透明な面だけを抜けて）背景が見えた: 色を足さずに透明にする
+                alpha_out = 0.0f;
+                if (!aov_done) { aov_albedo = 0.0f; aov_normal = 0.0f; aov_done = true; }
+                term = 7;
+                break;
+            }
             float3 le = env_eval(S, U, rd);
             float w = 1.0f;
             if (prev_pdf > 0.0f) w = power_heuristic(prev_pdf, env_pdf(S, U, rd));
@@ -1230,9 +1255,38 @@ inline void render_impl(
         pi.foot = ortho ? pix_k : path_len * pix_k;
         Surf sf = eval_surface<Inst>(S, U, h, -rd, pi);
         GMaterial gm = S.mats[h.mat];
+        bool has_alpha = (gm.tex1.w & 1) != 0;
+
+        // データパス（Cycles と同じく、カメラから透明な面だけを抜けてきた最初の十分に不透明な面で取る）
+        if (data_on && bounce == 0u) {
+            float op = has_alpha ? sf.opacity : 1.0f;
+            float3 dp = h.p - U.cam_pos.xyz;
+            float zd = dot(dp, U.cam_fwd.xyz);
+            float dist = ortho ? zd : length(dp);
+            float mist = saturate((dist - U.film.x) * U.film.y);
+            if (U.film.z == 2.0f) mist = mist * mist;
+            else if (U.film.z == 0.5f) mist = sqrt(mist);
+            else if (U.film.z != 1.0f) mist = pow(mist, U.film.z);
+            mist_acc += (1.0f - mist) * op;
+            if (!data_done && (!has_alpha || U.film.w == 0.0f || op >= U.film.w)) {
+                Hit hn = h;
+                apply_normal_map(S, hn);
+                float3 n = dot(rd, hn.ng) > 0.0f ? -hn.ns : hn.ns;
+                d_normal = float4(n, 0.0f);
+                device const GInstance& DI = S.insts[h.inst];
+                device const GMesh& DM = S.meshes[DI.info.x];
+                uint ob = (DM.flags & 1u) != 0u ? DM.src[h.tri] : DI.emit.y;
+                float4 op_info = S.objects[ob].pass;
+                // UV マップが無ければ 0（Cycles と同じ）
+                d_uv = float4(h.uv * op_info.y, op_info.y, 0.0f);
+                d_pos = float4(h.p, zd);
+                d_ids = float4(op_info.x, float(gm.tex1.z), 0.0f, 0.0f);
+                data_done = true;
+            }
+        }
 
         // アルファ（確率的に通り抜ける）
-        if ((gm.tex1.w & 1) != 0) {
+        if (has_alpha) {
             float2 ua = sp.next();
             if (ua.x >= sf.opacity) {
                 ntr++;
@@ -1416,6 +1470,17 @@ inline void render_impl(
 
     if (!all(isfinite(L))) L = 0.0f;
     acc_color[pix] += float4(L, 1.0f);
+    acc_aux[pix] += float4(alpha_out, mist_acc, 0.0f, 0.0f);
+    if (data_on) {
+        uint npx = WW * WH;
+        acc_data[pix] += d_normal;
+        acc_data[npx + pix] += d_uv;
+        // 位置・深度・インデックスは最初のサンプルだけ（Cycles と同じ）
+        if (U.dims.z == 0u) {
+            acc_data[2u * npx + pix] = d_pos;
+            acc_data[3u * npx + pix] = d_ids;
+        }
+    }
     if (U.env.w != 1u) acc_albedo[pix] += float4(aov_albedo, 1.0f);
     if (U.env.w == 1u) {
         // 1 列目のヒットのマテリアルと終了理由を記録
@@ -1434,9 +1499,11 @@ kernel void render_prim(
     constant Scene& S [[buffer(2)]],
     device float4* acc_color [[buffer(3)]],
     device float4* acc_albedo [[buffer(4)]],
-    device float4* acc_normal [[buffer(5)]])
+    device float4* acc_normal [[buffer(5)]],
+    device float4* acc_aux [[buffer(6)]],
+    device float4* acc_data [[buffer(7)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data);
 }
 
 // インスタンス AS をたどる
@@ -1447,9 +1514,11 @@ kernel void render_inst(
     constant Scene& S [[buffer(2)]],
     device float4* acc_color [[buffer(3)]],
     device float4* acc_albedo [[buffer(4)]],
-    device float4* acc_normal [[buffer(5)]])
+    device float4* acc_normal [[buffer(5)]],
+    device float4* acc_aux [[buffer(6)]],
+    device float4* acc_data [[buffer(7)]])
 {
-    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
+    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data);
 }
 
 // 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
@@ -1461,7 +1530,9 @@ kernel void render_merged(
     constant Scene& S [[buffer(2)]],
     device float4* acc_color [[buffer(3)]],
     device float4* acc_albedo [[buffer(4)]],
-    device float4* acc_normal [[buffer(5)]])
+    device float4* acc_normal [[buffer(5)]],
+    device float4* acc_aux [[buffer(6)]],
+    device float4* acc_data [[buffer(7)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data);
 }

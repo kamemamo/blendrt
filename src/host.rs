@@ -35,6 +35,8 @@ struct Instance {
     slots: Vec<Option<String>>,
     /// Object Info の Random の元
     random: u32,
+    /// パスインデックス
+    pass_index: u32,
 }
 
 /// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
@@ -145,11 +147,18 @@ impl HostScene {
     }
 
     /// random は Object Info の Random の元（Cycles の random_id）
-    pub fn add_instance(&mut self, mesh: usize, matrix_row_major: &[f32; 16], slots: Vec<Option<String>>, random: u32) -> Result<()> {
+    pub fn add_instance(
+        &mut self,
+        mesh: usize,
+        matrix_row_major: &[f32; 16],
+        slots: Vec<Option<String>>,
+        random: u32,
+        pass_index: u32,
+    ) -> Result<()> {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index });
         Ok(())
     }
 
@@ -265,7 +274,7 @@ impl HostScene {
                 if materials.is_empty() {
                     materials.push(0);
                 }
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index }
             })
             .collect();
 
@@ -324,5 +333,6 @@ fn mesh_geometry(me: &MeshData) -> Geometry {
         geo.tri_material.push(me.tri_slot[t]);
     }
     compute_tangents(&mut geo, 0, me.uvs.is_some());
+    geo.has_uv = me.uvs.is_some();
     geo
 }
