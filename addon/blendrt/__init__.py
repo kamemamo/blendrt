@@ -618,10 +618,19 @@ EXCLUDE_PANELS = {
 }
 
 
+# 汎用ではないが blendrt でも使う標準のパネル。マテリアルスロットの一覧は Blender 5 から
+# エンジンごと（EEVEE 用と Cycles 用）になったので、これが無いとマテリアルタブが空になる
+EXTRA_PANELS = {
+    "EEVEE_MATERIAL_PT_context_material",
+}
+
+
 def compat_panels():
     for panel in bpy.types.Panel.__subclasses__():
         engines = getattr(panel, "COMPAT_ENGINES", None)
-        if engines and "BLENDER_RENDER" in engines and panel.__name__ not in EXCLUDE_PANELS:
+        if not engines or panel.__name__ in EXCLUDE_PANELS:
+            continue
+        if "BLENDER_RENDER" in engines or panel.__name__ in EXTRA_PANELS:
             yield panel
 
 
