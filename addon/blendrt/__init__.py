@@ -143,9 +143,11 @@ def render_window(scene, w, h):
     r = scene.render
     if not r.use_border:
         return 0, 0, w, h
-    # Blender と同じく端は切り捨て（RE_InitState の disprect）
-    x0, x1 = int(r.border_min_x * w), int(r.border_max_x * w)
-    y0, y1 = int(r.border_min_y * h), int(r.border_max_y * h)
+    # Blender と同じく float32 で掛けてから切り捨てる（render_init_from_main の disprect）。
+    # 倍精度で掛けると 0.7 × 960 が 671.99… になり、Blender の 672 と 1 画素ずれる
+    f32 = np.float32
+    x0, x1 = int(f32(r.border_min_x) * f32(w)), int(f32(r.border_max_x) * f32(w))
+    y0, y1 = int(f32(r.border_min_y) * f32(h)), int(f32(r.border_max_y) * f32(h))
     bw, bh = max(1, x1 - x0), max(1, y1 - y0)
     return x0, h - y0 - bh, bw, bh
 
