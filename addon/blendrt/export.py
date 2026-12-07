@@ -102,6 +102,8 @@ def set_scene_camera(sc, depsgraph, width, height):
             fwd = -view_to_world.col[2].xyz.normalized()
             focus = max((fpos - cpos).dot(fwd), 1e-3)
     sc.set_camera(flat(view_to_world), flat(proj), cd.clip_start, aperture, focus)
+    if dof.use_dof:
+        sc.set_aperture_shape(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio)
     return True
 
 
@@ -121,6 +123,17 @@ def set_settings(sc, scene, width, height, samples):
             filter_glossy=c.blur_glossy,
         )
     sc.set_settings(**kw)
+    # blendrt 独自の光（描画の中でかけるもの）
+    b = getattr(scene, "blendrt", None)
+    if b is not None:
+        sc.set_light_fx(
+            fog_density=b.fog_density if b.use_fog else 0.0,
+            fog_color=list(b.fog_color),
+            fog_anisotropy=b.fog_anisotropy,
+            fog_radius=b.fog_radius,
+            cat_eye=b.cat_eye,
+            dispersion=b.dispersion,
+        )
 
 
 def write_materials(path, materials, world):

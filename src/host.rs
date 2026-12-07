@@ -82,6 +82,7 @@ impl HostScene {
             lights: Vec::new(),
             camera: None,
             settings: Settings {
+                light_fx: Default::default(),
                 width: 1920,
                 height: 1080,
                 samples: 128,
@@ -183,6 +184,15 @@ impl HostScene {
         cam.aperture_radius = aperture_radius;
         cam.focus_distance = focus_distance;
         self.camera = Some(cam);
+    }
+
+    /// カメラの絞りの形（羽根の数・回転・縦横比）。set_camera の後に呼ぶ
+    pub fn set_aperture_shape(&mut self, blades: u32, rotation: f32, ratio: f32) {
+        if let Some(cam) = &mut self.camera {
+            cam.blades = blades;
+            cam.blade_rotation = rotation;
+            cam.aperture_ratio = ratio.max(1e-3);
+        }
     }
 
     /// マテリアルとワールドを .blend から読む
@@ -291,6 +301,7 @@ impl HostScene {
             has_camera: self.camera.is_some(),
             world: lib.world.clone(),
             settings: Settings {
+                light_fx: st.light_fx,
                 width: st.width,
                 height: st.height,
                 samples: st.samples,

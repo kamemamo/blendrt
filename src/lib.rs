@@ -4,6 +4,7 @@
 
 pub mod blend;
 pub mod denoise;
+pub mod effects;
 pub mod host;
 pub mod math;
 #[cfg(target_os = "macos")]

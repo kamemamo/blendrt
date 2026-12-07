@@ -113,6 +113,8 @@ pub struct Material {
     pub prog: Option<Prog>,
     /// パスインデックス（Material Index パス用）
     pub pass_index: u32,
+    /// 分散（アッベ数の逆数。Principled / Glass の Dispersion）
+    pub dispersion: f32,
 }
 
 impl Default for Material {
@@ -140,6 +142,7 @@ impl Default for Material {
             normal: None,
             prog: None,
             pass_index: 0,
+            dispersion: 0.0,
         }
     }
 }
@@ -196,6 +199,7 @@ impl Material {
             normal: if t < 0.5 { a.normal } else { b.normal },
             prog: None,
             pass_index: a.pass_index,
+            dispersion: l(a.dispersion, b.dispersion),
         }
     }
 }
@@ -263,6 +267,12 @@ pub struct Camera {
     pub clip_start: f32,
     pub aperture_radius: f32,
     pub focus_distance: f32,
+    /// 絞りの羽根の数（3 未満は円）
+    pub blades: u32,
+    /// 羽根の回転（ラジアン）
+    pub blade_rotation: f32,
+    /// 絞りの縦横比（1 より大きいと縦長のボケ）
+    pub aperture_ratio: f32,
 }
 
 impl Camera {
@@ -280,6 +290,9 @@ impl Camera {
             clip_start: 0.1,
             aperture_radius: 0.0,
             focus_distance: 10.0,
+            blades: 0,
+            blade_rotation: 0.0,
+            aperture_ratio: 1.0,
         }
     }
 
@@ -501,7 +514,26 @@ impl Scene {
     }
 }
 
+/// blendrt 独自の光の表現（描画の中でかけるもの）。既定はすべて無効
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LightFx {
+    /// 霧の濃さ（1/m。0 = 霧なし）
+    pub fog_density: f32,
+    /// 霧の色（散乱の割合。白ほど明るい霧、残りは吸収）
+    pub fog_color: V3,
+    /// 霧の前方散乱（Henyey-Greenstein の g。正で光の来る方向に明るい）
+    pub fog_anisotropy: f32,
+    /// 霧の範囲（カメラからの半径 m）
+    pub fog_radius: f32,
+    /// 猫目ボケ（鏡筒で絞りが欠ける強さ。0..1、被写界深度があるときだけ効く）
+    pub cat_eye: f32,
+    /// すべてのガラス・透過に足す分散（アッベ数の逆数。マテリアルの Dispersion に足す）
+    pub dispersion: f32,
+}
+
 pub struct Settings {
+    /// blendrt 独自の光の表現
+    pub light_fx: LightFx,
     pub width: u32,
     pub height: u32,
     pub samples: u32,
@@ -624,6 +656,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
     let settings = Settings {
+        light_fx: LightFx::default(),
         width,
         height,
         samples: prop_i("samples", 4096).max(1) as u32,
@@ -893,7 +926,11 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
     let lens = ca.f32_or("lens", 50.0);
     let mut aperture_radius = 0.0;
     let mut focus_distance = 10.0;
+    let (mut blades, mut blade_rotation, mut aperture_ratio) = (0, 0.0, 1.0);
     if let Some(dof) = ca.sub("dof") {
+        blades = dof.i32_or("aperture_blades", 0).max(0) as u32;
+        blade_rotation = dof.f32_or("aperture_rotation", 0.0);
+        aperture_ratio = dof.f32_or("aperture_ratio", 1.0).max(1e-3);
         if dof.i32_or("flag", 0) & 1 != 0 {
             let fstop = dof.f32_or("aperture_fstop", 2.8).max(1e-3);
             // Blender: 絞り半径 = 焦点距離 / (2 * F値)（mm → m）
@@ -920,6 +957,9 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
         clip_start: ca.f32_or("clipsta", 0.1),
         aperture_radius,
         focus_distance,
+        blades,
+        blade_rotation,
+        aperture_ratio,
     })
 }
 
@@ -1567,6 +1607,13 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.ior = eval_float(cx, fr, node, "IOR", 1.5);
             m.alpha = eval_input(cx, fr, node, "Alpha", [1.0; 4]);
             m.transmission = eval_input(cx, fr, node, "Transmission Weight", [0.0; 4]);
+            // 分散: Blender 5 は「倍率 / アッベ数」、4.x は Dispersion（= 1/アッベ数）
+            let scale = eval_float(cx, fr, node, "Transmission Dispersion Scale", 0.0);
+            m.dispersion = if scale > 0.0 {
+                scale / eval_float(cx, fr, node, "Transmission Dispersion Abbe Number", 20.0).max(1e-3)
+            } else {
+                eval_float(cx, fr, node, "Dispersion", 0.0)
+            };
             m.specular_level = eval_float(cx, fr, node, "Specular IOR Level", 0.5);
             m.specular_tint = eval_rgb(cx, fr, node, "Specular Tint", [1.0; 3]);
             m.coat_weight = eval_float(cx, fr, node, "Coat Weight", 0.0);
@@ -1608,6 +1655,7 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.roughness = eval_input(cx, fr, node, "Roughness", [0.0; 4]);
             m.ior = eval_float(cx, fr, node, "IOR", 1.45);
             m.transmission = Input::c(1.0);
+            m.dispersion = eval_float(cx, fr, node, "Dispersion", 0.0);
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeEmission" => {

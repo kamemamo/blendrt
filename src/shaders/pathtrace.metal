@@ -37,6 +37,9 @@ struct Uniforms {
     uint4  win;          // x, y 描く窓の左上（全体の画素）, z, w 全体の幅・高さ
     float4 film;         // x ミストの開始, y 1/ミストの深さ, z ミストの減衰の指数, w アルファの閾値
     uint4  pass;         // x フラグ（bit0 透過フィルム, bit1 データパス）
+    float4 fog;          // 霧: x 濃さ（1/m, 0 = なし）, y 範囲（カメラからの半径）, z 前方散乱 g, w すべてのガラスに足す分散
+    float4 fog_color;    // 霧の色（散乱の割合）
+    float4 lens;         // x 絞りの羽根の数（0 = 円）, y 羽根の回転, z 1/縦横比, w 猫目ボケの強さ
 };
 
 struct GMaterial {
@@ -910,10 +913,113 @@ inline uint2 hit_id(constant Scene& s, intersection_result<triangle_data, instan
     return resolve_hit(s, r.instance_id, r.primitive_id);
 }
 
-// 影レイ: 光源まで遮られていなければ透過率（アルファ）を返す
+// ---------------------------------------------------------------------------
+// blendrt 独自の光（段階 7）: 霧・分光・絞りの形
+// ---------------------------------------------------------------------------
+
+// 霧はカメラを中心とする半径 fog.y の球を満たす一様な媒質。光線 o + t d (0 <= t <= tmax) が中にある範囲
+inline float2 fog_span(constant Uniforms& U, float3 o, float3 d, float tmax) {
+    float3 oc = o - U.cam_pos.xyz;
+    float b = dot(oc, d);
+    float c = dot(oc, oc) - U.fog.y * U.fog.y;
+    float disc = b * b - c;
+    if (disc <= 0.0f) return float2(0.0f);
+    float sq = sqrt(disc);
+    float t0 = max(-b - sq, 0.0f), t1 = min(-b + sq, tmax);
+    return t1 > t0 ? float2(t0, t1) : float2(0.0f);
+}
+
+// 霧を抜ける透過率
+inline float fog_tr(constant Uniforms& U, float3 o, float3 d, float tmax) {
+    if (U.fog.x <= 0.0f) return 1.0f;
+    float2 sp = fog_span(U, o, d, tmax);
+    return exp(-U.fog.x * (sp.y - sp.x));
+}
+
+// Henyey-Greenstein の位相関数で次の向きを選ぶ（rd は今の進む向き。g > 0 ならそのまま前へ進みやすい）
+inline float3 sample_hg(float3 rd, float g, float2 u) {
+    float c;
+    if (abs(g) < 1e-3f) {
+        c = 1.0f - 2.0f * u.x;
+    } else {
+        float sq = (1.0f - g * g) / (1.0f - g + 2.0f * g * u.x);
+        c = clamp((1.0f + g * g - sq * sq) / (2.0f * g), -1.0f, 1.0f);
+    }
+    float st = sqrt(max(0.0f, 1.0f - c * c));
+    float phi = 2.0f * PI * u.y;
+    float3 t, b;
+    make_frame(rd, t, b);
+    return normalize(t * (st * cos(phi)) + b * (st * sin(phi)) + rd * c);
+}
+
+// Henyey-Greenstein の位相関数。cos_t = dot(視線の進む向き, 光源への向き)（光の来る方を見ると cos_t = 1）
+inline float hg_phase(float cos_t, float g) {
+    float d = max(1.0f + g * g - 2.0f * g * cos_t, 1e-6f);
+    return (1.0f - g * g) / (4.0f * PI * d * sqrt(d));
+}
+
+// 波長（nm）→ RGB の重み。CIE 1931 の等色関数（Wyman ほか 2013 の近似）を線形 sRGB にして負を切り、
+// 380〜720 nm で一様に選んだときの平均が (1, 1, 1) になるよう割ってある（白い光は平均すると白のまま）
+inline float cie_lobe(float x, float m, float s1, float s2) {
+    float t = (x - m) / (x < m ? s1 : s2);
+    return exp(-0.5f * t * t);
+}
+inline float3 spectral_weight(float lam) {
+    float X = 1.056f * cie_lobe(lam, 599.8f, 37.9f, 31.0f) + 0.362f * cie_lobe(lam, 442.0f, 16.0f, 26.7f)
+            - 0.065f * cie_lobe(lam, 501.1f, 20.4f, 26.2f);
+    float Y = 0.821f * cie_lobe(lam, 568.8f, 46.9f, 40.5f) + 0.286f * cie_lobe(lam, 530.9f, 16.3f, 31.1f);
+    float Z = 1.217f * cie_lobe(lam, 437.0f, 11.8f, 36.0f) + 0.681f * cie_lobe(lam, 459.0f, 26.0f, 13.8f);
+    float3 c = float3(3.2406f * X - 1.5372f * Y - 0.4986f * Z,
+                      -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
+                      0.0557f * X - 0.2040f * Y + 1.0570f * Z);
+    return max(c, 0.0f) * float3(1.92985609f, 2.94690356f, 3.11082928f);
+}
+
+// コーシーの式 n(λ) = A + B/λ²。d 線（587.6 nm）で ior、分散 = 1/アッベ数 = (n_F − n_C)/(n_d − 1)
+inline float dispersive_ior(float ior, float disp, float lam_nm) {
+    float l = lam_nm * 1e-3f;
+    const float lF = 0.4861f, lC = 0.6563f, ld = 0.5876f;
+    float B = (ior - 1.0f) * disp / (1.0f / (lF * lF) - 1.0f / (lC * lC));
+    return ior + B * (1.0f / (l * l) - 1.0f / (ld * ld));
+}
+
+// 絞りの上の点（半径 1）。羽根が 3 枚以上なら正多角形（Cycles と同じ取り方）。縦横比で横を縮める
+inline float2 sample_aperture(constant Uniforms& U, float2 u) {
+    float blades = U.lens.x;
+    float2 p;
+    if (blades < 3.0f) {
+        p = sample_disk(u);
+    } else {
+        float corner = floor(u.x * blades);
+        float a = sqrt(u.x * blades - corner);
+        float b = u.y * a;
+        a = 1.0f - a;
+        float ang = PI / blades;
+        float2 q = float2((a + b) * cos(ang), (a - b) * sin(ang));
+        float rot = U.lens.y + corner * 2.0f * PI / blades;
+        float cr = cos(rot), sr = sin(rot);
+        p = float2(cr * q.x - sr * q.y, sr * q.x + cr * q.y);
+    }
+    p.x *= U.lens.z;
+    return p;
+}
+
+// 影レイ: 光源まで遮られていなければ透過率（アルファ・霧）を返す
+template <typename Accel, typename Isect, bool Inst>
+inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
+                         float3 o, float3 d, float tmax);
+
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      float3 o, float3 d, float tmax) {
+    float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax);
+    if (U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o, d, tmax);
+    return v;
+}
+
+template <typename Accel, typename Isect, bool Inst>
+inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
+                         float3 o, float3 d, float tmax) {
     if (tmax <= 0.0f) return 0.0f;
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
@@ -1107,6 +1213,100 @@ inline float filter_offset(constant Scene& s, float u) {
     return mix(s.filter_tab[i], s.filter_tab[i + 1], f);
 }
 
+// 霧の散乱点から発光面のノードを評価するときのパスの情報（影レイと同じ扱い）
+inline PathInfo pi_fog(uint pflags, uint bounce, uint nd, uint ng, uint ntr, uint nt) {
+    PathInfo pi;
+    pi.path = 2u;
+    pi.ray_length = 0.0f;
+    pi.depth = uint4(bounce, nd, ng, ntr);
+    pi.trans_depth = nt;
+    pi.foot = 0.0f;
+    return pi;
+}
+
+// 霧の中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数を掛けたもの。
+// 霧は 1 回散乱だけを扱う（散乱した先の間接光は追わない）
+template <typename Accel, typename Isect, bool Inst>
+inline float3 fog_inscatter(constant Scene& S, constant Uniforms& U, Accel accel, float3 p, float3 rd,
+                            thread Sampler& sp, PathInfo pi) {
+    float g = U.fog.z;
+    float3 c = 0.0f;
+    uint nlights = U.dims.w;
+    float n_light_inv = nlights > 8u ? 1.0f / float(nlights) : 1.0f;
+    uint first = 0, count = nlights;
+    if (nlights > 8u) {
+        float2 us = sp.next();
+        first = min(uint(us.x * float(nlights)), nlights - 1u);
+        count = 1;
+    }
+    for (uint k = 0; k < count; k++) {
+        GLight Lt = S.lights[first + k];
+        LightSample ls;
+        float2 ulg = sp.next();
+        if (!sample_light(Lt, p, ulg, ls)) continue;
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ls.wi, ls.dist * 0.9999f);
+        if (max3(vis) <= 0.0f) continue;
+        float ph = hg_phase(dot(rd, ls.wi), g);
+        c += ph * ls.Li * vis / ((ls.pdf == 0.0f ? 1.0f : ls.pdf) * n_light_inv);
+    }
+    if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
+        // 環境光: 環境の重点サンプリングと位相関数のサンプリングを MIS で合わせる
+        // （前方散乱が強いと位相関数が鋭くなり、環境だけで選ぶとばらつく）
+        float2 ue = sp.next();
+        float pe;
+        float3 wi = env_sample(S, U, ue, pe);
+        if (pe > 0.0f) {
+            float ph = hg_phase(dot(rd, wi), g);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, INFINITY);
+            if (max3(vis) > 0.0f) c += ph * env_eval(S, U, wi) * vis * power_heuristic(pe, ph) / pe;
+        }
+        float2 up = sp.next();
+        float3 wp = sample_hg(rd, g, up);
+        float pp = hg_phase(dot(rd, wp), g);
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wp, INFINITY);
+        if (max3(vis) > 0.0f) c += env_eval(S, U, wp) * vis * power_heuristic(pp, env_pdf(S, U, wp));
+    }
+    if (U.misc.z > 0u) {
+        float2 ut = sp.next();
+        float2 ub = sp.next();
+        uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
+        uint2 et = S.emit_list[k];
+        uint t = et.y;
+        device const GInstance& EI = S.insts[et.x];
+        device const GMesh& EM = S.meshes[EI.info.x];
+        float su = sqrt(ub.x);
+        float b0 = 1.0f - su, b1 = ub.y * su;
+        float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
+        float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
+        float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
+        float3 y = q0 * b0 + q1 * b1 + q2 * (1.0f - b0 - b1);
+        float2 uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * b1 + EM.uv[3 * t + 2] * (1.0f - b0 - b1);
+        float3 nl = normalize(cross(q1 - q0, q2 - q0));
+        float3 d = y - p;
+        float d2 = dot(d, d);
+        float dist = sqrt(d2);
+        float3 wi = d / dist;
+        float cl = abs(dot(nl, wi));
+        float pa = emit_pdf_of(S, EI, t);
+        if (cl > 1e-6f && pa > 0.0f) {
+            float pl = pa * d2 / cl;
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, dist * 0.999f);
+            if (max3(vis) > 0.0f) {
+                uint emi = tri_material(S, EI, EM, t);
+                float3 le;
+                if (S.mats[emi].prog.y > 0u) {
+                    Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
+                    le = eval_surface<Inst>(S, U, eh, -wi, pi).emission;
+                } else {
+                    le = eval_material(S, emi, uvl).emission;
+                }
+                c += hg_phase(dot(rd, wi), g) * le * vis / pl;
+            }
+        }
+    }
+    return c;
+}
+
 // 本体。Accel / Isect は BLAS を直接たどる版とインスタンス AS 版の 2 通り
 template <typename Accel, typename Isect, bool Inst>
 inline void render_impl(
@@ -1142,6 +1342,7 @@ inline void render_impl(
 
     float3 ro, rd;
     float2 ul = sp.next();
+    bool blocked = false;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
     if (U.cam_shift.z > 0.5f) {
         ro = U.cam_pos.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy;
         rd = U.cam_fwd.xyz;
@@ -1150,7 +1351,15 @@ inline void render_impl(
         rd = normalize(U.cam_fwd.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy);
         if (U.cam_shift.w > 0.0f) {
             float3 fp = ro + rd * (U.cam_focus.x / dot(rd, U.cam_fwd.xyz));
-            float2 lens = sample_disk(ul) * U.cam_shift.w;
+            float2 ap = (U.lens.x >= 3.0f || U.lens.z != 1.0f) ? sample_aperture(U, ul) : sample_disk(ul);
+            if (U.lens.w > 0.0f) {
+                // 猫目ボケ: 画面の端ほど鏡筒の縁（絞りと同じ大きさの円）が中心からずれて、絞りを欠けさせる。
+                // 欠けた所を通る光は届かない（周辺減光にもなる）
+                float hw = length(U.cam_right.xyz), hh = length(U.cam_up.xyz);
+                float2 ndc = float2(px.x / float(W) * 2.0f - 1.0f, 1.0f - px.y / float(H) * 2.0f) * float2(hw, hh) / max(hw, hh);
+                if (length(ap - ndc * U.lens.w) > 1.0f) blocked = true;
+            }
+            float2 lens = ap * U.cam_shift.w;
             ro += normalize(U.cam_right.xyz) * lens.x + normalize(U.cam_up.xyz) * lens.y;
             rd = normalize(fp - ro);
         }
@@ -1176,6 +1385,9 @@ inline void render_impl(
     // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
     uint pflags = 1u;
     float path_len = 0.0f;
+    float lambda = 0.0f;   // 分光: 分散のある面で選んだ波長（nm。0 = まだ RGB のまま）
+    bool after_fog = false; // 直前の向きは霧の中の散乱で選んだ
+    if (blocked) thr = 0.0f;
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
     // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）
@@ -1197,23 +1409,71 @@ inline void render_impl(
         float limit = bounce == 0u ? U.clampv.x : U.clampv.y;      // この点からの光源サンプリング
 
         // 光源オブジェクトが見えるか（エリア・球ライト）。Cycles と同じくカメラレイからは見えない
+        float best = t_surf;
+        float3 le_best = 0.0f;
+        float pdf_best = 0.0f;
         if (prev_pdf > 0.0f) {
-            float best = t_surf;
-            float3 le_best = 0.0f;
-            float pdf_best = 0.0f;
             for (uint i = 0; i < nlights; i++) {
                 float th; float3 le; float pl;
                 if (hit_light(S.lights[i], ro, rd, best, th, le, pl)) {
                     best = th; le_best = le; pdf_best = pl * n_light_inv;
                 }
             }
-            if (best < t_surf) {
-                float w = prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f;
-                L += clamp_contrib(thr * le_best * w, limit_hit);
-                if (!aov_done) { aov_albedo = 1.0f; aov_normal = -rd; aov_done = true; }
-                term = 8;
-                break;
+        }
+
+        // 直前に霧の中で散乱したなら、この区間の先で光源・環境・発光面に当たっても足さない
+        // （霧の中の直接光は散乱点からの光源サンプリングだけで数える）
+        float direct_w = after_fog ? 0.0f : 1.0f;
+        after_fog = false;
+
+        // 霧: 次の面（か光源）までの区間で
+        //  (1) 1 回散乱した直接光をいつも見積もって足す（光の筋。区間ごとに必ず取るのでノイズが少ない）
+        //  (2) 透過率の確率で散乱して、そこから先の間接光を追う（多重散乱。白い霧は光を失わない）
+        if (U.fog.x > 0.0f && !blocked) {
+            float2 span = fog_span(U, ro, rd, best);
+            float len = span.y - span.x;
+            if (len > 0.0f) {
+                float T = exp(-U.fog.x * len);
+                float2 uf2 = sp.next();
+                // 区間の中で、透過率に比例して散乱する点を選ぶ（切り詰めた指数分布）
+                float t = span.x - log(1.0f - uf2.x * (1.0f - T)) / U.fog.x;
+                PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
+                float3 ins = fog_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi);
+                L += clamp_contrib(thr * (1.0f - T) * U.fog_color.xyz * ins, limit);
+                if (uf2.y < 1.0f - T) {
+                    // 区間の中で散乱した（切り詰めた指数分布の点）
+                    float tb = span.x - log(1.0f - uf2.y) / U.fog.x;
+                    float3 p = ro + rd * tb;
+                    path_len += tb;
+                    if (!aov_done) { aov_albedo = clamp(aov_thr * U.fog_color.xyz, 0.0f, 1.0f); aov_normal = 0.0f; aov_done = true; }
+                    if (bounce >= U.bounces.x) { term = 9; break; }
+                    float2 uph = sp.next();
+                    float3 wi = sample_hg(rd, U.fog.z, uph);
+                    thr *= U.fog_color.xyz;
+                    bounce++;
+                    if (bounce >= 4u) {
+                        // 白い霧の中を何十回も散乱しても重みが膨らまないよう、上限は 1（面とは違う）
+                        float q = min(max3(thr), 1.0f);
+                        if (sp.next().x >= q) { term = 6; break; }
+                        thr /= q;
+                    }
+                    if (max3(thr) <= 0.0f) { term = 6; break; }
+                    prev_pdf = hg_phase(dot(rd, wi), U.fog.z);
+                    pflags = 4u | 32u;
+                    after_fog = true;
+                    ro = p;
+                    rd = wi;
+                    continue;
+                }
             }
+        }
+
+        if (best < t_surf) {
+            float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w;
+            L += clamp_contrib(thr * le_best * w, limit_hit);
+            if (!aov_done) { aov_albedo = 1.0f; aov_normal = -rd; aov_done = true; }
+            term = 8;
+            break;
         }
 
         if (res.type == intersection_type::none) {
@@ -1225,8 +1485,8 @@ inline void render_impl(
                 break;
             }
             float3 le = env_eval(S, U, rd);
-            float w = 1.0f;
-            if (prev_pdf > 0.0f) w = power_heuristic(prev_pdf, env_pdf(S, U, rd));
+            float w = direct_w;
+            if (prev_pdf > 0.0f) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * le * w;
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
@@ -1234,7 +1494,7 @@ inline void render_impl(
                 if (int(Lt.pos.w) != 1) continue;
                 float3 ls; float pl;
                 if (hit_sun(Lt, rd, ls, pl)) {
-                    float ws = prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f;
+                    float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
                     c += thr * ls * ws;
                 }
             }
@@ -1285,6 +1545,8 @@ inline void render_impl(
             }
         }
 
+        if (blocked) { term = 1; break; }
+
         // アルファ（確率的に通り抜ける）
         if (has_alpha) {
             float2 ua = sp.next();
@@ -1297,7 +1559,7 @@ inline void render_impl(
         }
 
         // 発光メッシュ
-        if (max3(sf.emission) > 0.0f) {
+        if (max3(sf.emission) > 0.0f && direct_w > 0.0f) {
             float w = 1.0f;
             if (prev_pdf > 0.0f) {
                 float d2 = res.distance * res.distance;
@@ -1309,6 +1571,18 @@ inline void render_impl(
         }
 
         if (bounce >= U.bounces.x) { term = 9; break; }
+
+        // 分光: 分散のある透過面に初めて当たったら波長を 1 つ選び、RGB をその波長の色に絞る。
+        // 屈折率は波長ごとにコーシーの式で変える（以降の分散のある面も同じ波長）
+        float disp = max(gm.emission.w, 0.0f) + U.fog.w;
+        if (disp > 0.0f && sf.trans > 0.0f) {
+            if (lambda == 0.0f) {
+                float2 ulam = sp.next();
+                lambda = 380.0f + 340.0f * ulam.x;
+                thr *= spectral_weight(lambda);
+            }
+            sf.ior = dispersive_ior(sf.ior, disp, lambda);
+        }
 
         apply_normal_map(S, h);
         // Filter Glossy: 粗い反射の後の光沢・ガラスをぼかしてコースティクスを収束させる（Cycles と同じ式）

@@ -172,6 +172,32 @@ impl PyScene {
         })
     }
 
+    /// カメラの絞りの形（羽根の数・回転（ラジアン）・縦横比）。set_camera の後に呼ぶ
+    #[pyo3(signature = (blades=0, rotation=0.0, ratio=1.0))]
+    fn set_aperture_shape(&self, blades: u32, rotation: f32, ratio: f32) -> PyResult<()> {
+        self.with(|h| {
+            h.set_aperture_shape(blades, rotation, ratio);
+            Ok(())
+        })
+    }
+
+    /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散
+    #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0))]
+    fn set_light_fx(
+        &self,
+        fog_density: f32,
+        fog_color: [f32; 3],
+        fog_anisotropy: f32,
+        fog_radius: f32,
+        cat_eye: f32,
+        dispersion: f32,
+    ) -> PyResult<()> {
+        self.with(|h| {
+            h.settings_mut().light_fx = blendrt::scene::LightFx { fog_density, fog_color, fog_anisotropy, fog_radius, cat_eye, dispersion };
+            Ok(())
+        })
+    }
+
     /// 描画の設定（Cycles の値）
     #[pyo3(signature = (width, height, samples=128, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_bounces=8, clamp_direct=0.0, clamp_indirect=10.0, filter_width=1.5, filter_glossy=1.0))]
     #[allow(clippy::too_many_arguments)]
@@ -240,6 +266,8 @@ impl PyScene {
 /// Metal のオブジェクトはスレッドをまたいで使える。同時に使わないよう Mutex で守る
 struct State {
     r: blendrt::metal::Renderer,
+    /// 読むときにかける効果（ブルーム・光芒・色収差・周辺減光）
+    post: blendrt::effects::PostFx,
     /// 前回読んだマテリアル（テクスチャは GPU にある）。マテリアルを読まない更新で使い回す
     lib: Option<MaterialLib>,
 }
@@ -287,7 +315,7 @@ impl PyRenderer {
                 }
                 let r = blendrt::metal::Renderer::new(&sc)?;
                 let info = Info { warnings: sc.warnings.clone(), triangles: r.triangle_count() };
-                Ok((State { r, lib }, info))
+                Ok((State { r, lib, post: Default::default() }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -400,10 +428,10 @@ impl PyRenderer {
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let p = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, w, h) = {
+                let (mut p, w, h, post) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
-                    (g.r.read_passes(), w, h)
+                    (g.r.read_passes(), w, h, g.post)
                 };
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
@@ -413,6 +441,7 @@ impl PyRenderer {
                         c[3] = a;
                     }
                 }
+                blendrt::effects::apply(w, h, &mut p.combined, &post);
                 Ok(p)
             })
             .map_err(err)?;
@@ -439,6 +468,34 @@ impl PyRenderer {
         Ok(d)
     }
 
+    /// 読むときにかける効果（デノイズの後）。強さ 0 の効果はかけない。角度はラジアン
+    #[pyo3(signature = (bloom=0.0, threshold=1.0, bloom_radius=0.7, glare=0.0, glare_streaks=6, glare_length=0.25, glare_rotation=0.0, chromatic=0.0, vignette=0.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_post(
+        &self,
+        bloom: f32,
+        threshold: f32,
+        bloom_radius: f32,
+        glare: f32,
+        glare_streaks: u32,
+        glare_length: f32,
+        glare_rotation: f32,
+        chromatic: f32,
+        vignette: f32,
+    ) {
+        lock(&self.inner).post = blendrt::effects::PostFx {
+            bloom,
+            threshold,
+            bloom_radius,
+            glare,
+            glare_streaks,
+            glare_length,
+            glare_rotation,
+            chromatic,
+            vignette,
+        };
+    }
+
     fn warnings(&self) -> Vec<String> {
         lock(&self.info).warnings.clone()
     }
@@ -455,15 +512,16 @@ impl PyRenderer {
 
 impl PyRenderer {
     fn read_color(&self, mode: &str) -> anyhow::Result<Vec<[f32; 4]>> {
-        let (out, w, h) = {
+        let (out, w, h, post) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
-            (g.r.read(), w, h)
+            (g.r.read(), w, h, g.post)
         };
         let mut color = out.color;
         if mode != "off" {
             denoise::run(mode, w, h, &mut color, &out.albedo, &out.normal)?;
         }
+        blendrt::effects::apply(w, h, &mut color, &post);
         Ok(color)
     }
 }

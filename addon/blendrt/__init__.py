@@ -7,6 +7,8 @@ Rust で書いた blendrt を Python モジュール（blendrt_core）として 
 - F12: ビューレイヤーごとに描き、Combined（アルファ込み）と有効にしたデータパス（深度・ミスト・
   法線・位置・UV・インデックス）を描画結果に書き込む。ボーダー描画と透過フィルムにも対応する。
   表示変換は Blender の色管理がかける。
+- blendrt 独自の光（段階 7）: 霧の中の光の筋、分光（ガラスの虹色）、猫目ボケ（描画の中でかける）と、
+  ブルーム・光芒・色収差・周辺減光（描いた後のリニアの絵にかける）。F12 とレンダープレビューの両方に効く。
 - レンダープレビュー: GPU のシーンを持ち続け、視点が変わったら累積だけやり直して
   1, 2, 4, 8 … サンプルと少しずつ足しながら表示する。形状はオブジェクトごとに GPU に載せて
   インスタンス AS で置くので、オブジェクトを動かしたときは置き場所だけを更新する。
@@ -22,7 +24,7 @@ import time
 import bpy
 import gpu
 import numpy as np
-from bpy.props import EnumProperty, IntProperty, PointerProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 from gpu_extras.presets import draw_texture_2d
 
 from . import export
@@ -90,6 +92,60 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
             ("1", "下げない", ""),
         ],
         default="2",
+    )
+
+    # ---- blendrt 独自の光（段階 7） ----
+    use_fog: BoolProperty(name="霧（光の筋）", description="空気中に薄い霧を入れ、光源や窓から差し込む光の筋を描く", default=False)
+    fog_density: FloatProperty(
+        name="濃さ", description="霧の濃さ（1 m あたりに散乱・吸収される割合）", default=0.05, min=0.0, soft_max=1.0, precision=3, step=1)
+    fog_color: FloatVectorProperty(
+        name="色", description="霧が光を散乱する色（白ほど明るい霧。残りは吸収される）",
+        subtype="COLOR", size=3, default=(1.0, 1.0, 1.0), min=0.0, max=1.0)
+    fog_anisotropy: FloatProperty(
+        name="前方散乱", description="正: 光源の方を見ると明るい（光の筋がはっきりする）。0: どの向きにも同じ。負: 後ろに返す",
+        default=0.6, min=-0.95, max=0.95)
+    fog_radius: FloatProperty(
+        name="範囲", description="カメラからこの距離までを霧で満たす（その外の空や遠景は霧の向こうに見える）",
+        default=100.0, min=0.01, soft_max=1000.0, subtype="DISTANCE", unit="LENGTH")
+
+    use_bloom: BoolProperty(name="ブルーム", description="明るい所の光を周りに柔らかくにじませる", default=False)
+    bloom_intensity: FloatProperty(name="強さ", default=0.1, min=0.0, soft_max=1.0)
+    bloom_threshold: FloatProperty(
+        name="しきい値", description="これより明るい所（リニアの輝度）だけがにじむ。ブルームと光芒で共通", default=1.0, min=0.0, soft_max=10.0)
+    bloom_radius: FloatProperty(name="広がり", description="大きいほど遠くまでにじむ", default=0.7, min=0.0, max=1.0, subtype="FACTOR")
+
+    use_glare: BoolProperty(name="光芒", description="明るい所から星形の光の筋を伸ばす", default=False)
+    glare_intensity: FloatProperty(name="強さ", default=0.3, min=0.0, soft_max=2.0)
+    glare_streaks: IntProperty(name="本数", default=6, min=1, max=16)
+    glare_length: FloatProperty(name="長さ", description="画面の短い辺に対する割合", default=0.25, min=0.01, max=1.0, subtype="FACTOR")
+    glare_rotation: FloatProperty(name="回転", default=0.0, subtype="ANGLE")
+
+    chromatic_aberration: FloatProperty(
+        name="色収差", description="画面の端で色が虹色にずれる量（波長ごとに像の大きさを変える）",
+        default=0.0, min=0.0, soft_max=0.05, precision=3, step=0.1, subtype="FACTOR")
+    vignette: FloatProperty(name="周辺減光", description="画面の端ほど暗くする", default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    cat_eye: FloatProperty(
+        name="猫目ボケ", description="画面の端のボケが鏡筒で欠けてレモン形になる強さ（カメラの被写界深度が有効なときだけ効く）",
+        default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    dispersion: FloatProperty(
+        name="分光", description="すべてのガラス・透過に足す分散（アッベ数の逆数）。ガラスで光が虹色に分かれる。"
+        "マテリアルの Dispersion にも対応",
+        default=0.0, min=0.0, soft_max=0.2, precision=3, step=0.1)
+
+
+def post_settings(scene):
+    """描いた後にかける効果（Renderer.set_post の引数）"""
+    b = scene.blendrt
+    return dict(
+        bloom=b.bloom_intensity if b.use_bloom else 0.0,
+        threshold=b.bloom_threshold,
+        bloom_radius=b.bloom_radius,
+        glare=b.glare_intensity if b.use_glare else 0.0,
+        glare_streaks=b.glare_streaks,
+        glare_length=b.glare_length,
+        glare_rotation=b.glare_rotation,
+        chromatic=b.chromatic_aberration,
+        vignette=b.vignette,
     )
 
 
@@ -236,6 +292,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             return
 
         self.update_stats("blendrt", "デノイズ中")
+        r.set_post(**post_settings(scene))
         passes = r.read_passes(scene.blendrt.denoise)
         result = self.begin_result(0, 0, w, h, layer=view_layer.name)
         try:
@@ -296,7 +353,8 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         rw, rh = max(1, w * pct // 100), max(1, h * pct // 100)
         if vp.moving:
             rw, rh = max(1, rw // div), max(1, rh // div)
-        key = (view, rw, rh, settings.viewport_samples, settings.denoise)
+        post = post_settings(scene)
+        key = (view, rw, rh, settings.viewport_samples, settings.denoise, tuple(sorted(post.items())))
 
         new_scene = None
         if vp.scene_dirty:
@@ -314,7 +372,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             upgrade = (new_scene is None and vp.key is not None and key[0] == vp.key[0] and key[3:] == vp.key[3:]
                        and rw * rh > vp.key[1] * vp.key[2])
             vp.key = key
-            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving, upgrade)
+            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving, upgrade, post)
 
         vp.upload()
         self.update_stats("blendrt", vp.status)
@@ -410,17 +468,18 @@ class ViewportSession:
         if changed:
             self.last_change = time.monotonic()
 
-    def start(self, scene_data, view, w, h, target, denoise, moving=False, upgrade=False):
+    def start(self, scene_data, view, w, h, target, denoise, moving=False, upgrade=False, post=None):
         """描き直しを始める。scene_data があれば GPU のシーンも更新する。
         moving: 操作中。最初の 1 枚はデノイズせずにすぐ出す
         upgrade: 解像度だけが上がった。今の画像と同じくらいきれいになるまで出さない"""
         self.gen += 1
         prev = self.thread
         self.thread = threading.Thread(
-            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise, moving, upgrade), daemon=True)
+            target=self._run, args=(prev, self.gen, scene_data, view, w, h, target, denoise, moving, upgrade, post or {}),
+            daemon=True)
         self.thread.start()
 
-    def _run(self, prev, gen, scene_data, view, w, h, target, denoise, moving, upgrade):
+    def _run(self, prev, gen, scene_data, view, w, h, target, denoise, moving, upgrade, post):
         # 前のスレッドが今の 1 回分を終えるのを待つ（レンダラーは同時に使えない）
         if prev is not None:
             prev.join()
@@ -445,7 +504,10 @@ class ViewportSession:
             if changed:
                 self.final_denoise = None
             done = r.samples_done()
-            if done >= target and self.final_denoise == denoise:
+            # 描き終えた絵は、デノイズと描いた後の効果が同じなら出し直さない
+            look = (denoise, tuple(sorted(post.items())))
+            r.set_post(**post)
+            if done >= target and self.final_denoise == look:
                 return  # 何も変わっていない。出している画像のまま
             step = 1 if done == 0 else 16
             first = True
@@ -483,7 +545,7 @@ class ViewportSession:
                 self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if dn != "off" else "")
                 self.needs_redraw = True
                 if last:
-                    self.final_denoise = denoise
+                    self.final_denoise = look
                     return
         except Exception as e:
             self.status = f"エラー: {e}"
@@ -656,6 +718,78 @@ class RENDER_PT_blendrt_film(BlendrtPanel, bpy.types.Panel):
         layout.prop(context.scene.render, "film_transparent", text="透過")
 
 
+class RENDER_PT_blendrt_light_fx(BlendrtPanel, bpy.types.Panel):
+    bl_label = "blendrt の光"
+    bl_context = "render"
+
+    def draw(self, context):
+        self.layout.label(text="blendrt 独自の光の表現（Cycles にはない）", icon="LIGHT_SUN")
+
+
+class BlendrtFxSubPanel(BlendrtPanel):
+    bl_context = "render"
+    bl_parent_id = "RENDER_PT_blendrt_light_fx"
+    bl_options = {"DEFAULT_CLOSED"}
+    toggle = None
+
+    def draw_header(self, context):
+        if self.toggle:
+            self.layout.prop(context.scene.blendrt, self.toggle, text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        b = context.scene.blendrt
+        if self.toggle:
+            layout.active = getattr(b, self.toggle)
+        self.draw_props(layout.column(), b)
+
+
+class RENDER_PT_blendrt_fog(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "霧（光の筋）"
+    toggle = "use_fog"
+
+    def draw_props(self, col, b):
+        col.prop(b, "fog_density")
+        col.prop(b, "fog_color")
+        col.prop(b, "fog_anisotropy")
+        col.prop(b, "fog_radius")
+
+
+class RENDER_PT_blendrt_bloom(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "ブルーム"
+    toggle = "use_bloom"
+
+    def draw_props(self, col, b):
+        col.prop(b, "bloom_intensity")
+        col.prop(b, "bloom_threshold")
+        col.prop(b, "bloom_radius")
+
+
+class RENDER_PT_blendrt_glare(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "光芒"
+    toggle = "use_glare"
+
+    def draw_props(self, col, b):
+        col.prop(b, "glare_intensity")
+        col.prop(b, "glare_streaks")
+        col.prop(b, "glare_length")
+        col.prop(b, "glare_rotation")
+        col.label(text="しきい値はブルームと共通です", icon="INFO")
+        col.prop(b, "bloom_threshold")
+
+
+class RENDER_PT_blendrt_lens(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "レンズと分光"
+
+    def draw_props(self, col, b):
+        col.prop(b, "chromatic_aberration")
+        col.prop(b, "vignette")
+        col.prop(b, "cat_eye")
+        col.prop(b, "dispersion")
+
+
 class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
     bl_label = "パス"
     bl_context = "view_layer"
@@ -755,6 +889,8 @@ EXCLUDE_PANELS = {
 EXTRA_PANELS = {
     "EEVEE_MATERIAL_PT_context_material",
     "VIEWLAYER_PT_override",
+    "DATA_PT_camera_dof",
+    "DATA_PT_camera_dof_aperture",
 }
 
 
@@ -791,6 +927,11 @@ classes = (
     RENDER_PT_blendrt_sampling,
     RENDER_PT_blendrt_light_paths,
     RENDER_PT_blendrt_film,
+    RENDER_PT_blendrt_light_fx,
+    RENDER_PT_blendrt_fog,
+    RENDER_PT_blendrt_bloom,
+    RENDER_PT_blendrt_glare,
+    RENDER_PT_blendrt_lens,
     VIEWLAYER_PT_blendrt_passes,
     MATERIAL_PT_blendrt_surface,
     WORLD_PT_blendrt_surface,

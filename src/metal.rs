@@ -43,6 +43,12 @@ struct Uniforms {
     film: [f32; 4],
     /// x フラグ（bit0 透過フィルム, bit1 データパス）
     pass: [u32; 4],
+    /// 霧: x 濃さ（1/m, 0 = なし）, y 範囲（カメラからの半径）, z 前方散乱 g, w すべてのガラスに足す分散
+    fog: [f32; 4],
+    /// 霧の色（散乱の割合）
+    fog_color: [f32; 4],
+    /// レンズ: x 絞りの羽根の数, y 羽根の回転, z 1/縦横比, w 猫目ボケの強さ
+    lens: [f32; 4],
 }
 
 #[repr(C)]
@@ -427,6 +433,9 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     u.cam_fwd = [fwd[0], fwd[1], fwd[2], if cam.ortho { 0.0 } else { cam.clip_start }];
     u.cam_shift = [shift[0], shift[1], if cam.ortho { 1.0 } else { 0.0 }, cam.aperture_radius];
     u.cam_focus = [cam.focus_distance, 0.0, 0.0, 0.0];
+    u.lens[0] = if cam.blades >= 3 { cam.blades as f32 } else { 0.0 };
+    u.lens[1] = cam.blade_rotation;
+    u.lens[2] = 1.0 / cam.aperture_ratio.max(1e-3);
     u.dims[0] = width;
     u.dims[1] = height;
     u.win = [0, 0, width, height];
@@ -693,6 +702,11 @@ impl Renderer {
             st.filter_width * 2.0,
             if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
         ];
+        let fx = &st.light_fx;
+        let fog_on = fx.fog_density > 0.0 && fx.fog_radius > 0.0;
+        u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
+        u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
+        u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
 
@@ -1544,7 +1558,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             spec: [m.specular_tint[0], m.specular_tint[1], m.specular_tint[2], m.specular_level],
             coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
             p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
-            emission: [emission[0], emission[1], emission[2], 0.0],
+            emission: [emission[0], emission[1], emission[2], m.dispersion.max(0.0)],
             tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
             tex1: [emit_tex, m.normal_map, m.pass_index as i32, flags],
             chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
