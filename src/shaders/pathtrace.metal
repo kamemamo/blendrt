@@ -67,24 +67,42 @@ struct Hit {
     float3 ns;      // シェーディング法線
     float2 uv;
     float4 tangent;
-    uint   tri;
+    uint   inst;    // インスタンス番号
+    uint   tri;     // 形状の中の三角形番号
     uint   mat;
 };
 
-struct Scene {
+// 1 つの形状（ローカル座標、三角形のコーナーごと）
+struct GMesh {
     device const packed_float3* pos;
     device const packed_float3* nrm;
     device const float2*        uv;
     device const float4*        tan;
-    device const uint*          tri_mat;
+    device const uint*          slot;   // 三角形ごとのマテリアルスロット
+    uint ntri;
+    uint pad;
+};
+
+// 形状を置くインスタンス
+struct GInstance {
+    float4 m0, m1, m2;   // ローカル → ワールド（行）
+    float4 n0, n1, n2;   // 法線の変換（逆転置 × 行列式の符号。行）
+    uint4  info;         // x 形状番号, y スロット表の先頭, z スロット数, w フラグ(bit0 鏡像)
+    uint4  emit;         // x 発光三角形の pdf 表の先頭（0xffffffff = 発光なし）
+};
+
+struct Scene {
+    device const GMesh*         meshes;
+    device const GInstance*     insts;
+    device const uint*          slot_mat;   // スロット → マテリアル番号
     device const GMaterial*     mats;
     device const GTexture*      texs;
     device const uint*          ldr;
     device const half4*         hdr;
     device const GLight*        lights;
-    device const uint*          emit_tri;
+    device const uint2*         emit_list;  // 発光三角形（インスタンス番号, 三角形番号）
     device const float*         emit_cdf;
-    device const float*         tri_pdf;
+    device const float*         emit_pdf;   // 面積あたりの選ぶ確率（インスタンスごとの表）
     device const float*         env_marg;
     device const float*         env_cond;
     device const float*         env_pdf;
@@ -681,23 +699,61 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
 // ---------------------------------------------------------------------------
 // 交差
 // ---------------------------------------------------------------------------
-inline Hit make_hit(constant Scene& s, intersection_result<triangle_data> res) {
+// Inst = false（BLAS を直接たどる版）ではインスタンスは単位行列なので変換を省く
+template <bool Inst>
+inline float3 xf_point(device const GInstance& I, float3 p) {
+    if (!Inst) return p;
+    float4 q = float4(p, 1.0f);
+    return float3(dot(I.m0, q), dot(I.m1, q), dot(I.m2, q));
+}
+template <bool Inst>
+inline float3 xf_dir(device const GInstance& I, float3 v) {
+    if (!Inst) return v;
+    return float3(dot(I.m0.xyz, v), dot(I.m1.xyz, v), dot(I.m2.xyz, v));
+}
+template <bool Inst>
+inline float3 xf_normal(device const GInstance& I, float3 n) {
+    if (!Inst) return n;
+    return float3(dot(I.n0.xyz, n), dot(I.n1.xyz, n), dot(I.n2.xyz, n));
+}
+
+// インスタンスの三角形のマテリアル番号
+inline uint tri_material(constant Scene& s, device const GInstance& I, device const GMesh& M, uint t) {
+    uint sl = min(M.slot[t], I.info.z - 1u);
+    return s.slot_mat[I.info.y + sl];
+}
+
+// 発光三角形として選ばれる確率（面積あたり）
+inline float emit_pdf_of(constant Scene& s, device const GInstance& I, uint t) {
+    return I.emit.x == 0xffffffffu ? 0.0f : s.emit_pdf[I.emit.x + t];
+}
+
+template <bool Inst>
+inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     Hit h;
-    uint t = res.primitive_id;
+    device const GInstance& I = s.insts[inst];
+    device const GMesh& M = s.meshes[I.info.x];
+    h.inst = inst;
     h.tri = t;
-    h.mat = s.tri_mat[t];
-    float2 b = res.triangle_barycentric_coord;
+    h.mat = tri_material(s, I, M, t);
     float w0 = 1.0f - b.x - b.y;
-    float3 p0 = float3(s.pos[3 * t]), p1 = float3(s.pos[3 * t + 1]), p2 = float3(s.pos[3 * t + 2]);
+    float3 p0 = xf_point<Inst>(I, float3(M.pos[3 * t]));
+    float3 p1 = xf_point<Inst>(I, float3(M.pos[3 * t + 1]));
+    float3 p2 = xf_point<Inst>(I, float3(M.pos[3 * t + 2]));
     h.p = p0 * w0 + p1 * b.x + p2 * b.y;
+    // 鏡像のインスタンスは三角形の向きが裏返るので戻す
     float3 ng = cross(p1 - p0, p2 - p0);
+    if (Inst && (I.info.w & 1u) != 0u) ng = -ng;
     float ln = length(ng);
     h.ng = ln > 0.0f ? ng / ln : float3(0.0f, 0.0f, 1.0f);
-    float3 n = float3(s.nrm[3 * t]) * w0 + float3(s.nrm[3 * t + 1]) * b.x + float3(s.nrm[3 * t + 2]) * b.y;
+    float3 n = xf_normal<Inst>(I, float3(M.nrm[3 * t]) * w0 + float3(M.nrm[3 * t + 1]) * b.x + float3(M.nrm[3 * t + 2]) * b.y);
     float lnn = length(n);
     h.ns = lnn > 0.0f ? n / lnn : h.ng;
-    h.uv = s.uv[3 * t] * w0 + s.uv[3 * t + 1] * b.x + s.uv[3 * t + 2] * b.y;
-    h.tangent = s.tan[3 * t];
+    h.uv = M.uv[3 * t] * w0 + M.uv[3 * t + 1] * b.x + M.uv[3 * t + 2] * b.y;
+    float4 tl = M.tan[3 * t];
+    float3 tw = xf_dir<Inst>(I, tl.xyz);
+    float lt = length(tw);
+    h.tangent = float4(lt > 0.0f ? tw / lt : float3(1.0f, 0.0f, 0.0f), tl.w);
     return h;
 }
 
@@ -712,11 +768,16 @@ inline void apply_normal_map(constant Scene& s, thread Hit& h) {
     h.ns = normalize(mix(n, nm, m.p1.w));
 }
 
+// 交差結果のインスタンス番号（BLAS を直接たどるときは 0 番のインスタンスだけ）
+inline uint hit_instance(intersection_result<triangle_data> r) { return 0u; }
+inline uint hit_instance(intersection_result<triangle_data, instancing> r) { return r.instance_id; }
+
 // 影レイ: 光源まで遮られていなければ透過率（アルファ）を返す
-inline float3 shadow(constant Scene& s, constant Uniforms& U, primitive_acceleration_structure accel,
+template <typename Accel, typename Isect, bool Inst>
+inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      float3 o, float3 d, float tmax) {
     if (tmax <= 0.0f) return 0.0f;
-    intersector<triangle_data> isect;
+    Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
     ray r(o, d, 0.0f, tmax);
@@ -731,10 +792,12 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, primitive_accelera
     for (uint i = 0; i < 16u; i++) {
         auto res = isect.intersect(r, accel);
         if (res.type == intersection_type::none) return tr;
-        uint mi = s.tri_mat[res.primitive_id];
+        uint ii = hit_instance(res);
+        device const GInstance& I = s.insts[ii];
+        uint mi = tri_material(s, I, s.meshes[I.info.x], res.primitive_id);
         GMaterial m = s.mats[mi];
         if ((m.tex1.w & 1) == 0) return 0.0f;
-        Hit h = make_hit(s, res);
+        Hit h = make_hit<Inst>(s, ii, res.primitive_id, res.triangle_barycentric_coord);
         float op = m.tex0.w >= 0 ? tex_scalar(s, m.tex0.w, m.chan.w, h.uv) : m.p0.w;
         tr *= 1.0f - clamp(op, 0.0f, 1.0f);
         if (max3(tr) <= 0.0f) return 0.0f;
@@ -899,14 +962,16 @@ inline float filter_offset(constant Scene& s, float u) {
     return mix(s.filter_tab[i], s.filter_tab[i + 1], f);
 }
 
-kernel void render(
-    uint2 gid [[thread_position_in_grid]],
-    constant Uniforms& U [[buffer(0)]],
-    primitive_acceleration_structure accel [[buffer(1)]],
-    constant Scene& S [[buffer(2)]],
-    device float4* acc_color [[buffer(3)]],
-    device float4* acc_albedo [[buffer(4)]],
-    device float4* acc_normal [[buffer(5)]])
+// 本体。Accel / Isect は BLAS を直接たどる版とインスタンス AS 版の 2 通り
+template <typename Accel, typename Isect, bool Inst>
+inline void render_impl(
+    uint2 gid,
+    constant Uniforms& U,
+    Accel accel,
+    constant Scene& S,
+    device float4* acc_color,
+    device float4* acc_albedo,
+    device float4* acc_normal)
 {
     uint W = U.dims.x, H = U.dims.y;
     if (gid.x >= W || gid.y >= H) return;
@@ -941,7 +1006,7 @@ kernel void render(
     }
     float tmin = U.cam_fwd.w / max(dot(rd, U.cam_fwd.xyz), 1e-3f);
 
-    intersector<triangle_data> isect;
+    Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
     isect.accept_any_intersection(false);
@@ -1008,7 +1073,7 @@ kernel void render(
             break;
         }
 
-        Hit h = make_hit(S, res);
+        Hit h = make_hit<Inst>(S, hit_instance(res), res.primitive_id, res.triangle_barycentric_coord);
         Surf sf = eval_material(S, h.mat, h.uv);
         GMaterial gm = S.mats[h.mat];
 
@@ -1029,7 +1094,7 @@ kernel void render(
             if (prev_pdf > 0.0f) {
                 float d2 = res.distance * res.distance;
                 float cl = abs(dot(h.ng, rd));
-                float pl = cl > 0.0f ? S.tri_pdf[h.tri] * d2 / cl : 0.0f;
+                float pl = cl > 0.0f ? emit_pdf_of(S, S.insts[h.inst], h.tri) * d2 / cl : 0.0f;
                 w = power_heuristic(prev_pdf, pl);
             }
             L += clamp_contrib(thr * sf.emission * w, limit_hit);
@@ -1080,7 +1145,7 @@ kernel void render(
                 float cosi = abs(dot(ls.wi, bc.n));
                 if (max3(f) <= 0.0f || cosi <= 0.0f) continue;
                 float3 o = dot(ls.wi, bc.ng) > 0.0f ? p_out : p_in;
-                float3 vis = shadow(S, U, accel, o, ls.wi, ls.dist * 0.9999f);
+                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ls.wi, ls.dist * 0.9999f);
                 if (max3(vis) <= 0.0f) continue;
                 float3 c;
                 if (ls.pdf == 0.0f) {
@@ -1102,7 +1167,7 @@ kernel void render(
                     float cosi = abs(dot(wi, bc.n));
                     if (max3(f) > 0.0f && cosi > 0.0f) {
                         float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
-                        float3 vis = shadow(S, U, accel, o, wi, INFINITY);
+                        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY);
                         if (max3(vis) > 0.0f) {
                             float3 le = env_eval(S, U, wi);
                             L += clamp_contrib(thr * f * cosi * le * vis * power_heuristic(pe, pb) / pe, limit);
@@ -1115,29 +1180,34 @@ kernel void render(
                 float2 ut = sp.next();
                 float2 ub = sp.next();
                 uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
-                uint t = S.emit_tri[k];
+                uint2 et = S.emit_list[k];
+                uint t = et.y;
+                device const GInstance& EI = S.insts[et.x];
+                device const GMesh& EM = S.meshes[EI.info.x];
                 float su = sqrt(ub.x);
                 float b0 = 1.0f - su, b1 = ub.y * su;
-                float3 q0 = float3(S.pos[3 * t]), q1 = float3(S.pos[3 * t + 1]), q2 = float3(S.pos[3 * t + 2]);
+                float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
+                float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
+                float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
                 float3 y = q0 * b0 + q1 * b1 + q2 * (1.0f - b0 - b1);
-                float2 uvl = S.uv[3 * t] * b0 + S.uv[3 * t + 1] * b1 + S.uv[3 * t + 2] * (1.0f - b0 - b1);
+                float2 uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * b1 + EM.uv[3 * t + 2] * (1.0f - b0 - b1);
                 float3 nl = normalize(cross(q1 - q0, q2 - q0));
                 float3 d = y - h.p;
                 float d2 = dot(d, d);
                 float dist = sqrt(d2);
                 float3 wi = d / dist;
                 float cl = abs(dot(nl, wi));
-                float pa = S.tri_pdf[t];
-                if (cl > 1e-6f && pa > 0.0f && t != h.tri) {
+                float pa = emit_pdf_of(S, EI, t);
+                if (cl > 1e-6f && pa > 0.0f && !(et.x == h.inst && t == h.tri)) {
                     float pl = pa * d2 / cl;
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                     float cosi = abs(dot(wi, bc.n));
                     if (max3(f) > 0.0f && cosi > 0.0f) {
                         float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
-                        float3 vis = shadow(S, U, accel, o, wi, dist * 0.999f);
+                        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, dist * 0.999f);
                         if (max3(vis) > 0.0f) {
-                            Surf ls = eval_material(S, S.tri_mat[t], uvl);
+                            Surf ls = eval_material(S, tri_material(S, EI, EM, t), uvl);
                             L += clamp_contrib(thr * f * cosi * ls.emission * vis * power_heuristic(pl, pb) / pl, limit);
                         }
                     }
@@ -1186,4 +1256,30 @@ kernel void render(
         return;
     }
     acc_normal[pix] += float4(aov_normal, 1.0f);
+}
+
+// 形状が 1 つ（単位行列のインスタンス 1 つ）のとき: BLAS を直接たどる（2 段の AS より 2 割ほど速い）
+kernel void render_prim(
+    uint2 gid [[thread_position_in_grid]],
+    constant Uniforms& U [[buffer(0)]],
+    primitive_acceleration_structure accel [[buffer(1)]],
+    constant Scene& S [[buffer(2)]],
+    device float4* acc_color [[buffer(3)]],
+    device float4* acc_albedo [[buffer(4)]],
+    device float4* acc_normal [[buffer(5)]])
+{
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
+}
+
+// インスタンス AS をたどる
+kernel void render_inst(
+    uint2 gid [[thread_position_in_grid]],
+    constant Uniforms& U [[buffer(0)]],
+    instance_acceleration_structure accel [[buffer(1)]],
+    constant Scene& S [[buffer(2)]],
+    device float4* acc_color [[buffer(3)]],
+    device float4* acc_albedo [[buffer(4)]],
+    device float4* acc_normal [[buffer(5)]])
+{
+    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal);
 }

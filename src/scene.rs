@@ -308,6 +308,77 @@ impl Geometry {
     }
 }
 
+impl Scene {
+    /// インスタンスをワールド座標の 1 つの形状に展開する。BLAS を直接たどれるので
+    /// インスタンス AS より 2 割ほど速く描ける。展開すると大きくなりすぎるとき
+    /// （同じ形状の複製が多いとき）と、形状をレンダラーから使い回すときは展開しない。
+    /// 展開したら true
+    pub fn flatten(&mut self) -> bool {
+        const SMALL: usize = 4_000_000;
+        if self.instances.len() <= 1 && self.instances.first().is_none_or(|i| i.matrix == identity()) {
+            return false;
+        }
+        if self.meshes.iter().any(|m| m.geo.is_none()) {
+            return false;
+        }
+        let unique: usize = self.meshes.iter().filter_map(|m| m.geo.as_ref()).map(|g| g.tri_count()).sum();
+        let placed = self.tri_count();
+        if placed > SMALL && placed * 4 > unique * 5 {
+            return false;
+        }
+
+        let mut geo = Geometry::default();
+        geo.positions.reserve(placed * 3);
+        geo.normals.reserve(placed * 3);
+        geo.uvs.reserve(placed * 3);
+        geo.tangents.reserve(placed * 3);
+        geo.tri_material.reserve(placed);
+        for inst in &self.instances {
+            let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
+            let m = &inst.matrix;
+            // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
+            let det = determinant3(m);
+            let flip = det < 0.0;
+            let sgn = if flip { -1.0 } else { 1.0 };
+            let c = |r: usize, k: usize| m[k][r]; // 行 r, 列 k
+            let cof = [
+                [c(1, 1) * c(2, 2) - c(1, 2) * c(2, 1), c(1, 2) * c(2, 0) - c(1, 0) * c(2, 2), c(1, 0) * c(2, 1) - c(1, 1) * c(2, 0)],
+                [c(0, 2) * c(2, 1) - c(0, 1) * c(2, 2), c(0, 0) * c(2, 2) - c(0, 2) * c(2, 0), c(0, 1) * c(2, 0) - c(0, 0) * c(2, 1)],
+                [c(0, 1) * c(1, 2) - c(0, 2) * c(1, 1), c(0, 2) * c(1, 0) - c(0, 0) * c(1, 2), c(0, 0) * c(1, 1) - c(0, 1) * c(1, 0)],
+            ];
+            let xn = |n: V3| -> V3 { normalize(mul(std::array::from_fn(|r| cof[r][0] * n[0] + cof[r][1] * n[1] + cof[r][2] * n[2]), sgn)) };
+            let ns = inst.materials.len().max(1);
+            for t in 0..src.tri_count() {
+                let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
+                for k in order {
+                    let i = 3 * t + k;
+                    geo.positions.push(xform_point(m, src.positions[i]));
+                    geo.normals.push(xn(src.normals[i]));
+                    geo.uvs.push(src.uvs[i]);
+                    let tg = src.tangents[i];
+                    let d = normalize(xform_dir(m, [tg[0], tg[1], tg[2]]));
+                    geo.tangents.push([d[0], d[1], d[2], tg[3]]);
+                }
+                let slot = (src.tri_material[t] as usize).min(ns - 1);
+                geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
+            }
+        }
+        let nmat = self.materials.len().max(1) as u32;
+        self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect() }];
+        true
+    }
+
+    /// 置かれている三角形の数（形状を使い回すものは数えない）
+    pub fn tri_count(&self) -> usize {
+        self.instances
+            .iter()
+            .filter_map(|i| self.meshes[i.mesh].geo.as_ref())
+            .map(|g| g.tri_count())
+            .sum()
+    }
+}
+
 pub struct Settings {
     pub width: u32,
     pub height: u32,
@@ -327,8 +398,28 @@ pub struct Settings {
     pub gamma: f32,
 }
 
+/// 1 つの形状（ローカル座標）。tri_material はマテリアルスロットの番号
+pub struct SceneMesh {
+    /// 形状の識別子（0 = なし）。レンダラーは同じ識別子の形状を GPU に載せたまま使い回す
+    pub key: u64,
+    /// None なら、レンダラーがすでに持っている同じ識別子の形状を使う
+    pub geo: Option<Geometry>,
+}
+
+/// 形状を置く 1 つのインスタンス
+pub struct SceneInstance {
+    pub mesh: usize,
+    /// ローカル → ワールドの行列（列ごと）
+    pub matrix: M4,
+    /// スロットごとのマテリアル番号（1 個以上）
+    pub materials: Vec<u32>,
+}
+
 pub struct Scene {
-    pub geometry: Geometry,
+    pub meshes: Vec<SceneMesh>,
+    pub instances: Vec<SceneInstance>,
+    /// テクスチャ（とワールドの環境マップ）は前回レンダラーに載せたものを使う（ビューポートの更新用）
+    pub keep_textures: bool,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub lights: Vec<Light>,
@@ -475,8 +566,12 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         bail!("レンダリングできる三角形がありません");
     }
 
+    // CLI はワールド座標に展開した 1 つの形状をそのまま置く（スロット番号 = マテリアル番号）
+    let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
-        geometry: geo,
+        meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect() }],
+        keep_textures: false,
         materials: ld.materials,
         textures: ld.textures,
         lights,

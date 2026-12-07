@@ -7,7 +7,7 @@ use crate::blend::BlendFile;
 use crate::math::*;
 use crate::scene::{
     compute_tangents, load_material_lib, make_light, Camera, Geometry, Light, LightKind, LightShape, MaterialLib,
-    Scene, Settings, World,
+    Scene, SceneInstance, SceneMesh, Settings, World,
 };
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -35,13 +35,21 @@ struct Instance {
     slots: Vec<Option<String>>,
 }
 
+/// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
+struct HostMesh {
+    key: u64,
+    data: Option<MeshData>,
+}
+
 pub struct HostScene {
-    meshes: Vec<MeshData>,
+    meshes: Vec<HostMesh>,
     instances: Vec<Instance>,
     lights: Vec<Light>,
     camera: Option<Camera>,
     settings: Settings,
     lib: Option<MaterialLib>,
+    /// lib は前回レンダラーに渡したものと同じ（テクスチャを載せ直さない）
+    keep_textures: bool,
     warnings: Vec<String>,
 }
 
@@ -88,6 +96,7 @@ impl HostScene {
                 gamma: 1.0,
             },
             lib: None,
+            keep_textures: false,
             warnings: Vec::new(),
         }
     }
@@ -102,8 +111,9 @@ impl HostScene {
         }
     }
 
-    /// メッシュを足して番号を返す。添字が範囲外ならエラー
-    pub fn add_mesh(&mut self, m: MeshData) -> Result<usize> {
+    /// メッシュを足して番号を返す。添字が範囲外ならエラー。
+    /// key（0 以外）を付けると、レンダラーは次からその形状を add_mesh_ref で使い回せる
+    pub fn add_mesh(&mut self, m: MeshData, key: u64) -> Result<usize> {
         let (nv, nc) = (m.positions.len() as u32, m.corner_vert.len() as u32);
         if m.corner_normals.len() != m.corner_vert.len() {
             bail!("コーナー法線の数がコーナー数と違います");
@@ -119,7 +129,16 @@ impl HostScene {
         if m.corner_vert.iter().any(|&v| v >= nv) || m.tri_corners.iter().flatten().any(|&c| c >= nc) {
             bail!("メッシュの添字が範囲外です");
         }
-        self.meshes.push(m);
+        self.meshes.push(HostMesh { key, data: Some(m) });
+        Ok(self.meshes.len() - 1)
+    }
+
+    /// レンダラーがすでに持っている形状（前に add_mesh で key を付けて渡したもの）を使う
+    pub fn add_mesh_ref(&mut self, key: u64) -> Result<usize> {
+        if key == 0 {
+            bail!("形状の識別子 0 は使い回せません");
+        }
+        self.meshes.push(HostMesh { key, data: None });
         Ok(self.meshes.len() - 1)
     }
 
@@ -162,28 +181,46 @@ impl HostScene {
             self.warn(w.clone());
         }
         self.lib = Some(lib);
+        self.keep_textures = false;
         Ok(())
+    }
+
+    /// 前回レンダラーに渡したマテリアル（テクスチャは GPU に載っている）をもう一度使う
+    pub fn reuse_materials(&mut self, lib: MaterialLib) {
+        self.lib = Some(lib);
+        self.keep_textures = true;
+    }
+
+    /// マテリアルを読んだか（load_materials か reuse_materials）
+    pub fn has_materials(&self) -> bool {
+        self.lib.is_some()
     }
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
 
+    /// 置かれている三角形の数（使い回す形状は数えない）
     pub fn triangle_count(&self) -> usize {
-        self.instances.iter().map(|i| self.meshes[i.mesh].tri_corners.len()).sum()
+        self.instances
+            .iter()
+            .filter_map(|i| self.meshes[i.mesh].data.as_ref())
+            .map(|m| m.tri_corners.len())
+            .sum()
     }
 
-    /// レンダラーに渡す Scene を作る（インスタンスをワールド座標の三角形に展開する）。
-    /// テクスチャはコピーせずに移す
-    pub fn into_scene(mut self) -> Result<Scene> {
+    /// レンダラーに渡す Scene を作る。形状はローカル座標のまま、インスタンスは行列で置く。
+    /// テクスチャはコピーせずに移し、テクスチャを抜いたマテリアルの表を返す（次の更新で使い回す）
+    pub fn into_scene(mut self) -> Result<(Scene, Option<MaterialLib>)> {
         let mut sc = self.build()?;
-        if let Some(lib) = self.lib.as_mut() {
+        let lib = self.lib.take().map(|mut lib| {
             sc.textures = std::mem::take(&mut lib.textures);
-        }
-        Ok(sc)
+            lib
+        });
+        Ok((sc, lib))
     }
 
-    fn build(&self) -> Result<Scene> {
+    fn build(&mut self) -> Result<Scene> {
         let empty = MaterialLib {
             materials: vec![Default::default()],
             textures: Vec::new(),
@@ -194,81 +231,46 @@ impl HostScene {
         let lib = self.lib.as_ref().unwrap_or(&empty);
         let mut warnings = self.warnings.clone();
 
-        let mut geo = Geometry::default();
-        let ntri = self.triangle_count();
-        geo.positions.reserve(ntri * 3);
-        geo.normals.reserve(ntri * 3);
-        geo.uvs.reserve(ntri * 3);
-        geo.tangents.reserve(ntri * 3);
-        geo.tri_material.reserve(ntri);
+        // 形状: コーナーごとに展開する（ローカル座標）。tri_material はスロット番号
+        let meshes = std::mem::take(&mut self.meshes)
+            .into_iter()
+            .map(|hm| SceneMesh { key: hm.key, geo: hm.data.map(|m| mesh_geometry(&m)) })
+            .collect();
 
-        for inst in &self.instances {
-            let me = &self.meshes[inst.mesh];
-            let m = &inst.matrix;
-            // スロット → マテリアル番号
-            let slots: Vec<u32> = inst
-                .slots
-                .iter()
-                .map(|n| match n {
-                    Some(n) => match lib.by_name.get(n) {
-                        Some(&i) => i,
-                        None => {
-                            let w = format!("マテリアル「{n}」が読めないので既定のマテリアルで描きます");
-                            if !warnings.contains(&w) {
-                                warnings.push(w);
+        let instances = self
+            .instances
+            .iter()
+            .map(|inst| {
+                // スロット → マテリアル番号
+                let mut materials: Vec<u32> = inst
+                    .slots
+                    .iter()
+                    .map(|n| match n {
+                        Some(n) => match lib.by_name.get(n) {
+                            Some(&i) => i,
+                            None => {
+                                let w = format!("マテリアル「{n}」が読めないので既定のマテリアルで描きます");
+                                if !warnings.contains(&w) {
+                                    warnings.push(w);
+                                }
+                                0
                             }
-                            0
-                        }
-                    },
-                    None => 0,
-                })
-                .collect();
-            // 法線は逆転置行列で変換する（余因子行列 × 行列式の符号）
-            let det = determinant3(m);
-            let flip = det < 0.0;
-            let sgn = if flip { -1.0 } else { 1.0 };
-            let c = |r: usize, k: usize| m[k][r]; // 行 r, 列 k
-            let cof = [
-                [c(1, 1) * c(2, 2) - c(1, 2) * c(2, 1), c(1, 2) * c(2, 0) - c(1, 0) * c(2, 2), c(1, 0) * c(2, 1) - c(1, 1) * c(2, 0)],
-                [c(0, 2) * c(2, 1) - c(0, 1) * c(2, 2), c(0, 0) * c(2, 2) - c(0, 2) * c(2, 0), c(0, 1) * c(2, 0) - c(0, 0) * c(2, 1)],
-                [c(0, 1) * c(1, 2) - c(0, 2) * c(1, 1), c(0, 2) * c(1, 0) - c(0, 0) * c(1, 2), c(0, 0) * c(1, 1) - c(0, 1) * c(1, 0)],
-            ];
-            let xn = |n: V3| -> V3 {
-                // cof[i] は元の行列の i 行目の余因子。逆転置 = cof / det
-                normalize(mul(
-                    [
-                        cof[0][0] * n[0] + cof[0][1] * n[1] + cof[0][2] * n[2],
-                        cof[1][0] * n[0] + cof[1][1] * n[1] + cof[1][2] * n[2],
-                        cof[2][0] * n[0] + cof[2][1] * n[1] + cof[2][2] * n[2],
-                    ],
-                    sgn,
-                ))
-            };
-            let wp: Vec<V3> = me.positions.iter().map(|&p| xform_point(m, p)).collect();
-            let start = geo.positions.len();
-            for (t, tc) in me.tri_corners.iter().enumerate() {
-                let mut cs = *tc;
-                if flip {
-                    cs.swap(1, 2);
+                        },
+                        None => 0,
+                    })
+                    .collect();
+                if materials.is_empty() {
+                    materials.push(0);
                 }
-                for &corner in &cs {
-                    let corner = corner as usize;
-                    geo.positions.push(wp[me.corner_vert[corner] as usize]);
-                    geo.normals.push(xn(me.corner_normals[corner]));
-                    geo.uvs.push(me.uvs.as_ref().map(|u| u[corner]).unwrap_or([0.0, 0.0]));
-                }
-                let si = me.tri_slot[t] as usize;
-                geo.tri_material.push(if slots.is_empty() { 0 } else { slots[si.min(slots.len() - 1)] });
-            }
-            compute_tangents(&mut geo, start, me.uvs.is_some());
-        }
-        if geo.tri_count() == 0 {
-            bail!("レンダリングできる三角形がありません");
-        }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials }
+            })
+            .collect();
 
         let st = &self.settings;
         Ok(Scene {
-            geometry: geo,
+            meshes,
+            instances,
+            keep_textures: self.keep_textures,
             materials: lib.materials.clone(),
             textures: Vec::new(), // into_scene で移す
             lights: self.lights.clone(),
@@ -297,4 +299,26 @@ impl HostScene {
             object_count: self.instances.len(),
         })
     }
+}
+
+/// メッシュを三角形のコーナーごとの配列（ローカル座標）にする
+fn mesh_geometry(me: &MeshData) -> Geometry {
+    let ntri = me.tri_corners.len();
+    let mut geo = Geometry::default();
+    geo.positions.reserve(ntri * 3);
+    geo.normals.reserve(ntri * 3);
+    geo.uvs.reserve(ntri * 3);
+    geo.tangents.reserve(ntri * 3);
+    geo.tri_material.reserve(ntri);
+    for (t, tc) in me.tri_corners.iter().enumerate() {
+        for &corner in tc {
+            let corner = corner as usize;
+            geo.positions.push(me.positions[me.corner_vert[corner] as usize]);
+            geo.normals.push(normalize(me.corner_normals[corner]));
+            geo.uvs.push(me.uvs.as_ref().map(|u| u[corner]).unwrap_or([0.0, 0.0]));
+        }
+        geo.tri_material.push(me.tri_slot[t]);
+    }
+    compute_tangents(&mut geo, 0, me.uvs.is_some());
+    geo
 }

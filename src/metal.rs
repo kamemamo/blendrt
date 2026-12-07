@@ -69,7 +69,100 @@ struct GLight {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 17],
+    ptrs: [u64; 15],
+}
+
+/// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GMesh {
+    pos: u64,
+    nrm: u64,
+    uv: u64,
+    tan: u64,
+    slot: u64,
+    ntri: u32,
+    _pad: u32,
+}
+
+/// シェーダーの `GInstance`: 形状を置く行列とマテリアル
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GInstance {
+    /// ローカル → ワールド（3 行）
+    m: [[f32; 4]; 3],
+    /// 法線の変換（逆転置 = 余因子行列 × 行列式の符号。3 行）
+    n: [[f32; 4]; 3],
+    /// x 形状の番号, y スロット表の先頭, z スロット数, w フラグ（bit0 鏡像）
+    info: [u32; 4],
+    /// x 発光三角形の pdf 表の先頭（u32::MAX = 発光なし）
+    emit: [u32; 4],
+}
+
+/// MTLAccelerationStructureInstanceDescriptor と同じ並び（64 バイト）
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InstDesc {
+    /// 列ごとの 4x3 行列
+    m: [[f32; 3]; 4],
+    options: u32,
+    mask: u32,
+    ift_offset: u32,
+    accel_index: u32,
+}
+
+type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// GPU に載せた形状（BLAS 付き）。key が同じなら次の更新でも使い回す
+#[derive(Clone)]
+struct GpuMesh {
+    key: u64,
+    ntri: usize,
+    buf: Buf,
+    blas: Accel,
+    table: GMesh,
+}
+
+impl GpuMesh {
+    /// CPU から見た頂点（ローカル座標、コーナーごと）
+    fn positions(&self) -> &[[f32; 3]] {
+        unsafe { std::slice::from_raw_parts(self.buf.contents().as_ptr() as *const [f32; 3], self.ntri * 3) }
+    }
+
+    fn slots(&self) -> &[u32] {
+        let off = (self.table.slot - self.table.pos) as usize;
+        unsafe { std::slice::from_raw_parts((self.buf.contents().as_ptr() as *const u8).add(off) as *const u32, self.ntri) }
+    }
+}
+
+/// テクスチャと環境マップの表（マテリアルが変わらない間は使い回す）
+#[derive(Clone)]
+struct TexState {
+    texs: Buf,
+    ldr: Buf,
+    hdr: Buf,
+    /// テクスチャごとの平均色（発光の見積もり用）
+    avg: Vec<V3>,
+    marg: Buf,
+    cond: Buf,
+    env_pdf: Buf,
+    env_info: [u32; 4],
+}
+
+/// 前回の更新の中身（変わっていなければ累積をやり直さない）。
+/// インスタンスとライトは並び順によらずに比べる（選択を変えただけでも depsgraph の順番は変わる）
+#[derive(PartialEq)]
+struct Snapshot {
+    /// インスタンスごとに（形状の識別子, 行列, マテリアル）を並べて整列したもの
+    insts: Vec<Vec<u8>>,
+    mats: Vec<u8>,
+    lights: Vec<Vec<u8>>,
+    uniforms: Vec<u8>,
+}
+
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
 pub struct Output {
@@ -81,10 +174,23 @@ pub struct Output {
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    accel: Retained<ProtocolObject<dyn MTLAccelerationStructure>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    /// [BLAS を直接たどる版, インスタンス AS 版]（使うときに作る）
+    pipelines: [Option<Pipeline>; 2],
+    /// 今使う版（0 = BLAS を直接, 1 = インスタンス AS）
+    mode: usize,
+    /// たどる AS（BLAS そのもの、またはインスタンス AS）
+    accel: Option<Accel>,
+    /// 載せている形状（シェーダーの形状番号の順）
+    meshes: Vec<GpuMesh>,
+    tex: Option<TexState>,
+    filter: Buf,
+    /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
+    last: Option<Snapshot>,
+    /// 置かれている三角形の数
+    triangles: usize,
     uniforms: Uniforms,
     acc: [Buf; 3],
     width: usize,
@@ -179,312 +285,358 @@ impl Renderer {
         let lib = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
-        let func = lib.newFunctionWithName(&NSString::from_str("render")).context("render 関数がありません")?;
-        let pipeline = device
+        // --- ピクセルフィルタ表（Blackman-Harris） ---
+        let filter = new_buffer(&device, &filter_table())?;
+
+        let st = &sc.settings;
+        let acc = new_acc(&device, (st.width * st.height) as usize)?;
+        let mut r = Renderer {
+            device,
+            queue,
+            library: lib,
+            pipelines: [None, None],
+            mode: 0,
+            accel: None,
+            meshes: Vec::new(),
+            tex: None,
+            filter,
+            scene_bufs: Vec::new(),
+            table: SceneTable::default(),
+            last: None,
+            triangles: 0,
+            uniforms: Uniforms::default(),
+            acc,
+            width: st.width as usize,
+            height: st.height as usize,
+            samples_done: 0,
+        };
+        camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
+        r.set_scene(sc)?;
+        Ok(r)
+    }
+
+    /// カーネルのパイプライン（0 = BLAS を直接たどる版, 1 = インスタンス AS 版）
+    fn pipeline(&mut self, mode: usize) -> Result<Pipeline> {
+        if let Some(p) = &self.pipelines[mode] {
+            return Ok(p.clone());
+        }
+        let name = if mode == 0 { "render_prim" } else { "render_inst" };
+        let func = self.library.newFunctionWithName(&NSString::from_str(name)).with_context(|| format!("{name} 関数がありません"))?;
+        let p = self
+            .device
             .newComputePipelineStateWithFunction_error(&func)
             .map_err(|e| anyhow!("パイプライン作成に失敗: {}", e.localizedDescription()))?;
+        self.pipelines[mode] = Some(p.clone());
+        Ok(p)
+    }
 
-        let g = &sc.geometry;
-        let ntri = g.tri_count();
+    /// 置かれている三角形の数
+    pub fn triangle_count(&self) -> usize {
+        self.triangles
+    }
 
-        // --- ジオメトリ ---
-        let pos: Vec<f32> = g.positions.iter().flatten().copied().collect();
-        let nrm: Vec<f32> = g.normals.iter().flatten().copied().collect();
-        let pos_buf = new_buffer(&device, &pos)?;
-        let nrm_buf = new_buffer(&device, &nrm)?;
-        let uv_buf = new_buffer(&device, &g.uvs)?;
-        let tan_buf = new_buffer(&device, &g.tangents)?;
-        let tri_mat_buf = new_buffer(&device, &g.tri_material)?;
+    /// シーン（形状・インスタンス・マテリアル・ライト・設定）を入れ替える。視点と画像の大きさはそのまま。
+    /// 同じ識別子の形状は GPU に載せたまま使い回し、インスタンスの行列が変わっただけなら
+    /// インスタンス AS と発光三角形の表だけを作り直す。
+    /// 何も変わっていなければ累積を続けて false を返す
+    pub fn set_scene(&mut self, sc: &Scene) -> Result<bool> {
+        let device_rc = self.device.clone();
+        let device = &*device_rc;
 
-        // --- アクセラレーション構造 ---
-        let accel = build_accel(&device, &queue, &pos_buf, ntri)?;
-
-        // --- テクスチャ ---
-        let mut gtex = Vec::new();
-        let mut ldr: Vec<u32> = Vec::new();
-        let mut hdr: Vec<u16> = Vec::new();
-        let mut tex_avg = Vec::new();
-        for (i, t) in sc.textures.iter().enumerate() {
-            let mut flags = 0u32;
-            let offset;
-            let avg;
-            match &t.data {
-                TexData::Ldr(px) => {
-                    offset = ldr.len() as u32;
-                    ldr.extend_from_slice(px);
-                    let step = (px.len() / 4096).max(1);
-                    let mut s = [0f32; 3];
-                    let mut n = 0.0;
-                    for p in px.iter().step_by(step) {
-                        let b = p.to_le_bytes();
-                        for k in 0..3 {
-                            let c = b[k] as f32 / 255.0;
-                            s[k] += if t.srgb { srgb_to_lin(c) } else { c };
-                        }
-                        n += 1.0;
-                    }
-                    avg = mul(s, 1.0 / n);
-                    if t.srgb {
-                        flags |= 2;
-                    }
+        // --- 形状（新しいものだけ GPU に載せて BLAS を作る） ---
+        enum Src {
+            Old(usize),
+            New(usize),
+        }
+        let mut srcs = Vec::with_capacity(sc.meshes.len());
+        let mut uploads = Vec::new(); // (key, バッファ, 表, 三角形数)
+        for m in &sc.meshes {
+            match &m.geo {
+                Some(g) if g.tri_count() > 0 => {
+                    let (buf, table) = upload_mesh(device, g)?;
+                    uploads.push((m.key, buf, table, g.tri_count()));
+                    srcs.push(Some(Src::New(uploads.len() - 1)));
                 }
-                TexData::Hdr(px) => {
-                    offset = (hdr.len() / 4) as u32;
-                    flags |= 1;
-                    let mut s = [0f32; 3];
-                    for p in px {
-                        for k in 0..4 {
-                            hdr.push(f32_to_f16(p[k]));
-                        }
-                        for k in 0..3 {
-                            s[k] += p[k];
-                        }
-                    }
-                    avg = mul(s, 1.0 / px.len().max(1) as f32);
+                Some(_) => srcs.push(None),
+                None => {
+                    let j = self
+                        .meshes
+                        .iter()
+                        .position(|g| g.key == m.key)
+                        .with_context(|| format!("形状 {} が GPU にありません", m.key))?;
+                    srcs.push(Some(Src::Old(j)));
                 }
             }
-            if t.closest {
-                flags |= 4;
-            }
-            let ext = if i as i32 == sc.world.env_tex { 4 } else { t.extension };
-            flags |= ext << 4;
-            gtex.push(GTexture { info: [offset, t.width, t.height, flags] });
-            tex_avg.push(avg);
         }
-        if ldr.is_empty() {
-            ldr.push(0);
+        let uploaded = !uploads.is_empty();
+        let blas = {
+            let items: Vec<(&Buf, usize)> = uploads.iter().map(|(_, b, _, n)| (b, *n)).collect();
+            build_blas(device, &self.queue, &items)?
+        };
+        let mut fresh: Vec<Option<GpuMesh>> = uploads
+            .into_iter()
+            .zip(blas)
+            .map(|((key, buf, table, ntri), blas)| Some(GpuMesh { key, ntri, buf, blas, table }))
+            .collect();
+        // Scene の形状 → GPU の形状番号
+        let mut gpu: Vec<GpuMesh> = Vec::new();
+        let mut mesh_map: Vec<Option<u32>> = Vec::with_capacity(srcs.len());
+        for src in srcs {
+            let m = match src {
+                None => {
+                    mesh_map.push(None);
+                    continue;
+                }
+                Some(Src::Old(j)) => self.meshes[j].clone(),
+                Some(Src::New(k)) => fresh[k].take().unwrap(),
+            };
+            mesh_map.push(Some(gpu.len() as u32));
+            gpu.push(m);
         }
-        if hdr.is_empty() {
-            hdr.extend_from_slice(&[0; 4]);
-        }
-        if gtex.is_empty() {
-            gtex.push(GTexture::default());
-        }
+
+        // --- テクスチャ（マテリアルが変わったときだけ載せ直す） ---
+        let new_tex = if sc.keep_textures { None } else { Some(upload_textures(device, sc)?) };
+        let tex = match (&new_tex, &self.tex) {
+            (Some(t), _) | (None, Some(t)) => t,
+            (None, None) => bail!("テクスチャがまだ GPU にありません"),
+        };
 
         // --- マテリアル ---
-        let mut any_alpha = false;
-        let mut gmats = Vec::new();
-        for m in &sc.materials {
-            let tex = |i: &Input| i.tex();
-            let ch = |i: &Input| i.channel() as i32;
-            let has_alpha = matches!(m.alpha, Input::Tex(_)) || m.alpha.scalar() < 0.999;
-            any_alpha |= has_alpha;
-            let emit_tex = m.emission_color.tex();
-            let emission = if emit_tex >= 0 {
-                [m.emission_strength; 3]
-            } else {
-                m.emission_estimate()
-            };
-            let emissive = m.emission_strength > 0.0 && (emission[0] + emission[1] + emission[2]) > 0.0;
-            let mut flags = 0;
-            if has_alpha {
-                flags |= 1;
+        let (gmats, mat_emit, any_alpha) = build_materials(sc, &tex.avg);
+        let nmat = gmats.len() as u32;
+
+        // --- インスタンス ---
+        let mut ginsts = Vec::with_capacity(sc.instances.len());
+        let mut descs = Vec::with_capacity(sc.instances.len());
+        let mut slots: Vec<u32> = Vec::new();
+        let mut triangles = 0usize;
+        for inst in &sc.instances {
+            let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
+            let m = &inst.matrix;
+            if !m.iter().flatten().all(|v| v.is_finite()) {
+                continue;
             }
-            if emissive {
-                flags |= 2;
+            let slot_off = slots.len() as u32;
+            slots.extend(inst.materials.iter().map(|&k| if k < nmat { k } else { 0 }));
+            if inst.materials.is_empty() {
+                slots.push(0);
             }
-            let bc = m.base_color.color();
-            gmats.push(GMaterial {
-                base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
-                p0: [m.roughness.scalar(), m.ior, m.transmission, m.alpha.scalar()],
-                spec: [m.specular_tint[0], m.specular_tint[1], m.specular_tint[2], m.specular_level],
-                coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
-                p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
-                emission: [emission[0], emission[1], emission[2], 0.0],
-                tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
-                tex1: [emit_tex, m.normal_map, 0, flags],
-                chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
+            let nslot = slots.len() as u32 - slot_off;
+            let det = determinant3(m);
+            let sgn = if det < 0.0 { -1.0 } else { 1.0 };
+            let c = |r: usize, k: usize| m[k][r]; // 行 r, 列 k
+            let cof = [
+                [c(1, 1) * c(2, 2) - c(1, 2) * c(2, 1), c(1, 2) * c(2, 0) - c(1, 0) * c(2, 2), c(1, 0) * c(2, 1) - c(1, 1) * c(2, 0)],
+                [c(0, 2) * c(2, 1) - c(0, 1) * c(2, 2), c(0, 0) * c(2, 2) - c(0, 2) * c(2, 0), c(0, 1) * c(2, 0) - c(0, 0) * c(2, 1)],
+                [c(0, 1) * c(1, 2) - c(0, 2) * c(1, 1), c(0, 2) * c(1, 0) - c(0, 0) * c(1, 2), c(0, 0) * c(1, 1) - c(0, 1) * c(1, 0)],
+            ];
+            let mut gi = GInstance::default();
+            for r in 0..3 {
+                gi.m[r] = [m[0][r], m[1][r], m[2][r], m[3][r]];
+                gi.n[r] = [cof[r][0] * sgn, cof[r][1] * sgn, cof[r][2] * sgn, 0.0];
+            }
+            gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
+            gi.emit = [u32::MAX, 0, 0, 0];
+            ginsts.push(gi);
+            descs.push(InstDesc {
+                m: [
+                    [m[0][0], m[0][1], m[0][2]],
+                    [m[1][0], m[1][1], m[1][2]],
+                    [m[2][0], m[2][1], m[2][2]],
+                    [m[3][0], m[3][1], m[3][2]],
+                ],
+                options: MTLAccelerationStructureInstanceOptions::Opaque.0,
+                mask: 0xff,
+                ift_offset: 0,
+                accel_index: mi,
             });
+            triangles += gpu[mi as usize].ntri;
+        }
+        if ginsts.is_empty() {
+            bail!("レンダリングできる三角形がありません");
         }
 
-        // --- 発光三角形（メッシュライト） ---
-        let mut emit_tri = Vec::new();
-        let mut emit_pow = Vec::new();
-        let mut tri_pdf = vec![0f32; ntri.max(1)];
-        let mut tri_area = vec![0f32; ntri];
-        for t in 0..ntri {
-            let m = &sc.materials[g.tri_material[t] as usize];
-            let gm = &gmats[g.tri_material[t] as usize];
-            if gm.tex1[3] & 2 == 0 {
+        // --- 発光三角形（メッシュライト）。面積はワールド座標で測る ---
+        let mut emit_list: Vec<[u32; 2]> = Vec::new();
+        let mut emit_pow: Vec<f32> = Vec::new();
+        let mut emit_area: Vec<f32> = Vec::new();
+        let mut emit_pdf: Vec<f32> = Vec::new();
+        for (ii, gi) in ginsts.iter_mut().enumerate() {
+            let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
+            if !ms.iter().any(|&k| mat_emit[k as usize].is_some()) {
                 continue;
             }
-            let e = if m.emission_color.tex() >= 0 {
-                let a = tex_avg.get(m.emission_color.tex() as usize).copied().unwrap_or([0.5; 3]);
-                mul(a, m.emission_strength)
-            } else {
-                m.emission_estimate()
+            let g = &gpu[gi.info[0] as usize];
+            let base = emit_pdf.len();
+            gi.emit[0] = base as u32;
+            emit_pdf.resize(base + g.ntri, 0.0);
+            let xf = |p: [f32; 3]| -> V3 {
+                std::array::from_fn(|r| gi.m[r][0] * p[0] + gi.m[r][1] * p[1] + gi.m[r][2] * p[2] + gi.m[r][3])
             };
-            let (p0, p1, p2) = (g.positions[3 * t], g.positions[3 * t + 1], g.positions[3 * t + 2]);
-            let area = 0.5 * length(cross(sub(p1, p0), sub(p2, p0)));
-            if area <= 0.0 {
-                continue;
+            let pos = g.positions();
+            let tri_slot = g.slots();
+            for t in 0..g.ntri {
+                let k = ms[(tri_slot[t] as usize).min(ms.len() - 1)];
+                let Some(e) = mat_emit[k as usize] else { continue };
+                let (p0, p1, p2) = (xf(pos[3 * t]), xf(pos[3 * t + 1]), xf(pos[3 * t + 2]));
+                let area = 0.5 * length(cross(sub(p1, p0), sub(p2, p0)));
+                if area.is_nan() || area <= 0.0 {
+                    continue;
+                }
+                emit_list.push([ii as u32, t as u32]);
+                emit_pow.push(luminance(e).max(1e-6) * area);
+                emit_area.push(area);
             }
-            tri_area[t] = area;
-            emit_tri.push(t as u32);
-            emit_pow.push(luminance(e).max(1e-6) * area);
         }
         let total: f64 = emit_pow.iter().map(|&p| p as f64).sum();
         let mut emit_cdf = vec![0f32];
         let mut acc = 0f64;
-        for (k, &t) in emit_tri.iter().enumerate() {
+        for (k, &[ii, t]) in emit_list.iter().enumerate() {
             let p = emit_pow[k] as f64 / total;
             acc += p;
             emit_cdf.push(acc as f32);
-            tri_pdf[t as usize] = (p / tri_area[t as usize] as f64) as f32;
+            let base = ginsts[ii as usize].emit[0] as usize;
+            emit_pdf[base + t as usize] = (p / emit_area[k] as f64) as f32;
         }
         if let Some(l) = emit_cdf.last_mut() {
             *l = 1.0;
         }
-        let n_emit = emit_tri.len() as u32;
-        if emit_tri.is_empty() {
-            emit_tri.push(0);
+        let n_emit = emit_list.len() as u32;
+        if emit_list.is_empty() {
+            emit_list.push([0, 0]);
+        }
+        if emit_pdf.is_empty() {
+            emit_pdf.push(0.0);
         }
 
-        // --- ライト（Cycles と同じ単位換算） ---
-        let mut glights = Vec::new();
-        for l in &sc.lights {
-            let mut gl = GLight::default();
-            let s = l.strength;
-            gl.pos = [l.pos[0], l.pos[1], l.pos[2], 0.0];
-            gl.dir = [l.dir[0], l.dir[1], l.dir[2], 0.0];
-            match l.kind {
-                LightKind::Point | LightKind::Spot => {
-                    gl.pos[3] = if l.kind == LightKind::Point { 0.0 } else { 2.0 };
-                    // 放射強度 I = P / 4π [W/sr]
-                    let i = mul(s, 1.0 / (4.0 * std::f32::consts::PI));
-                    let r = l.radius;
-                    gl.dir[3] = r;
-                    let v = if r > 0.0 { mul(i, 1.0 / (std::f32::consts::PI * r * r)) } else { i };
-                    gl.strength = [v[0], v[1], v[2], 0.0];
-                    let ch = (l.spot_size * 0.5).cos();
-                    gl.spot = [ch, (1.0 - ch) * l.spot_blend, 1.0, 0.0];
-                }
-                LightKind::Sun => {
-                    gl.pos[3] = 1.0;
-                    let half = l.sun_angle * 0.5;
-                    if half < 1e-4 {
-                        gl.strength = [s[0], s[1], s[2], 0.0];
-                        gl.spot = [0.0, 0.0, 1.0, 0.0];
-                    } else {
-                        // 放射照度 S を出す一様な円盤の放射輝度
-                        let k = 1.0 / (std::f32::consts::PI * half.sin().powi(2));
-                        gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
-                        gl.spot = [0.0, 0.0, half.cos(), 0.0];
-                    }
-                }
-                LightKind::Area => {
-                    gl.pos[3] = 3.0;
-                    let area = if l.ellipse {
-                        std::f32::consts::PI * 0.25 * l.size_u * l.size_v
-                    } else {
-                        l.size_u * l.size_v
-                    }
-                    .max(1e-8);
-                    let u = mul(l.axis_u, l.size_u);
-                    let v = mul(l.axis_v, l.size_v);
-                    gl.u = [u[0], u[1], u[2], if l.ellipse { 1.0 } else { 0.0 }];
-                    gl.v = [v[0], v[1], v[2], area];
-                    // 放射輝度 L = P / (π A)
-                    let k = 1.0 / (std::f32::consts::PI * area);
-                    gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
-                }
-            }
-            glights.push(gl);
-        }
+        // --- ライト ---
+        let mut glights = build_lights(sc);
         let nlights = glights.len() as u32;
         if glights.is_empty() {
             glights.push(GLight::default());
         }
 
-        // --- 環境マップの重点サンプリング表 ---
-        let w = &sc.world;
-        let mut env_info = [0u32; 4];
-        let mut env_marg = vec![0f32; 2];
-        let mut env_cond = vec![0f32; 2];
-        let mut env_pdf = vec![0f32; 1];
-        if w.env_tex >= 0 {
-            let t = &sc.textures[w.env_tex as usize];
-            let (ew, eh, m, c, p) = env_importance(t);
-            env_info = [ew, eh, 1, 0];
-            env_marg = m;
-            env_cond = c;
-            env_pdf = p;
-        }
-
-        // --- ピクセルフィルタ表（Blackman-Harris） ---
-        let filter = filter_table();
-
-        // --- バッファ ---
-        let mut bufs = Vec::new();
-        let mut table = SceneTable::default();
-        let mats_buf = new_buffer(&device, &gmats)?;
-        let texs_buf = new_buffer(&device, &gtex)?;
-        let ldr_buf = new_buffer(&device, &ldr)?;
-        let hdr_buf = new_buffer(&device, &hdr)?;
-        let lights_buf = new_buffer(&device, &glights)?;
-        let emit_tri_buf = new_buffer(&device, &emit_tri)?;
-        let emit_cdf_buf = new_buffer(&device, &emit_cdf)?;
-        let tri_pdf_buf = new_buffer(&device, &tri_pdf)?;
-        let marg_buf = new_buffer(&device, &env_marg)?;
-        let cond_buf = new_buffer(&device, &env_cond)?;
-        let envpdf_buf = new_buffer(&device, &env_pdf)?;
-        let filter_buf = new_buffer(&device, &filter)?;
-        for (i, b) in [
-            pos_buf, nrm_buf, uv_buf, tan_buf, tri_mat_buf, mats_buf, texs_buf, ldr_buf, hdr_buf, lights_buf,
-            emit_tri_buf, emit_cdf_buf, tri_pdf_buf, marg_buf, cond_buf, envpdf_buf, filter_buf,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            table.ptrs[i] = b.gpuAddress();
-            bufs.push(b);
-        }
-
+        // --- 定数（視点と画像の大きさは今のまま） ---
         let st = &sc.settings;
-        let mut uniforms = Uniforms {
-            dims: [st.width, st.height, 0, nlights],
-            bounces: [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces],
-            misc: [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, n_emit, any_alpha as u32],
-            world: [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z],
-            clampv: [
-                st.clamp_direct,
-                st.clamp_indirect,
-                st.filter_width * 2.0,
-                if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
-            ],
-            env: [env_info[0], env_info[1], env_info[2], std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0)],
-            ..Default::default()
+        let w = &sc.world;
+        let mut u = self.uniforms;
+        u.dims[2] = 0;
+        u.dims[3] = nlights;
+        u.bounces = [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces];
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, n_emit, any_alpha as u32];
+        u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
+        u.clampv = [
+            st.clamp_direct,
+            st.clamp_indirect,
+            st.filter_width * 2.0,
+            if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
+        ];
+        let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
+        u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
+
+        // --- 前回と同じなら何もしない ---
+        let mut inst_keys: Vec<Vec<u8>> = ginsts
+            .iter()
+            .map(|gi| {
+                let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
+                k.extend_from_slice(bytes_of(&gi.m));
+                k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
+                k
+            })
+            .collect();
+        inst_keys.sort_unstable();
+        let mut light_keys: Vec<Vec<u8>> = glights.iter().map(|l| bytes_of(std::slice::from_ref(l)).to_vec()).collect();
+        light_keys.sort_unstable();
+        let snap = Snapshot {
+            insts: inst_keys,
+            mats: bytes_of(&gmats).to_vec(),
+            lights: light_keys,
+            uniforms: {
+                // 視点と画像の大きさは set_view で変わるので比べない
+                let mut k = u;
+                k.cam_pos = [0.0; 4];
+                k.cam_right = [0.0; 4];
+                k.cam_up = [0.0; 4];
+                k.cam_fwd = [0.0; 4];
+                k.cam_shift = [0.0; 4];
+                k.cam_focus = [0.0; 4];
+                k.dims[0] = 0;
+                k.dims[1] = 0;
+                bytes_of(std::slice::from_ref(&k)).to_vec()
+            },
         };
-        camera_uniforms(&mut uniforms, &sc.camera, st.width, st.height);
+        // 形状を送ってきたとき（識別子の無い形状は毎回送られてくる）は中身が同じか分からないので作り直す
+        let same = !uploaded && new_tex.is_none() && self.last.as_ref() == Some(&snap);
+        if same {
+            return Ok(false);
+        }
 
-        let acc = new_acc(&device, (st.width * st.height) as usize)?;
+        // --- たどる AS: 単位行列のインスタンス 1 つなら BLAS を直接、それ以外はインスタンス AS ---
+        let direct = sc.instances.len() == 1 && ginsts.len() == 1 && sc.instances[0].matrix == identity();
+        let accel = if direct {
+            gpu[ginsts[0].info[0] as usize].blas.clone()
+        } else {
+            let blas: Vec<Accel> = gpu.iter().map(|g| g.blas.clone()).collect();
+            build_tlas(device, &self.queue, &blas, &descs)?
+        };
+        let mode = if direct { 0 } else { 1 };
+        self.pipeline(mode)?;
 
-        Ok(Renderer {
-            device,
-            queue,
-            pipeline,
-            accel,
-            scene_bufs: bufs,
-            table,
-            uniforms,
-            acc,
-            width: st.width as usize,
-            height: st.height as usize,
-            samples_done: 0,
-        })
+        // --- バッファ（シェーダーの Scene の順） ---
+        let gmesh: Vec<GMesh> = gpu.iter().map(|g| g.table).collect();
+        let tex = new_tex.clone().or_else(|| self.tex.clone()).unwrap();
+        let bufs = vec![
+            new_buffer(device, &gmesh)?,
+            new_buffer(device, &ginsts)?,
+            new_buffer(device, &slots)?,
+            new_buffer(device, &gmats)?,
+            tex.texs.clone(),
+            tex.ldr.clone(),
+            tex.hdr.clone(),
+            new_buffer(device, &glights)?,
+            new_buffer(device, &emit_list)?,
+            new_buffer(device, &emit_cdf)?,
+            new_buffer(device, &emit_pdf)?,
+            tex.marg.clone(),
+            tex.cond.clone(),
+            tex.env_pdf.clone(),
+            self.filter.clone(),
+        ];
+        let mut table = SceneTable::default();
+        for (i, b) in bufs.iter().enumerate() {
+            table.ptrs[i] = b.gpuAddress();
+        }
+
+        self.accel = Some(accel);
+        self.mode = mode;
+        self.meshes = gpu;
+        self.tex = Some(tex);
+        self.scene_bufs = bufs;
+        self.table = table;
+        self.uniforms = u;
+        self.last = Some(snap);
+        self.triangles = triangles;
+        self.reset();
+        Ok(true)
     }
 
-    /// 視点と画像の大きさを変える（ビューポート用）。累積はやり直しになる
-    pub fn set_view(&mut self, cam: &Camera, width: u32, height: u32) -> Result<()> {
+    /// 視点と画像の大きさを変える（ビューポート用）。変わったら累積をやり直して true を返す
+    pub fn set_view(&mut self, cam: &Camera, width: u32, height: u32) -> Result<bool> {
         let (width, height) = (width.max(1), height.max(1));
-        camera_uniforms(&mut self.uniforms, cam, width, height);
-        if width as usize != self.width || height as usize != self.height {
+        let mut u = self.uniforms;
+        camera_uniforms(&mut u, cam, width, height);
+        let same_size = width as usize == self.width && height as usize == self.height;
+        if same_size && bytes_of(std::slice::from_ref(&u)) == bytes_of(std::slice::from_ref(&self.uniforms)) {
+            return Ok(false);
+        }
+        self.uniforms = u;
+        if !same_size {
             self.acc = new_acc(&self.device, (width * height) as usize)?;
             self.width = width as usize;
             self.height = height as usize;
         }
         self.reset();
-        Ok(())
+        Ok(true)
     }
 
     /// 累積を捨てて最初のサンプルからやり直す
@@ -524,9 +676,9 @@ impl Renderer {
             let n = CHUNK.min(spp - s);
             let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
             let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
-            enc.setComputePipelineState(&self.pipeline);
+            enc.setComputePipelineState(self.pipelines[self.mode].as_deref().context("パイプラインがありません")?);
             unsafe {
-                enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), 1);
+                enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
                 enc.setBytes_length_atIndex(
                     NonNull::from(&self.table).cast(),
                     std::mem::size_of::<SceneTable>(),
@@ -536,8 +688,18 @@ impl Renderer {
                     enc.setBuffer_offset_atIndex(Some(b), 0, 3 + i);
                 }
             }
+            // シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS
+            let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> =
+                Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
             for b in &self.scene_bufs {
-                enc.useResource_usage(ProtocolObject::from_ref(&**b), MTLResourceUsage::Read);
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
+            }
+            for m in &self.meshes {
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
+            }
+            unsafe {
+                enc.useResources_count_usage(NonNull::new(res.as_mut_ptr()).unwrap(), res.len(), MTLResourceUsage::Read);
             }
             for k in 0..n {
                 let mut u = self.uniforms;
@@ -606,14 +768,49 @@ fn new_buffer<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) -> Re
     b.context("GPU バッファを確保できません")
 }
 
-fn build_accel(
-    device: &ProtocolObject<dyn MTLDevice>,
-    queue: &ProtocolObject<dyn MTLCommandQueue>,
-    pos: &Buf,
-    ntri: usize,
-) -> Result<Retained<ProtocolObject<dyn MTLAccelerationStructure>>> {
+/// 形状を 1 つのバッファ（頂点 | 法線 | UV | 接線 | スロット番号）に載せる
+fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometry) -> Result<(Buf, GMesh)> {
+    let n = g.tri_count();
+    let nc = n * 3;
+    if g.positions.len() != nc || g.normals.len() != nc || g.uvs.len() != nc || g.tangents.len() != nc {
+        bail!("形状の配列の長さがそろっていません");
+    }
+    // 各部分の先頭は 16 バイト境界にそろう（36n, 72n, 96n, 144n）
+    let parts: [&[u8]; 5] = [
+        bytes_of(&g.positions),
+        bytes_of(&g.normals),
+        bytes_of(&g.uvs),
+        bytes_of(&g.tangents),
+        bytes_of(&g.tri_material),
+    ];
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let buf = device
+        .newBufferWithLength_options(total.max(16), MTLResourceOptions::StorageModeShared)
+        .context("GPU バッファを確保できません")?;
+    let base = buf.contents().as_ptr() as *mut u8;
+    let mut offs = [0u64; 5];
+    let mut off = 0usize;
+    for (i, p) in parts.iter().enumerate() {
+        offs[i] = off as u64;
+        unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), base.add(off), p.len()) };
+        off += p.len();
+    }
+    let a = buf.gpuAddress();
+    let table = GMesh {
+        pos: a + offs[0],
+        nrm: a + offs[1],
+        uv: a + offs[2],
+        tan: a + offs[3],
+        slot: a + offs[4],
+        ntri: n as u32,
+        _pad: 0,
+    };
+    Ok((buf, table))
+}
+
+fn triangle_descriptor(buf: &Buf, ntri: usize) -> Retained<MTLPrimitiveAccelerationStructureDescriptor> {
     let geo = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
-    geo.setVertexBuffer(Some(pos));
+    geo.setVertexBuffer(Some(buf));
     geo.setVertexStride(12);
     geo.setTriangleCount(ntri);
     geo.setOpaque(true);
@@ -623,6 +820,66 @@ fn build_accel(
     if ntri > (1 << 24) {
         desc.setUsage(MTLAccelerationStructureUsage::ExtendedLimits);
     }
+    desc
+}
+
+/// 形状ごとの BLAS をまとめて作る（スクラッチは 256 MB ずつ区切る）
+fn build_blas(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    items: &[(&Buf, usize)],
+) -> Result<Vec<Accel>> {
+    const BUDGET: usize = 256 << 20;
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let mut batch = Vec::new();
+        let mut scratch_total = 0usize;
+        while i < items.len() {
+            let desc = triangle_descriptor(items[i].0, items[i].1);
+            let sizes = device.accelerationStructureSizesWithDescriptor(&desc);
+            if !batch.is_empty() && scratch_total + sizes.buildScratchBufferSize > BUDGET {
+                break;
+            }
+            let accel = device
+                .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+                .context("アクセラレーション構造を確保できません")?;
+            batch.push((desc, accel, scratch_total));
+            scratch_total += sizes.buildScratchBufferSize.div_ceil(256) * 256;
+            i += 1;
+        }
+        let scratch = device
+            .newBufferWithLength_options(scratch_total.max(16), MTLResourceOptions::StorageModePrivate)
+            .context("スクラッチバッファを確保できません")?;
+        let cb = queue.commandBuffer().context("コマンドバッファ")?;
+        let enc = cb.accelerationStructureCommandEncoder().context("AS エンコーダ")?;
+        for (desc, accel, off) in &batch {
+            enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(accel, desc, &scratch, *off);
+        }
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        check_cb(&cb)?;
+        out.extend(batch.into_iter().map(|(_, a, _)| a));
+    }
+    Ok(out)
+}
+
+/// インスタンス AS（TLAS）を作る
+fn build_tlas(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    blas: &[Accel],
+    descs: &[InstDesc],
+) -> Result<Accel> {
+    let desc_buf = new_buffer(device, descs)?;
+    let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
+    let arr = NSArray::from_retained_slice(blas);
+    desc.setInstancedAccelerationStructures(Some(&arr));
+    desc.setInstanceCount(descs.len());
+    desc.setInstanceDescriptorBuffer(Some(&desc_buf));
+    unsafe { desc.setInstanceDescriptorStride(std::mem::size_of::<InstDesc>()) };
+    desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::Default);
 
     let sizes = device.accelerationStructureSizesWithDescriptor(&desc);
     let accel = device
@@ -639,6 +896,203 @@ fn build_accel(
     cb.waitUntilCompleted();
     check_cb(&cb)?;
     Ok(accel)
+}
+
+/// テクスチャと環境マップの重点サンプリング表を GPU に載せる
+fn upload_textures(device: &ProtocolObject<dyn MTLDevice>, sc: &Scene) -> Result<TexState> {
+    let mut gtex = Vec::new();
+    let mut ldr: Vec<u32> = Vec::new();
+    let mut hdr: Vec<u16> = Vec::new();
+    let mut tex_avg = Vec::new();
+    for (i, t) in sc.textures.iter().enumerate() {
+        let mut flags = 0u32;
+        let offset;
+        let avg;
+        match &t.data {
+            TexData::Ldr(px) => {
+                offset = ldr.len() as u32;
+                ldr.extend_from_slice(px);
+                let step = (px.len() / 4096).max(1);
+                let mut s = [0f32; 3];
+                let mut n = 0.0;
+                for p in px.iter().step_by(step) {
+                    let b = p.to_le_bytes();
+                    for k in 0..3 {
+                        let c = b[k] as f32 / 255.0;
+                        s[k] += if t.srgb { srgb_to_lin(c) } else { c };
+                    }
+                    n += 1.0;
+                }
+                avg = mul(s, 1.0 / n);
+                if t.srgb {
+                    flags |= 2;
+                }
+            }
+            TexData::Hdr(px) => {
+                offset = (hdr.len() / 4) as u32;
+                flags |= 1;
+                let mut s = [0f32; 3];
+                for p in px {
+                    for k in 0..4 {
+                        hdr.push(f32_to_f16(p[k]));
+                    }
+                    for k in 0..3 {
+                        s[k] += p[k];
+                    }
+                }
+                avg = mul(s, 1.0 / px.len().max(1) as f32);
+            }
+        }
+        if t.closest {
+            flags |= 4;
+        }
+        let ext = if i as i32 == sc.world.env_tex { 4 } else { t.extension };
+        flags |= ext << 4;
+        gtex.push(GTexture { info: [offset, t.width, t.height, flags] });
+        tex_avg.push(avg);
+    }
+    if ldr.is_empty() {
+        ldr.push(0);
+    }
+    if hdr.is_empty() {
+        hdr.extend_from_slice(&[0; 4]);
+    }
+    if gtex.is_empty() {
+        gtex.push(GTexture::default());
+    }
+
+    // --- 環境マップの重点サンプリング表 ---
+    let w = &sc.world;
+    let mut env_info = [0u32; 4];
+    let mut env_marg = vec![0f32; 2];
+    let mut env_cond = vec![0f32; 2];
+    let mut env_pdf = vec![0f32; 1];
+    if w.env_tex >= 0 {
+        let t = &sc.textures[w.env_tex as usize];
+        let (ew, eh, m, c, p) = env_importance(t);
+        env_info = [ew, eh, 1, 0];
+        env_marg = m;
+        env_cond = c;
+        env_pdf = p;
+    }
+    Ok(TexState {
+        texs: new_buffer(device, &gtex)?,
+        ldr: new_buffer(device, &ldr)?,
+        hdr: new_buffer(device, &hdr)?,
+        avg: tex_avg,
+        marg: new_buffer(device, &env_marg)?,
+        cond: new_buffer(device, &env_cond)?,
+        env_pdf: new_buffer(device, &env_pdf)?,
+        env_info,
+    })
+}
+
+/// マテリアルを GPU の形にする。戻り値: (マテリアル, 発光するものの平均の発光色, アルファを使うものがあるか)
+fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3>>, bool) {
+    let mut any_alpha = false;
+    let mut gmats = Vec::new();
+    let mut emit = Vec::new();
+    for m in &sc.materials {
+        let tex = |i: &Input| i.tex();
+        let ch = |i: &Input| i.channel() as i32;
+        let has_alpha = matches!(m.alpha, Input::Tex(_)) || m.alpha.scalar() < 0.999;
+        any_alpha |= has_alpha;
+        let emit_tex = m.emission_color.tex();
+        let emission = if emit_tex >= 0 {
+            [m.emission_strength; 3]
+        } else {
+            m.emission_estimate()
+        };
+        let emissive = m.emission_strength > 0.0 && (emission[0] + emission[1] + emission[2]) > 0.0;
+        let mut flags = 0;
+        if has_alpha {
+            flags |= 1;
+        }
+        if emissive {
+            flags |= 2;
+        }
+        // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色）
+        emit.push(emissive.then(|| {
+            if emit_tex >= 0 {
+                let a = tex_avg.get(emit_tex as usize).copied().unwrap_or([0.5; 3]);
+                mul(a, m.emission_strength)
+            } else {
+                m.emission_estimate()
+            }
+        }));
+        let bc = m.base_color.color();
+        gmats.push(GMaterial {
+            base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
+            p0: [m.roughness.scalar(), m.ior, m.transmission, m.alpha.scalar()],
+            spec: [m.specular_tint[0], m.specular_tint[1], m.specular_tint[2], m.specular_level],
+            coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
+            p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
+            emission: [emission[0], emission[1], emission[2], 0.0],
+            tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
+            tex1: [emit_tex, m.normal_map, 0, flags],
+            chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
+        });
+    }
+    if gmats.is_empty() {
+        gmats.push(GMaterial::default());
+        emit.push(None);
+    }
+    (gmats, emit, any_alpha)
+}
+
+/// ライトを GPU の形にする（Cycles と同じ単位換算）
+fn build_lights(sc: &Scene) -> Vec<GLight> {
+    let mut glights = Vec::new();
+    for l in &sc.lights {
+        let mut gl = GLight::default();
+        let s = l.strength;
+        gl.pos = [l.pos[0], l.pos[1], l.pos[2], 0.0];
+        gl.dir = [l.dir[0], l.dir[1], l.dir[2], 0.0];
+        match l.kind {
+            LightKind::Point | LightKind::Spot => {
+                gl.pos[3] = if l.kind == LightKind::Point { 0.0 } else { 2.0 };
+                // 放射強度 I = P / 4π [W/sr]
+                let i = mul(s, 1.0 / (4.0 * std::f32::consts::PI));
+                let r = l.radius;
+                gl.dir[3] = r;
+                let v = if r > 0.0 { mul(i, 1.0 / (std::f32::consts::PI * r * r)) } else { i };
+                gl.strength = [v[0], v[1], v[2], 0.0];
+                let ch = (l.spot_size * 0.5).cos();
+                gl.spot = [ch, (1.0 - ch) * l.spot_blend, 1.0, 0.0];
+            }
+            LightKind::Sun => {
+                gl.pos[3] = 1.0;
+                let half = l.sun_angle * 0.5;
+                if half < 1e-4 {
+                    gl.strength = [s[0], s[1], s[2], 0.0];
+                    gl.spot = [0.0, 0.0, 1.0, 0.0];
+                } else {
+                    // 放射照度 S を出す一様な円盤の放射輝度
+                    let k = 1.0 / (std::f32::consts::PI * half.sin().powi(2));
+                    gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
+                    gl.spot = [0.0, 0.0, half.cos(), 0.0];
+                }
+            }
+            LightKind::Area => {
+                gl.pos[3] = 3.0;
+                let area = if l.ellipse {
+                    std::f32::consts::PI * 0.25 * l.size_u * l.size_v
+                } else {
+                    l.size_u * l.size_v
+                }
+                .max(1e-8);
+                let u = mul(l.axis_u, l.size_u);
+                let v = mul(l.axis_v, l.size_v);
+                gl.u = [u[0], u[1], u[2], if l.ellipse { 1.0 } else { 0.0 }];
+                gl.v = [v[0], v[1], v[2], area];
+                // 放射輝度 L = P / (π A)
+                let k = 1.0 / (std::f32::consts::PI * area);
+                gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
+            }
+        }
+        glights.push(gl);
+    }
+    glights
 }
 
 /// 環境マップの重点サンプリング表: (幅, 高さ, 行の CDF, 行ごとの列 CDF, pdf_uv)

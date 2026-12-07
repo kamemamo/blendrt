@@ -3,8 +3,12 @@
 形状・ライト・カメラは評価後のもの（モディファイア・ジオメトリノード・アニメーション込み）を
 numpy 配列で渡す。マテリアルとワールドは、それだけを小さな .blend に書き出して
 blendrt のノード解釈で読む。
+
+ビューポートでは SceneCache を使い、形状の配列と GPU に載せた形状を使い回す。
+形状には識別子（uid）を付けて渡し、次からは識別子だけを渡す（add_mesh_ref）。
 """
 
+import itertools
 import os
 
 import bpy
@@ -130,18 +134,61 @@ def write_materials(path, materials, world):
     return True
 
 
-def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, mesh_cache=None, materials_path=None):
+_uids = itertools.count(1)
+
+
+class SceneCache:
+    """ビューポート用: 形状の配列・GPU に載っている形状・書き出したマテリアルを覚えておく"""
+
+    def __init__(self):
+        self.meshes = {}  # キー → (配列, uid)
+        self.gpu_keys = set()  # レンダラーが持っている（最後に送ったシーンの）形状の uid
+        self.materials = None  # 最後に書き出したマテリアルの名前の集合（None = まだ）
+        self.world = None  # 最後に書き出したワールドの名前
+        self.materials_dirty = True
+
+    def drop_object(self, name):
+        """オブジェクトの形状が変わった"""
+        for k in [k for k in self.meshes if k[1] == name]:
+            del self.meshes[k]
+
+    def drop_data(self, name):
+        """メッシュなどのデータが変わった"""
+        for k in [k for k in self.meshes if len(k) > 2 and k[2] == name]:
+            del self.meshes[k]
+
+    def forget_gpu(self):
+        """レンダラーの中身が分からなくなった（失敗したとき）。次は全部送り直す"""
+        self.gpu_keys = set()
+        self.materials_dirty = True
+
+
+def instance_cache_key(inst, ob):
+    """形状の配列を次のシーンでも使い回すためのキー（使い回せないものは None）。
+    コレクションインスタンスなど、別の実在のオブジェクトを複製したものはそのオブジェクトと同じキーにする。
+    ジオメトリノードが作った形状（複製元が自分自身）は毎回作り直す"""
+    if inst.is_instance:
+        parent = inst.instance_object
+        if parent is None or ob.original == parent.original:
+            return None
+    if ob.type == "MESH":
+        return ("mesh", ob.original.name, ob.data.name)
+    return ("obj", ob.original.name)
+
+
+def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None):
     """depsgraph から blendrt_core.Scene を作る。
 
-    mesh_cache: {キー: 配列} を渡すと、ジオメトリが変わっていないメッシュの配列を使い回す（ビューポート用）
-    materials_path: 書き出し済みのマテリアル .blend を使い回すときに渡す（None なら書き出す）
-    戻り値: (Scene, 使ったマテリアルの集合, マテリアル .blend のパス)
+    cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
     """
     scene = depsgraph.scene
     sc = core.Scene()
     mesh_ids = {}  # このシーン内でのメッシュ番号
     used = set()
     skipped = {}
+    seen = set()  # このシーンで使った配列のキー
+    gpu_keys = set()  # このシーンで使った uid
+    uid_mids = {}  # uid → このシーン内でのメッシュ番号
 
     for inst in depsgraph.object_instances:
         ob = inst.object
@@ -157,16 +204,14 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             continue
 
         # 同じ形状は 1 回だけ渡す。メッシュは評価後のデータ、それ以外は元オブジェクトで見分ける
-        if t == "MESH":
-            key = ("mesh", ob.data.as_pointer())
-            cache_key = ("mesh", ob.original.name, ob.data.name) if not inst.is_instance else None
-        else:
-            key = ("obj", ob.original.name)
-            cache_key = key
+        key = ("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)
         mid = mesh_ids.get(key)
         if mid is None:
-            arrays = mesh_cache.get(cache_key) if (mesh_cache is not None and cache_key) else None
-            if arrays is None:
+            cache_key = instance_cache_key(inst, ob) if cache is not None else None
+            hit = cache.meshes.get(cache_key) if cache_key else None
+            if hit is not None:
+                arrays, uid = hit
+            else:
                 if t == "MESH":
                     arrays = mesh_arrays(ob.data)
                 else:
@@ -175,12 +220,24 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
                         arrays = mesh_arrays(me) if me is not None else None
                     finally:
                         ob.to_mesh_clear()
-                if mesh_cache is not None and cache_key and arrays is not None:
-                    mesh_cache[cache_key] = arrays
+                uid = 0
+                if cache_key and arrays is not None:
+                    uid = next(_uids)
+                    cache.meshes[cache_key] = (arrays, uid)
+            if cache_key:
+                seen.add(cache_key)
             if arrays is None:
                 mesh_ids[key] = -1
                 continue
-            mid = sc.add_mesh(*arrays)
+            if uid and uid in uid_mids:
+                mid = uid_mids[uid]  # 複製元と同じ形状（評価後のデータは別物でも中身は同じ）
+            elif uid and uid in cache.gpu_keys:
+                mid = sc.add_mesh_ref(uid)
+            else:
+                mid = sc.add_mesh(*arrays, key=uid)
+            if uid:
+                gpu_keys.add(uid)
+                uid_mids[uid] = mid
             mesh_ids[key] = mid
         if mid < 0:
             continue
@@ -195,10 +252,23 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
         raise RuntimeError("シーンにアクティブカメラがありません")
     set_settings(sc, scene, width, height, samples)
 
+    # マテリアル: ビューポートでは、変わったときと新しいマテリアルが増えたときだけ書き出して読む
+    # （読まなければレンダラーは前回のマテリアルとテクスチャを使う）
     world = scene.world
-    if materials_path is None:
+    names = {m.name for m in used}
+    wname = world.name if world else None
+    if cache is None or cache.materials_dirty or cache.materials is None or not names <= cache.materials or cache.world != wname:
         path = os.path.join(tmpdir, "materials.blend")
-        materials_path = path if write_materials(path, used, world) else ""
-    if materials_path:
-        sc.load_materials(materials_path, world.name if world else None)
-    return sc, used, materials_path
+        if write_materials(path, used, world):
+            sc.load_materials(path, wname)
+        if cache is not None:
+            cache.materials = names
+            cache.world = wname
+            cache.materials_dirty = False
+
+    if cache is not None:
+        # 使わなくなった形状の配列は捨てる。GPU には今回のシーンの形状だけが残る
+        for k in [k for k in cache.meshes if k not in seen]:
+            del cache.meshes[k]
+        cache.gpu_keys = gpu_keys
+    return sc

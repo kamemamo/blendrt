@@ -175,7 +175,7 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
     println!(
         "シーン: {} オブジェクト, {} 三角形, {} マテリアル, {} テクスチャ, {} ライト（読み込み {:.2} 秒）",
         sc.object_count,
-        sc.geometry.tri_count(),
+        sc.tri_count(),
         sc.materials.len(),
         sc.textures.len(),
         sc.lights.len(),

@@ -8,9 +8,14 @@
 //!   r = blendrt_core.Renderer(sc)      # GPU に載せる（sc は使い切り）
 //!   r.render(8)                        # 8 サンプル足す（GIL を離すので UI は止まらない）
 //!   px = r.read("auto")                # float32 RGBA（上の行から）の bytes
+//!
+//! ビューポートの更新:
+//!   sc.add_mesh(..., key=12)           # 識別子を付けて渡した形状は GPU に残る
+//!   sc2.add_mesh_ref(12)               # 次のシーンでは配列を渡さずに使い回す
+//!   r.update(sc2)                      # 変わったところだけ載せ直す（マテリアルを読まなければ前回のまま）
 
 use blendrt::host::{HostScene, MeshData};
-use blendrt::scene::{LightKind, LightShape};
+use blendrt::scene::{LightKind, LightShape, MaterialLib};
 use blendrt::{denoise, post};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -72,8 +77,10 @@ impl PyScene {
     /// メッシュを足して番号を返す。
     /// positions: float32 (頂点数×3), corner_vert: int32 (コーナー数),
     /// tri_corners: int32 (三角形数×3), corner_normals: float32 (コーナー数×3),
-    /// uvs: float32 (コーナー数×2) か None, tri_slot: int32 (三角形数)
-    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot))]
+    /// uvs: float32 (コーナー数×2) か None, tri_slot: int32 (三角形数)。
+    /// key（0 以外）を付けると、次からは add_mesh_ref(key) で GPU に載っている形状を使い回せる
+    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0))]
+    #[allow(clippy::too_many_arguments)]
     fn add_mesh(
         &self,
         py: Python<'_>,
@@ -83,6 +90,7 @@ impl PyScene {
         corner_normals: &Bound<'_, PyAny>,
         uvs: Option<&Bound<'_, PyAny>>,
         tri_slot: &Bound<'_, PyAny>,
+        key: u64,
     ) -> PyResult<usize> {
         let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
         let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
@@ -95,7 +103,12 @@ impl PyScene {
         };
         let tri_slot: Vec<u32> = to_vec::<i32>(py, tri_slot, "tri_slot")?.into_iter().map(|v| v.max(0) as u32).collect();
         let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot };
-        self.with(|h| h.add_mesh(m).map_err(err))
+        self.with(|h| h.add_mesh(m, key).map_err(err))
+    }
+
+    /// レンダラーの GPU に載っている形状（前に key を付けて渡したもの）を使う。番号を返す
+    fn add_mesh_ref(&self, key: u64) -> PyResult<usize> {
+        self.with(|h| h.add_mesh_ref(key).map_err(err))
     }
 
     /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名
@@ -213,66 +226,119 @@ impl PyScene {
 // ---------------------------------------------------------------------------
 
 /// Metal のオブジェクトはスレッドをまたいで使える。同時に使わないよう Mutex で守る
-struct SendRenderer(blendrt::metal::Renderer);
-unsafe impl Send for SendRenderer {}
+struct State {
+    r: blendrt::metal::Renderer,
+    /// 前回読んだマテリアル（テクスチャは GPU にある）。マテリアルを読まない更新で使い回す
+    lib: Option<MaterialLib>,
+}
+unsafe impl Send for State {}
+
+struct Info {
+    warnings: Vec<String>,
+    triangles: usize,
+}
+
+fn lib_without_textures(l: &MaterialLib) -> MaterialLib {
+    MaterialLib {
+        materials: l.materials.clone(),
+        textures: Vec::new(),
+        by_name: l.by_name.clone(),
+        world: l.world.clone(),
+        warnings: l.warnings.clone(),
+    }
+}
+
+fn take_host(scene: &PyScene) -> PyResult<HostScene> {
+    lock(&scene.inner).take().ok_or_else(|| PyRuntimeError::new_err("この Scene はもう Renderer に渡しました"))
+}
 
 #[pyclass(name = "Renderer")]
 struct PyRenderer {
-    inner: Mutex<SendRenderer>,
-    warnings: Vec<String>,
+    inner: Mutex<State>,
+    info: Mutex<Info>,
     device: String,
-    triangles: usize,
 }
 
 #[pymethods]
 impl PyRenderer {
-    /// Scene を GPU に載せる（アクセラレーション構造を作る）。Scene は使い切り
+    /// Scene を GPU に載せる（アクセラレーション構造を作る）。Scene は使い切り。
+    /// flatten=True ならインスタンスをワールド座標に展開して速く描く（大きくなりすぎるときは展開しない。F12 用）
     #[new]
-    fn new(py: Python<'_>, scene: &PyScene) -> PyResult<Self> {
-        let host = lock(&scene.inner).take().ok_or_else(|| PyRuntimeError::new_err("この Scene はもう Renderer に渡しました"))?;
-        let (r, warnings, triangles) = py
+    #[pyo3(signature = (scene, flatten=false))]
+    fn new(py: Python<'_>, scene: &PyScene, flatten: bool) -> PyResult<Self> {
+        let host = take_host(scene)?;
+        let (state, info) = py
             .detach(|| -> anyhow::Result<_> {
-                let sc = host.into_scene()?;
+                let (mut sc, lib) = host.into_scene()?;
+                if flatten {
+                    sc.flatten();
+                }
                 let r = blendrt::metal::Renderer::new(&sc)?;
-                Ok((SendRenderer(r), sc.warnings.clone(), sc.geometry.tri_count()))
+                let info = Info { warnings: sc.warnings.clone(), triangles: r.triangle_count() };
+                Ok((State { r, lib }, info))
             })
             .map_err(err)?;
-        let device = r.0.device_name();
-        Ok(PyRenderer { inner: Mutex::new(r), warnings, device, triangles })
+        let device = state.r.device_name();
+        Ok(PyRenderer { inner: Mutex::new(state), info: Mutex::new(info), device })
     }
 
-    /// ビューポート用: 視点と大きさを変える（累積はやり直し）
-    fn set_view(&self, view_to_world: Vec<f32>, proj: Vec<f32>, clip_start: f32, width: u32, height: u32) -> PyResult<()> {
+    /// シーンを入れ替える（ビューポート用）。add_mesh_ref の形状は GPU のものを使い回し、
+    /// マテリアルを読んでいない Scene なら前回のマテリアルとテクスチャをそのまま使う。
+    /// 視点と画像の大きさはそのまま。何か変わって累積をやり直したら True
+    fn update(&self, py: Python<'_>, scene: &PyScene) -> PyResult<bool> {
+        let mut host = take_host(scene)?;
+        let (changed, info) = py
+            .detach(|| -> anyhow::Result<_> {
+                let mut g = lock(&self.inner);
+                if !host.has_materials() {
+                    if let Some(l) = &g.lib {
+                        host.reuse_materials(lib_without_textures(l));
+                    }
+                }
+                let (sc, lib) = host.into_scene()?;
+                let changed = g.r.set_scene(&sc)?;
+                if let Some(l) = lib {
+                    g.lib = Some(l);
+                }
+                Ok((changed, Info { warnings: sc.warnings.clone(), triangles: g.r.triangle_count() }))
+            })
+            .map_err(err)?;
+        *lock(&self.info) = info;
+        Ok(changed)
+    }
+
+    /// ビューポート用: 視点と大きさを変える。変わって累積をやり直したら True
+    fn set_view(&self, view_to_world: Vec<f32>, proj: Vec<f32>, clip_start: f32, width: u32, height: u32) -> PyResult<bool> {
         let v = mat16(view_to_world, "view_to_world")?;
         let p = mat16(proj, "proj")?;
         let mut cam = blendrt::scene::Camera::default_view();
         let to_rows = |a: &[f32; 16]| std::array::from_fn::<[f32; 4], 4, _>(|r| std::array::from_fn(|c| a[r * 4 + c]));
         cam.set_viewport(&to_rows(&v), &to_rows(&p), clip_start);
-        lock(&self.inner).0.set_view(&cam, width, height).map_err(err)
+        lock(&self.inner).r.set_view(&cam, width, height).map_err(err)
     }
 
     /// 累積を捨てる
     fn reset(&self) {
-        lock(&self.inner).0.reset();
+        lock(&self.inner).r.reset();
     }
 
     /// n サンプル足して、累計のサンプル数を返す。描いている間は GIL を離す
     fn render(&self, py: Python<'_>, n: u32) -> PyResult<u32> {
         py.detach(|| {
             let mut g = lock(&self.inner);
-            g.0.render_more(n, |_| {})?;
-            Ok(g.0.samples_done())
+            g.r.render_more(n, |_| {})?;
+            Ok(g.r.samples_done())
         })
         .map_err(err)
     }
 
     fn samples_done(&self) -> u32 {
-        lock(&self.inner).0.samples_done()
+        lock(&self.inner).r.samples_done()
     }
 
     /// 画像の大きさ (幅, 高さ)
     fn size(&self) -> (usize, usize) {
-        lock(&self.inner).0.size()
+        lock(&self.inner).r.size()
     }
 
     /// 今の累積をリニアの float32 RGBA（上の行から）で返す。denoise は auto / oidn / atrous / off
@@ -288,22 +354,23 @@ impl PyRenderer {
     fn save_exr(&self, py: Python<'_>, path: PathBuf, denoise: &str) -> PyResult<()> {
         py.detach(|| -> anyhow::Result<()> {
             let color = self.read_color(denoise)?;
-            let (w, h) = lock(&self.inner).0.size();
+            let (w, h) = lock(&self.inner).r.size();
             post::save_exr(&path, w, h, &color)
         })
         .map_err(err)
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.warnings.clone()
+        lock(&self.info).warnings.clone()
     }
 
     fn device_name(&self) -> String {
         self.device.clone()
     }
 
+    /// 置かれている三角形の数
     fn triangle_count(&self) -> usize {
-        self.triangles
+        lock(&self.info).triangles
     }
 }
 
@@ -311,8 +378,8 @@ impl PyRenderer {
     fn read_color(&self, mode: &str) -> anyhow::Result<Vec<[f32; 4]>> {
         let (out, w, h) = {
             let g = lock(&self.inner);
-            let (w, h) = g.0.size();
-            (g.0.read(), w, h)
+            let (w, h) = g.r.size();
+            (g.r.read(), w, h)
         };
         let mut color = out.color;
         if mode != "off" {

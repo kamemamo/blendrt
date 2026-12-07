@@ -1,4 +1,4 @@
-"""blendrt を Blender のレンダーエンジンとして使うアドオン（段階 2）。
+"""blendrt を Blender のレンダーエンジンとして使うアドオン（段階 3）。
 
 Rust で書いた blendrt を Python モジュール（blendrt_core）として Blender の中で動かす。
 形状・ライト・カメラは Blender が評価した後のもの（モディファイア・ジオメトリノード・
@@ -6,7 +6,9 @@ Rust で書いた blendrt を Python モジュール（blendrt_core）として 
 
 - F12: 描いたリニア画像を EXR にして描画結果に読み込む。表示変換は Blender の色管理がかける。
 - レンダープレビュー: GPU のシーンを持ち続け、視点が変わったら累積だけやり直して
-  1, 2, 4, 8 … サンプルと少しずつ足しながら表示する。シーンが変わったときだけ作り直す。
+  1, 2, 4, 8 … サンプルと少しずつ足しながら表示する。形状はオブジェクトごとに GPU に載せて
+  インスタンス AS で置くので、オブジェクトを動かしたときは置き場所だけを更新する。
+  形状やマテリアルは変わったものだけ載せ直す。視点やシーンを操作している間は解像度を下げる。
 """
 
 import os
@@ -77,6 +79,16 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         ],
         default="50",
     )
+    navigation_resolution: EnumProperty(
+        name="操作中の解像度",
+        description="視点やオブジェクトを動かしている間は、レンダープレビューの解像度をさらに下げて軽くする",
+        items=[
+            ("2", "1/2", "縦横を半分にする"),
+            ("4", "1/4", "縦横を 1/4 にする"),
+            ("1", "下げない", ""),
+        ],
+        default="2",
+    )
 
 
 def setup_env():
@@ -137,10 +149,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         spp = final_samples(scene)
         t0 = time.perf_counter()
         self.update_stats("blendrt", "シーンを集めています")
-        sc, _, _ = export.build_scene(core, depsgraph, tmpdir, w, h, spp)
+        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp)
         t1 = time.perf_counter()
         self.update_stats("blendrt", "GPU に載せています")
-        r = core.Renderer(sc)
+        # 複製が多すぎなければワールド座標に展開して速く描く
+        r = core.Renderer(sc, flatten=True)
         t2 = time.perf_counter()
         for msg in r.warnings():
             self.report({"WARNING"}, "blendrt: " + msg)
@@ -176,9 +189,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         updates = list(depsgraph.updates)
         if not updates:
             return
-        if any(u.is_updated_geometry for u in updates):
-            vp.mesh_cache.clear()
-        vp.scene_dirty = True
+        vp.note_updates(updates)
 
     def view_draw(self, context, depsgraph):
         vp = self._viewport()
@@ -190,26 +201,42 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if core is None:
             self.update_stats("blendrt", "blendrt_core を読み込めません")
             return
+        if vp.failed:
+            # 裏のスレッドで失敗した: GPU の中身が分からないので全部送り直す
+            vp.failed = False
+            vp.cache.forget_gpu()
+            vp.scene_dirty = True
 
-        pct = int(scene.blendrt.viewport_resolution)
-        rw, rh = max(1, w * pct // 100), max(1, h * pct // 100)
+        now = time.monotonic()
         view = viewport_view(context, scene)
-        key = (view, rw, rh, scene.blendrt.viewport_samples, scene.blendrt.denoise)
+        if view != vp.last_view:
+            if vp.last_view is not None:
+                vp.last_change = now
+            vp.last_view = view
+        # 操作している間（最後の変化から少しの間）は解像度を下げる
+        settings = scene.blendrt
+        div = int(settings.navigation_resolution)
+        vp.moving = div > 1 and now - vp.last_change < NAV_HOLD
+        pct = int(settings.viewport_resolution)
+        rw, rh = max(1, w * pct // 100), max(1, h * pct // 100)
+        if vp.moving:
+            rw, rh = max(1, rw // div), max(1, rh // div)
+        key = (view, rw, rh, settings.viewport_samples, settings.denoise)
 
         new_scene = None
         if vp.scene_dirty:
             vp.scene_dirty = False
             try:
-                new_scene, _, _ = export.build_scene(
-                    core, depsgraph, vp.tmpdir, rw, rh, scene.blendrt.viewport_samples,
-                    with_camera=False, mesh_cache=vp.mesh_cache)
+                new_scene = export.build_scene(
+                    core, depsgraph, vp.tmpdir, rw, rh, settings.viewport_samples,
+                    with_camera=False, cache=vp.cache)
             except Exception as e:
                 vp.status = f"エラー: {e}"
                 new_scene = None
                 vp.key = None
         if new_scene is not None or key != vp.key:
             vp.key = key
-            vp.start(new_scene, view, rw, rh, scene.blendrt.viewport_samples, scene.blendrt.denoise)
+            vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise)
 
         vp.upload()
         self.update_stats("blendrt", vp.status)
@@ -253,12 +280,21 @@ def viewport_view(context, scene):
     return (tuple(export.flat(view_to_world)), tuple(export.flat(proj)), float(clip_start))
 
 
+# 最後に視点やシーンが変わってから、この秒数は「操作中」として解像度を下げる
+NAV_HOLD = 0.25
+
+# マテリアルとして読み直す必要があるデータの種類
+MATERIAL_TYPES = (bpy.types.Material, bpy.types.World, bpy.types.Image, bpy.types.NodeTree, bpy.types.Texture)
+# 形状を持つデータの種類（オブジェクト以外）
+DATA_TYPES = (bpy.types.Mesh, bpy.types.Curve, bpy.types.MetaBall)
+
+
 class ViewportSession:
     """ビューポート用のレンダラーを持ち、裏のスレッドで少しずつサンプルを足す"""
 
     def __init__(self):
         self.tmpdir = tempfile.mkdtemp(prefix="blendrt_vp_")
-        self.mesh_cache = {}
+        self.cache = export.SceneCache()
         self.scene_dirty = True
         self.key = None
         self.renderer = None
@@ -269,9 +305,34 @@ class ViewportSession:
         self.texture = None
         self.status = "準備中"
         self.needs_redraw = False
+        self.failed = False  # 裏のスレッドでシーンの反映に失敗した
+        self.last_view = None
+        self.last_change = 0.0  # 最後に視点やシーンが変わった時刻
+        self.moving = False  # 操作中として解像度を下げている
+        self.final_denoise = None  # 描き終えた画像を出したときのデノイズ（None = まだ）
+
+    def note_updates(self, updates):
+        """depsgraph の更新を見て、何を作り直すかを決める"""
+        changed = False
+        for u in updates:
+            idb = u.id
+            if u.is_updated_geometry:
+                if isinstance(idb, bpy.types.Object):
+                    self.cache.drop_object(idb.name)
+                elif isinstance(idb, DATA_TYPES):
+                    self.cache.drop_data(idb.name)
+            if isinstance(idb, MATERIAL_TYPES):
+                self.cache.materials_dirty = True
+                changed = True
+            elif u.is_updated_geometry or u.is_updated_transform or isinstance(idb, bpy.types.Light):
+                changed = True
+        # 選択の切り替えなど、絵の変わらない更新でもシーンは作り直す（レンダラーが変化なしと判断して累積を続ける）
+        self.scene_dirty = True
+        if changed:
+            self.last_change = time.monotonic()
 
     def start(self, scene_data, view, w, h, target, denoise):
-        """描き直しを始める。scene_data があれば GPU のシーンも作り直す"""
+        """描き直しを始める。scene_data があれば GPU のシーンも更新する"""
         self.gen += 1
         prev = self.thread
         self.thread = threading.Thread(
@@ -282,37 +343,54 @@ class ViewportSession:
         # 前のスレッドが今の 1 回分を終えるのを待つ（レンダラーは同時に使えない）
         if prev is not None:
             prev.join()
-        if gen != self.gen:
-            return
         try:
+            changed = False
             if scene_data is not None:
-                self.status = "GPU に載せています"
-                self.needs_redraw = True
-                self.renderer = core.Renderer(scene_data)
-                if gen != self.gen:
-                    return
+                # シーンは飛ばさずに必ず反映する（次のシーンがこのシーンで載せた形状を使い回すため）
+                if self.renderer is None:
+                    self.status = "GPU に載せています"
+                    self.needs_redraw = True
+                    self.renderer = core.Renderer(scene_data)
+                    changed = True
+                else:
+                    changed = self.renderer.update(scene_data)
+            if gen != self.gen:
+                return
             r = self.renderer
             if r is None:
                 return
             view_to_world, proj, clip = view
-            r.set_view(list(view_to_world), list(proj), clip, w, h)
-            done, step = 0, 1
-            while done < target:
-                if gen != self.gen:
+            changed |= r.set_view(list(view_to_world), list(proj), clip, w, h)
+            if changed:
+                self.final_denoise = None
+            done = r.samples_done()
+            if done >= target and self.final_denoise == denoise:
+                return  # 何も変わっていない。出している画像のまま
+            step = 1 if done == 0 else 16
+            first = True
+            while True:
+                # 最初の 1 枚は、次の描き直しが来ていても出す（操作が続いても絵が止まらないように）
+                if gen != self.gen and not first:
                     return
-                done = r.render(min(step, target - done))
-                step = min(step * 2, 16)
+                if done < target:
+                    done = r.render(min(step, target - done))
+                    step = min(step * 2, 16)
                 last = done >= target
                 px = r.read(denoise if last else "off")
-                if gen != self.gen:
+                if gen != self.gen and not first:
                     return
+                first = False
                 arr = np.frombuffer(px, dtype=np.float32).reshape(h, w, 4)[::-1]
                 with self.lock:
                     self.pending = (w, h, np.ascontiguousarray(arr))
                 self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if last and denoise != "off" else "")
                 self.needs_redraw = True
+                if last:
+                    self.final_denoise = denoise
+                    return
         except Exception as e:
             self.status = f"エラー: {e}"
+            self.failed = True
             self.needs_redraw = True
 
     def upload(self):
@@ -337,6 +415,12 @@ _live_sessions = set()
 
 
 def _redraw_timer():
+    now = time.monotonic()
+    for s in list(_live_sessions):
+        # 操作が止まったら元の解像度で描き直す
+        if s.moving and now - s.last_change >= NAV_HOLD:
+            s.moving = False
+            s.needs_redraw = True
     if any(s.needs_redraw for s in list(_live_sessions)):
         for s in list(_live_sessions):
             s.needs_redraw = False
@@ -381,6 +465,7 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         col = layout.column(heading="ビューポート")
         col.prop(scene.blendrt, "viewport_samples", text="サンプル数")
         col.prop(scene.blendrt, "viewport_resolution", text="解像度")
+        col.prop(scene.blendrt, "navigation_resolution", text="操作中")
 
 
 class RENDER_PT_blendrt_light_paths(BlendrtPanel, bpy.types.Panel):
