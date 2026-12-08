@@ -780,6 +780,9 @@ pub struct Settings {
     pub glossy_bounces: u32,
     pub transmission_bounces: u32,
     pub transparent_bounces: u32,
+    /// ロシアンルーレットをしない反射の回数（Cycles の Min Light Bounces）と透明バウンスの回数（Min Transparent Bounces）
+    pub min_light_bounces: u32,
+    pub min_transparent_bounces: u32,
     /// ボリュームの中で散乱を続ける回数（Cycles の Volume Bounces）
     pub volume_bounces: u32,
     /// 場所で変わるボリュームの歩幅の倍率（Cycles の Step Rate）
@@ -926,6 +929,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         glossy_bounces: prop_i("glossy_bounces", 4) as u32,
         transmission_bounces: prop_i("transmission_bounces", 12) as u32,
         transparent_bounces: prop_i("transparent_max_bounces", 8) as u32,
+        min_light_bounces: prop_i("min_light_bounces", 0).max(0) as u32,
+        min_transparent_bounces: prop_i("min_transparent_bounces", 0).max(0) as u32,
         volume_bounces: prop_i("volume_bounces", 0).max(0) as u32,
         volume_step_rate: prop_f("volume_step_rate", 1.0).max(0.01),
         use_light_tree: prop_i("use_light_tree", 1) != 0,

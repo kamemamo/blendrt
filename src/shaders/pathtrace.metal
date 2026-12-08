@@ -32,7 +32,7 @@ struct Uniforms {
     uint4  bounces;      // x 全体, y 拡散, z 光沢, w 透過
     uint4  misc;         // x 透明バウンス, y 環境テクスチャ+1, z 発光三角形数, w フラグ(bit0 アルファあり)
     float4 world;        // rgb ワールド色×強さ, w 環境の Z 回転
-    float4 clampv;       // x 直接光クランプ, y 間接光クランプ, z フィルタ幅, w 1/Filter Glossy（0 = 無効）
+    float4 clampv;       // x 直接光クランプ, y 間接光クランプ（どちらも RGB の和の上限 = 設定の 3 倍）, z フィルタ幅, w 1/Filter Glossy（0 = 無効）
     uint4  env;          // x 重点マップ幅, y 高さ, z 重点マップあり
     uint4  win;          // x, y 描く窓の左上（全体の画素）, z, w 全体の幅・高さ
     float4 film;         // x ミストの開始, y 1/ミストの深さ, z ミストの減衰の指数, w アルファの閾値
@@ -43,7 +43,7 @@ struct Uniforms {
     float4 vol_ws;       // ワールドのボリューム: rgb 散乱係数, w 異方性
     float4 vol_wa;       // rgb 吸収係数, w 1 = ワールドのボリュームあり
     float4 vol_we;       // rgb 発光
-    uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり
+    uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
     uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
 };
 
@@ -1212,7 +1212,7 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
                 } else {
                     float denom = sqr(dot(gi, wm) + dot(go, wm) / etap) * ci * co;
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) * abs(dot(gi, wm) * dot(go, wm) / denom);
-                    val /= sqr(etap);   // 放射輝度の輸送
+                    // Cycles と同じく η² で割らない（入って出るパスでは打ち消し合うので平均は同じ。1 サンプルの値の分布が Cycles とそろい、クランプのかかり方も同じになる）
                     f += c.glass_w * Tc * val;
                     float dwm = abs(dot(gi, wm)) / sqr(dot(gi, wm) + dot(go, wm) / etap);
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) * dwm * (1.0f - pr);
@@ -3075,6 +3075,7 @@ inline void render_impl(
     uint prev_recv = 64u;       // 直前に反射した面の受け手のライトセット（ライトリンク。64 = 絞らない）
     float min_pdf = 1e30f;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
     uint bounce = 0, nd = 0, ng = 0, nt = 0, ntr = 0;
+    bool last_transp = false;   // 直前にアルファで通り抜けた（ロシアンルーレットの下限を透明バウンスで数える）
     uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
     bool lt_l = (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
@@ -3368,10 +3369,22 @@ inline void render_impl(
 
         if (blocked) { term = 1; break; }
 
+        // ロシアンルーレット（Cycles と同じく面に当たるたびに、thr の最大値の平方根の確率で続ける。
+        // 発光は割る前の thr で足してから終えるか割る。下限は直前が透明バウンスなら Min Transparent Bounces）
+        float q_rr = 1.0f;
+        bool rr_kill = false;
+        if (last_transp ? ntr > (U.vol.w >> 16) : bounce > (U.vol.w & 0xffffu)) {
+            q_rr = min(sqrt(max3(abs(thr))), 1.0f);
+            if (q_rr < 1.0f) rr_kill = sp.next().x >= q_rr;
+        }
+
         // アルファ（確率的に通り抜ける）
         if (has_alpha) {
             float2 ua = sp.next();
             if (ua.x >= sf.opacity) {
+                if (rr_kill) { term = 6; break; }
+                thr /= q_rr;
+                last_transp = true;
                 ntr++;
                 if (ntr > U.misc.x) break;
                 if ((vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
@@ -3411,6 +3424,10 @@ inline void render_impl(
             L += ce;
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, ce);
         }
+
+        if (rr_kill) { term = 6; break; }
+        thr /= q_rr;
+        last_transp = false;
 
         // 足し合わせる BSDF から 1 つ選んだときの重み（発光は足した後に掛ける）
         if (sf.bsdf_w != 1.0f) {
@@ -3469,7 +3486,6 @@ inline void render_impl(
         float3 wi, f;
         float pdf;
         int lobe;
-        float u_rr = 0.0f;
         bool dead = false;
         // サブサーフェスを選んだら、ランダムウォークで出た点を白い拡散面として、光源サンプリングと反射をもう一度する
         for (uint sss_pass = 0; sss_pass < 2u; sss_pass++) {
@@ -3607,7 +3623,6 @@ inline void render_impl(
             // --- BSDF サンプリングで次の方向 ---
             float2 ub = sp.next();
             float2 ulb = sp.next();
-            u_rr = ulb.y;
             if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { dead = true; break; }
             if (lobe != L_SSS) break;
             if (sss_pass > 0u) { dead = true; break; }
@@ -3690,12 +3705,6 @@ inline void render_impl(
         else if (transmit) { nt++; if (nt > U.bounces.w) { term = 4; break; } }
         else { ng++; if (ng > U.bounces.z) { term = 5; break; } }
 
-        // ロシアンルーレット
-        if (bounce >= 4u) {
-            float q = min(max3(thr), 0.95f);
-            if (u_rr >= q) { term = 6; break; }
-            thr /= q;
-        }
         // ボリュームのある面を屈折で抜けたら出入りする
         if (transmit && (vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
         after_scatter = false;

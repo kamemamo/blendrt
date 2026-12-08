@@ -856,7 +856,7 @@ impl Renderer {
             })
         })
             || w.volume.as_ref().is_some_and(|v| v.emission.iter().any(|&x| x != 0.0));
-        u.vol = [st.volume_bounces, obj_volumes as u32, emissive_volumes as u32, 0];
+        u.vol = [st.volume_bounces, obj_volumes as u32, emissive_volumes as u32, (st.min_light_bounces + 1).min(0xffff) | ((st.min_transparent_bounces + 1).min(0xffff) << 16)];
         // ライトツリー: x, y は並べるとき（layout）に入れる
         // ライトリンク・シャドウリンクがあるか（無ければシェーダーはオブジェクトのセットを読まない）
         let full = ObjLink::default();
@@ -872,9 +872,10 @@ impl Renderer {
         u.pass[2] = st.lightgroups;
         u.pass[3] = if st.world_lightgroup <= st.lightgroups { st.world_lightgroup } else { 0 };
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
+        // クランプは RGB の和と比べるので、Cycles と同じく 3 倍にしておく（1 色あたりの値になる）
         u.clampv = [
-            st.clamp_direct,
-            st.clamp_indirect,
+            st.clamp_direct * 3.0,
+            st.clamp_indirect * 3.0,
             st.filter_width * 2.0,
             if st.filter_glossy > 0.0 { 1.0 / st.filter_glossy } else { 0.0 },
         ];

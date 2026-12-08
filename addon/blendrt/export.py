@@ -262,6 +262,8 @@ def set_settings(sc, scene, width, height, samples):
             volume_bounces=c.volume_bounces,
             volume_step_rate=c.volume_step_rate,
             use_light_tree=c.use_light_tree,
+            min_light_bounces=c.min_light_bounces,
+            min_transparent_bounces=c.min_transparent_bounces,
         )
     sc.set_settings(**kw)
     # blendrt 独自の光（描画の中でかけるもの）
