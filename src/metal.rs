@@ -49,6 +49,14 @@ struct Uniforms {
     fog_color: [f32; 4],
     /// レンズ: x 絞りの羽根の数, y 羽根の回転, z 1/縦横比, w 猫目ボケの強さ
     lens: [f32; 4],
+    /// ワールドのボリューム: rgb 散乱係数, w 異方性
+    vol_ws: [f32; 4],
+    /// rgb 吸収係数, w 1 = ワールドのボリュームあり
+    vol_wa: [f32; 4],
+    /// rgb 発光
+    vol_we: [f32; 4],
+    /// x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり
+    vol: [u32; 4],
 }
 
 #[repr(C)]
@@ -69,6 +77,20 @@ struct GMaterial {
     reg1: [u32; 4],
     /// x 命令の先頭, y 命令数, z 定数の先頭, w フラグ
     prog: [u32; 4],
+    /// サブサーフェス: rgb 半径（Scale 込み）, w 重み
+    sss: [f32; 4],
+    /// x 異方性, y 入口の IOR, z 入口の粗さ α, w 方式（0 なし, 1 ランダムウォーク, 2 肌, 3 Christensen-Burley, 4 旧ランダムウォーク）
+    sss2: [f32; 4],
+    /// ボリューム: rgb 散乱係数, w 異方性
+    vol_s: [f32; 4],
+    /// rgb 吸収係数, w フラグ（bit0 あり, bit1 場所で変わる, bit2 発光あり, bit3 サーフェスなし, bit4 散乱あり）
+    vol_a: [f32; 4],
+    /// rgb 発光
+    vol_e: [f32; 4],
+    /// ボリュームのプログラム（prog と同じ形）
+    vprog: [u32; 4],
+    /// x 散乱, y 吸収, z 発光 のレジスタ（OPD_NONE = 定数）
+    vreg: [u32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -87,7 +109,7 @@ struct GObject {
     pass: [f32; 4],
 }
 
-fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool) -> GObject {
+fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32) -> GObject {
     let inv = invert_affine(m);
     let mut o = GObject::default();
     for r in 0..3 {
@@ -97,7 +119,10 @@ fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: 
     let mul: V3 = std::array::from_fn(|k| 0.5 / size[k]);
     o.gmul = [mul[0], mul[1], mul[2], random as f32 * (1.0 / u32::MAX as f32)];
     o.gsub = [loc[0] * mul[0] - 0.5, loc[1] * mul[1] - 0.5, loc[2] * mul[2] - 0.5, 0.0];
-    o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, 0.0, 0.0];
+    // 場所で変わるボリュームを進む歩幅: ワールドでの大きさの平均の 1/40（Cycles の偏りのある方式は 1/10）
+    let world_size: f32 = (0..3).map(|k| 2.0 * size[k].abs() * (m[k][0] * m[k][0] + m[k][1] * m[k][1] + m[k][2] * m[k][2]).sqrt()).sum::<f32>() / 3.0;
+    let step = (world_size * 0.025 * step_rate).max(1e-5);
+    o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, step, 0.0];
     o
 }
 
@@ -630,7 +655,7 @@ impl Renderer {
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
-        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv)).collect();
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -659,7 +684,7 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
-            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv));
+            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -694,7 +719,31 @@ impl Renderer {
         u.dims[3] = nlights;
         u.bounces = [st.max_bounces, st.diffuse_bounces, st.glossy_bounces, st.transmission_bounces];
         // misc.z（発光三角形の数）は並べるとき（layout）に入れる
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, any_alpha as u32];
+        // ボリューム（段階 8）。影の光線はボリュームの境界やボリュームの中を通るので、アルファと同じ遅い経路にする
+        let obj_volumes = sc.materials.iter().any(|m| m.volume.is_some());
+        let world_volume = w.volume.is_some();
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32];
+        match &w.volume {
+            Some(v) => {
+                u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.99, 0.99)];
+                u.vol_wa = [v.absorb[0].max(0.0), v.absorb[1].max(0.0), v.absorb[2].max(0.0), 1.0];
+                u.vol_we = [v.emission[0], v.emission[1], v.emission[2], 0.0];
+            }
+            None => {
+                u.vol_ws = [0.0; 4];
+                u.vol_wa = [0.0; 4];
+                u.vol_we = [0.0; 4];
+            }
+        }
+        // 発光するボリューム（散乱の上限を超えて散乱した先の発光を拾う必要がある）
+        let emissive_volumes = sc.materials.iter().any(|m| {
+            m.volume.as_ref().is_some_and(|v| match &v.emission {
+                Input::Const(c) => c[..3].iter().any(|&x| x != 0.0),
+                _ => true,
+            })
+        })
+            || w.volume.as_ref().is_some_and(|v| v.emission.iter().any(|&x| x != 0.0));
+        u.vol = [st.volume_bounces, obj_volumes as u32, emissive_volumes as u32, 0];
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
         u.clampv = [
             st.clamp_direct,
@@ -1565,10 +1614,56 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             reg0: [reg(&m.base_color), reg(&m.metallic), reg(&m.roughness), reg(&m.alpha)],
             reg1: [reg(&m.emission_color), nrm, reg(&m.transmission), OPD_NONE],
             prog,
+            sss: [m.sss.radius[0], m.sss.radius[1], m.sss.radius[2], if m.sss.method > 0 { m.sss.weight } else { 0.0 }],
+            sss2: [m.sss.anisotropy, m.sss.ior, m.sss.alpha, m.sss.method as f32],
+            ..Default::default()
         });
+        // ボリューム: 定数の係数と、場所で変わる係数のプログラム
+        if let Some(v) = &m.volume {
+            let g = gmats.last_mut().unwrap();
+            let vp = match &v.prog {
+                Some(p) if !p.code.is_empty() => {
+                    let r = [code.len() as u32, p.code.len() as u32, consts.len() as u32, p.flags | (p.nregs << 8)];
+                    code.extend_from_slice(&p.code);
+                    consts.extend_from_slice(&p.consts);
+                    r
+                }
+                _ => [0; 4],
+            };
+            let vreg = |i: &Input| if vp[1] > 0 { i.reg() } else { OPD_NONE };
+            let cst = |i: &Input| match i {
+                Input::Const(c) => [c[0], c[1], c[2]],
+                _ => [0.0; 3],
+            };
+            let (s, a, e) = (cst(&v.scatter), cst(&v.absorb), cst(&v.emission));
+            let hetero = vp[1] > 0 && (vreg(&v.scatter) != OPD_NONE || vreg(&v.absorb) != OPD_NONE || vreg(&v.emission) != OPD_NONE);
+            let emissive = e.iter().any(|&x| x != 0.0) || vreg(&v.emission) != OPD_NONE;
+            let scatters = s.iter().any(|&x| x > 0.0) || vreg(&v.scatter) != OPD_NONE;
+            let mut f = 1u32;
+            if hetero {
+                f |= 2;
+            }
+            if emissive {
+                f |= 4;
+            }
+            if m.volume_only {
+                f |= 8;
+            }
+            if scatters {
+                f |= 16;
+            }
+            g.vol_s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0), v.anisotropy];
+            g.vol_a = [a[0].max(0.0), a[1].max(0.0), a[2].max(0.0), f as f32];
+            g.vol_e = [e[0], e[1], e[2], 0.0];
+            g.vprog = vp;
+            g.vreg = [vreg(&v.scatter), vreg(&v.absorb), vreg(&v.emission), OPD_NONE];
+        } else {
+            let g = gmats.last_mut().unwrap();
+            g.vreg = [OPD_NONE; 4];
+        }
     }
     if gmats.is_empty() {
-        gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], ..Default::default() });
+        gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], vreg: [OPD_NONE; 4], ..Default::default() });
         emit.push(None);
     }
     if code.is_empty() {

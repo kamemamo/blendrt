@@ -121,6 +121,8 @@ def set_settings(sc, scene, width, height, samples):
             clamp_indirect=c.sample_clamp_indirect,
             filter_width=c.filter_width,
             filter_glossy=c.blur_glossy,
+            volume_bounces=c.volume_bounces,
+            volume_step_rate=c.volume_step_rate,
         )
     sc.set_settings(**kw)
     # blendrt 独自の光（描画の中でかけるもの）
