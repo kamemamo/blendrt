@@ -799,6 +799,7 @@ enum Lobe { L_DIFFUSE = 0, L_SPEC = 1, L_METAL = 2, L_GLASS = 3, L_COAT = 4, L_S
 #define SF_NO_MS 2u          // 多重散乱の補正なし（GGX）
 #define SF_GLASS_TINT 4u     // ガラスは反射・屈折とも色を掛ける（Glass ノード。Principled は屈折に √色）
 #define SF_METAL_SHIFT 4u    // bit4-5: 金属のフレネル（0 F82 ティント, 1 一定の色, 2 導体の n, k）
+#define SF_REFR_ONLY 64u     // 屈折だけでフレネルなし（Refraction ノード。透過は 1、全反射なら 0）
 
 struct BsdfCtx {
     device const float* tab;
@@ -940,6 +941,19 @@ inline float3 glass_fresnel(thread const BsdfCtx& c, Surf sf, float cosi) {
     float F0r = F0_from_ior(eta);
     float s = saturate((fresnel_dielectric(cosi, eta) - F0r) / max(1.0f - F0r, 1e-6f));
     return mix(f0, float3(1.0f), s);
+}
+
+// ガラスの反射と屈折の係数（色込み）。Refraction ノードは反射なし・透過 1（全反射なら 0）
+inline void glass_coeff(thread const BsdfCtx& c, Surf sf, float cosi, thread float3& Rc, thread float3& Tc) {
+    if ((sf.flags & SF_REFR_ONLY) != 0u) {
+        Rc = 0.0f;
+        Tc = fresnel_dielectric(cosi, c.eta) >= 1.0f ? float3(0.0f) : max(sf.base, 0.0f);
+        return;
+    }
+    float3 F = glass_fresnel(c, sf, cosi);
+    Rc = F;
+    Tc = glass_tint_t(sf) * (1.0f - F);
+    if ((sf.flags & SF_GLASS_TINT) != 0u) Rc *= sf.base;
 }
 
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo, device const float* tab) {
@@ -1197,13 +1211,17 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             float etap = reflect ? 1.0f : (co > 0.0f ? c.eta : 1.0f / c.eta);
             float3 wm = normalize(gi * etap + go);
             if (wm.z < 0.0f) wm = -wm;
-            bool ok = !(dot(wm, gi) * ci < 0.0f || dot(wm, go) * co < 0.0f);
+            // 屈折で微小面の表裏が wo・wi と合わない（物理的にはありえない）組み合わせも、Cycles の
+            // bsdf_microfacet_eval と同じく捨てずに評価する。サンプリングでは出ないので、光源サンプリングの
+            // 分だけ明るくなる（浅い角度から見た粗いガラスで効く）。フレネルの η の向きも Cycles と同じく
+            // wo の側で決める
+            bool ok = true;
             // 幾何法線との整合
             if (reflect != refl_geo) ok = false;
             if (ok && all(isfinite(wm))) {
-                float3 F = glass_fresnel(c, sf, dot(go, wm));
-                float3 Rc = F, Tc = glass_tint_t(sf) * (1.0f - F);
-                if ((sf.flags & SF_GLASS_TINT) != 0u) Rc *= sf.base;
+                float cos_hm = abs(dot(go, wm));
+                float3 Rc, Tc;
+                glass_coeff(c, sf, co > 0.0f ? cos_hm : -cos_hm, Rc, Tc);
                 float pr = (Rc.x + Rc.y + Rc.z) / max(Rc.x + Rc.y + Rc.z + Tc.x + Tc.y + Tc.z, 1e-12f);
                 if (reflect) {
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) / abs(4.0f * ci * co);
@@ -1242,9 +1260,8 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         float3 go = to_local(wo_w, c.tg, c.bg, c.n_out);
         if (go.z == 0.0f) return false;
         float3 wm = ggx_sample_vndf(go, c.ax, c.ay, u);
-        float3 F = glass_fresnel(c, sf, dot(go, wm));
-        float3 Rc = F, Tc = glass_tint_t(sf) * (1.0f - F);
-        if ((sf.flags & SF_GLASS_TINT) != 0u) Rc *= sf.base;
+        float3 Rc, Tc;
+        glass_coeff(c, sf, dot(go, wm), Rc, Tc);
         float pr = (Rc.x + Rc.y + Rc.z) / max(Rc.x + Rc.y + Rc.z + Tc.x + Tc.y + Tc.z, 1e-12f);
         // ul をローブ内で再利用して反射/屈折を選ぶ
         float lo = acc - c.p[L_GLASS];
@@ -2418,12 +2435,42 @@ inline PathInfo pi_fog(uint pflags, uint bounce, uint nd, uint ng, uint ntr, uin
     return pi;
 }
 
-// 発光三角形 k（emit_list の番号）の上の点を一様に選ぶ
+// 発光三角形の選び方（Cycles の triangle_light_sample / triangle_light_pdf と同じ）:
+// 一番長い辺の 2 乗が「平面までの距離」の 2 乗より大きければ立体角で一様に（Arvo の球面三角形）、
+// そうでなければ面積で一様に選ぶ。平面までの距離は Cycles と同じく正規化していない法線で割った値
+// （= 距離 / (2·面積)）なので、ほとんどの三角形は立体角で選ぶ
+inline bool tri_use_solid_angle(float3 q0, float3 q1, float3 q2, float3 x) {
+    float3 e0 = q1 - q0, e1 = q2 - q0, e2 = q2 - q1;
+    float le2 = max(dot(e0, e0), max(dot(e1, e1), dot(e2, e2)));
+    float3 N = cross(e0, e1);
+    float nn = dot(N, N);
+    if (!(nn > 0.0f)) return false;
+    float dtp = dot(N, q0 - x) / nn;
+    return le2 > dtp * dtp;
+}
+inline float3 safe_normalize3(float3 v) { float l = length(v); return l > 0.0f ? v / l : float3(0.0f); }
+inline float tri_solid_angle(float3 q0, float3 q1, float3 q2, float3 x) {
+    float3 A = safe_normalize3(q0 - x), B = safe_normalize3(q1 - x), C = safe_normalize3(q2 - x);
+    return 2.0f * atan2(abs(dot(A, cross(B, C))), 1.0f + dot(B, C) + dot(A, C) + dot(A, B));
+}
+// x から wi の向きに距離 t で三角形の上の点に当たったときの、立体角の pdf（選ぶ確率は含まない）
+inline float tri_light_pdf(float3 q0, float3 q1, float3 q2, float3 x, float3 wi, float t) {
+    if (tri_use_solid_angle(q0, q1, q2, x)) {
+        float sa = tri_solid_angle(q0, q1, q2, x);
+        return sa > 0.0f ? 1.0f / sa : 0.0f;
+    }
+    float3 N = cross(q1 - q0, q2 - q0);
+    float ln = length(N);
+    float cl = ln > 0.0f ? abs(dot(N, wi)) / ln : 0.0f;
+    return cl > 0.0f ? t * t / (cl * 0.5f * ln) : 0.0f;
+}
+
+// 発光三角形 k（emit_list の番号）の上の点を選ぶ
 struct TriSample {
     float3 wi;
     float  dist;
-    float  d2;
-    float  cl;      // 光源側の |cos|
+    float  pdf;     // 立体角の pdf（三角形を選ぶ確率は含まない）
+    float  area;    // 三角形の面積（ワールド）
     uint   inst, tri;
     float2 b;       // 重心座標（make_hit の形）
     float2 uvl;
@@ -2434,23 +2481,71 @@ inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, threa
     uint t = et.y;
     device const GInstance& EI = S.insts[et.x];
     device const GMesh& EM = S.meshes[EI.info.x];
-    float su = sqrt(ub.x);
-    float b0 = 1.0f - su, b1 = ub.y * su;
     float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
     float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
     float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
-    float3 y = q0 * b0 + q1 * b1 + q2 * (1.0f - b0 - b1);
-    ts.uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * b1 + EM.uv[3 * t + 2] * (1.0f - b0 - b1);
-    float3 nl = normalize(cross(q1 - q0, q2 - q0));
-    float3 d = y - x;
-    ts.d2 = dot(d, d);
-    ts.dist = sqrt(ts.d2);
-    ts.wi = d / ts.dist;
-    ts.cl = abs(dot(nl, ts.wi));
+    float3 N = cross(q1 - q0, q2 - q0);
+    float ln = length(N);
+    ts.area = 0.5f * ln;
     ts.inst = et.x;
     ts.tri = t;
-    ts.b = float2(b1, 1.0f - b0 - b1);
-    return ts.cl > 1e-6f && ts.d2 > 0.0f;
+    if (!(ln > 0.0f)) return false;
+    float bu, bv;   // q1・q2 の重み
+    if (tri_use_solid_angle(q0, q1, q2, x)) {
+        // Arvo, "Stratified Sampling of Spherical Triangles"（Cycles と同じ手順）
+        float3 A = safe_normalize3(q0 - x), B = safe_normalize3(q1 - x), C = safe_normalize3(q2 - x);
+        float cos_a = dot(B, C), cos_b = dot(A, C), cos_c = dot(A, B);
+        float sa = 2.0f * atan2(abs(dot(A, cross(B, C))), 1.0f + cos_a + cos_b + cos_c);
+        if (!(sa > 0.0f)) return false;
+        float cos_alpha = dot(safe_normalize3(cross(A, B)), safe_normalize3(cross(A, C)));
+        float sin_alpha = sqrt(max(1.0f - cos_alpha * cos_alpha, 0.0f));
+        float alpha = acos(clamp(cos_alpha, -1.0f, 1.0f));
+        float A_hat = ub.x * sa;
+        float sin_phi = sin(A_hat - alpha), cos_phi = cos(A_hat - alpha);
+        float u = cos_phi - cos_alpha;
+        float v = sin_phi + sin_alpha * cos_c;
+        float num = (v * cos_phi - u * sin_phi) * cos_alpha - v;
+        float den = (v * sin_phi + u * cos_phi) * sin_alpha;
+        float q = den == 0.0f ? 1.0f : num / den;
+        float3 Uv = safe_normalize3(C - cos_b * A);
+        float3 C_ = safe_normalize3(q * A + sqrt(max(1.0f - q * q, 0.0f)) * Uv);
+        float z = 1.0f - ub.y * (1.0f - dot(C_, B));
+        float3 D = z * B + sqrt(max(1.0f - z * z, 0.0f)) * safe_normalize3(C_ - dot(C_, B) * B);
+        // 平面の三角形との交点（Möller–Trumbore）
+        float3 e1 = q1 - q0, e2 = q2 - q0;
+        float3 pv = cross(D, e2);
+        float det = dot(e1, pv);
+        if (det == 0.0f) return false;
+        float inv = 1.0f / det;
+        float3 tv = x - q0;
+        bu = dot(tv, pv) * inv;
+        float3 qv = cross(tv, e1);
+        bv = dot(D, qv) * inv;
+        float tt = dot(e2, qv) * inv;
+        if (!(tt > 0.0f) || !isfinite(tt)) return false;
+        bu = clamp(bu, 0.0f, 1.0f);
+        bv = clamp(bv, 0.0f, 1.0f - bu);
+        ts.wi = D;
+        ts.dist = tt;
+        ts.pdf = 1.0f / sa;
+    } else {
+        float su = sqrt(ub.x);
+        bu = ub.y * su;
+        bv = su - bu;
+        float3 y = q0 * (1.0f - bu - bv) + q1 * bu + q2 * bv;
+        float3 d = y - x;
+        float d2 = dot(d, d);
+        if (!(d2 > 0.0f)) return false;
+        ts.dist = sqrt(d2);
+        ts.wi = d / ts.dist;
+        float cl = abs(dot(N, ts.wi)) / ln;
+        if (!(cl > 1e-6f)) return false;
+        ts.pdf = d2 / (cl * ts.area);
+    }
+    float b0 = 1.0f - bu - bv;
+    ts.uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * bu + EM.uv[3 * t + 2] * bv;
+    ts.b = float2(bu, bv);
+    return ts.pdf > 0.0f && isfinite(ts.pdf);
 }
 template <bool Inst>
 inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const TriSample& ts, PathInfo pi) {
@@ -2517,7 +2612,7 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
     ep.wi = ep.ts.wi;
     ep.dist = ep.ts.dist;
     ep.tgt = uint2(ep.ts.inst, ep.ts.tri);
-    ep.pdf = sel * E.v1.w * ep.ts.d2 / ep.ts.cl;
+    ep.pdf = sel * ep.ts.pdf;
     ep.delta = false;
     ep.tri = true;
     uint eo = obj_of(S, ep.ts.inst, ep.ts.tri);
@@ -2597,39 +2692,17 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float2 ut = sp.next();
         float2 ub = sp.next();
         uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
-        uint2 et = S.emit_list[k];
-        uint t = et.y;
-        device const GInstance& EI = S.insts[et.x];
-        device const GMesh& EM = S.meshes[EI.info.x];
-        float su = sqrt(ub.x);
-        float b0 = 1.0f - su, b1 = ub.y * su;
-        float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
-        float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
-        float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
-        float3 y = q0 * b0 + q1 * b1 + q2 * (1.0f - b0 - b1);
-        float2 uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * b1 + EM.uv[3 * t + 2] * (1.0f - b0 - b1);
-        float3 nl = normalize(cross(q1 - q0, q2 - q0));
-        float3 d = y - p;
-        float d2 = dot(d, d);
-        float dist = sqrt(d2);
-        float3 wi = d / dist;
-        float cl = abs(dot(nl, wi));
-        float pa = emit_pdf_of(S, EI, t);
-        if (cl > 1e-6f && pa > 0.0f) {
-            float pl = pa * d2 / cl;
-            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, dist, vs, S.objects[obj_of(S, et.x, t)].mask.zw, uint2(et.x, t));
-            if (max3(vis) > 0.0f) {
-                uint emi = tri_material(S, EI, EM, t);
-                float3 le;
-                if (S.mats[emi].prog.y > 0u) {
-                    Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
-                    le = eval_surface<Inst>(S, U, eh, -wi, pi, 0.5f).emission;
-                } else {
-                    le = eval_material(S, emi, uvl).emission;
+        TriSample ts;
+        if (emit_tri_point<Inst>(S, k, p, ub, ts)) {
+            float pl = emit_pdf_of(S, S.insts[ts.inst], ts.tri) * ts.area * ts.pdf;
+            if (pl > 0.0f) {
+                uint eo = obj_of(S, ts.inst, ts.tri);
+                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ts.wi, ts.dist, vs, S.objects[eo].mask.zw, uint2(ts.inst, ts.tri));
+                if (max3(vis) > 0.0f) {
+                    float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_le<Inst>(S, U, ts, pi) * vis / pl;
+                    c += ce;
+                    if (lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
                 }
-                float3 ce = hg_phase(dot(rd, wi), g) * le * vis / pl;
-                c += ce;
-                if (lg.n > 0u) lg.add_s(S.objects[obj_of(S, et.x, t)].link.z, ce);
             }
         }
     }
@@ -3076,6 +3149,9 @@ inline void render_impl(
     float min_pdf = 1e30f;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
     uint bounce = 0, nd = 0, ng = 0, nt = 0, ntr = 0;
     bool last_transp = false;   // 直前にアルファで通り抜けた（ロシアンルーレットの下限を透明バウンスで数える）
+    // バウンスの上限に届いた（Cycles の PATH_RAY_TERMINATE_AFTER_TRANSPARENT）: この光線の先では発光・光源・背景と
+    // 透明な面の通り抜けだけを数えて終える（光源サンプリングの MIS の相手になる、反射で当たる側を落とさない）
+    bool term_after = false;
     uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
     bool lt_l = (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
@@ -3152,7 +3228,7 @@ inline void render_impl(
             vpi.path = pflags;
             bool scat = max3(U.vol_ws.xyz) > 0.0f;
             for (uint i = 0; i < vsg.n; i++) scat = scat || (vol_flags(S, vsg.mat[i]) & 16u) != 0u;
-            if (vol_term) scat = false;
+            if (vol_term || term_after) scat = false;   // 上限で終える光線は減衰と発光だけ（Cycles の absorption only）
             // 上限を超えた散乱も、発光するボリュームがあれば行う（その先の区間の発光を拾うため）
             bool full = vb < U.vol.x && bounce < U.bounces.x;
             bool analog = scat && (full || U.vol.z != 0u);
@@ -3234,7 +3310,9 @@ inline void render_impl(
         if (U.fog.x > 0.0f && !blocked) {
             float2 span = fog_span(U, ro, rd, best);
             float len = span.y - span.x;
-            if (len > 0.0f) {
+            if (len > 0.0f && term_after) {
+                thr *= exp(-U.fog.x * len);   // 上限で終える光線は減衰だけ
+            } else if (len > 0.0f) {
                 float T = exp(-U.fog.x * len);
                 float2 uf2 = sp.next();
                 // 区間の中で、透過率に比例して散乱する点を選ぶ（切り詰めた指数分布）
@@ -3407,17 +3485,20 @@ inline void render_impl(
         if (max3(sf.emission) > 0.0f && direct_w > 0.0f && em_on) {
             float w = 1.0f;
             if (prev_pdf > 0.0f) {
-                float d2 = res.distance * res.distance;
-                float cl = abs(dot(h.ng, rd));
-                float pa;
+                // 光源サンプリングと同じ選び方の pdf（立体角か面積か）× 三角形を選ぶ確率
+                device const GInstance& HI = S.insts[h.inst];
+                device const GMesh& HM = S.meshes[HI.info.x];
+                float3 q0 = xf_point<Inst>(HI, float3(HM.pos[3 * h.tri]));
+                float3 q1 = xf_point<Inst>(HI, float3(HM.pos[3 * h.tri + 1]));
+                float3 q2 = xf_point<Inst>(HI, float3(HM.pos[3 * h.tri + 2]));
+                float sel;
                 if ((U.lt.y & 2u) != 0u) {
-                    device const GInstance& HI = S.insts[h.inst];
                     uint en = HI.emit.x == 0xffffffffu ? 0xffffffffu : S.emit_node[HI.emit.x + h.tri];
-                    pa = en != 0xffffffffu ? lt_pdf(S, en, prev_p, prev_n, prev_recv) * S.lt_emit[en].v1.w : 0.0f;
+                    sel = en != 0xffffffffu ? lt_pdf(S, en, prev_p, prev_n, prev_recv) : 0.0f;
                 } else {
-                    pa = emit_pdf_of(S, S.insts[h.inst], h.tri);
+                    sel = emit_pdf_of(S, HI, h.tri) * 0.5f * length(cross(q1 - q0, q2 - q0));
                 }
-                float pl = cl > 0.0f ? pa * d2 / cl : 0.0f;
+                float pl = sel > 0.0f ? sel * tri_light_pdf(q0, q1, q2, prev_p, rd, length(h.p - prev_p)) : 0.0f;
                 w = power_heuristic(prev_pdf, pl);
             }
             float3 ce = clamp_contrib(thr * sf.emission * w, limit_hit);
@@ -3425,6 +3506,7 @@ inline void render_impl(
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, ce);
         }
 
+        if (term_after) { term = 9; break; }
         if (rr_kill) { term = 6; break; }
         thr /= q_rr;
         last_transp = false;
@@ -3434,8 +3516,6 @@ inline void render_impl(
             if (!(sf.bsdf_w > 0.0f)) { term = 9; break; }
             thr *= sf.bsdf_w;
         }
-
-        if (bounce >= U.bounces.x) { term = 9; break; }
 
         // 分光: 分散のある透過面に初めて当たったら波長を 1 つ選び、RGB をその波長の色に絞る。
         // 屈折率は波長ごとにコーシーの式で変える（以降の分散のある面も同じ波長）
@@ -3575,45 +3655,24 @@ inline void render_impl(
                     float2 ub = sp.next();
                     uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
                     uint2 et = S.emit_list[k];
-                    uint t = et.y;
-                    device const GInstance& EI = S.insts[et.x];
-                    device const GMesh& EM = S.meshes[EI.info.x];
-                    float su = sqrt(ub.x);
-                    float b0 = 1.0f - su, b1 = ub.y * su;
-                    float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
-                    float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
-                    float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
-                    float3 y = q0 * b0 + q1 * b1 + q2 * (1.0f - b0 - b1);
-                    float2 uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * b1 + EM.uv[3 * t + 2] * (1.0f - b0 - b1);
-                    float3 nl = normalize(cross(q1 - q0, q2 - q0));
-                    float3 d = y - h.p;
-                    float d2 = dot(d, d);
-                    float dist = sqrt(d2);
-                    float3 wi = d / dist;
-                    float cl = abs(dot(nl, wi));
-                    float pa = emit_pdf_of(S, EI, t);
-                    uint4 em_mask = links ? S.objects[obj_of(S, et.x, t)].mask : uint4(0xffffffffu);
-                    if (cl > 1e-6f && pa > 0.0f && !(et.x == h.inst && t == h.tri) && mask_has(em_mask.xy, recv)) {
-                        float pl = pa * d2 / cl;
+                    uint eo = obj_of(S, et.x, et.y);
+                    uint4 em_mask = links ? S.objects[eo].mask : uint4(0xffffffffu);
+                    TriSample ts;
+                    if (!(et.x == h.inst && et.y == h.tri) && mask_has(em_mask.xy, recv) && emit_tri_point<Inst>(S, k, h.p, ub, ts)) {
+                        float pl = emit_pdf_of(S, S.insts[et.x], et.y) * ts.area * ts.pdf;
+                        float3 wi = ts.wi;
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         float cosi = abs(dot(wi, bc.n));
-                        if (max3(f) > 0.0f && cosi > 0.0f) {
+                        if (pl > 0.0f && max3(f) > 0.0f && cosi > 0.0f) {
                             float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
-                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, t));
+                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
-                                uint emi = tri_material(S, EI, EM, t);
-                                float3 le;
-                                if (S.mats[emi].prog.y > 0u) {
-                                    Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
-                                    le = eval_surface<Inst>(S, U, eh, -wi, pi, 0.5f).emission;
-                                } else {
-                                    le = eval_material(S, emi, uvl).emission;
-                                }
+                                float3 le = emit_tri_le<Inst>(S, U, ts, pi);
                                 float mw = all(em_mask.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                                 float3 cc = clamp_contrib(thr * f * cosi * le * vis * mw / pl, limit);
                                 L += cc;
-                                if (lg_on) lgo.add(S.objects[obj_of(S, et.x, t)].link.z, cc);
+                                if (lg_on) lgo.add(S.objects[eo].link.z, cc);
                             }
                         }
                     }
@@ -3700,10 +3759,13 @@ inline void render_impl(
         if (!aov_done) aov_thr *= clamp(wgt, 0.0f, 1.0f);
         if (!all(isfinite(thr))) { term = 2; break; }
 
+        // 上限を超えたら、この光線は次に当たった先の発光だけを数えて終える（Cycles と同じく、上限 N なら
+        // N + 1 回めの散乱の光線まで発光を拾う）
         bounce++;
-        if (lobe == L_DIFFUSE || lobe == L_SHEEN) { nd++; if (nd > U.bounces.y) { term = 3; break; } }
-        else if (transmit) { nt++; if (nt > U.bounces.w) { term = 4; break; } }
-        else { ng++; if (ng > U.bounces.z) { term = 5; break; } }
+        if (bounce > U.bounces.x) term_after = true;
+        if (lobe == L_DIFFUSE || lobe == L_SHEEN) { nd++; if (nd > U.bounces.y) term_after = true; }
+        else if (transmit) { nt++; if (nt > U.bounces.w) term_after = true; }
+        else { ng++; if (ng > U.bounces.z) term_after = true; }
 
         // ボリュームのある面を屈折で抜けたら出入りする
         if (transmit && (vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);

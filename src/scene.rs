@@ -179,6 +179,8 @@ pub const BSDF_GLASS_TINT: u32 = 4;
 pub const BSDF_METAL_CONST: u32 = 1 << 4;
 pub const BSDF_METAL_CONDUCTOR: u32 = 2 << 4;
 pub const BSDF_METAL_MASK: u32 = 3 << 4;
+/// 屈折だけでフレネルを掛けない（Refraction BSDF。Cycles の fresnel_type NONE: 透過は 1、全反射なら 0）
+pub const BSDF_REFR_ONLY: u32 = 1 << 6;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2085,8 +2087,8 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             if id == "ShaderNodeBsdfGlass" {
                 m.bsdf_flags |= distribution_flags(cx, node, "Glass BSDF");
             } else {
-                // Refraction BSDF は多重散乱の補正なし（Cycles の bsdf_microfacet_ggx_refraction_setup）
-                m.bsdf_flags |= BSDF_NO_MS;
+                // Refraction BSDF は屈折だけで、フレネルも多重散乱の補正もなし（Cycles の bsdf_microfacet_ggx_refraction_setup）
+                m.bsdf_flags |= BSDF_NO_MS | BSDF_REFR_ONLY;
             }
             if id == "ShaderNodeBsdfGlass" {
                 m.thin_film_thickness = eval_float(cx, fr, node, "Thin Film Thickness", 0.0);
