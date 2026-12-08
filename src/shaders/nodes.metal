@@ -23,6 +23,9 @@ enum NodeOp : uint {
     OP_GEOM = 19, OP_OBJINFO = 20, OP_LIGHTPATH = 21, OP_IMAGE = 22, OP_NOISE = 23, OP_VORONOI = 24,
     OP_GRADIENT = 25, OP_CHECKER = 26, OP_WAVE = 27, OP_MAGIC = 28, OP_WHITE = 29, OP_BRICK = 30,
     OP_FRESNEL = 31, OP_LAYERW = 32, OP_BUMP = 33, OP_NORMALMAP = 34,
+    OP_ATTR = 35, OP_VROT = 36, OP_VXFORM = 37, OP_BLACKBODY = 38, OP_LUT = 39, OP_LFALLOFF = 40,
+    OP_CAMDATA = 41, OP_SETN = 42, OP_DISP = 43, OP_VDISP = 44, OP_CURVES = 45, OP_TANGENT = 46,
+    OP_WIRE = 47,
 };
 
 // ノードが読む、シェーディングする点の情報
@@ -42,6 +45,12 @@ struct ShadeCtx {
     float  ray_length;
     uint4  depth;       // x 全体, y 拡散, z 光沢, w 透明
     uint   trans_depth;
+    float  foot;        // 光線の広がり（その点での 1 画素ほどの大きさ。ワイヤーフレームの画素幅用）
+    // 当たった三角形（属性・ワイヤーフレーム用）。tri = 0xffffffff なら三角形なし（ボリュームの中など）
+    uint   inst, mesh, tri;
+    uint   xf;          // 1 = 三角形の頂点をインスタンスの行列でワールドへ移す
+    float2 bary;        // 重心座標（2 番目・3 番目のコーナーの重み）
+    float2 dbx, dby;    // バンプ用にずらしたときの重心座標の変化
 };
 
 // ---------------------------------------------------------------------------
@@ -908,6 +917,74 @@ inline void orthonormals_c(float3 N, thread float3& a, thread float3& b) {
     b = cross(N, a);
 }
 
+
+// ---------------------------------------------------------------------------
+// 段階 10 で足したノード（kernel/svm/vector_rotate.h, vector_transform.h, math_util.h,
+// displace.h, ramp.h, tex_coord.h, wireframe.h, light_path.h, camera.h の移植）
+// ---------------------------------------------------------------------------
+constant float BB_R[7][3] = {
+    {1.61919106e+03f, -2.05010916e-03f, 5.02995757e+00f}, {2.48845471e+03f, -1.11330907e-03f, 3.22621544e+00f},
+    {3.34143193e+03f, -4.86551192e-04f, 1.76486769e+00f}, {4.09461742e+03f, -1.27446582e-04f, 7.25731635e-01f},
+    {4.67028036e+03f, 2.91258199e-05f, 1.26703442e-01f},  {4.59509185e+03f, 2.87495649e-05f, 1.50345020e-01f},
+    {3.78717450e+03f, 9.35907826e-06f, 3.99075871e-01f}};
+constant float BB_G[7][3] = {
+    {-4.88999748e+02f, 6.04330754e-04f, -7.55807526e-02f}, {-7.55994277e+02f, 3.16730098e-04f, 4.78306139e-01f},
+    {-1.02363977e+03f, 1.20223470e-04f, 9.36662319e-01f},  {-1.26571316e+03f, 4.87340896e-06f, 1.27054498e+00f},
+    {-1.42529332e+03f, -4.01150431e-05f, 1.43972784e+00f}, {-1.17554822e+03f, -2.16378048e-05f, 1.30408023e+00f},
+    {-5.00799571e+02f, -4.59832026e-06f, 1.09098763e+00f}};
+constant float BB_B[7][4] = {
+    {5.96945309e-11f, -4.85742887e-08f, -9.70622247e-05f, -4.07936148e-03f},
+    {2.40430366e-11f, 5.55021075e-08f, -1.98503712e-04f, 2.89312858e-02f},
+    {-1.40949732e-11f, 1.89878968e-07f, -3.56632824e-04f, 9.10767778e-02f},
+    {-3.61460868e-11f, 2.84822009e-07f, -4.93211319e-04f, 1.56723440e-01f},
+    {-1.97075738e-11f, 1.75359352e-07f, -2.50542825e-04f, -2.22783266e-02f},
+    {-1.61997957e-13f, -1.64216008e-08f, 3.86216271e-04f, -7.38077418e-01f},
+    {6.72650283e-13f, -2.73078809e-08f, 4.24098264e-04f, -7.52335691e-01f}};
+
+inline float3 blackbody_rec709(float t) {
+    if (t >= 12000.0f) return float3(0.8262954810464208f, 0.9945080501520986f, 1.566307710274283f);
+    if (t < 800.0f) return float3(5.413294490189271f, -0.20319390035873933f, -0.0822535242887164f);
+    int i = (t >= 6365.0f) ? 6 : (t >= 3315.0f) ? 5 : (t >= 1902.0f) ? 4 : (t >= 1449.0f) ? 3 :
+            (t >= 1167.0f) ? 2 : (t >= 965.0f) ? 1 : 0;
+    float ti = 1.0f / t;
+    return float3(BB_R[i][0] * ti + BB_R[i][1] * t + BB_R[i][2],
+                  BB_G[i][0] * ti + BB_G[i][1] * t + BB_G[i][2],
+                  ((BB_B[i][0] * t + BB_B[i][1]) * t + BB_B[i][2]) * t + BB_B[i][3]);
+}
+
+// 軸まわりの回転（util/math_float3.h）
+inline float3 rotate_around_axis(float3 p, float3 a, float ang) {
+    float c = cos(ang), s = sin(ang), k = 1.0f - c;
+    return float3((c + k * a.x * a.x) * p.x + (k * a.x * a.y - a.z * s) * p.y + (k * a.x * a.z + a.y * s) * p.z,
+                  (k * a.x * a.y + a.z * s) * p.x + (c + k * a.y * a.y) * p.y + (k * a.y * a.z - a.x * s) * p.z,
+                  (k * a.x * a.z - a.y * s) * p.x + (k * a.y * a.z + a.x * s) * p.y + (c + k * a.z * a.z) * p.z);
+}
+
+// オイラー角（XYZ）の回転を v に掛ける（euler_to_transform。inv なら転置）
+inline float3 euler_rotate(float3 e, float3 v, bool inv) {
+    float cx = cos(e.x), cy = cos(e.y), cz = cos(e.z), sx = sin(e.x), sy = sin(e.y), sz = sin(e.z);
+    float3 r0 = float3(cy * cz, sy * sx * cz - cx * sz, sy * cx * cz + sx * sz);
+    float3 r1 = float3(cy * sz, sy * sx * sz + cx * cz, sy * cx * sz - sx * cz);
+    float3 r2 = float3(-sy, cy * sx, cy * cx);
+    return inv ? r0 * v.x + r1 * v.y + r2 * v.z : float3(dot(r0, v), dot(r1, v), dot(r2, v));
+}
+
+// 表を引く（rgb_ramp_lookup。外挿あり）
+inline float4 ramp_lookup(device const float4* T, float f, bool extrap, int n) {
+    if ((f < 0.0f || f > 1.0f) && extrap) {
+        float4 t0, dy;
+        if (f < 0.0f) { t0 = T[0]; dy = t0 - T[1]; f = -f; }
+        else { t0 = T[n - 1]; dy = t0 - T[n - 2]; f = f - 1.0f; }
+        return t0 + dy * f * float(n - 1);
+    }
+    f = saturate(f) * float(n - 1);
+    int i = clamp(int(f), 0, n - 1);
+    float t = f - float(i);
+    float4 a = T[i];
+    if (t > 0.0f) a = (1.0f - t) * a + t * T[min(i + 1, n - 1)];
+    return a;
+}
+
 // ---------------------------------------------------------------------------
 // 実行器
 // ---------------------------------------------------------------------------
@@ -935,8 +1012,72 @@ inline float3 obj_normal(device const GObject& O, float3 n) {
     return safe_norm(O.m0.xyz * n.x + O.m1.xyz * n.y + O.m2.xyz * n.z);
 }
 
+// オブジェクト空間とワールドの変換（kernel/geom/object.h）
+inline float3 obj_dir(device const GObject& O, float3 v) {          // オブジェクト → ワールド（向き）
+    return float3(dot(O.m0.xyz, v), dot(O.m1.xyz, v), dot(O.m2.xyz, v));
+}
+inline float3 obj_inv_dir(device const GObject& O, float3 v) {      // ワールド → オブジェクト（向き）
+    return float3(dot(O.i0.xyz, v), dot(O.i1.xyz, v), dot(O.i2.xyz, v));
+}
+inline float3 obj_pos(device const GObject& O, float3 p) {          // オブジェクト → ワールド（位置）
+    float4 q = float4(p, 1.0f);
+    return float3(dot(O.m0, q), dot(O.m1, q), dot(O.m2, q));
+}
+inline float3 obj_normal_to_world(device const GObject& O, float3 n) {
+    return safe_norm(O.i0.xyz * n.x + O.i1.xyz * n.y + O.i2.xyz * n.z);
+}
+
+// カメラ座標（Cycles の worldtocamera: x 右, y 上, z 前）
+inline float3 cam_dir(constant Uniforms& U, float3 v) {
+    return float3(dot(v, normalize(U.cam_right.xyz)), dot(v, normalize(U.cam_up.xyz)), dot(v, normalize(U.cam_fwd.xyz)));
+}
+inline float3 cam_dir_inv(constant Uniforms& U, float3 v) {
+    return normalize(U.cam_right.xyz) * v.x + normalize(U.cam_up.xyz) * v.y + normalize(U.cam_fwd.xyz) * v.z;
+}
+
+// Vector Transform（type 0 向き, 1 点, 2 法線。空間 0 ワールド, 1 オブジェクト, 2 カメラ）
+inline float3 vt_to_obj(device const GObject& O, float3 x, uint type) {
+    return type == 2u ? obj_normal(O, x) : type == 0u ? obj_inv_dir(O, x) : obj_point(O, x);
+}
+inline float3 vt_from_obj(device const GObject& O, float3 x, uint type) {
+    return type == 2u ? obj_normal_to_world(O, x) : type == 0u ? obj_dir(O, x) : obj_pos(O, x);
+}
+inline float3 vt_to_cam(constant Uniforms& U, float3 x, uint type) {
+    return type == 2u ? normalize(cam_dir(U, x)) : type == 0u ? cam_dir(U, x) : cam_dir(U, x - U.cam_pos.xyz);
+}
+inline float3 vt_from_cam(constant Uniforms& U, float3 x, uint type) {
+    return type == 2u ? normalize(cam_dir_inv(U, x)) : type == 0u ? cam_dir_inv(U, x) : cam_dir_inv(U, x) + U.cam_pos.xyz;
+}
+inline float3 vector_transform(constant Uniforms& U, device const GObject& O, float3 v, uint type, uint from, uint to) {
+    if (from == 0u) {
+        if (to == 2u) v = vt_to_cam(U, v, type);
+        else if (to == 1u) v = vt_to_obj(O, v, type);
+    } else if (from == 2u) {
+        if (to == 0u || to == 1u) v = vt_from_cam(U, v, type);
+        if (to == 1u) v = vt_to_obj(O, v, type);
+    } else {
+        if (to == 0u || to == 2u) v = vt_from_obj(O, v, type);
+        if (to == 2u) v = vt_to_cam(U, v, type);
+    }
+    return v;
+}
+
+// 三角形の 3 つの頂点（ワールド）
+inline void tri_corners(constant Scene& S, thread const ShadeCtx& C, thread float3* co) {
+    device const GMesh& M = S.meshes[C.mesh];
+    for (uint k = 0; k < 3u; k++) {
+        float3 p = float3(M.pos[3u * C.tri + k]);
+        if (C.xf != 0u) {
+            device const GInstance& I = S.insts[C.inst];
+            float4 q = float4(p, 1.0f);
+            p = float3(dot(I.m0, q), dot(I.m1, q), dot(I.m2, q));
+        }
+        co[k] = p;
+    }
+}
+
 // プログラムを最後まで実行する（結果はレジスタ R に残る）
-inline void run_prog(constant Scene& S, constant Uniforms& U, thread const ShadeCtx& C, uint4 prog, thread float4* R) {
+inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C, uint4 prog, thread float4* R) {
     device const uint* code = S.prog_code + prog.x * 16u;
     device const float4* K = S.prog_consts + prog.z;
     device const GObject& O = S.objects[C.obj];
@@ -1082,9 +1223,9 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread const Shade
                     }
                     case 6: v = 2.0f * dot(C.N, C.I) * C.N - C.I; break;
                     default: {
-                        // カメラ座標（Blender のカメラは -Z を向く）
+                        // カメラ座標（Cycles の worldtocamera: x 右, y 上, z 前）
                         float3 d = P - U.cam_pos.xyz;
-                        v = float3(dot(d, normalize(U.cam_right.xyz)), dot(d, normalize(U.cam_up.xyz)), -dot(d, normalize(U.cam_fwd.xyz)));
+                        v = float3(dot(d, normalize(U.cam_right.xyz)), dot(d, normalize(U.cam_up.xyz)), dot(d, normalize(U.cam_fwd.xyz)));
                         break;
                     }
                 }
@@ -1112,7 +1253,10 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread const Shade
                 }
                 break;
             }
-            case OP_OBJINFO: r = mode == 5u ? float4(O.gmul.w) : float4(O.m0.w, O.m1.w, O.m2.w, 0.0f); break;
+            case OP_OBJINFO:
+                r = mode == 5u ? float4(O.gmul.w) : mode == 1u ? float4(O.color.xyz, 1.0f) : mode == 2u ? float4(O.color.w)
+                                                                 : float4(O.m0.w, O.m1.w, O.m2.w, 0.0f);
+                break;
             case OP_LIGHTPATH: {
                 float v = 0.0f;
                 switch (mode) {
@@ -1258,6 +1402,166 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread const Shade
                 if (C.backfacing != 0u) N = -N;
                 if (all(N == 0.0f)) N = C.N;
                 r = float4(N, 0.0f);
+                break;
+            }
+            case OP_ATTR: {
+                // 属性: 名前のハッシュ w[3]。mode bit0-1 バンプのずらし方, bit2 無いときのアルファを 0 に
+                // 結果 1 = (色・ベクトル, Fac), 結果 2 = アルファ
+                uint variant = mode & 3u;
+                float4 o0 = 0.0f;
+                float alpha = (mode & 4u) != 0u ? 0.0f : 1.0f;
+                if (C.tri != 0xffffffffu) {
+                    device const GMesh& M = S.meshes[C.mesh];
+                    for (uint k = 0; k < M.nattr; k++) {
+                        uint2 inf = M.ainfo[k];
+                        if (inf.x != w[3]) continue;
+                        device const float4* D = M.attr + (k * M.ntri + C.tri) * 3u;
+                        // そのオブジェクトに無い属性はアルファを 0xffffffff にしてある
+                        if (as_type<uint>(D[0].w) == 0xffffffffu) break;
+                        float2 b = C.bary + (variant == 1u ? C.dbx : variant == 2u ? C.dby : float2(0.0f));
+                        float4 x = D[0] * (1.0f - b.x - b.y) + D[1] * b.x + D[2] * b.y;
+                        float fac = (inf.y & 1u) != 0u ? x.x : (x.x + x.y + x.z) * (1.0f / 3.0f);
+                        o0 = float4(x.xyz, fac);
+                        alpha = x.w;
+                        break;
+                    }
+                }
+                if (w[2] != OPD_NONE) R[min(w[2], MAX_REGS - 1u)] = float4(alpha);
+                r = o0;
+                break;
+            }
+            case OP_VROT: {
+                float3 v = AV(0), c = AV(1);
+                uint type = mode & 7u;
+                bool inv = (mode & 8u) != 0u;
+                float3 res;
+                if (type == 4u) {
+                    res = euler_rotate(AV(4), v - c, inv) + c;
+                } else {
+                    float3 axis = type == 1u ? float3(1, 0, 0) : type == 2u ? float3(0, 1, 0) : type == 3u ? float3(0, 0, 1) : AV(2);
+                    float al = type == 0u ? length(axis) : 1.0f;
+                    float ang = inv ? -AF(3) : AF(3);
+                    res = al != 0.0f ? rotate_around_axis(v - c, axis / al, ang) + c : v;
+                }
+                r = float4(res, 0.0f);
+                break;
+            }
+            case OP_VXFORM: r = float4(vector_transform(U, O, AV(0), mode & 3u, (mode >> 2) & 3u, (mode >> 4) & 3u), 0.0f); break;
+            case OP_BLACKBODY: r = float4(max(blackbody_rec709(AF(0)), 0.0f), 1.0f); break;
+            case OP_LUT: {
+                // 等間隔の表（波長など）: i = int((x - 最小) / 刻み)。外は 0、中は線形補間して負を切る
+                device const float4* T = K + w[4];
+                float ii = (AF(0) - as_type<float>(w[5])) * as_type<float>(w[6]);
+                int i = int(ii);
+                float3 c = 0.0f;
+                if (i >= 0 && i < int(mode)) {
+                    float t = ii - float(i);
+                    c = mix(T[i].xyz, T[i + 1].xyz, t);
+                }
+                r = float4(max(c, 0.0f), 1.0f);
+                break;
+            }
+            case OP_LFALLOFF: {
+                float st = AF(0), sm = AF(1), L = C.ray_length;
+                if (L >= 3.0e38f) { r = float4(st); break; }
+                if (mode == 1u) st *= L;
+                else if (mode == 2u) st *= L * L;
+                if (sm > 0.0f) st *= L * L / (sm + L * L);
+                r = float4(st);
+                break;
+            }
+            case OP_CAMDATA: {
+                float3 v = cam_dir(U, C.P - U.cam_pos.xyz);
+                r = mode == 0u ? float4(normalize(v), 0.0f) : mode == 1u ? float4(v.z) : float4(length(v));
+                break;
+            }
+            case OP_SETN: {
+                // 変位から作ったバンプの法線を、以後のノードが読むシェーディング法線にする
+                float3 n = AV(0);
+                float ln = length(n);
+                if (ln > 0.0f && isfinite(ln)) C.N = n / ln;
+                r = float4(C.N, 0.0f);
+                break;
+            }
+            case OP_DISP: {
+                float h = AF(0), mid = AF(1), sc = AF(2);
+                float3 n = (mode & 2u) != 0u ? AV(3) : C.N;
+                float3 dp;
+                if ((mode & 1u) != 0u) dp = obj_dir(O, obj_normal(O, n) * ((h - mid) * sc));
+                else dp = n * ((h - mid) * sc);
+                r = float4(dp, 0.0f);
+                break;
+            }
+            case OP_VDISP: {
+                float mid = AF(1), sc = AF(2);
+                float3 dp = (AV(0) - mid) * sc;
+                if (mode == 0u) {
+                    // タンジェント空間（UV マップのタンジェントと符号）
+                    float3 nn = obj_normal(O, C.N);
+                    float3 t = O.pass.y > 0.5f ? obj_inv_dir(O, C.T.xyz) : float3(1.0f, 0.0f, 0.0f);
+                    float3 b = safe_norm(cross(nn, t));
+                    if (O.pass.y > 0.5f) b *= C.T.w;
+                    dp = t * dp.x + nn * dp.y + b * dp.z;
+                }
+                if (mode != 2u) dp = obj_dir(O, dp);
+                r = float4(dp, 0.0f);
+                break;
+            }
+            case OP_CURVES: {
+                float fac = AF(0);
+                float4 c = A(1);
+                float mn = AF(2), rng = AF(3);
+                device const float4* T = K + w[7];
+                bool ex = (mode & 1u) != 0u;
+                const int n = 257;
+                if ((mode & 2u) != 0u) {
+                    float v = ramp_lookup(T, (c.x - mn) / rng, ex, n).x;
+                    r = float4((1.0f - fac) * c.x + fac * v);
+                } else {
+                    float3 rel = (c.xyz - mn) / rng;
+                    float3 v = float3(ramp_lookup(T, rel.x, ex, n).x, ramp_lookup(T, rel.y, ex, n).y, ramp_lookup(T, rel.z, ex, n).z);
+                    r = float4((1.0f - fac) * c.xyz + fac * v, c.w);
+                }
+                break;
+            }
+            case OP_TANGENT: {
+                float3 t;
+                if (mode == 3u) {
+                    if (O.pass.y < 0.5f) { r = 0.0f; break; }
+                    t = C.T.xyz;
+                } else {
+                    float3 g = obj_point(O, C.P) * O.gmul.xyz - O.gsub.xyz;
+                    t = mode == 0u ? float3(0.0f, -(g.z - 0.5f), g.y - 0.5f)
+                      : mode == 1u ? float3(-(g.z - 0.5f), 0.0f, g.x - 0.5f)
+                                   : float3(-(g.y - 0.5f), g.x - 0.5f, 0.0f);
+                    t = obj_normal_to_world(O, t);
+                }
+                r = float4(cross(C.N, safe_norm(cross(t, C.N))), 0.0f);
+                break;
+            }
+            case OP_WIRE: {
+                if (C.tri == 0xffffffffu) { r = 0.0f; break; }
+                float3 co[3];
+                tri_corners(S, C, co);
+                float3 P = nd_pos(C, (mode >> 4) & 3u);
+                float pw = 1.0f;
+                if ((mode & 1u) != 0u) {
+                    // 画素の大きさ: 幾何法線の接平面の微分を視線に垂直な面へ投影した長さの平均
+                    float3 a, b;
+                    orthonormals_c(C.Ng, a, b);
+                    a *= C.foot; b *= C.foot;
+                    pw = (length(a - dot(a, C.I) * C.I) + length(b - dot(b, C.I) * C.I)) * 0.5f;
+                }
+                pw *= 0.5f * AF(0);
+                pw *= pw;
+                float f = 0.0f;
+                for (int i = 0; i < 3; i++) {
+                    int i2 = i ? i - 1 : 2;
+                    float3 dir = P - co[i], edge = co[i] - co[i2];
+                    float3 crs = cross(edge, dir);
+                    if (dot(crs, crs) < dot(edge, edge) * pw) { f = 1.0f; break; }
+                }
+                r = float4(f);
                 break;
             }
             default: break;

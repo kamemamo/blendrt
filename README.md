@@ -319,6 +319,18 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
 - **ライトグループ**: 光源（ライト・発光するオブジェクト・ワールド）が受け手に届けた光を、グループごとの
   累積バッファにも足し、F12 で `Combined_<名前>` のパスにします。霧・ボリュームの中で散乱した光も振り分けます。
 
+### 足したノード（段階 10）
+- **属性**: Attribute（ジオメトリの種類）と Color Attribute ノードが読む属性を、メッシュごとにコーナー単位の
+  float4 で GPU に渡します。点・面・コーナーの属性、float / int / ベクトル / 2D / 色（バイトの色は sRGB から
+  リニアに）/ 四元数に対応。名前の空の Color Attribute はメッシュの既定のカラー属性を読みます。
+  無い属性は Cycles と同じく 0 になります。Object Info / Attribute の Color・Alpha はオブジェクトの色。
+- **計算ノード**: Vector Rotate、Vector Transform、Blackbody、Wavelength、Light Falloff、Camera Data、
+  Normal、Tangent、Wireframe、RGB / Vector / Float Curves を Cycles（と Blender の `colortools.cc`）から移植。
+- **Displacement / Vector Displacement**: マテリアル出力の Displacement につながった高さをバンプとして
+  法線に反映します（Cycles の「Bump Only」と同じ。「Displacement」「Displacement and Bump」も
+  バンプで近似して警告を出します）。
+- 直したもの: Texture Coordinate の Camera の z の向き（Cycles と同じく前が +）。
+
 ### 速さと精度（M3 Max）
 - heavy.blend（1920×1080・128 spp・162 万三角形）: 描画 2.73 秒、合計 3.21 秒（Cycles 5.73 秒）。
 - Cycles との差（0〜255 の平均絶対誤差）: test 1.22、features 1.63、heavy 0.96、nodes 0.95。
@@ -456,8 +468,9 @@ zstd 圧縮された .blend もそのまま読めます。
 |---|---|
 | テクスチャ | Noise（1〜4D、fBM / Multifractal / Hybrid / Ridged / Hetero Terrain、Distortion）、Voronoi（2D / 3D、F1 / F2 / Smooth F1 / 辺までの距離 / 球の半径、4 種類の距離）、Gradient、Checker、Wave、Magic、White Noise、Brick、Image（任意の座標で） |
 | 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma |
-| 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Random）、Light Path、Fresnel、Layer Weight |
-| 法線 | Bump（高さを 3 点で評価）、Normal Map |
+| 色・値（段階 10） | RGB Curves、Vector Curves、Float Curves、Blackbody、Wavelength、Vector Rotate、Vector Transform、Light Falloff |
+| 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Color / Alpha / Random）、Light Path、Fresnel、Layer Weight、Attribute（ジオメトリ）、Color Attribute、Camera Data、Tangent、Wireframe |
+| 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプとして） |
 | シェーダー | Mix Shader の係数が場所で変わる場合（数値の入力は点ごとに混ぜる）、Emission の強さが場所で変わる場合 |
 
 - **Generated 座標**: オブジェクトのテクスチャ空間（Blender の自動テクスチャ空間と同じ範囲）で求めます。
@@ -467,7 +480,7 @@ zstd 圧縮された .blend もそのまま読めます。
   光路長 × 1 画素の角度で同じ大きさの微分を作り、高さのノードを 3 回（その点・x 方向・y 方向）
   コンパイルして評価します。UV の微分は三角形の辺から求めます。
 - 近似・未対応: Voronoi の 1D / 4D は 3D で代用、カラーランプの B スプライン / カーディナル・HSV 補間は線形、
-  Geometry の Pointiness / Random Per Island、Object Info の Color / Alpha / Material Index、
+  Geometry の Pointiness / Random Per Island、Object Info の Material Index、
   Texture Coordinate の Window（Camera で代用）、Mix Shader の IOR・スペキュラー・コートなどの数値（平均）。
   どれも警告を出します。レジスタが足りない複雑なノードは、場所で変わる値を 0.5 にして警告します。
 
@@ -483,6 +496,26 @@ zstd 圧縮された .blend もそのまま読めます。
 このシーンでは Cycles より 1 割ほど遅くなります。Cycles はシェーダーごとに並べ替えてから評価する
 （波面方式）のに対し、blendrt は 1 つのカーネルの中で画素ごとに違うプログラムを実行するので、
 GPU のスレッドが分岐で待たされるためです。
+
+#### 段階 10 で足したノード
+
+- **属性の渡し方**: マテリアルをコンパイルするときに、Attribute / Color Attribute ノードが読む属性の名前を
+  集めます。メッシュを読むときにその名前の属性だけを取り出し、コーナーごとの float4 にして、メッシュの
+  バッファの後ろに並べます（属性ごとに `[k][コーナー]`）。名前は FNV-1a のハッシュで持ち、GPU は当たった
+  三角形の 3 コーナーの値を重心座標で補間します。CLI は .blend の属性（5.x の AttributeStorage と 4.x の
+  CustomData の両方）を、アドオンは `Mesh.attributes` を `foreach_get` で読みます。辺の属性は未対応（警告）。
+- **Displacement**: 高さを 3 回（その点・x 方向・y 方向）コンパイルし、Bump ノードと同じ計算で法線を
+  作って、表面のノードより前に法線を置き換えます（`OP_SETN`）。表面のノードが読む Normal はこの法線です。
+- **Curves**: Blender の `curvemap_make_table`（ベジエのハンドル・外挿）をそのまま移植し、257 点の表にして
+  GPU で線形補間します。
+- **Wavelength・Blackbody**: Cycles と同じ表（CIE の等色関数・黒体の近似式）を Rec.709 に変換して使います。
+  黒体の温度が定数なら CPU で色にします。
+
+検証シーン `scenes/nodes2.blend`（`scenes/make_nodes2_scene.py`、960×540・256 spp）:
+Cycles との平均絶対誤差（0〜255）は 0.53（CLI）、アドオンの F12 で 0.41。
+新しいノードだけを発光で描いて値を直接比べたシーンでは 0.21〜0.25（ほぼノイズ分）です。
+
+![上: Cycles / 下: blendrt](docs/nodes2_compare.png)
 
 ---
 
@@ -698,6 +731,9 @@ test・features・nodes は発光メッシュをライトツリーで選ぶ分�
 コードがあるだけでレジスタが増えて遅くなった分です。Cycles との差（0〜255 の平均絶対誤差）は変わりません
 （test 1.22、features 1.63、heavy 0.96、nodes 0.95）。1 章の表の時間は段階 8 のときの値です。
 
+段階 10（ノードを足した後）も段階 9 と交互に 3 回ずつ測りました。test 3.14 → 3.14 秒、features 4.61 → 4.79 秒（+4%）、
+heavy 4.61 → 4.69 秒（+2%）、nodes 4.66 → 4.68 秒で、4 つのシーンとも出力はビット単位で同じです。
+
 ---
 
 ## 10. できないこと・既知の差
@@ -707,12 +743,14 @@ test・features・nodes は発光メッシュをライトツリーで選ぶ分�
   （アドオンは評価後の形状を受け取るので効きます）。
 - CLI ではカーブ・テキスト・メタボールも未対応（アドオンでは描ける）。ポイントクラウド・ボリュームのオブジェクト
   （OpenVDB）・ヘアはどちらも未対応
-- 未対応のシェーダー: シーン、異方性、薄膜、OSL。
+- 未対応のシェーダー: シーン、異方性、薄膜、OSL（Tangent ノードの値は出せるが、使う BSDF が無い）。
 - ボリューム: 位相関数は Henyey-Greenstein だけ（Volume Scatter の Fournier-Forand・Draine・Rayleigh・Mie は HG で代用）。
   ワールドのボリュームは一様なものだけ。重なるボリュームは 4 つまで。場所で変わるボリュームは偏りのあるレイマーチング
   （最大 256 歩）で、Cycles の偏りのない方式とは細部が違います。Mix Shader の異方性は係数で重み付けした平均。
 - SSS: Burley の出口の候補は 1 本の光線で最大 8 個。
-  未対応のノード（Gabor、Sky、Attribute、Vector Rotate / Transform、Displacement など）は出力の既定値で代用します。
+  未対応のノード（Gabor、Sky、Ambient Occlusion、Bevel、Point Density など）は出力の既定値で代用します（警告を出す）。
+- Displacement は本当に形を動かさず、いつもバンプとして扱う。Attribute ノードのオブジェクト・ビューレイヤーの種類は
+  オブジェクトの色（`color`）だけ。Tangent の UV マップは描画に使う UV だけ。
 - Mix Shader は BSDF そのものを混ぜずに、パラメータを混ぜて 1 つの BSDF にする近似です。
 - CLI ではシャープ辺・カスタム法線は無視（面ごとのスムーズ設定のみ）。アドオンでは Blender が解決したコーナー法線を使う
 - タンジェントは三角形ごとに UV から計算（MikkTSpace ではない）
@@ -732,7 +770,7 @@ test・features・nodes は発光メッシュをライトツリーで選ぶ分�
 
 - **サブディビジョンサーフェスの実装**（Catmull-Clark。実ファイルで一番効く）
 - ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
-- Attribute ノード（頂点カラーなど）、Vector Rotate / Transform、Displacement
+- Gabor・Sky・Ambient Occlusion・Bevel のノード、本当に形を動かす Displacement（細分化とあわせて）
 - シーンに無い機能（ライトツリー・リンク・ライトグループ）のコードを Metal の関数定数で消したパイプラインを作る
   （段階 9 で heavy が約 15% 遅くなった分を取り戻す。切り替えのたびにシェーダーの作り直しが要るので、裏で作る）
 - MikkTSpace タンジェント

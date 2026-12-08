@@ -78,8 +78,10 @@ impl PyScene {
     /// positions: float32 (頂点数×3), corner_vert: int32 (コーナー数),
     /// tri_corners: int32 (三角形数×3), corner_normals: float32 (コーナー数×3),
     /// uvs: float32 (コーナー数×2) か None, tri_slot: int32 (三角形数)。
-    /// key（0 以外）を付けると、次からは add_mesh_ref(key) で GPU に載っている形状を使い回せる
-    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0))]
+    /// key（0 以外）を付けると、次からは add_mesh_ref(key) で GPU に載っている形状を使い回せる。
+    /// attrs は Attribute / Color Attribute ノードが読む属性の（名前, float2, float32 (コーナー数×4)）の並び。
+    /// 値は [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)、色はリニア）
+    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0, attrs=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_mesh(
         &self,
@@ -91,6 +93,7 @@ impl PyScene {
         uvs: Option<&Bound<'_, PyAny>>,
         tri_slot: &Bound<'_, PyAny>,
         key: u64,
+        attrs: Option<Vec<(String, bool, Bound<'_, PyAny>)>>,
     ) -> PyResult<usize> {
         let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
         let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
@@ -102,7 +105,12 @@ impl PyScene {
             None => None,
         };
         let tri_slot: Vec<u32> = to_vec::<i32>(py, tri_slot, "tri_slot")?.into_iter().map(|v| v.max(0) as u32).collect();
-        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot };
+        let mut av = Vec::new();
+        for (name, float2, data) in attrs.unwrap_or_default() {
+            let d = chunks::<4, f32>(to_vec(py, &data, "attrs")?, "attrs")?;
+            av.push((name, float2, d));
+        }
+        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, attrs: av };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }
 
@@ -114,8 +122,9 @@ impl PyScene {
     /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名。
     /// random_id は複製のインスタンスの乱数（DepsgraphObjectInstance.random_id）。無ければ name から Cycles と同じく作る
     /// pass_index はオブジェクトのパスインデックス（Object Index パス用）。
-    /// name はライトリンクでも使う。lightgroup はライトグループの番号（0 = なし、1 から）
-    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0, lightgroup=0))]
+    /// name はライトリンクでも使う。lightgroup はライトグループの番号（0 = なし、1 から）。
+    /// color はオブジェクトの色（Object Info の Color / Alpha）
+    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0, lightgroup=0, color=[1.0, 1.0, 1.0, 1.0]))]
     #[allow(clippy::too_many_arguments)]
     fn add_instance(
         &self,
@@ -126,10 +135,11 @@ impl PyScene {
         name: Option<String>,
         pass_index: u32,
         lightgroup: u32,
+        color: [f32; 4],
     ) -> PyResult<()> {
         let m = mat16(matrix, "matrix")?;
         let random = random_id.unwrap_or_else(|| name.as_deref().map(blendrt::scene::object_random_id).unwrap_or(0));
-        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index, name, lightgroup).map_err(err))
+        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index, name, lightgroup, color).map_err(err))
     }
 
     /// ライトリンク・シャドウリンク。emitter はライトか発光するオブジェクトの名前、

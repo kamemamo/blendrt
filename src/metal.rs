@@ -115,10 +115,12 @@ struct GObject {
     link: [u32; 4],
     /// 発光するオブジェクトとして: xy 照らすライトセット（64 bit）, zw 影を落とすシャドウセット（64 bit）
     mask: [u32; 4],
+    /// オブジェクトの色（Object Info の Color / Alpha）
+    color: [f32; 4],
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32, link: &ObjLink) -> GObject {
+fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32, link: &ObjLink, color: [f32; 4]) -> GObject {
     let inv = invert_affine(m);
     let mut o = GObject::default();
     for r in 0..3 {
@@ -134,6 +136,7 @@ fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: 
     o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, step, 0.0];
     o.link = [link.receiver_set, link.blocker_set, link.lightgroup, 0];
     o.mask = mask_words(link);
+    o.color = color;
     o
 }
 
@@ -233,6 +236,11 @@ struct GMesh {
     ntri: u32,
     /// bit0 src あり
     flags: u32,
+    /// 属性（属性ごとに三角形のコーナーの値 [f32; 4]）と、属性ごとの（名前のハッシュ, bit0 float2）
+    attr: u64,
+    ainfo: u64,
+    nattr: u32,
+    pad: u32,
 }
 
 /// シェーダーの `GInstance`: 形状を置く行列とマテリアル
@@ -400,7 +408,7 @@ fn merge_geometry(
     let queue = device.newCommandQueue().context("コマンドキューを作れません")?;
     let blas = build_blas(device, &queue, &[(&buf, ntri)])?.pop().context("BLAS を作れません")?;
     let a = buf.gpuAddress();
-    let table = GMesh { pos: a, nrm: 0, uv: 0, tan: 0, slot: 0, src: a + pos_bytes as u64, ntri: ntri as u32, flags: 2 };
+    let table = GMesh { pos: a, nrm: 0, uv: 0, tan: 0, slot: 0, src: a + pos_bytes as u64, ntri: ntri as u32, flags: 2, ..Default::default() };
     Ok((buf, blas, table))
 }
 
@@ -741,7 +749,7 @@ impl Renderer {
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
-        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link)).collect();
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link, o.color)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -770,7 +778,7 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
-            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link));
+            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link, inst.color));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -1545,7 +1553,13 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
         bail!("形状の配列の長さがそろっていません");
     }
     let has_src = g.tri_object.len() == n && n > 0;
-    // 各部分の先頭は 16 バイト境界にそろう（36n, 72n, 96n, 144n）。最後の 2 つは 4 バイト境界
+    if g.attrs.iter().any(|a| a.data.len() != nc) {
+        bail!("形状の属性の長さがコーナー数と違います");
+    }
+    // 属性の情報（名前のハッシュ, bit0 float2）
+    let ainfo: Vec<[u32; 2]> = g.attrs.iter().map(|a| [crate::scene::attr_hash(&a.name), a.float2 as u32]).collect();
+    // 各部分の先頭は 16 バイト境界にそろう（36n, 72n, 96n, 144n）。属性（float4）はその後ろに置くので、
+    // 16 バイト境界にそろえる詰め物を挟む
     let mut parts: Vec<&[u8]> = vec![
         bytes_of(&g.positions),
         bytes_of(&g.normals),
@@ -1556,12 +1570,19 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
     if has_src {
         parts.push(bytes_of(&g.tri_object));
     }
+    let head: usize = parts.iter().map(|p| p.len()).sum();
+    let pad = [0u8; 16];
+    parts.push(&pad[..(16 - head % 16) % 16]);
+    for a in &g.attrs {
+        parts.push(bytes_of(&a.data));
+    }
+    parts.push(bytes_of(&ainfo));
     let total: usize = parts.iter().map(|p| p.len()).sum();
     let buf = device
         .newBufferWithLength_options(total.max(16), MTLResourceOptions::StorageModeShared)
         .context("GPU バッファを確保できません")?;
     let base = buf.contents().as_ptr() as *mut u8;
-    let mut offs = [0u64; 6];
+    let mut offs = vec![0u64; parts.len()];
     let mut off = 0usize;
     for (i, p) in parts.iter().enumerate() {
         offs[i] = off as u64;
@@ -1578,6 +1599,10 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
         src: if has_src { a + offs[5] } else { 0 },
         ntri: n as u32,
         flags: has_src as u32,
+        attr: if g.attrs.is_empty() { 0 } else { a + offs[parts.len() - 1 - g.attrs.len()] },
+        ainfo: a + offs[parts.len() - 1],
+        nattr: g.attrs.len() as u32,
+        pad: 0,
     };
     Ok((buf, table))
 }

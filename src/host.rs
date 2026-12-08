@@ -6,7 +6,7 @@
 use crate::blend::BlendFile;
 use crate::math::*;
 use crate::scene::{
-    compute_tangents, load_material_lib, make_light, resolve_links, Camera, Geometry, Light, LightKind, LightShape,
+    compute_tangents, load_material_lib, make_light, resolve_links, Camera, GeoAttr, Geometry, Light, LightKind, LightShape,
     LinkDef, MaterialLib, ObjLink, Scene, SceneInstance, SceneMesh, Settings, World,
 };
 use anyhow::{bail, Result};
@@ -25,6 +25,8 @@ pub struct MeshData {
     pub uvs: Option<Vec<[f32; 2]>>,
     /// 三角形ごとのマテリアルスロット番号
     pub tri_slot: Vec<u32>,
+    /// 属性（名前, float2, コーナーごとの [x, y, z, アルファ]）
+    pub attrs: Vec<(String, bool, Vec<[f32; 4]>)>,
 }
 
 struct Instance {
@@ -39,6 +41,8 @@ struct Instance {
     pass_index: u32,
     /// オブジェクト名（ライトリンクで使う）
     name: Option<String>,
+    /// オブジェクトの色（Object Info の Color / Alpha）
+    color: [f32; 4],
     /// ライトグループ（0 = なし、1 から）
     lightgroup: u32,
 }
@@ -140,6 +144,9 @@ impl HostScene {
                 bail!("UV の数がコーナー数と違います");
             }
         }
+        if m.attrs.iter().any(|a| a.2.len() != m.corner_vert.len()) {
+            bail!("属性の数がコーナー数と違います");
+        }
         if m.tri_slot.len() != m.tri_corners.len() {
             bail!("三角形のマテリアル番号の数が三角形の数と違います");
         }
@@ -171,11 +178,12 @@ impl HostScene {
         pass_index: u32,
         name: Option<String>,
         lightgroup: u32,
+        color: [f32; 4],
     ) -> Result<()> {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup, color });
         Ok(())
     }
 
@@ -318,7 +326,7 @@ impl HostScene {
                 }
                 let mut link = inst.name.as_deref().and_then(|n| link_table.get(n)).copied().unwrap_or_default();
                 link.lightgroup = inst.lightgroup;
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link, color: inst.color }
             })
             .collect();
         for l in &mut self.lights {
@@ -390,5 +398,14 @@ fn mesh_geometry(me: &MeshData) -> Geometry {
     }
     compute_tangents(&mut geo, 0, me.uvs.is_some());
     geo.has_uv = me.uvs.is_some();
+    geo.attrs = me
+        .attrs
+        .iter()
+        .map(|(name, float2, vals)| GeoAttr {
+            name: name.clone(),
+            float2: *float2,
+            data: me.tri_corners.iter().flat_map(|tc| tc.map(|c| vals[c as usize])).collect(),
+        })
+        .collect();
     geo
 }

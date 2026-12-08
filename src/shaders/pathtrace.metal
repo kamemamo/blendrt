@@ -113,6 +113,7 @@ struct Hit {
     uint   inst;    // インスタンス番号
     uint   tri;     // 形状の中の三角形番号
     uint   mat;
+    float2 bary;    // 重心座標（2 番目・3 番目のコーナーの重み）
 };
 
 // 1 つの形状（ローカル座標、三角形のコーナーごと）
@@ -126,6 +127,10 @@ struct GMesh {
                                         // 合わせた形状（flags bit1）では、三角形ごとの（メンバー番号, 元の三角形番号）
     uint ntri;
     uint flags;
+    device const float4*        attr;   // 属性（Attribute ノード用）: 属性ごとに三角形のコーナーの値を並べる
+    device const uint2*         ainfo;  // 属性ごとの（名前のハッシュ, bit0 float2）
+    uint nattr;
+    uint pad;
 };
 
 // Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -137,6 +142,7 @@ struct GObject {
     float4 pass;         // x パスインデックス, y UV マップあり（1 / 0）
     uint4  link;         // x 受け手のライトセット, y 遮る側のシャドウセット, z ライトグループ（0 = なし）
     uint4  mask;         // 発光するオブジェクトとして: xy 照らすライトセット, zw 影を落とすシャドウセット
+    float4 color;        // オブジェクトの色（Object Info の Color / Alpha）
 };
 
 // 形状を置くインスタンス
@@ -872,6 +878,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     h.inst = inst;
     h.tri = t;
     h.mat = tri_material(s, I, M, t);
+    h.bary = b;
     float w0 = 1.0f - b.x - b.y;
     float3 p0 = xf_point<Inst>(I, float3(M.pos[3 * t]));
     float3 p1 = xf_point<Inst>(I, float3(M.pos[3 * t + 1]));
@@ -940,6 +947,9 @@ inline ShadeCtx make_ctx(constant Scene& s, thread const Hit& h, float3 wo, thre
     C.depth = pi.depth;
     C.trans_depth = pi.trans_depth;
     C.dPdx = 0.0f; C.dPdy = 0.0f; C.duvdx = 0.0f; C.duvdy = 0.0f;
+    C.inst = h.inst; C.mesh = I.info.x; C.tri = h.tri; C.xf = Inst ? 1u : 0u;
+    C.foot = pi.foot;
+    C.bary = h.bary; C.dbx = 0.0f; C.dby = 0.0f;
     if (bump_fw > 0.0f) {
         // Cycles と同じく幾何法線の接平面に広がりの大きさの微分を作り、フィルタ幅だけずらす
         float3 a, b;
@@ -956,10 +966,13 @@ inline ShadeCtx make_ctx(constant Scene& s, thread const Hit& h, float3 wo, thre
         float det = a11 * a22 - a12 * a12;
         if (abs(det) > 1e-30f) {
             float inv = 1.0f / det;
+            // 位置のずれを辺の向きに分ける（= 重心座標のずれ）
             float b1 = dot(C.dPdx, e1), b2 = dot(C.dPdx, e2);
-            C.duvdx = t1 * ((a22 * b1 - a12 * b2) * inv) + t2 * ((a11 * b2 - a12 * b1) * inv);
+            C.dbx = float2((a22 * b1 - a12 * b2) * inv, (a11 * b2 - a12 * b1) * inv);
             b1 = dot(C.dPdy, e1); b2 = dot(C.dPdy, e2);
-            C.duvdy = t1 * ((a22 * b1 - a12 * b2) * inv) + t2 * ((a11 * b2 - a12 * b1) * inv);
+            C.dby = float2((a22 * b1 - a12 * b2) * inv, (a11 * b2 - a12 * b1) * inv);
+            C.duvdx = t1 * C.dbx.x + t2 * C.dbx.y;
+            C.duvdy = t1 * C.dby.x + t2 * C.dby.y;
         }
     }
     return C;
@@ -1181,6 +1194,8 @@ __attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms&
             C.uv = 0.0f;
             C.dPdx = 0.0f; C.dPdy = 0.0f; C.duvdx = 0.0f; C.duvdy = 0.0f;
             C.obj = vs.obj[i];
+            C.inst = 0u; C.mesh = 0u; C.tri = 0xffffffffu; C.xf = 0u; C.foot = 0.0f;
+            C.bary = 0.0f; C.dbx = 0.0f; C.dby = 0.0f;
             C.backfacing = 0u;
             C.path = pi.path;
             C.ray_length = pi.ray_length;

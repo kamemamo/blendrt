@@ -49,6 +49,19 @@ pub const OP_FRESNEL: u32 = 31;
 pub const OP_LAYERW: u32 = 32;
 pub const OP_BUMP: u32 = 33;
 pub const OP_NORMALMAP: u32 = 34;
+pub const OP_ATTR: u32 = 35;
+pub const OP_VROT: u32 = 36;
+pub const OP_VXFORM: u32 = 37;
+pub const OP_BLACKBODY: u32 = 38;
+pub const OP_LUT: u32 = 39;
+pub const OP_LFALLOFF: u32 = 40;
+pub const OP_CAMDATA: u32 = 41;
+pub const OP_SETN: u32 = 42;
+pub const OP_DISP: u32 = 43;
+pub const OP_VDISP: u32 = 44;
+pub const OP_CURVES: u32 = 45;
+pub const OP_TANGENT: u32 = 46;
+pub const OP_WIRE: u32 = 47;
 
 /// GPU のレジスタ数
 pub const MAX_REGS: usize = 32;
@@ -114,6 +127,8 @@ pub struct Builder {
     kmap: HashMap<[u32; 4], u32>,
     nval: u32,
     pub flags: u32,
+    /// 結果を読まれなくても残す命令の値（シェーディング法線を書き換える命令など）
+    keep: Vec<u32>,
 }
 
 impl Builder {
@@ -155,6 +170,14 @@ impl Builder {
         self.insts.push(PInst { op: op | (mode << 8), dst, args: args.to_vec() });
         dst
     }
+    /// 命令を 1 つ出す（引数はすべてオペランド）
+    pub fn emit_op(&mut self, op: u32, mode: u32, args: &[u32]) -> u32 {
+        self.emit1(op, mode, args)
+    }
+    /// 結果を読まれなくても命令を残す
+    pub fn keep(&mut self, o: u32) {
+        self.keep.push(o);
+    }
     fn emit1(&mut self, op: u32, mode: u32, args: &[u32]) -> u32 {
         let a: Vec<Arg> = args.iter().map(|&o| Arg::O(o)).collect();
         self.emit(op, mode, &a, 1)[0]
@@ -167,6 +190,8 @@ impl Builder {
         let idx = |o: u32| (o & IDX_MASK) as usize;
         // 使われない命令を除く
         let mut need = vec![false; self.nval as usize];
+        let outputs: Vec<u32> = outputs.iter().chain(self.keep.iter()).copied().collect();
+        let outputs = outputs.as_slice();
         for &o in outputs {
             if is_val(o) {
                 need[idx(o)] = true;
@@ -285,7 +310,9 @@ pub struct Cx<'a, 'l> {
     children: HashMap<(usize, usize), usize>,
     memo: HashMap<(usize, usize, String, u8), Val>,
     /// バンプ用: 0 = その点, 1/2 = 少しずらした点で評価する
-    variant: u8,
+    pub variant: u8,
+    /// Attribute / Color Attribute ノードが読む属性の名前
+    pub attrs: Vec<String>,
 }
 
 impl<'a, 'l> Cx<'a, 'l> {
@@ -297,7 +324,58 @@ impl<'a, 'l> Cx<'a, 'l> {
             children: HashMap::new(),
             memo: HashMap::new(),
             variant: 0,
+            attrs: Vec::new(),
         }
+    }
+
+    /// 求めた値の覚えを捨てる（シェーディング法線を書き換えた後は、同じノードも計算し直す）
+    pub fn reset_memo(&mut self) {
+        self.memo.clear();
+    }
+
+    /// 属性を読む命令（[色・ベクトル + Fac, アルファ]）。missing_alpha0 は無いときのアルファを 0 にする
+    fn attr_op(&mut self, fr: usize, n: &View<'a>, name: String, missing_alpha0: bool) -> [u32; 2] {
+        let key0 = (fr, n.off, "__attr0".to_string(), self.variant);
+        let key1 = (fr, n.off, "__attr1".to_string(), self.variant);
+        if let (Some(a), Some(b)) = (self.memo.get(&key0), self.memo.get(&key1)) {
+            return [a.o, b.o];
+        }
+        if !self.attrs.contains(&name) {
+            self.attrs.push(name.clone());
+        }
+        let mode = self.variant as u32 | ((missing_alpha0 as u32) << 2);
+        let d = self.b.emit(OP_ATTR, mode, &[Arg::Raw(attr_hash(&name))], 2);
+        self.memo.insert(key0, Val { o: d[0], ty: Ty::C });
+        self.memo.insert(key1, Val { o: d[1], ty: Ty::F });
+        d
+    }
+
+    /// カーブ（RGB / Vector / Float Curves）の命令
+    fn curves_op(&mut self, n: &View<'a>, fac: u32, inp: u32, kind: u32) -> u32 {
+        let Some(st) = n.deref("storage") else { return inp };
+        let map = super::curves::Mapping::read(&st);
+        let ncurves = [4, 3, 1][kind as usize];
+        let (lo, hi) = map.minmax(ncurves);
+        let range = hi - lo;
+        let size = super::curves::RAMP_TABLE_SIZE;
+        let table: Vec<[f32; 4]> = (0..=size)
+            .map(|i| {
+                let t = lo + i as f32 / size as f32 * range;
+                match kind {
+                    0 => {
+                        let ti = map.eval(3, t);
+                        [map.eval(0, ti), map.eval(1, ti), map.eval(2, ti), 0.0]
+                    }
+                    1 => [map.eval(0, t), map.eval(1, t), map.eval(2, t), 0.0],
+                    _ => [map.eval(0, t); 4],
+                }
+            })
+            .collect();
+        let k = self.b.table(&table);
+        let mn = self.b.kf(lo);
+        let rg = self.b.kf(range);
+        let mode = map.extrapolate() as u32 | (((kind == 2) as u32) << 1);
+        self.b.emit(OP_CURVES, mode, &[Arg::O(fac), Arg::O(inp), Arg::O(mn), Arg::O(rg), Arg::Raw(k)], 1)[0]
     }
 
     pub fn warn(&mut self, s: String) {
@@ -738,8 +816,8 @@ impl<'a, 'l> Cx<'a, 'l> {
             "ShaderNodeObjectInfo" => match out {
                 "Location" => val(self.b.emit1(OP_OBJINFO, 0, &[]), V),
                 "Random" => val(self.b.emit1(OP_OBJINFO, 5, &[]), F),
-                "Color" => val(self.b.konst([1.0; 4]), C),
-                "Alpha" => val(self.b.kf(1.0), F),
+                "Color" => val(self.b.emit1(OP_OBJINFO, 1, &[]), C),
+                "Alpha" => val(self.b.emit1(OP_OBJINFO, 2, &[]), F),
                 _ => val(self.b.kf(0.0), F),
             },
             "ShaderNodeLightPath" => {
@@ -969,6 +1047,159 @@ impl<'a, 'l> Cx<'a, 'l> {
                 let c = self.inp(fr, n, "Color", C);
                 val(self.b.emit1(OP_NORMALMAP, dx as u32, &[s, c]), V)
             }
+            "ShaderNodeAttribute" => {
+                let name = st.and_then(|s| s.string("name")).unwrap_or_default();
+                let ty = sti("type", 0);
+                if ty != 0 {
+                    // オブジェクト・インスタンサーの属性は Object の色だけ
+                    if (ty == 1 || ty == 2) && name == "color" {
+                        let c = self.b.emit1(OP_OBJINFO, 1, &[]);
+                        return match out {
+                            "Fac" => {
+                                let t = self.b.kf(1.0 / 3.0);
+                                let z = self.b.kf(0.0);
+                                let s3 = self.b.emit1(OP_VMATH, 7, &[c, t, z, z]);
+                                val(s3, F)
+                            }
+                            "Alpha" => val(self.b.emit1(OP_OBJINFO, 2, &[]), F),
+                            "Vector" => val(c, V),
+                            _ => val(c, C),
+                        };
+                    }
+                    self.warn(format!("Attribute ノードの属性「{}」（オブジェクト・ビューレイヤーの種類）は未対応です（0 にします）", name));
+                    return match out {
+                        "Alpha" => val(self.b.kf(1.0), F),
+                        "Fac" => val(self.b.kf(0.0), F),
+                        _ => val(self.b.konst([0.0, 0.0, 0.0, 1.0]), sock_ty(n, out, true)),
+                    };
+                }
+                let d = self.attr_op(fr, n, name, false);
+                match out {
+                    "Fac" => val(opd_ch(d[0], 3), F),
+                    "Alpha" => val(d[1], F),
+                    "Vector" => val(d[0], V),
+                    _ => val(d[0], C),
+                }
+            }
+            "ShaderNodeVertexColor" => {
+                let name = st.and_then(|s| s.string("layer_name")).unwrap_or_default();
+                let name = if name.is_empty() { DEFAULT_COLOR_ATTR.to_string() } else { name };
+                let d = self.attr_op(fr, n, name, true);
+                if out == "Alpha" {
+                    val(d[1], F)
+                } else {
+                    val(d[0], C)
+                }
+            }
+            "ShaderNodeVectorRotate" => {
+                let v = self.inp(fr, n, "Vector", V);
+                let c = self.inp(fr, n, "Center", V);
+                let a = self.inp(fr, n, "Axis", V);
+                let ang = self.inp(fr, n, "Angle", F);
+                let r = self.inp(fr, n, "Rotation", V);
+                val(self.b.emit1(OP_VROT, c1.min(4) | ((c2 & 1) << 3), &[v, c, a, ang, r]), V)
+            }
+            "ShaderNodeVectorTransform" => {
+                let v = self.inp(fr, n, "Vector", V);
+                let (ty, from, to) = (sti("type", 0).min(2), sti("convert_from", 0).min(2), sti("convert_to", 1).min(2));
+                val(self.b.emit1(OP_VXFORM, ty | (from << 2) | (to << 4), &[v]), V)
+            }
+            "ShaderNodeBlackbody" => {
+                let t = self.inp(fr, n, "Temperature", F);
+                if let Some(k) = self.b.const_value(t) {
+                    let c = super::blackbody_rec709(k[0]).map(|x| x.max(0.0));
+                    return val(self.b.konst([c[0], c[1], c[2], 1.0]), C);
+                }
+                val(self.b.emit1(OP_BLACKBODY, 0, &[t]), C)
+            }
+            "ShaderNodeWavelength" => {
+                let l = self.inp(fr, n, "Wavelength", F);
+                let rows: Vec<[f32; 4]> = CIE_COLOR_MATCH
+                    .iter()
+                    .map(|x| {
+                        let r: [f32; 3] = std::array::from_fn(|k| (XYZ_TO_REC709[k][0] * x[0] + XYZ_TO_REC709[k][1] * x[1] + XYZ_TO_REC709[k][2] * x[2]) / 2.52);
+                        [r[0], r[1], r[2], 1.0]
+                    })
+                    .collect();
+                let k = self.b.table(&rows);
+                let nres = (rows.len() - 1) as u32;
+                val(self.b.emit(OP_LUT, nres, &[Arg::O(l), Arg::Raw(k), Arg::Raw(380f32.to_bits()), Arg::Raw(0.2f32.to_bits())], 1)[0], C)
+            }
+            "ShaderNodeLightFalloff" => {
+                let st_ = self.inp(fr, n, "Strength", F);
+                let sm = self.inp(fr, n, "Smooth", F);
+                let mode = match out {
+                    "Linear" => 1,
+                    "Constant" => 2,
+                    _ => 0,
+                };
+                val(self.b.emit1(OP_LFALLOFF, mode, &[st_, sm]), F)
+            }
+            "ShaderNodeCameraData" => match out {
+                "View Z Depth" => val(self.b.emit1(OP_CAMDATA, 1, &[]), F),
+                "View Distance" => val(self.b.emit1(OP_CAMDATA, 2, &[]), F),
+                _ => val(self.b.emit1(OP_CAMDATA, 0, &[]), V),
+            },
+            "ShaderNodeNormal" => {
+                let d = socket_default(n, "Normal", true).unwrap_or([0.0, 0.0, 1.0, 0.0]);
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let dir = if l > 0.0 { [d[0] / l, d[1] / l, d[2] / l, 0.0] } else { [0.0; 4] };
+                let k = self.b.konst(dir);
+                if out == "Dot" {
+                    let nin = self.inp(fr, n, "Normal", V);
+                    let z = self.b.kf(0.0);
+                    let nn = self.b.emit1(OP_VMATH, 11, &[nin, z, z, z]);
+                    val(self.b.emit1(OP_VMATH, 7, &[k, nn, z, z]), F)
+                } else {
+                    val(k, V)
+                }
+            }
+            "ShaderNodeTangent" => {
+                let dir = sti("direction_type", 0);
+                let axis = sti("axis", 2).min(2);
+                if dir == 1 {
+                    let uv = st.and_then(|s| s.string("uv_map")).unwrap_or_default();
+                    if !uv.is_empty() {
+                        self.warn(format!("Tangent ノードの UV マップ「{}」は既定の UV マップで代用します", uv));
+                    }
+                }
+                val(self.b.emit1(OP_TANGENT, if dir == 1 { 3 } else { axis }, &[]), V)
+            }
+            "ShaderNodeWireframe" => {
+                let size = self.inp(fr, n, "Size", F);
+                let v = self.variant as u32;
+                val(self.b.emit1(OP_WIRE, (c1 & 1) | (v << 4), &[size]), F)
+            }
+            "ShaderNodeDisplacement" => {
+                let h = self.inp(fr, n, "Height", F);
+                let mid = self.inp(fr, n, "Midlevel", F);
+                let sc = self.inp(fr, n, "Scale", F);
+                let has_n = self.linked(fr, n, "Normal");
+                let nn = if has_n { self.inp(fr, n, "Normal", V) } else { self.b.kf(0.0) };
+                let mode = (c1 == 1) as u32 | ((has_n as u32) << 1);
+                val(self.b.emit1(OP_DISP, mode, &[h, mid, sc, nn]), V)
+            }
+            "ShaderNodeVectorDisplacement" => {
+                let v = self.inp(fr, n, "Vector", C);
+                let mid = self.inp(fr, n, "Midlevel", F);
+                let sc = self.inp(fr, n, "Scale", F);
+                val(self.b.emit1(OP_VDISP, c1.min(2), &[v, mid, sc]), V)
+            }
+            "ShaderNodeRGBCurve" => {
+                let fac = self.inp(fr, n, "Fac", F);
+                let c = self.inp(fr, n, "Color", C);
+                val(self.curves_op(n, fac, c, 0), C)
+            }
+            "ShaderNodeVectorCurve" => {
+                let fac = self.inp(fr, n, "Fac", F);
+                let v = self.inp(fr, n, "Vector", V);
+                val(self.curves_op(n, fac, v, 1), V)
+            }
+            "ShaderNodeFloatCurve" => {
+                let fac = self.inp(fr, n, "Factor", F);
+                let v = self.inp(fr, n, "Value", F);
+                val(self.curves_op(n, fac, v, 2), F)
+            }
             other => self.unsupported(n, out, other),
         }
     }
@@ -1061,3 +1292,35 @@ pub fn invert_affine(m: &M4) -> M4 {
     }
     out
 }
+
+/// CIE 1931 等色関数（380〜780 nm、5 nm 刻み。Cycles の kernel/tables.h）
+const CIE_COLOR_MATCH: [[f32; 3]; 81] = [
+    [0.0014, 0.0, 0.0065], [0.0022, 0.0001, 0.0105], [0.0042, 0.0001, 0.0201], [0.0076, 0.0002, 0.0362],
+    [0.0143, 0.0004, 0.0679], [0.0232, 0.0006, 0.1102], [0.0435, 0.0012, 0.2074], [0.0776, 0.0022, 0.3713],
+    [0.1344, 0.004, 0.6456], [0.2148, 0.0073, 1.0391], [0.2839, 0.0116, 1.3856], [0.3285, 0.0168, 1.623],
+    [0.3483, 0.023, 1.7471], [0.3481, 0.0298, 1.7826], [0.3362, 0.038, 1.7721], [0.3187, 0.048, 1.7441],
+    [0.2908, 0.06, 1.6692], [0.2511, 0.0739, 1.5281], [0.1954, 0.091, 1.2876], [0.1421, 0.1126, 1.0419],
+    [0.0956, 0.139, 0.813], [0.058, 0.1693, 0.6162], [0.032, 0.208, 0.4652], [0.0147, 0.2586, 0.3533],
+    [0.0049, 0.323, 0.272], [0.0024, 0.4073, 0.2123], [0.0093, 0.503, 0.1582], [0.0291, 0.6082, 0.1117],
+    [0.0633, 0.71, 0.0782], [0.1096, 0.7932, 0.0573], [0.1655, 0.862, 0.0422], [0.2257, 0.9149, 0.0298],
+    [0.2904, 0.954, 0.0203], [0.3597, 0.9803, 0.0134], [0.4334, 0.995, 0.0087], [0.5121, 1.0, 0.0057],
+    [0.5945, 0.995, 0.0039], [0.6784, 0.9786, 0.0027], [0.7621, 0.952, 0.0021], [0.8425, 0.9154, 0.0018],
+    [0.9163, 0.87, 0.0017], [0.9786, 0.8163, 0.0014], [1.0263, 0.757, 0.0011], [1.0567, 0.6949, 0.001],
+    [1.0622, 0.631, 0.0008], [1.0456, 0.5668, 0.0006], [1.0026, 0.503, 0.0003], [0.9384, 0.4412, 0.0002],
+    [0.8544, 0.381, 0.0002], [0.7514, 0.321, 0.0001], [0.6424, 0.265, 0.0], [0.5419, 0.217, 0.0],
+    [0.4479, 0.175, 0.0], [0.3608, 0.1382, 0.0], [0.2835, 0.107, 0.0], [0.2187, 0.0816, 0.0],
+    [0.1649, 0.061, 0.0], [0.1212, 0.0446, 0.0], [0.0874, 0.032, 0.0], [0.0636, 0.0232, 0.0],
+    [0.0468, 0.017, 0.0], [0.0329, 0.0119, 0.0], [0.0227, 0.0082, 0.0], [0.0158, 0.0057, 0.0],
+    [0.0114, 0.0041, 0.0], [0.0081, 0.0029, 0.0], [0.0058, 0.0021, 0.0], [0.0041, 0.0015, 0.0],
+    [0.0029, 0.001, 0.0], [0.002, 0.0007, 0.0], [0.0014, 0.0005, 0.0], [0.001, 0.0004, 0.0],
+    [0.0007, 0.0002, 0.0], [0.0005, 0.0002, 0.0], [0.0003, 0.0001, 0.0], [0.0002, 0.0001, 0.0],
+    [0.0002, 0.0001, 0.0], [0.0001, 0.0, 0.0], [0.0001, 0.0, 0.0], [0.0001, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+];
+
+/// Blender の XYZ → シーンリニア（Linear Rec.709）。OCIO の aces_interchange から求めたもの
+const XYZ_TO_REC709: [[f32; 3]; 3] = [
+    [3.209712796, -1.557516836, -0.495827807],
+    [-0.97098714, 1.885172979, 0.039485692],
+    [0.05971689, -0.210083065, 1.143105897],
+];

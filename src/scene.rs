@@ -9,6 +9,7 @@ use crate::math::*;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+mod curves;
 mod links;
 mod nodes;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
@@ -123,6 +124,8 @@ pub struct Material {
     pub volume: Option<Volume>,
     /// サーフェスが未接続でボリュームだけある（面は光をそのまま通す）
     pub volume_only: bool,
+    /// ノードプログラムが読む属性の名前（形状から GPU に載せるもの）
+    pub attrs: Vec<String>,
 }
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
@@ -191,6 +194,7 @@ impl Default for Material {
             sss: Subsurface::default(),
             volume: None,
             volume_only: false,
+            attrs: Vec::new(),
         }
     }
 }
@@ -255,6 +259,7 @@ impl Material {
             },
             volume: None,
             volume_only: false,
+            attrs: Vec::new(),
         }
     }
 }
@@ -412,6 +417,58 @@ pub struct Geometry {
     pub tri_object: Vec<u32>,
     /// UV マップがある（無ければ UV パスは 0）
     pub has_uv: bool,
+    /// Attribute / Color Attribute ノードが読む属性（コーナーごと）
+    pub attrs: Vec<GeoAttr>,
+}
+
+/// 形状の属性 1 つ。コーナーごとに [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)）。
+/// そのオブジェクトに無い属性のコーナーはアルファのビットを 0xffffffff にする（ATTR_MISSING）
+#[derive(Clone, Debug)]
+pub struct GeoAttr {
+    pub name: String,
+    /// float2（Fac は x。それ以外は 3 成分の平均）
+    pub float2: bool,
+    pub data: Vec<[f32; 4]>,
+}
+
+/// そのオブジェクトに無い属性の値
+pub const ATTR_MISSING: [f32; 4] = [0.0, 0.0, 0.0, f32::from_bits(0xffff_ffff)];
+
+/// Color Attribute ノードの名前なし（既定のカラー属性）を表す名前
+pub const DEFAULT_COLOR_ATTR: &str = "\u{1}default_color";
+
+/// 属性の名前のハッシュ（FNV-1a。ノードプログラムと形状の属性で同じもの）
+pub fn attr_hash(name: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+impl Geometry {
+    /// start 以降のコーナーに属性を足す（new の各 data は start 以降の分）。
+    /// 前のコーナーに無い属性・今回無い属性は ATTR_MISSING で埋める
+    pub fn append_attrs(&mut self, start: usize, new: Vec<GeoAttr>) {
+        let end = self.positions.len();
+        for n in new {
+            match self.attrs.iter_mut().find(|a| a.name == n.name) {
+                Some(a) => {
+                    a.data.resize(start, ATTR_MISSING);
+                    a.data.extend(n.data);
+                }
+                None => {
+                    let mut data = vec![ATTR_MISSING; start];
+                    data.extend(n.data);
+                    self.attrs.push(GeoAttr { name: n.name, float2: n.float2, data });
+                }
+            }
+        }
+        for a in &mut self.attrs {
+            a.data.resize(end, ATTR_MISSING);
+        }
+    }
 }
 
 /// 展開した形状の元のオブジェクト（Object 座標・Generated 座標・Object Info に使う）
@@ -430,6 +487,8 @@ pub struct ObjectInfo {
     pub has_uv: bool,
     /// ライトリンク（受け手・遮る側のセット、発光するときのマスク）とライトグループ
     pub link: ObjLink,
+    /// オブジェクトの色（Object Info の Color / Alpha）
+    pub color: [f32; 4],
 }
 
 /// 形状の範囲から Blender の自動テクスチャ空間（中心・半径）を求める（BKE_mesh_texspace_calc）
@@ -539,6 +598,7 @@ impl Scene {
                 pass_index: inst.pass_index,
                 has_uv: src.has_uv,
                 link: inst.link,
+                color: inst.color,
             });
             let m = &inst.matrix;
             // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
@@ -553,6 +613,7 @@ impl Scene {
             ];
             let xn = |n: V3| -> V3 { normalize(mul(std::array::from_fn(|r| cof[r][0] * n[0] + cof[r][1] * n[1] + cof[r][2] * n[2]), sgn)) };
             let ns = inst.materials.len().max(1);
+            let start = geo.positions.len();
             for t in 0..src.tri_count() {
                 let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
                 for k in order {
@@ -568,10 +629,23 @@ impl Scene {
                 geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
                 geo.tri_object.push(oi);
             }
+            if !src.attrs.is_empty() || !geo.attrs.is_empty() {
+                let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
+                let new = src
+                    .attrs
+                    .iter()
+                    .map(|a| GeoAttr {
+                        name: a.name.clone(),
+                        float2: a.float2,
+                        data: (0..src.tri_count()).flat_map(|t| order.map(|k| a.data[3 * t + k])).collect(),
+                    })
+                    .collect();
+                geo.append_attrs(start, new);
+            }
         }
         let nmat = self.materials.len().max(1) as u32;
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default() }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4] }];
         self.objects = objects;
         true
     }
@@ -654,6 +728,8 @@ pub struct SceneInstance {
     pub pass_index: u32,
     /// ライトリンクとライトグループ
     pub link: ObjLink,
+    /// オブジェクトの色（Object Info の Color / Alpha）
+    pub color: [f32; 4],
 }
 
 pub struct Scene {
@@ -804,6 +880,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                         pass_index: ob.i32_or("index", 0).max(0) as u32,
                         has_uv,
                         link: ObjLink::default(),
+                        color: ob.f32s::<4>("col").or_else(|| ob.f32s::<4>("color")).unwrap_or([1.0; 4]),
                     });
                     obj_names.push(ob.id_name());
                 }
@@ -864,7 +941,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
         meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default() }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4] }],
         objects,
         keep_textures: false,
         materials: ld.materials,
@@ -1209,7 +1286,62 @@ struct Attr<'a> {
     single: bool,
 }
 
+/// sRGB（0..1）→ リニア
+fn srgb_to_linear(c: f32) -> f32 {
+    if c < 0.04045 {
+        if c < 0.0 { 0.0 } else { c * (1.0 / 12.92) }
+    } else {
+        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+    }
+}
+
 impl<'a> Attr<'a> {
+    /// i 番目の値を属性の値 [x, y, z, アルファ] にする（ty は AttrType の番号）。読めない型は None
+    fn value(&self, i: usize, ty: i32) -> Option<[f32; 4]> {
+        Some(match ty {
+            0 => {
+                let f = self.bool(i) as u32 as f32;
+                [f, f, f, 1.0]
+            }
+            1 => {
+                let e = self.elem(i, 1);
+                let f = e.first().map(|&b| b as i8 as f32).unwrap_or(0.0);
+                [f, f, f, 1.0]
+            }
+            3 => {
+                let f = self.i32(i) as f32;
+                [f, f, f, 1.0]
+            }
+            4 => {
+                let e = self.elem(i, 8);
+                if e.len() < 8 {
+                    return Some([0.0, 0.0, 0.0, 1.0]);
+                }
+                let x = i32::from_le_bytes(e[0..4].try_into().unwrap()) as f32;
+                let y = i32::from_le_bytes(e[4..8].try_into().unwrap()) as f32;
+                [x, y, 0.0, 1.0]
+            }
+            5 => {
+                let f = self.f32x(i, 0, 1);
+                [f, f, f, 1.0]
+            }
+            6 => [self.f32x(i, 0, 2), self.f32x(i, 1, 2), 0.0, 1.0],
+            7 => [self.f32x(i, 0, 3), self.f32x(i, 1, 3), self.f32x(i, 2, 3), 1.0],
+            9 => {
+                let e = self.elem(i, 4);
+                if e.len() < 4 {
+                    return Some([0.0, 0.0, 0.0, 1.0]);
+                }
+                let c = |k: usize| srgb_to_linear(e[k] as f32 / 255.0);
+                [c(0), c(1), c(2), e[3] as f32 / 255.0]
+            }
+            10 | 13 => [self.f32x(i, 0, 4), self.f32x(i, 1, 4), self.f32x(i, 2, 4), self.f32x(i, 3, 4)],
+            // 四元数（w, x, y, z）
+            11 => [self.f32x(i, 1, 4), self.f32x(i, 2, 4), self.f32x(i, 3, 4), self.f32x(i, 0, 4)],
+            _ => return None,
+        })
+    }
+
     fn elem(&self, i: usize, size: usize) -> &'a [u8] {
         let i = if self.single { 0 } else { i };
         let s = i * size;
@@ -1277,6 +1409,51 @@ impl<'a> MeshAttrs<'a> {
         None
     }
 
+    /// 名前で属性を探し、型（5.x の AttrType の番号）と領域（0 点, 1 辺, 2 面, 3 コーナー）も返す
+    fn typed(&self, name: &str) -> Option<(Attr<'a>, i32, i32)> {
+        let me = &self.me;
+        if let Some(st) = me.sub("attribute_storage") {
+            let n = st.i32_or("dna_attributes_num", 0).max(0) as usize;
+            let arr = st.ptr("dna_attributes");
+            for i in 0..n {
+                let Some(a) = me.array_elem(arr, "Attribute", i) else { break };
+                if a.deref_cstr("name").as_deref() != Some(name) {
+                    continue;
+                }
+                let (ty, dom) = (a.i32_or("data_type", -1), a.i32_or("domain", -1));
+                return self.get(name).map(|at| (at, ty, dom));
+            }
+        }
+        for (k, cd) in ["vdata", "edata", "pdata", "ldata"].iter().enumerate() {
+            let Some(c) = me.sub(cd) else { continue };
+            let n = c.i32_or("totlayer", 0).max(0) as usize;
+            let lp = c.ptr("layers");
+            for i in 0..n {
+                let Some(l) = me.array_elem(lp, "CustomDataLayer", i) else { break };
+                if l.string("name").as_deref() != Some(name) {
+                    continue;
+                }
+                // CustomData の型 → AttrType
+                let ty = match l.i32_or("type", -1) {
+                    10 => 5,
+                    11 => 3,
+                    17 => 9,
+                    45 => 1,
+                    46 => 4,
+                    47 => 10,
+                    48 => 7,
+                    49 => 6,
+                    50 => 0,
+                    52 => 11,
+                    _ => -1,
+                };
+                let dom = [0, 1, 2, 3][k];
+                return l.deref_bytes("data").map(|b| (Attr { bytes: b, single: false }, ty, dom));
+            }
+        }
+        None
+    }
+
     /// コーナー領域の float2 属性（UV）の名前一覧
     fn uv_names(&self) -> Vec<String> {
         let me = &self.me;
@@ -1325,7 +1502,8 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     }
     let mods = ob.listbase("modifiers");
     if !mods.is_empty() {
-        let names: Vec<String> = mods.iter().filter_map(|m| m.string("name")).collect();
+        // 各モディファイアの構造体は先頭に ModifierData（modifier）を持ち、名前はその中にある
+        let names: Vec<String> = mods.iter().filter_map(|m| m.string("name").or_else(|| m.sub("modifier")?.string("name"))).collect();
         ld.warn(format!(
             "オブジェクト「{}」: モディファイア（{}）は適用されません。適用してから保存してください",
             name,
@@ -1391,6 +1569,38 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     if slots.is_empty() {
         slots.push(0);
     }
+
+    // マテリアルの Attribute / Color Attribute ノードが読む属性
+    let mut wanted: Vec<String> = Vec::new();
+    for &si in &slots {
+        for n in &ld.materials[si as usize].attrs {
+            if !wanted.contains(n) {
+                wanted.push(n.clone());
+            }
+        }
+    }
+    let mut attr_src: Vec<(String, Attr, i32, i32)> = Vec::new();
+    for w in &wanted {
+        let real = if w == DEFAULT_COLOR_ATTR {
+            match me.deref_cstr("default_color_attribute").or_else(|| me.deref_cstr("active_color_attribute")) {
+                Some(n) if !n.is_empty() => n,
+                _ => continue,
+            }
+        } else {
+            w.clone()
+        };
+        let Some((a, ty, dom)) = attrs.typed(&real) else { continue };
+        if dom == 1 || !(0..=3).contains(&dom) {
+            ld.warn(format!("メッシュ「{}」: 属性「{}」は辺の属性なので読めません", me.id_name(), real));
+            continue;
+        }
+        if a.value(0, ty).is_none() {
+            ld.warn(format!("メッシュ「{}」: 属性「{}」の型は未対応です", me.id_name(), real));
+            continue;
+        }
+        attr_src.push((w.clone(), a, ty, dom));
+    }
+    let mut attr_vals: Vec<Vec<[f32; 4]>> = vec![Vec::new(); attr_src.len()];
 
     // ワールド座標の頂点と、頂点法線（スムーズ用）
     let wp: Vec<V3> = (0..nv).map(|i| xform_point(m, [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)])).collect();
@@ -1459,12 +1669,26 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
                     None => [0.0, 0.0],
                 };
                 geo.uvs.push(u);
+                for ((_, a, ty, dom), vals) in attr_src.iter().zip(attr_vals.iter_mut()) {
+                    let idx = match dom {
+                        0 => vi,
+                        2 => f,
+                        _ => c,
+                    };
+                    vals.push(a.value(idx, *ty).unwrap_or([0.0, 0.0, 0.0, 1.0]));
+                }
             }
             geo.tri_material.push(mat);
             geo.tri_object.push(obj);
         }
     }
     compute_tangents(geo, start, has_uv);
+    let new_attrs = attr_src
+        .iter()
+        .zip(attr_vals)
+        .map(|((name, _, ty, _), data)| GeoAttr { name: name.clone(), float2: matches!(ty, 4 | 6), data })
+        .collect();
+    geo.append_attrs(start, new_attrs);
     // 自動のテクスチャ空間（ローカル座標の頂点の範囲）
     let (loc, size) = texspace_of((0..nv).map(|i| [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)]));
     Some((loc, size, has_uv))
@@ -2053,6 +2277,12 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
         if let Some(out) = g.output_node(&["ShaderNodeOutputMaterial"]) {
             let mut cx = Cx::new(ld, g);
             let has_volume = cx.linked(0, &out, "Volume");
+            // 変位はバンプとして描く（Cycles の bump_from_displacement）。サーフェスより先に法線を書き換える
+            let disp_n = if cx.linked(0, &out, "Displacement") && cx.linked(0, &out, "Surface") {
+                displacement_bump(&mut cx, &out, ma)
+            } else {
+                None
+            };
             let mut m = match cx.resolve(0, &out, "Surface") {
                 Src::Out(fr, sh, _) => eval_shader(&mut cx, fr, &sh, 0),
                 // サーフェス未接続: ボリュームがあれば面は光を通す（Cycles と同じ）。なければ黒
@@ -2062,6 +2292,12 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
                     b
                 }
             };
+            if let Some(n) = disp_n {
+                // 法線を書き換えていないマテリアルは、変位のバンプの法線を使う（画像のノーマルマップは Cycles と同じく変位より優先）
+                if m.normal.is_none() && m.normal_map < 0 {
+                    m.normal = Some(n);
+                }
+            }
             finish_program(cx, &mut m, &ma.id_name());
             if has_volume {
                 // ボリュームは別のプログラムにする（場所ごとに何度も評価するので、サーフェスの命令を含めない）
@@ -2083,6 +2319,41 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     m.metallic = Input::c(ma.f32_or("metallic", 0.0));
     m.roughness = Input::c(ma.f32_or("roughness", 0.5));
     m
+}
+
+/// マテリアル出力の Displacement をバンプにする（Cycles の ShaderGraph::bump_from_displacement）。
+/// 3 点（その点・少しずらした 2 点）で変位を法線方向の高さにし、Bump（距離 1、強さ 1）で法線を作って
+/// シェーディング法線を書き換える命令を出す。法線のオペランドを返す
+fn displacement_bump<'a>(cx: &mut Cx<'a, '_>, out: &View<'a>, ma: &View<'a>) -> Option<u32> {
+    // displacement_method: 0 バンプのみ, 1 変位のみ, 2 両方
+    match ma.i32_or("displacement_method", 0) {
+        1 => cx.warn(format!("マテリアル「{}」: 変位（Displacement Only）は未対応です（バンプで近似します）", ma.id_name())),
+        2 => cx.warn(format!("マテリアル「{}」: 変位とバンプ（Displacement and Bump）はバンプだけで近似します", ma.id_name())),
+        _ => {}
+    }
+    let mut h = [0u32; 3];
+    for (v, hv) in h.iter_mut().enumerate() {
+        cx.variant = v as u8;
+        let d = cx.inp(0, out, "Displacement", Ty::V);
+        let n = cx.shading_normal();
+        let z = cx.b.kf(0.0);
+        *hv = cx.b.emit_op(nodes::OP_VMATH, 7, &[d, n, z, z]);
+    }
+    cx.variant = 0;
+    if h.iter().all(|&o| cx.b.const_value(o).is_some()) {
+        cx.reset_memo();
+        return None;
+    }
+    let nin = cx.shading_normal();
+    let one = cx.b.kf(1.0);
+    let fw = cx.b.kf(0.1);
+    cx.b.flags |= PROG_BUMP;
+    let bn = cx.b.emit_op(nodes::OP_BUMP, 0, &[one, one, fw, h[0], h[1], h[2], nin]);
+    let setn = cx.b.emit_op(nodes::OP_SETN, 0, &[bn]);
+    cx.b.keep(setn);
+    // サーフェスのノードは書き換えた法線で計算し直す
+    cx.reset_memo();
+    Some(setn)
 }
 
 /// DNA のサブサーフェスの方式（3 Christensen-Burley, 4 旧ランダムウォーク, 5 肌, 6 ランダムウォーク）
@@ -2350,6 +2621,7 @@ fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Vol
 
 /// マテリアルの命令列を仕上げて、場所で変わる入力を実際のレジスタにする
 fn finish_program(cx: Cx, m: &mut Material, name: &str) {
+    m.attrs = cx.attrs.clone();
     let mut outs: Vec<u32> = [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color]
         .iter()
         .map(|i| i.reg())

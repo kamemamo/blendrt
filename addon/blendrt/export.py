@@ -25,8 +25,103 @@ def flat(m):
     return [v for row in m for v in row]
 
 
-def mesh_arrays(me):
-    """メッシュを blendrt_core.Scene.add_mesh の引数（numpy 配列）にする"""
+# Color Attribute ノードの名前が空のとき（メッシュの既定のカラー属性）。blendrt 側と同じ名前
+DEFAULT_COLOR_ATTR = "\x01default_color"
+# 属性の型 → (foreach_get の名前, 1 要素の個数)
+ATTR_PROPS = {
+    "FLOAT": ("value", 1),
+    "INT": ("value", 1),
+    "INT8": ("value", 1),
+    "BOOLEAN": ("value", 1),
+    "FLOAT2": ("vector", 2),
+    "INT32_2D": ("value", 2),
+    "FLOAT_VECTOR": ("vector", 3),
+    "FLOAT_COLOR": ("color", 4),
+    "BYTE_COLOR": ("color", 4),  # color はシーンリニア
+    "QUATERNION": ("value", 4),
+}
+
+
+def tree_attr_names(tree, out, seen):
+    """ノードツリー（グループの中も）で Attribute / Color Attribute ノードが読む属性の名前を集める"""
+    if tree is None or tree.as_pointer() in seen:
+        return
+    seen.add(tree.as_pointer())
+    for n in tree.nodes:
+        t = n.bl_idname
+        if t == "ShaderNodeAttribute" and n.attribute_type == "GEOMETRY":
+            out.add(n.attribute_name)
+        elif t == "ShaderNodeVertexColor":
+            out.add(n.layer_name or DEFAULT_COLOR_ATTR)
+        elif t == "ShaderNodeGroup":
+            tree_attr_names(n.node_tree, out, seen)
+
+
+def material_attr_names(materials):
+    """マテリアルの並びが読む属性の名前（frozenset）"""
+    out = set()
+    seen = set()
+    for m in materials:
+        if m is not None and m.node_tree is not None:
+            tree_attr_names(m.node_tree, out, seen)
+    out.discard("")
+    return frozenset(out)
+
+
+def mesh_attrs(me, names, corner_vert, warnings):
+    """属性をコーナーごとの float4 にして (名前, float2, 配列) の並びにする"""
+    if not names:
+        return []
+    nl = len(me.loops)
+    poly_of_corner = None
+    res = []
+    for name in sorted(names):
+        real = name
+        if name == DEFAULT_COLOR_ATTR:
+            real = me.color_attributes.default_color_name
+            if not real:
+                ca = me.color_attributes.active_color
+                real = ca.name if ca else ""
+        a = me.attributes.get(real) if real else None
+        if a is None:
+            continue  # 無い属性はレンダラーが 0 にする（Cycles と同じ）
+        prop = ATTR_PROPS.get(a.data_type)
+        if prop is None:
+            warnings.append(f"属性「{real}」の型 {a.data_type} は未対応です")
+            continue
+        if a.domain not in ("POINT", "CORNER", "FACE"):
+            warnings.append(f"属性「{real}」の領域 {a.domain} は未対応です")
+            continue
+        key, k = prop
+        n = len(a.data)
+        raw = np.empty(n * k, np.float32)
+        a.data.foreach_get(key, raw)
+        raw = raw.reshape(n, k)
+        v = np.zeros((n, 4), np.float32)
+        v[:, 3] = 1.0
+        if k == 1:
+            v[:, 0:3] = raw
+        elif a.data_type == "QUATERNION":
+            v[:] = raw[:, [1, 2, 3, 0]]  # (w, x, y, z) → (x, y, z, w)
+        else:
+            v[:, :k] = raw
+        if a.domain == "POINT":
+            v = v[corner_vert]
+        elif a.domain == "FACE":
+            if poly_of_corner is None:
+                tot = np.empty(len(me.polygons), np.int32)
+                me.polygons.foreach_get("loop_total", tot)
+                poly_of_corner = np.repeat(np.arange(len(tot), dtype=np.int32), tot)
+            v = v[poly_of_corner]
+        if len(v) != nl:
+            continue
+        res.append((name, a.data_type in ("FLOAT2", "INT32_2D"), np.ascontiguousarray(v, np.float32).ravel()))
+    return res
+
+
+def mesh_arrays(me, attr_names=frozenset(), warnings=None):
+    """メッシュを blendrt_core.Scene.add_mesh の引数（numpy 配列）にする。
+    返り値は (位置などの並び, 属性の並び)"""
     if hasattr(me, "calc_loop_triangles"):
         me.calc_loop_triangles()
     nv, nl, nt = len(me.vertices), len(me.loops), len(me.loop_triangles)
@@ -48,7 +143,8 @@ def mesh_arrays(me):
     if layer is not None:
         uvs = np.empty(nl * 2, np.float32)
         layer.data.foreach_get("uv", uvs)
-    return pos, corner_vert, tri_corners, normals, uvs, tri_slot
+    attrs = mesh_attrs(me, attr_names, corner_vert, warnings if warnings is not None else [])
+    return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs
 
 
 def object_slots(ob):
@@ -252,6 +348,8 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     uid_mids = {}  # uid → このシーン内でのメッシュ番号
     linked = set()  # ライトリンクを渡したオブジェクト
     groups = {g.name: i + 1 for i, g in enumerate(getattr(view_layer, "lightgroups", []))}
+    attr_names = {}  # スロットのマテリアルの並び → 読む属性の名前
+    attr_warnings = []
 
     for inst in depsgraph.object_instances:
         ob = inst.object
@@ -267,21 +365,31 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
         if t not in GEOMETRY_TYPES or not inst.show_self:
             continue
 
+        slots = object_slots(ob)
+        if override is not None:
+            slots = [override.original] * max(1, len(slots))
+        # マテリアルが読む属性（変わったら形状を作り直す）
+        anames = attr_names.get(tuple(slots))
+        if anames is None:
+            anames = attr_names[tuple(slots)] = material_attr_names(slots)
+
         # 同じ形状は 1 回だけ渡す。メッシュは評価後のデータ、それ以外は元オブジェクトで見分ける
-        key = ("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)
+        key = (("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)) + (anames,)
         mid = mesh_ids.get(key)
         if mid is None:
             cache_key = instance_cache_key(inst, ob) if cache is not None else None
+            if cache_key:
+                cache_key = cache_key + (anames,)
             hit = cache.meshes.get(cache_key) if cache_key else None
             if hit is not None:
                 arrays, uid = hit
             else:
                 if t == "MESH":
-                    arrays = mesh_arrays(ob.data)
+                    arrays = mesh_arrays(ob.data, anames, attr_warnings)
                 else:
                     me = ob.to_mesh()
                     try:
-                        arrays = mesh_arrays(me) if me is not None else None
+                        arrays = mesh_arrays(me, anames, attr_warnings) if me is not None else None
                     finally:
                         ob.to_mesh_clear()
                 uid = 0
@@ -298,16 +406,13 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             elif uid and uid in cache.gpu_keys:
                 mid = sc.add_mesh_ref(uid)
             else:
-                mid = sc.add_mesh(*arrays, key=uid)
+                mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None)
             if uid:
                 gpu_keys.add(uid)
                 uid_mids[uid] = mid
             mesh_ids[key] = mid
         if mid < 0:
             continue
-        slots = object_slots(ob)
-        if override is not None:
-            slots = [override.original] * max(1, len(slots))
         used.update(m for m in slots if m is not None)
         # Object Info の Random: 複製はインスタンスの乱数、それ以外はオブジェクト名から（Cycles と同じ）
         rid = (inst.random_id & 0xFFFFFFFF) if inst.is_instance else None
@@ -319,11 +424,14 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             name=ob.original.name,
             pass_index=ob.pass_index,
             lightgroup=lightgroup_of(ob, groups),
+            color=tuple(ob.color),
         )
         add_light_link(sc, ob, linked)
 
     for what, name in skipped.items():
         sc.add_warning(f"{what}（「{name}」など）は未対応なので描きません")
+    for w in dict.fromkeys(attr_warnings):
+        sc.add_warning(w)
 
     if with_camera and not set_scene_camera(sc, depsgraph, width, height):
         raise RuntimeError("シーンにアクティブカメラがありません")
