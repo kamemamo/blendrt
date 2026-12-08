@@ -1339,41 +1339,54 @@ inline bool mask_has(uint2 m, uint k) {
 
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
-                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm);
+                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
 
 // sm: 光源の「影を落とさせるシャドウセット」（シャドウリンク。全ビット 1 = リンクなし）
+// tgt: 光源の三角形（インスタンス, 三角形）。指定すると tmax は光源の点までの距離そのままで、その三角形には当たらない
+// ものとして調べる（Cycles の light_prim と同じ）。0.999 倍で手前に止めると、浅い角度で光源に向かう光線が
+// 光源の三角形自身に当たって、接地した発光メッシュの近くが暗くなるため
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
-                     float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu)) {
-    float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm);
+                     float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu),
+                     uint2 tgt = uint2(0xffffffffu)) {
+    float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
     if (U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o, d, tmax);
     return v;
 }
 
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniforms& U, Accel accel,
-                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm);
+                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
 
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
-                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm) {
+                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
     if (tmax <= 0.0f) return 0.0f;
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
-    ray r(o, d, 0.0f, tmax);
+    bool has_tgt = tgt.x != 0xffffffffu;
+    // 光源の三角形を指定したときは、光源の点の少し先まで調べる（光源の三角形への当たりは計算誤差で前後する）
+    ray r(o, d, 0.0f, has_tgt ? tmax * 1.001f : tmax);
     if ((U.misc.w & 1u) == 0u && all(sm == 0xffffffffu)) {
-        isect.accept_any_intersection(true);
+        if (!has_tgt) {
+            isect.accept_any_intersection(true);
+            auto res = isect.intersect(r, accel);
+            return res.type == intersection_type::none ? float3(1.0f) : float3(0.0f);
+        }
+        // 一番近い当たりが光源の三角形自身なら見えている
+        isect.accept_any_intersection(false);
         auto res = isect.intersect(r, accel);
-        return res.type == intersection_type::none ? float3(1.0f) : float3(0.0f);
+        if (res.type == intersection_type::none) return 1.0f;
+        return all(hit_id<Inst>(s, res) == tgt) ? float3(1.0f) : float3(0.0f);
     }
-    return shadow_slow<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm);
+    return shadow_slow<Accel, Isect, Inst>(s, U, accel, o, d, has_tgt ? tmax * 1.001f : tmax, vs, sm, tgt);
 }
 
 // アルファのあるマテリアル・ボリュームだけの面を通り抜け、ボリュームの透過率を掛ける（呼び出し元ごとに展開しない）
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniforms& U, Accel accel,
-                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm) {
+                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
@@ -1392,6 +1405,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
         }
         if (res.type == intersection_type::none) return tr;
         uint2 id = hit_id<Inst>(s, res);
+        if (all(id == tgt)) return tr;   // 光源の三角形に届いた
         device const GInstance& I = s.insts[id.x];
         uint mi = tri_material(s, I, s.meshes[I.info.x], id.y);
         GMaterial m = s.mats[mi];
@@ -1963,6 +1977,7 @@ struct EmitPick {
     bool   delta;
     bool   tri;
     uint2  sm;      // 影を落とさせるシャドウセット（シャドウリンク）
+    uint2  tgt;     // 影の光線で無視する光源の三角形（インスタンス, 三角形。無ければ全ビット 1）
     uint   lg;      // ライトグループ（0 = なし）
     TriSample ts;
 };
@@ -1982,12 +1997,14 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
         ep.pdf = ep.delta ? sel : ls.pdf * sel;
         ep.tri = false;
         ep.sm = S.lights[E.info.y].link.zw;
+        ep.tgt = uint2(0xffffffffu);
         ep.lg = S.lights[E.info.y].ext.y;
         return true;
     }
     if (!emit_tri_point<Inst>(S, E.info.y, P, ul, ep.ts)) return false;
     ep.wi = ep.ts.wi;
-    ep.dist = ep.ts.dist * 0.999f;
+    ep.dist = ep.ts.dist;
+    ep.tgt = uint2(ep.ts.inst, ep.ts.tri);
     ep.pdf = sel * E.v1.w * ep.ts.d2 / ep.ts.cl;
     ep.delta = false;
     ep.tri = true;
@@ -2055,7 +2072,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float2 ul = sp.next();
         EmitPick ep;
         if (lt_pick<Inst>(S, p, float3(0.0f), true, 64u, us, ul, ep)) {
-            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ep.wi, ep.dist, vs, ep.sm);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ep.wi, ep.dist, vs, ep.sm, ep.tgt);
             if (max3(vis) > 0.0f) {
                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
                 float3 ce = hg_phase(dot(rd, ep.wi), g) * le * vis / ep.pdf;
@@ -2088,7 +2105,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float pa = emit_pdf_of(S, EI, t);
         if (cl > 1e-6f && pa > 0.0f) {
             float pl = pa * d2 / cl;
-            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, dist * 0.999f, vs, S.objects[obj_of(S, et.x, t)].mask.zw);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, dist, vs, S.objects[obj_of(S, et.x, t)].mask.zw, uint2(et.x, t));
             if (max3(vis) > 0.0f) {
                 uint emi = tri_material(S, EI, EM, t);
                 float3 le;
@@ -2998,7 +3015,7 @@ inline void render_impl(
                         float cosi = abs(dot(ep.wi, bc.n));
                         if (max3(f) > 0.0f && cosi > 0.0f) {
                             float3 o = dot(ep.wi, bc.ng) > 0.0f ? p_out : p_in;
-                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm);
+                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
                                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
                                 float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
@@ -3041,7 +3058,7 @@ inline void render_impl(
                         float cosi = abs(dot(wi, bc.n));
                         if (max3(f) > 0.0f && cosi > 0.0f) {
                             float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
-                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, dist * 0.999f, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw);
+                            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, t));
                             if (max3(vis) > 0.0f) {
                                 uint emi = tri_material(S, EI, EM, t);
                                 float3 le;
