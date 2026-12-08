@@ -115,6 +115,49 @@ pub struct Material {
     pub pass_index: u32,
     /// 分散（アッベ数の逆数。Principled / Glass の Dispersion）
     pub dispersion: f32,
+    /// サブサーフェス（段階 8）
+    pub sss: Subsurface,
+    /// ボリューム（マテリアル出力の Volume）。None = なし
+    pub volume: Option<Volume>,
+    /// サーフェスが未接続でボリュームだけある（面は光をそのまま通す）
+    pub volume_only: bool,
+}
+
+/// サブサーフェス散乱（Cycles のランダムウォーク）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Subsurface {
+    /// 拡散のうちサブサーフェスにする割合（0 = なし）
+    pub weight: f32,
+    /// 平均自由行程（Radius × Scale）
+    pub radius: V3,
+    pub anisotropy: f32,
+    /// 入口の屈折の IOR（Principled は IOR、肌の方式は Subsurface IOR）
+    pub ior: f32,
+    /// 入口の屈折の粗さ α
+    pub alpha: f32,
+    /// 0 なし, 1 ランダムウォーク, 2 ランダムウォーク（肌）, 3 Christensen-Burley, 4 旧ランダムウォーク
+    pub method: u32,
+}
+
+impl Default for Subsurface {
+    fn default() -> Self {
+        Subsurface { weight: 0.0, radius: [0.0; 3], anisotropy: 0.0, ior: 1.4, alpha: 1.0, method: 0 }
+    }
+}
+
+/// ボリュームの係数（1 m あたり）。場所で変わるものは volume のプログラムが求める
+#[derive(Clone, Debug)]
+pub struct Volume {
+    /// 散乱係数 σs
+    pub scatter: Input,
+    /// 吸収係数 σa
+    pub absorb: Input,
+    /// 発光（放射輝度 / m）
+    pub emission: Input,
+    /// 位相関数（Henyey-Greenstein）の異方性
+    pub anisotropy: f32,
+    /// 場所で変わる係数を求めるプログラム
+    pub prog: Option<Prog>,
 }
 
 impl Default for Material {
@@ -143,6 +186,9 @@ impl Default for Material {
             prog: None,
             pass_index: 0,
             dispersion: 0.0,
+            sss: Subsurface::default(),
+            volume: None,
+            volume_only: false,
         }
     }
 }
@@ -200,6 +246,13 @@ impl Material {
             prog: None,
             pass_index: a.pass_index,
             dispersion: l(a.dispersion, b.dispersion),
+            sss: {
+                // 方式・半径はサブサーフェスのある方のものを使い、重みだけ混ぜる
+                let src = if a.sss.weight > 0.0 || b.sss.weight <= 0.0 { a.sss } else { b.sss };
+                Subsurface { weight: l(a.sss.weight, b.sss.weight), ..src }
+            },
+            volume: None,
+            volume_only: false,
         }
     }
 }
@@ -329,6 +382,16 @@ pub struct World {
     pub env_tex: i32,
     /// 環境テクスチャの Z 軸回転（Mapping ノード）
     pub rotation_z: f32,
+    /// ワールドのボリューム（一様なものだけ）: 散乱係数, 吸収係数, 発光, 異方性
+    pub volume: Option<WorldVolume>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldVolume {
+    pub scatter: V3,
+    pub absorb: V3,
+    pub emission: V3,
+    pub anisotropy: f32,
 }
 
 #[derive(Default)]
@@ -542,6 +605,10 @@ pub struct Settings {
     pub glossy_bounces: u32,
     pub transmission_bounces: u32,
     pub transparent_bounces: u32,
+    /// ボリュームの中で散乱を続ける回数（Cycles の Volume Bounces）
+    pub volume_bounces: u32,
+    /// 場所で変わるボリュームの歩幅の倍率（Cycles の Step Rate）
+    pub volume_step_rate: f32,
     pub clamp_direct: f32,
     pub clamp_indirect: f32,
     pub filter_width: f32,
@@ -665,6 +732,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         glossy_bounces: prop_i("glossy_bounces", 4) as u32,
         transmission_bounces: prop_i("transmission_bounces", 12) as u32,
         transparent_bounces: prop_i("transparent_max_bounces", 8) as u32,
+        volume_bounces: prop_i("volume_bounces", 0).max(0) as u32,
+        volume_step_rate: prop_f("volume_step_rate", 1.0).max(0.01),
         clamp_direct: prop_f("sample_clamp_direct", 0.0),
         clamp_indirect: prop_f("sample_clamp_indirect", 10.0),
         filter_width: prop_f("filter_width", 1.5),
@@ -731,7 +800,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0 },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None },
     };
 
     if geo.tri_count() == 0 {
@@ -787,7 +856,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0 });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -1633,9 +1702,47 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                     m.emission_strength = 1.0;
                 }
             }
-            if !matches!(eval_input(cx, fr, node, "Subsurface Weight", [0.0; 4]), Input::Const(v) if v[0] <= 0.0) {
-                cx.warn("サブサーフェスは拡散反射として扱います".into());
+            let ssw = eval_float(cx, fr, node, "Subsurface Weight", 0.0).clamp(0.0, 1.0);
+            if ssw > 1e-9 {
+                let method = sss_method(node.i32_or("custom2", 6));
+                let radius = eval_rgb(cx, fr, node, "Subsurface Radius", [1.0, 0.2, 0.1]);
+                let scale = eval_float(cx, fr, node, "Subsurface Scale", 0.05);
+                // Cycles と同じく、入口の屈折はスペキュラーの強さで直した IOR と、ラフネス² の粗さ
+                let ior = if method == 2 {
+                    eval_float(cx, fr, node, "Subsurface IOR", 1.4)
+                } else {
+                    let f0 = ((m.ior - 1.0) / (m.ior + 1.0)).powi(2) * 2.0 * m.specular_level.max(0.0);
+                    let sf = f0.clamp(0.0, 0.9999).sqrt();
+                    let eta = (1.0 + sf) / (1.0 - sf);
+                    if m.ior < 1.0 { 1.0 / eta } else { eta }
+                };
+                let r = m.roughness.scalar().clamp(0.0, 1.0);
+                m.sss = Subsurface {
+                    weight: ssw,
+                    radius: radius.map(|v| (v * scale).max(0.0)),
+                    anisotropy: eval_float(cx, fr, node, "Subsurface Anisotropy", 0.0),
+                    ior,
+                    alpha: r * r,
+                    method,
+                };
             }
+            read_normal(cx, fr, node, &mut m);
+        }
+        "ShaderNodeSubsurfaceScattering" => {
+            // BSSRDF だけ（スペキュラーなし）。半径が小さすぎるチャンネルは拡散になる
+            m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
+            m.specular_level = 0.0;
+            m.roughness = Input::c(1.0);
+            let radius = eval_rgb(cx, fr, node, "Radius", [1.0, 0.2, 0.1]);
+            let scale = eval_float(cx, fr, node, "Scale", 0.05);
+            m.sss = Subsurface {
+                weight: 1.0,
+                radius: radius.map(|v| (v * scale).max(0.0)),
+                anisotropy: eval_float(cx, fr, node, "Anisotropy", 0.0),
+                ior: eval_float(cx, fr, node, "IOR", 1.4),
+                alpha: eval_float(cx, fr, node, "Roughness", 1.0).clamp(0.0, 1.0),
+                method: sss_method(node.i32_or("custom1", 6)),
+            };
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfDiffuse" => {
@@ -1852,12 +1959,28 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
         let g = Graph::new(&nt);
         if let Some(out) = g.output_node(&["ShaderNodeOutputMaterial"]) {
             let mut cx = Cx::new(ld, g);
+            let has_volume = cx.linked(0, &out, "Volume");
             let mut m = match cx.resolve(0, &out, "Surface") {
                 Src::Out(fr, sh, _) => eval_shader(&mut cx, fr, &sh, 0),
-                // サーフェス未接続 = 黒
-                Src::Default(..) => black_material(),
+                // サーフェス未接続: ボリュームがあれば面は光を通す（Cycles と同じ）。なければ黒
+                Src::Default(..) => {
+                    let mut b = black_material();
+                    b.volume_only = has_volume;
+                    b
+                }
             };
             finish_program(cx, &mut m, &ma.id_name());
+            if has_volume {
+                // ボリュームは別のプログラムにする（場所ごとに何度も評価するので、サーフェスの命令を含めない）
+                let g2 = Graph::new(&nt);
+                if let Some(out2) = g2.output_node(&["ShaderNodeOutputMaterial"]) {
+                    let vcx = Cx::new(ld, g2);
+                    m.volume = read_volume(vcx, &out2, &ma.id_name());
+                }
+                if m.volume.is_none() {
+                    m.volume_only = false;
+                }
+            }
             return m;
         }
     }
@@ -1867,6 +1990,269 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     m.metallic = Input::c(ma.f32_or("metallic", 0.0));
     m.roughness = Input::c(ma.f32_or("roughness", 0.5));
     m
+}
+
+/// DNA のサブサーフェスの方式（3 Christensen-Burley, 4 旧ランダムウォーク, 5 肌, 6 ランダムウォーク）
+/// → 1 ランダムウォーク, 2 肌, 3 Christensen-Burley, 4 旧ランダムウォーク
+fn sss_method(v: i32) -> u32 {
+    match v {
+        3 => 3,
+        4 => 4,
+        5 => 2,
+        _ => 1,
+    }
+}
+
+/// ボリュームの係数（ノードプログラムのオペランド。定数のこともある）
+#[derive(Clone, Copy)]
+struct VolC {
+    s: u32,
+    a: u32,
+    e: u32,
+    /// 異方性と、混ぜるときの重み（散乱の強さの見積もり）
+    g: f32,
+    gw: f32,
+}
+
+fn vol_zero(cx: &mut Cx) -> VolC {
+    let z = cx.b.konst([0.0; 4]);
+    VolC { s: z, a: z, e: z, g: 0.0, gw: 0.0 }
+}
+
+/// 散乱の強さの見積もり（異方性を混ぜる重み）
+fn vol_weight(cx: &Cx, s: u32) -> f32 {
+    match cx.b.const_value(s) {
+        Some(v) => (v[0] + v[1] + v[2]).max(0.0) / 3.0,
+        None => 1.0,
+    }
+}
+
+/// Cycles の svm_math_blackbody_color_rec709
+fn blackbody_rec709(t: f32) -> V3 {
+    const R: [[f32; 3]; 7] = [
+        [1.61919106e+03, -2.05010916e-03, 5.02995757e+00],
+        [2.48845471e+03, -1.11330907e-03, 3.22621544e+00],
+        [3.34143193e+03, -4.86551192e-04, 1.76486769e+00],
+        [4.09461742e+03, -1.27446582e-04, 7.25731635e-01],
+        [4.67028036e+03, 2.91258199e-05, 1.26703442e-01],
+        [4.59509185e+03, 2.87495649e-05, 1.50345020e-01],
+        [3.78717450e+03, 9.35907826e-06, 3.99075871e-01],
+    ];
+    const G: [[f32; 3]; 7] = [
+        [-4.88999748e+02, 6.04330754e-04, -7.55807526e-02],
+        [-7.55994277e+02, 3.16730098e-04, 4.78306139e-01],
+        [-1.02363977e+03, 1.20223470e-04, 9.36662319e-01],
+        [-1.26571316e+03, 4.87340896e-06, 1.27054498e+00],
+        [-1.42529332e+03, -4.01150431e-05, 1.43972784e+00],
+        [-1.17554822e+03, -2.16378048e-05, 1.30408023e+00],
+        [-5.00799571e+02, -4.59832026e-06, 1.09098763e+00],
+    ];
+    const B: [[f32; 4]; 7] = [
+        [5.96945309e-11, -4.85742887e-08, -9.70622247e-05, -4.07936148e-03],
+        [2.40430366e-11, 5.55021075e-08, -1.98503712e-04, 2.89312858e-02],
+        [-1.40949732e-11, 1.89878968e-07, -3.56632824e-04, 9.10767778e-02],
+        [-3.61460868e-11, 2.84822009e-07, -4.93211319e-04, 1.56723440e-01],
+        [-1.97075738e-11, 1.75359352e-07, -2.50542825e-04, -2.22783266e-02],
+        [-1.61997957e-13, -1.64216008e-08, 3.86216271e-04, -7.38077418e-01],
+        [6.72650283e-13, -2.73078809e-08, 4.24098264e-04, -7.52335691e-01],
+    ];
+    if t >= 12000.0 {
+        return [0.8262954810464208, 0.9945080501520986, 1.566307710274283];
+    }
+    if t < 800.0 {
+        return [5.413294490189271, -0.20319390035873933, -0.0822535242887164];
+    }
+    let i = [965.0, 1167.0, 1449.0, 1902.0, 3315.0, 6365.0].iter().filter(|&&b| t >= b).count();
+    let (r, g, b) = (R[i], G[i], B[i]);
+    let ti = 1.0 / t;
+    [r[0] * ti + r[1] * t + r[2], g[0] * ti + g[1] * t + g[2], ((b[0] * t + b[1]) * t + b[2]) * t + b[3]]
+}
+
+/// ボリュームのシェーダーノードを係数にする（Cycles の svm_node_principled_volume などと同じ式）
+fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) -> Option<VolC> {
+    if depth > 8 {
+        return None;
+    }
+    let id = node_idname(node);
+    let one = cx.b.konst([1.0; 4]);
+    let zero = cx.b.konst([0.0; 4]);
+    match id.as_str() {
+        "ShaderNodeVolumePrincipled" => {
+            let col = cx.inp(fr, node, "Color", Ty::C);
+            let d = cx.inp(fr, node, "Density", Ty::F);
+            let d = cx.vmath(19, d, zero);
+            let absc = cx.inp(fr, node, "Absorption Color", Ty::C);
+            let s = cx.vmath(2, col, d);
+            // 吸収 = max(1 − 色, 0) × max(1 − √吸収色, 0) × 密度
+            let a1 = cx.vmath(1, one, col);
+            let a1 = cx.vmath(19, a1, zero);
+            let ac = cx.vmath(19, absc, zero);
+            let half = cx.b.kf(0.5);
+            let sq = cx.vmath(27, ac, half);
+            let a2 = cx.vmath(1, one, sq);
+            let a2 = cx.vmath(19, a2, zero);
+            let a = cx.vmath(2, a1, a2);
+            let a = cx.vmath(2, a, d);
+            // 発光は密度を掛けない（Cycles と同じ）
+            let es = cx.inp(fr, node, "Emission Strength", Ty::F);
+            let ec = cx.inp(fr, node, "Emission Color", Ty::C);
+            let mut e = cx.vmath(2, ec, es);
+            let bi = eval_float(cx, fr, node, "Blackbody Intensity", 0.0);
+            if bi > 0.0 {
+                let t = eval_float(cx, fr, node, "Temperature", 1000.0).max(0.0);
+                let tint = eval_rgb(cx, fr, node, "Blackbody Tint", [1.0; 3]);
+                let t4 = t.powi(4);
+                let sigma = 5.670373e-8 * 1e-6 / std::f32::consts::PI;
+                let k = sigma * (1.0 + (t4 - 1.0) * bi);
+                let c = blackbody_rec709(t);
+                let bb = cx.b.konst([tint[0] * k * c[0].max(0.0), tint[1] * k * c[1].max(0.0), tint[2] * k * c[2].max(0.0), 0.0]);
+                e = cx.vmath(0, e, bb);
+            }
+            let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
+            let gw = vol_weight(cx, s);
+            Some(VolC { s, a, e, g, gw })
+        }
+        "ShaderNodeVolumeScatter" => {
+            if node.i32_or("custom1", 0) != 0 {
+                cx.warn("Volume Scatter の位相関数は Henyey-Greenstein で代用します".into());
+            }
+            let col = cx.inp(fr, node, "Color", Ty::C);
+            let d = cx.inp(fr, node, "Density", Ty::F);
+            let d = cx.vmath(19, d, zero);
+            let s = cx.vmath(2, col, d);
+            let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
+            let gw = vol_weight(cx, s);
+            Some(VolC { s, a: zero, e: zero, g, gw })
+        }
+        "ShaderNodeVolumeAbsorption" => {
+            let col = cx.inp(fr, node, "Color", Ty::C);
+            let d = cx.inp(fr, node, "Density", Ty::F);
+            let d = cx.vmath(19, d, zero);
+            let a = cx.vmath(1, one, col);
+            let a = cx.vmath(2, a, d);
+            Some(VolC { s: zero, a, e: zero, g: 0.0, gw: 0.0 })
+        }
+        "ShaderNodeVolumeCoefficients" => {
+            if node.i32_or("custom1", 0) != 0 {
+                cx.warn("Volume Coefficients の位相関数は Henyey-Greenstein で代用します".into());
+            }
+            let s = cx.inp(fr, node, "Scatter Coefficients", Ty::V);
+            let a = cx.inp(fr, node, "Absorption Coefficients", Ty::V);
+            let e = cx.inp(fr, node, "Emission Coefficients", Ty::V);
+            let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
+            let gw = vol_weight(cx, s);
+            Some(VolC { s, a, e, g, gw })
+        }
+        "ShaderNodeEmission" => {
+            let c = cx.inp(fr, node, "Color", Ty::C);
+            let st = cx.inp(fr, node, "Strength", Ty::F);
+            let e = cx.vmath(2, c, st);
+            Some(VolC { s: zero, a: zero, e, g: 0.0, gw: 0.0 })
+        }
+        "ShaderNodeAddShader" => {
+            let mut r: Option<VolC> = None;
+            for sock in ["Shader", "Shader_001"] {
+                let Src::Out(f2, n, _) = cx.resolve(fr, node, sock) else { continue };
+                let Some(v) = eval_volume(cx, f2, &n, depth + 1) else { continue };
+                r = Some(match r {
+                    None => v,
+                    Some(p) => {
+                        let gw = p.gw + v.gw;
+                        VolC {
+                            s: cx.vmath(0, p.s, v.s),
+                            a: cx.vmath(0, p.a, v.a),
+                            e: cx.vmath(0, p.e, v.e),
+                            g: if gw > 0.0 { (p.g * p.gw + v.g * v.gw) / gw } else { 0.0 },
+                            gw,
+                        }
+                    }
+                });
+            }
+            r
+        }
+        "ShaderNodeMixShader" => {
+            let fac = cx.inp(fr, node, "Fac", Ty::F);
+            let fac = cx.saturate(fac);
+            let mut v = [vol_zero(cx), vol_zero(cx)];
+            let mut any = false;
+            for (k, sock) in ["Shader", "Shader_001"].iter().enumerate() {
+                if let Src::Out(f2, n, _) = cx.resolve(fr, node, sock) {
+                    if let Some(x) = eval_volume(cx, f2, &n, depth + 1) {
+                        v[k] = x;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                return None;
+            }
+            let [p, q] = v;
+            let f = cx.b.const_value(fac).map(|c| c[0]);
+            let mix = |cx: &mut Cx<'a, '_>, x: u32, y: u32| -> u32 {
+                match f {
+                    Some(t) => {
+                        let kt = cx.b.kf(t);
+                        let k1 = cx.b.kf(1.0 - t);
+                        let xa = cx.vmath(2, x, k1);
+                        let yb = cx.vmath(2, y, kt);
+                        cx.vmath(0, xa, yb)
+                    }
+                    None => cx.lerp(fac, x, y),
+                }
+            };
+            let t = f.unwrap_or(0.5);
+            let (wp, wq) = (p.gw * (1.0 - t), q.gw * t);
+            Some(VolC {
+                s: mix(cx, p.s, q.s),
+                a: mix(cx, p.a, q.a),
+                e: mix(cx, p.e, q.e),
+                g: if wp + wq > 0.0 { (p.g * wp + q.g * wq) / (wp + wq) } else { 0.0 },
+                gw: wp + wq,
+            })
+        }
+        other => {
+            cx.warn(format!("ボリュームのシェーダー「{}」は未対応です", other));
+            None
+        }
+    }
+}
+
+/// マテリアル出力の Volume を読み、場所で変わる係数はプログラムにする
+fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Volume> {
+    let Src::Out(fr, n, _) = cx.resolve(0, out, "Volume") else { return None };
+    let v = eval_volume(&mut cx, fr, &n, 0)?;
+    let anisotropy = v.g.clamp(-0.99, 0.99);
+    let ops = [v.s, v.a, v.e];
+    let consts: Vec<Option<[f32; 4]>> = ops.iter().map(|&o| cx.b.const_value(o)).collect();
+    if consts.iter().all(|c| c.is_some()) {
+        let c = |i: usize| consts[i].unwrap();
+        return Some(Volume {
+            scatter: Input::Const(c(0)),
+            absorb: Input::Const(c(1)),
+            emission: Input::Const(c(2)),
+            anisotropy,
+            prog: None,
+        });
+    }
+    let outs: Vec<u32> = ops.iter().copied().filter(|&o| cx.b.const_value(o).is_none()).collect();
+    let Cx { ld, b, .. } = cx;
+    let to_input = |o: u32, phys: &[u32], b: &[Option<[f32; 4]>], i: usize| match b[i] {
+        Some(c) => Input::Const(c),
+        None => Input::Reg(nodes::remap(o, phys)),
+    };
+    match b.finish(&outs) {
+        Some((prog, phys)) => Some(Volume {
+            scatter: to_input(ops[0], &phys, &consts, 0),
+            absorb: to_input(ops[1], &phys, &consts, 1),
+            emission: to_input(ops[2], &phys, &consts, 2),
+            anisotropy,
+            prog: Some(prog),
+        }),
+        None => {
+            ld.warn(format!("マテリアル「{}」のボリュームのノードが複雑すぎて GPU で評価できません", name));
+            None
+        }
+    }
 }
 
 /// マテリアルの命令列を仕上げて、場所で変わる入力を実際のレジスタにする
@@ -1911,8 +2297,29 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         strength: 1.0,
         env_tex: -1,
         rotation_z: 0.0,
+        volume: None,
     };
     let Some(nt) = w.deref("nodetree") else { return world };
+    // ボリューム（一様なものだけ。Cycles もワールドのボリュームでは属性を読まない）
+    {
+        let g = Graph::new(&nt);
+        if let Some(out) = g.output_node(&["ShaderNodeOutputWorld"]) {
+            let vcx = Cx::new(ld, g);
+            if let Some(v) = read_volume(vcx, &out, &w.id_name()) {
+                match (v.scatter, v.absorb, v.emission) {
+                    (Input::Const(s), Input::Const(a), Input::Const(e)) => {
+                        world.volume = Some(WorldVolume {
+                            scatter: [s[0], s[1], s[2]],
+                            absorb: [a[0], a[1], a[2]],
+                            emission: [e[0], e[1], e[2]],
+                            anisotropy: v.anisotropy,
+                        })
+                    }
+                    _ => ld.warn("ワールドのボリュームの場所で変わる値は未対応です（ボリュームなしにします）".into()),
+                }
+            }
+        }
+    }
     let g = Graph::new(&nt);
     let Some(out) = g.output_node(&["ShaderNodeOutputWorld"]) else { return world };
     let mut cx = Cx::new(ld, g);

@@ -457,6 +457,29 @@ impl<'a, 'l> Cx<'a, 'l> {
         self.b.emit1(OP_VMATH, 0, &[a, b, z, z])
     }
 
+    /// ベクトル演算（Cycles の Vector Math の番号: 0 足す, 1 引く, 2 掛ける, 19 最大, 27 べき）。定数どうしはここで計算する
+    pub fn vmath(&mut self, mode: u32, a: u32, b: u32) -> u32 {
+        if let (Some(x), Some(y)) = (self.b.const_value(a), self.b.const_value(b)) {
+            let f = |p: f32, q: f32| match mode {
+                0 => p + q,
+                1 => p - q,
+                2 => p * q,
+                19 => p.max(q),
+                27 => {
+                    if p >= 0.0 {
+                        p.powf(q)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            return self.b.konst([f(x[0], y[0]), f(x[1], y[1]), f(x[2], y[2]), 0.0]);
+        }
+        let z = self.b.kf(0.0);
+        self.b.emit1(OP_VMATH, mode, &[a, b, z, z])
+    }
+
     /// 0..1 に収める
     pub fn saturate(&mut self, a: u32) -> u32 {
         if let Some(x) = self.b.const_value(a) {

@@ -199,7 +199,7 @@ impl PyScene {
     }
 
     /// 描画の設定（Cycles の値）
-    #[pyo3(signature = (width, height, samples=128, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_bounces=8, clamp_direct=0.0, clamp_indirect=10.0, filter_width=1.5, filter_glossy=1.0))]
+    #[pyo3(signature = (width, height, samples=128, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_bounces=8, clamp_direct=0.0, clamp_indirect=10.0, filter_width=1.5, filter_glossy=1.0, volume_bounces=0, volume_step_rate=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_settings(
         &self,
@@ -215,9 +215,13 @@ impl PyScene {
         clamp_indirect: f32,
         filter_width: f32,
         filter_glossy: f32,
+        volume_bounces: u32,
+        volume_step_rate: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             let s = h.settings_mut();
+            s.volume_bounces = volume_bounces;
+            s.volume_step_rate = volume_step_rate.max(0.01);
             s.width = width.max(1);
             s.height = height.max(1);
             s.samples = samples.max(1);

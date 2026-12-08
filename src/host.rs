@@ -91,6 +91,8 @@ impl HostScene {
                 glossy_bounces: 4,
                 transmission_bounces: 12,
                 transparent_bounces: 8,
+                volume_bounces: 0,
+                volume_step_rate: 1.0,
                 clamp_direct: 0.0,
                 clamp_indirect: 10.0,
                 filter_width: 1.5,
@@ -247,7 +249,7 @@ impl HostScene {
             materials: vec![Default::default()],
             textures: Vec::new(),
             by_name: Default::default(),
-            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0 },
+            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None },
             warnings: Vec::new(),
         };
         let lib = self.lib.as_ref().unwrap_or(&empty);
@@ -310,6 +312,8 @@ impl HostScene {
                 glossy_bounces: st.glossy_bounces,
                 transmission_bounces: st.transmission_bounces,
                 transparent_bounces: st.transparent_bounces,
+                volume_bounces: st.volume_bounces,
+                volume_step_rate: st.volume_step_rate,
                 clamp_direct: st.clamp_direct,
                 clamp_indirect: st.clamp_indirect,
                 filter_width: st.filter_width,

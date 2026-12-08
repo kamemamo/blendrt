@@ -648,6 +648,10 @@ class RENDER_PT_blendrt_light_paths(BlendrtPanel, bpy.types.Panel):
         col.prop(cycles, "glossy_bounces", text="光沢")
         col.prop(cycles, "transmission_bounces", text="透過")
         col.prop(cycles, "transparent_max_bounces", text="透明")
+        col.prop(cycles, "volume_bounces", text="ボリューム")
+
+        col = layout.column()
+        col.prop(cycles, "volume_step_rate", text="ボリュームの刻み")
 
         col = layout.column(align=True)
         col.prop(cycles, "sample_clamp_direct", text="クランプ 直接光")
@@ -691,6 +695,35 @@ class MATERIAL_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
     def draw(self, context):
         self.layout.use_property_split = True
         draw_node_view(self.layout, context.material, "ShaderNodeOutputMaterial", "Surface")
+
+
+class MATERIAL_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ボリューム"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw(self, context):
+        self.layout.use_property_split = True
+        draw_node_view(self.layout, context.material, "ShaderNodeOutputMaterial", "Volume")
+
+
+class WORLD_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ボリューム"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw(self, context):
+        self.layout.use_property_split = True
+        draw_node_view(self.layout, context.world, "ShaderNodeOutputWorld", "Volume")
 
 
 class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
@@ -934,7 +967,9 @@ classes = (
     RENDER_PT_blendrt_lens,
     VIEWLAYER_PT_blendrt_passes,
     MATERIAL_PT_blendrt_surface,
+    MATERIAL_PT_blendrt_volume,
     WORLD_PT_blendrt_surface,
+    WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
     DATA_PT_blendrt_light,
 )
