@@ -1,8 +1,9 @@
 //! Metal レンダラー: シーンを GPU バッファに詰め、アクセラレーション構造を作り、
 //! パストレーサーのカーネルをサンプル数ぶん実行する。
 
+use crate::lighttree;
 use crate::math::*;
-use crate::scene::{invert_affine, texspace_of, Camera, Input, LightKind, Scene, TexData, OPD_NONE};
+use crate::scene::{invert_affine, texspace_of, Camera, Input, LightKind, ObjLink, Scene, TexData, OPD_NONE};
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -57,6 +58,9 @@ struct Uniforms {
     vol_we: [f32; 4],
     /// x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり
     vol: [u32; 4],
+    /// ライトツリー（段階 9）: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）,
+    /// z 先頭に並べたサンの数（bit0 のとき）, w 作るときの指定（bit0 点・スポット・エリアも入れる, bit2 ライトツリーを使う）
+    lt: [u32; 4],
 }
 
 #[repr(C)]
@@ -107,9 +111,14 @@ struct GObject {
     gsub: [f32; 4],
     /// x パスインデックス, y UV マップあり（1 / 0）
     pass: [f32; 4],
+    /// ライトリンク（段階 9）: x 受け手のライトセット, y 遮る側のシャドウセット, z ライトグループ（0 = なし）
+    link: [u32; 4],
+    /// 発光するオブジェクトとして: xy 照らすライトセット（64 bit）, zw 影を落とすシャドウセット（64 bit）
+    mask: [u32; 4],
 }
 
-fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32) -> GObject {
+#[allow(clippy::too_many_arguments)]
+fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32, link: &ObjLink) -> GObject {
     let inv = invert_affine(m);
     let mut o = GObject::default();
     for r in 0..3 {
@@ -123,7 +132,14 @@ fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: 
     let world_size: f32 = (0..3).map(|k| 2.0 * size[k].abs() * (m[k][0] * m[k][0] + m[k][1] * m[k][1] + m[k][2] * m[k][2]).sqrt()).sum::<f32>() / 3.0;
     let step = (world_size * 0.025 * step_rate).max(1e-5);
     o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, step, 0.0];
+    o.link = [link.receiver_set, link.blocker_set, link.lightgroup, 0];
+    o.mask = mask_words(link);
     o
+}
+
+/// リンクのマスク（照らすセット, 影を落とさせるセット）をシェーダーの 4 語にする
+fn mask_words(link: &ObjLink) -> [u32; 4] {
+    [link.light_mask as u32, (link.light_mask >> 32) as u32, link.shadow_mask as u32, (link.shadow_mask >> 32) as u32]
 }
 
 #[repr(C)]
@@ -141,13 +157,66 @@ struct GLight {
     v: [f32; 4],
     strength: [f32; 4],
     spot: [f32; 4],
+    /// x ライトツリーの光源番号（u32::MAX = 木に入っていない）, y ライトグループ（0 = なし）
+    ext: [u32; 4],
+    /// xy 照らすライトセット（64 bit）, zw 影を落とすシャドウセット（64 bit）
+    link: [u32; 4],
+}
+
+/// シェーダーの `GLtNode`: ライトツリーの節
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GLtNode {
+    /// xyz 箱の最小, w 強さ
+    bmin: [f32; 4],
+    /// xyz 箱の最大, w 円錐の theta_o
+    bmax: [f32; 4],
+    /// xyz 円錐の軸, w theta_e
+    axis: [f32; 4],
+    /// 葉: x 光源の先頭, y 数 / 内側: x 左の子, y 右の子。z 親（u32::MAX = 根）, w 1 = 葉
+    info: [u32; 4],
+    /// xy 照らすライトセット（子と光源の和）
+    mask: [u32; 4],
+    /// 円錐の三角関数（cone_trig）
+    trig: [f32; 4],
+}
+
+/// 重要度の計算で毎回使う円錐の三角関数: cos θo, sin θo, cos(θo+θe)（π を超えれば −2）, cos(θe−θo)（負なら 2）
+fn cone_trig(theta_o: f32, theta_e: f32) -> [f32; 4] {
+    let oe = theta_o + theta_e;
+    [
+        theta_o.cos(),
+        theta_o.sin(),
+        if oe > std::f32::consts::PI { -2.0 } else { oe.cos() },
+        if theta_e < theta_o { 2.0 } else { (theta_e - theta_o).cos() },
+    ]
+}
+
+/// シェーダーの `GLtEmitter`: ライトツリーの光源（点・スポット・エリア・発光三角形）
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GLtEmitter {
+    /// xyz 中心, w 強さ
+    c: [f32; 4],
+    /// xyz 円錐の軸, w theta_o
+    axis: [f32; 4],
+    /// 三角形の頂点（ワールド）。v0.w = theta_e, v1.w = 1/面積
+    v0: [f32; 4],
+    v1: [f32; 4],
+    v2: [f32; 4],
+    /// x 種類（0 ライト, 1 三角形）, y ライトの番号か発光三角形の表の番号, z 入っている葉
+    info: [u32; 4],
+    /// xy 照らすライトセット
+    mask: [u32; 4],
+    /// 円錐の三角関数（cone_trig。点・スポットは θo = 0 として）
+    trig: [f32; 4],
 }
 
 /// シェーダーの `Scene`（各バッファの GPU アドレス）
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 19],
+    ptrs: [u64; 22],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -218,6 +287,15 @@ impl GpuMesh {
     fn slots(&self) -> &[u32] {
         let off = (self.table.slot - self.table.pos) as usize;
         unsafe { std::slice::from_raw_parts((self.buf.contents().as_ptr() as *const u8).add(off) as *const u32, self.ntri) }
+    }
+
+    /// 三角形ごとの元のオブジェクト（展開した形状だけ）
+    fn srcs(&self) -> Option<&[u32]> {
+        if self.table.flags & 1 == 0 {
+            return None;
+        }
+        let off = (self.table.src - self.table.pos) as usize;
+        Some(unsafe { std::slice::from_raw_parts((self.buf.contents().as_ptr() as *const u8).add(off) as *const u32, self.ntri) })
     }
 }
 
@@ -368,6 +446,8 @@ pub struct Passes {
     pub uv: Vec<[f32; 3]>,
     pub object_index: Vec<f32>,
     pub material_index: Vec<f32>,
+    /// ライトグループごとの色（Combined_<名前>。グループ 1 から順に）
+    pub lightgroups: Vec<Vec<[f32; 4]>>,
 }
 
 /// フィルムの設定（F12 用）
@@ -409,7 +489,8 @@ pub struct Renderer {
     triangles: usize,
     uniforms: Uniforms,
     /// 累積バッファ: 色, アルベド, 法線, (アルファ, ミスト), データパス（4 面）
-    acc: [Buf; 5],
+    /// 色, アルベド, 法線, 補助, データパス, ライトグループ
+    acc: [Buf; 6],
     /// 描く窓の大きさ
     width: usize,
     height: usize,
@@ -468,11 +549,12 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     u.win = [0, 0, width, height];
 }
 
-/// 累積バッファを作る。データパスの面は使うときだけ画素数ぶん取る
-fn new_acc(device: &ProtocolObject<dyn MTLDevice>, npx: usize, data: bool) -> Result<[Buf; 5]> {
+/// 累積バッファを作る。データパスの面とライトグループの面は使うときだけ画素数ぶん取る
+fn new_acc(device: &ProtocolObject<dyn MTLDevice>, npx: usize, data: bool, groups: u32) -> Result<[Buf; 6]> {
     let zeros = vec![[0f32; 4]; npx.max(1)];
     let data_buf = if data { new_buffer(device, &vec![[0f32; 4]; 4 * npx.max(1)])? } else { new_buffer(device, &[[0f32; 4]])? };
-    Ok([new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, data_buf])
+    let lg_buf = new_buffer(device, &vec![[0f32; 4]; (groups as usize * npx).max(1)])?;
+    Ok([new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, new_buffer(device, &zeros)?, data_buf, lg_buf])
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -528,7 +610,7 @@ impl Renderer {
         let bsdf_tab = new_buffer(&device, &crate::bsdf_tables::all())?;
 
         let st = &sc.settings;
-        let acc = new_acc(&device, (st.width * st.height) as usize, false)?;
+        let acc = new_acc(&device, (st.width * st.height) as usize, false, 0)?;
         let mut r = Renderer {
             device,
             queue,
@@ -659,7 +741,7 @@ impl Renderer {
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
-        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate)).collect();
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -688,7 +770,7 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
-            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate));
+            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -711,6 +793,13 @@ impl Renderer {
         // --- ライト ---
         let mut glights = build_lights(sc);
         let nlights = glights.len() as u32;
+        // 点・スポット・エリアが 8 個より多ければライトツリーで選ぶ（8 個までは毎回全部サンプルする）。
+        // そのときはサンを先頭に並べる（サンはいつも全部サンプルする）
+        let n_sun = glights.iter().filter(|l| l.pos[3] == 1.0).count() as u32;
+        let lights_in_tree = sc.settings.use_light_tree && nlights - n_sun > 8;
+        if lights_in_tree {
+            glights.sort_by_key(|l| l.pos[3] != 1.0);
+        }
         if glights.is_empty() {
             glights.push(GLight::default());
         }
@@ -748,6 +837,20 @@ impl Renderer {
         })
             || w.volume.as_ref().is_some_and(|v| v.emission.iter().any(|&x| x != 0.0));
         u.vol = [st.volume_bounces, obj_volumes as u32, emissive_volumes as u32, 0];
+        // ライトツリー: x, y は並べるとき（layout）に入れる
+        // ライトリンク・シャドウリンクがあるか（無ければシェーダーはオブジェクトのセットを読まない）
+        let full = ObjLink::default();
+        let any_link = sc.lights.iter().any(|l| l.link.light_mask != u64::MAX || l.link.shadow_mask != u64::MAX)
+            || sc.objects.iter().map(|o| &o.link).chain(sc.instances.iter().map(|i| &i.link)).any(|k| {
+                k.receiver_set != full.receiver_set
+                    || k.blocker_set != full.blocker_set
+                    || k.light_mask != full.light_mask
+                    || k.shadow_mask != full.shadow_mask
+            });
+        u.lt = [0, 0, n_sun, lights_in_tree as u32 | if st.use_light_tree { 4 } else { 0 } | if any_link { 8 } else { 0 }];
+        // ライトグループのパス: z グループ数, w ワールドのグループ
+        u.pass[2] = st.lightgroups;
+        u.pass[3] = if st.world_lightgroup <= st.lightgroups { st.world_lightgroup } else { 0 };
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
         u.clampv = [
             st.clamp_direct,
@@ -822,7 +925,11 @@ impl Renderer {
         });
         self.meshes = gpu;
         self.tex = Some(tex);
+        let groups_changed = u.pass[2] != self.uniforms.pass[2];
         self.uniforms = u;
+        if groups_changed {
+            self.acc = new_acc(&self.device, self.width * self.height, self.data_passes(), u.pass[2])?;
+        }
         self.last = Some(snap);
         self.triangles = triangles;
         self.layout()?;
@@ -888,6 +995,7 @@ impl Renderer {
         let mut emit_pow: Vec<f32> = Vec::new();
         let mut emit_area: Vec<f32> = Vec::new();
         let mut emit_pdf: Vec<f32> = Vec::new();
+        let mut emit_tri: Vec<([V3; 3], V3, u64)> = Vec::new();
         for (ii, gi) in ginsts.iter_mut().enumerate() {
             if gi.info[3] & 2 != 0 {
                 continue; // 合わせた形状（発光はメンバーのほうで数える）
@@ -905,6 +1013,7 @@ impl Renderer {
             };
             let pos = g.positions();
             let tri_slot = g.slots();
+            let srcs = g.srcs();
             for t in 0..g.ntri {
                 let k = ms[(tri_slot[t] as usize).min(ms.len() - 1)];
                 let Some(e) = mat_emit[k as usize] else { continue };
@@ -916,6 +1025,10 @@ impl Renderer {
                 emit_list.push([ii as u32, t as u32]);
                 emit_pow.push(luminance(e).max(1e-6) * area);
                 emit_area.push(area);
+                // ライトリンクで照らすセット
+                let ob = srcs.map(|s| s[t]).unwrap_or(gi.emit[1]) as usize;
+                let lm = f.gobjs.get(ob).map(|o| o.mask[0] as u64 | (o.mask[1] as u64) << 32).unwrap_or(u64::MAX);
+                emit_tri.push(([p0, p1, p2], e, lm));
             }
         }
         let total: f64 = emit_pow.iter().map(|&p| p as f64).sum();
@@ -939,6 +1052,79 @@ impl Renderer {
             emit_pdf.push(0.0);
         }
 
+        // --- ライトツリー（段階 9） ---
+        let lt_req = self.uniforms.lt[3];
+        let mut glights = f.glights.clone();
+        let mut emit_node = vec![u32::MAX; emit_pdf.len()];
+        let (gnodes, gemit, lt_flags) = if lt_req & 4 != 0 {
+            let lights_in_tree = lt_req & 1 != 0;
+            let mut prims: Vec<lighttree::Prim> = Vec::new();
+            if lights_in_tree {
+                for (i, l) in glights.iter().enumerate() {
+                    if let Some(p) = light_prim(l, i as u32) {
+                        prims.push(p);
+                    }
+                }
+            }
+            let n_light_prims = prims.len();
+            for (k, (v, e, lm)) in emit_tri.iter().enumerate() {
+                let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+                let area = 0.5 * length(n);
+                let energy = (e[0] + e[1] + e[2]) / 3.0 * area;
+                if energy > 0.0 {
+                    // 両面で光る: 面の中の向きを軸にして theta_o = π/2
+                    let c = lighttree::cone(sub(v[0], v[1]), std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+                    prims.push(lighttree::Prim::new(v, c, energy, *lm, TRI_BIT | k as u32));
+                }
+            }
+            let flags = (n_light_prims > 0) as u32 | ((prims.len() > n_light_prims) as u32) << 1;
+            let (nodes, order) = lighttree::build(&prims);
+            let mut gemit: Vec<GLtEmitter> = vec![GLtEmitter::default(); order.len()];
+            let mut gnodes: Vec<GLtNode> = Vec::with_capacity(nodes.len());
+            for (id, nd) in nodes.iter().enumerate() {
+                let m = nd.mask;
+                gnodes.push(GLtNode {
+                    bmin: [nd.bmin[0], nd.bmin[1], nd.bmin[2], nd.energy],
+                    bmax: [nd.bmax[0], nd.bmax[1], nd.bmax[2], nd.cone.theta_o],
+                    axis: [nd.cone.axis[0], nd.cone.axis[1], nd.cone.axis[2], nd.cone.theta_e],
+                    info: [nd.a, nd.b, nd.parent, nd.leaf as u32],
+                    mask: [m as u32, (m >> 32) as u32, 0, 0],
+                    trig: cone_trig(nd.cone.theta_o, nd.cone.theta_e),
+                });
+                if !nd.leaf {
+                    continue;
+                }
+                for e in nd.a..nd.a + nd.b {
+                    let p = &prims[order[e as usize] as usize];
+                    let ge = &mut gemit[e as usize];
+                    ge.c = [p.centroid[0], p.centroid[1], p.centroid[2], p.energy];
+                    ge.axis = [p.cone.axis[0], p.cone.axis[1], p.cone.axis[2], p.cone.theta_o];
+                    ge.v0[3] = p.cone.theta_e;
+                    ge.mask = [p.mask as u32, (p.mask >> 32) as u32, 0, 0];
+                    ge.trig = cone_trig(if p.payload & TRI_BIT != 0 { p.cone.theta_o } else { 0.0 }, p.cone.theta_e);
+                    if p.payload & TRI_BIT != 0 {
+                        let k = (p.payload & !TRI_BIT) as usize;
+                        let v = &emit_tri[k].0;
+                        ge.v0 = [v[0][0], v[0][1], v[0][2], p.cone.theta_e];
+                        ge.v1 = [v[1][0], v[1][1], v[1][2], 1.0 / emit_area[k]];
+                        ge.v2 = [v[2][0], v[2][1], v[2][2], 0.0];
+                        ge.info = [1, k as u32, id as u32, 0];
+                        let [ii, t] = emit_list[k];
+                        emit_node[ginsts[ii as usize].emit[0] as usize + t as usize] = e;
+                    } else {
+                        ge.info = [0, p.payload, id as u32, 0];
+                        glights[p.payload as usize].ext[0] = e;
+                    }
+                }
+            }
+            (gnodes, gemit, flags)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+        let n_nodes = gnodes.len() as u32;
+        let gnodes = if gnodes.is_empty() { vec![GLtNode::default()] } else { gnodes };
+        let gemit = if gemit.is_empty() { vec![GLtEmitter::default()] } else { gemit };
+
         // --- たどる AS: 全部が合わせた形状に入っていれば、その BLAS を直接たどる ---
         let (accel, mode) = if f.direct {
             (gpu[f.ginsts[0].info[0] as usize].blas.clone(), 0)
@@ -958,7 +1144,7 @@ impl Renderer {
             tex.texs.clone(),
             tex.ldr.clone(),
             tex.hdr.clone(),
-            new_buffer(device, &f.glights)?,
+            new_buffer(device, &glights)?,
             new_buffer(device, &emit_list)?,
             new_buffer(device, &emit_cdf)?,
             new_buffer(device, &emit_pdf)?,
@@ -970,6 +1156,9 @@ impl Renderer {
             new_buffer(device, &f.prog_consts)?,
             new_buffer(device, &f.gobjs)?,
             self.bsdf_tab.clone(),
+            new_buffer(device, &gnodes)?,
+            new_buffer(device, &gemit)?,
+            new_buffer(device, &emit_node)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -982,6 +1171,8 @@ impl Renderer {
         self.scene_bufs = bufs;
         self.table = table;
         self.uniforms.misc[2] = n_emit;
+        self.uniforms.lt[0] = n_nodes;
+        self.uniforms.lt[1] = lt_flags;
         self.merged_in_use = in_use;
         self.n_loose = n_loose;
         Ok(())
@@ -1103,7 +1294,7 @@ impl Renderer {
         }
         self.uniforms = u;
         if !same_size {
-            self.acc = new_acc(&self.device, (width * height) as usize, self.data_passes())?;
+            self.acc = new_acc(&self.device, (width * height) as usize, self.data_passes(), self.uniforms.pass[2])?;
             self.width = width as usize;
             self.height = height as usize;
         }
@@ -1128,7 +1319,7 @@ impl Renderer {
         self.uniforms.dims[0] = w;
         self.uniforms.dims[1] = h;
         if w as usize != self.width || h as usize != self.height {
-            self.acc = new_acc(&self.device, (w * h) as usize, self.data_passes())?;
+            self.acc = new_acc(&self.device, (w * h) as usize, self.data_passes(), self.uniforms.pass[2])?;
             self.width = w as usize;
             self.height = h as usize;
         }
@@ -1150,7 +1341,7 @@ impl Renderer {
         let inv_depth = if film.mist_depth > 0.0 { 1.0 / film.mist_depth } else { 0.0 };
         self.uniforms.film = [film.mist_start, inv_depth, film.mist_falloff, film.alpha_threshold];
         if had != film.data_passes {
-            self.acc = new_acc(&self.device, self.width * self.height, film.data_passes)?;
+            self.acc = new_acc(&self.device, self.width * self.height, film.data_passes, self.uniforms.pass[2])?;
         }
         self.reset();
         Ok(())
@@ -1286,7 +1477,24 @@ impl Renderer {
             uv: Vec::new(),
             object_index: Vec::new(),
             material_index: Vec::new(),
+            lightgroups: Vec::new(),
         };
+        {
+            let ng = self.uniforms.pass[2] as usize;
+            let lg = view(&self.acc[5], ng * npx);
+            let transparent = self.uniforms.pass[0] & 1 != 0;
+            p.lightgroups = (0..ng)
+                .map(|g| {
+                    (0..npx)
+                        .map(|i| {
+                            let v = lg[g * npx + i];
+                            let a = if transparent { aux[i][0] * inv(i) } else { 1.0 };
+                            [v[0] * inv(i), v[1] * inv(i), v[2] * inv(i), a]
+                        })
+                        .collect()
+                })
+                .collect();
+        }
         if self.data_passes() {
             let d = view(&self.acc[4], 4 * npx);
             let (nrm, rest) = d.split_at(npx);
@@ -1680,11 +1888,49 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
     (gmats, emit, any_alpha, code, consts)
 }
 
+/// ライトツリーの光源の番号で「三角形」を表す印
+const TRI_BIT: u32 = 1 << 31;
+
+/// 点・スポット・エリアのライトをライトツリーの光源にする（サンは入れない）
+fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let pos = [l.pos[0], l.pos[1], l.pos[2]];
+    let dir = [l.dir[0], l.dir[1], l.dir[2]];
+    let avg = (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
+    let mask = l.link[0] as u64 | (l.link[1] as u64) << 32;
+    match l.pos[3] as i32 {
+        0 | 2 => {
+            // 放射強度 I（半径ありは放射輝度 × πr²）
+            let r = l.dir[3];
+            let energy = if r > 0.0 { avg * PI * r * r } else { avg };
+            let pts = [sub(pos, [r; 3]), add(pos, [r; 3])];
+            let c = if l.pos[3] == 0.0 {
+                lighttree::cone([0.0, 0.0, 1.0], PI, FRAC_PI_2)
+            } else {
+                lighttree::cone(dir, 0.0, l.spot[0].clamp(-1.0, 1.0).acos())
+            };
+            let mut p = lighttree::Prim::new(&pts, c, energy, mask, index);
+            p.centroid = pos;
+            Some(p)
+        }
+        3 => {
+            // 片面のエリア: 正面の放射強度 L·A
+            let u = [l.u[0] * 0.5, l.u[1] * 0.5, l.u[2] * 0.5];
+            let v = [l.v[0] * 0.5, l.v[1] * 0.5, l.v[2] * 0.5];
+            let pts = [add(add(pos, u), v), add(sub(pos, u), v), sub(add(pos, u), v), sub(sub(pos, u), v)];
+            let mut p = lighttree::Prim::new(&pts, lighttree::cone(dir, 0.0, FRAC_PI_2), avg * l.v[3], mask, index);
+            p.centroid = pos;
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
 /// ライトを GPU の形にする（Cycles と同じ単位換算）
 fn build_lights(sc: &Scene) -> Vec<GLight> {
     let mut glights = Vec::new();
     for l in &sc.lights {
-        let mut gl = GLight::default();
+        let mut gl = GLight { ext: [u32::MAX, l.link.lightgroup, 0, 0], link: mask_words(&l.link), ..Default::default() };
         let s = l.strength;
         gl.pos = [l.pos[0], l.pos[1], l.pos[2], 0.0];
         gl.dir = [l.dir[0], l.dir[1], l.dir[2], 0.0];
@@ -1698,7 +1944,7 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
                 let v = if r > 0.0 { mul(i, 1.0 / (std::f32::consts::PI * r * r)) } else { i };
                 gl.strength = [v[0], v[1], v[2], 0.0];
                 let ch = (l.spot_size * 0.5).cos();
-                gl.spot = [ch, (1.0 - ch) * l.spot_blend, 1.0, 0.0];
+                gl.spot = [ch, (1.0 - ch) * l.spot_blend, 1.0, if l.soft_falloff { 1.0 } else { 0.0 }];
             }
             LightKind::Sun => {
                 gl.pos[3] = 1.0;

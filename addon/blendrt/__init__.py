@@ -247,6 +247,9 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if store_denoise_passes(renderlayer):
             for name, n, chans, kind in DENOISE_PASSES:
                 self.register_pass(scene, renderlayer, name, n, chans, kind)
+        # ライトグループ（Cycles と同じ名前）
+        for lg in getattr(renderlayer, "lightgroups", []):
+            self.register_pass(scene, renderlayer, f"Combined_{lg.name}", 3, "RGB", "COLOR")
 
     def _render(self, depsgraph, scene, tmpdir):
         w, h = render_size(scene)
@@ -254,7 +257,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         spp = final_samples(scene, view_layer)
         t0 = time.perf_counter()
         self.update_stats("blendrt", "シーンを集めています")
-        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp)
+        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=True)
         t1 = time.perf_counter()
         self.update_stats("blendrt", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
@@ -294,6 +297,9 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         self.update_stats("blendrt", "デノイズ中")
         r.set_post(**post_settings(scene))
         passes = r.read_passes(scene.blendrt.denoise)
+        # ライトグループ: RGBA → RGB にして Combined_<名前> に
+        for lg, buf in zip(view_layer.lightgroups, passes.pop("Lightgroups", [])):
+            passes[f"Combined_{lg.name}"] = np.frombuffer(buf, np.float32).reshape(-1, 4)[:, :3].tobytes()
         result = self.begin_result(0, 0, w, h, layer=view_layer.name)
         try:
             rw, rh = result.resolution_x, result.resolution_y
@@ -621,6 +627,9 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         else:
             col.label(text="Cycles アドオンが無効なので既定値（1024）で描きます", icon="INFO")
         col.prop(scene.blendrt, "denoise")
+        if cycles is not None and hasattr(cycles, "use_light_tree"):
+            # 光源を重要度の木で選ぶ（Cycles と同じ設定）
+            col.prop(cycles, "use_light_tree", text="ライトツリー")
         col = layout.column(heading="ビューポート")
         col.prop(scene.blendrt, "viewport_samples", text="サンプル数")
         col.prop(scene.blendrt, "viewport_resolution", text="解像度")
@@ -849,6 +858,40 @@ class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
         layout.label(text="ライトのパス（拡散・光沢など）は未対応です", icon="INFO")
 
 
+class VIEWLAYER_PT_blendrt_lightgroups(BlendrtPanel, bpy.types.Panel):
+    """ライトグループ（Combined_<名前> のパスを作る）"""
+    bl_label = "ライトグループ"
+    bl_context = "view_layer"
+    bl_parent_id = "VIEWLAYER_PT_blendrt_passes"
+
+    def draw(self, context):
+        layout = self.layout
+        vl = context.view_layer
+        row = layout.row()
+        row.template_list("UI_UL_list", "lightgroups", vl, "lightgroups", vl, "active_lightgroup_index", rows=3)
+        col = row.column(align=True)
+        col.operator("scene.view_layer_add_lightgroup", icon="ADD", text="")
+        col.operator("scene.view_layer_remove_lightgroup", icon="REMOVE", text="")
+        col.separator()
+        col.menu("VIEWLAYER_MT_lightgroup_sync", icon="DOWNARROW_HLT", text="")
+
+
+class WORLD_PT_blendrt_lightgroup(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ライトグループ"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop_search(context.world, "lightgroup", context.view_layer, "lightgroups", text="ライトグループ",
+                           results_are_suggestions=True)
+
+
 class WORLD_PT_blendrt_mist(BlendrtPanel, bpy.types.Panel):
     bl_label = "ミストパス"
     bl_context = "world"
@@ -924,6 +967,8 @@ EXTRA_PANELS = {
     "VIEWLAYER_PT_override",
     "DATA_PT_camera_dof",
     "DATA_PT_camera_dof_aperture",
+    # オブジェクトのライトグループ（Cycles のパネル。ライトリンク・シャドウリンクは標準のパネルで出る）
+    "CYCLES_OBJECT_PT_lightgroup",
 }
 
 
@@ -966,6 +1011,8 @@ classes = (
     RENDER_PT_blendrt_glare,
     RENDER_PT_blendrt_lens,
     VIEWLAYER_PT_blendrt_passes,
+    VIEWLAYER_PT_blendrt_lightgroups,
+    WORLD_PT_blendrt_lightgroup,
     MATERIAL_PT_blendrt_surface,
     MATERIAL_PT_blendrt_volume,
     WORLD_PT_blendrt_surface,

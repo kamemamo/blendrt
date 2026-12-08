@@ -56,7 +56,48 @@ def object_slots(ob):
     return [s.material.original if s.material else None for s in ob.material_slots]
 
 
-def add_light(sc, ob, matrix):
+def link_members(coll):
+    """ライトリンクのコレクションの中身を（オブジェクト名, 含める）に並べる。
+    子コレクションの中は、その子コレクションの状態がすべてに効く（Blender と同じ）"""
+    out = []
+
+    def walk(c, inc, depth):
+        if depth > 16:
+            return
+        for o in c.objects:
+            out.append((o.name, inc))
+        for ch in c.children:
+            walk(ch, inc, depth + 1)
+
+    # collection_objects / collection_children は objects / children と同じ並び
+    for o, co in zip(coll.objects, coll.collection_objects):
+        out.append((o.name, co.light_linking.link_state == "INCLUDE"))
+    for c, cc in zip(coll.children, coll.collection_children):
+        walk(c, cc.light_linking.link_state == "INCLUDE", 1)
+    return out
+
+
+def add_light_link(sc, ob, done):
+    """オブジェクト（ライトか発光するもの）のライトリンク・シャドウリンクを 1 回だけ渡す"""
+    ob = ob.original
+    if ob.name in done:
+        return
+    done.add(ob.name)
+    ll = getattr(ob, "light_linking", None)
+    if ll is None:
+        return
+    rc, bc = ll.receiver_collection, ll.blocker_collection
+    if rc is None and bc is None:
+        return
+    sc.add_light_link(ob.name, link_members(rc) if rc else None, link_members(bc) if bc else None)
+
+
+def lightgroup_of(ob, groups):
+    """ビューレイヤーにあるライトグループの番号（1 から。無ければ 0）"""
+    return groups.get(getattr(ob, "lightgroup", ""), 0)
+
+
+def add_light(sc, ob, matrix, lightgroup=0):
     la = ob.data
     if la.type not in {"POINT", "SUN", "SPOT", "AREA"}:
         return False
@@ -65,6 +106,7 @@ def add_light(sc, ob, matrix):
     kw = {}
     if la.type in {"POINT", "SPOT"}:
         kw["radius"] = la.shadow_soft_size
+        kw["soft_falloff"] = la.use_soft_falloff
     if la.type == "SPOT":
         kw["spot_size"] = la.spot_size
         kw["spot_blend"] = la.spot_blend
@@ -74,7 +116,7 @@ def add_light(sc, ob, matrix):
         kw["size_x"] = la.size
         kw["size_y"] = la.size_y if la.shape in {"RECTANGLE", "ELLIPSE"} else la.size
         kw["ellipse"] = la.shape in {"DISK", "ELLIPSE"}
-    sc.add_light(ob.name, la.type, flat(matrix), strength, **kw)
+    sc.add_light(ob.name, la.type, flat(matrix), strength, lightgroup=lightgroup, **kw)
     return True
 
 
@@ -123,6 +165,7 @@ def set_settings(sc, scene, width, height, samples):
             filter_glossy=c.blur_glossy,
             volume_bounces=c.volume_bounces,
             volume_step_rate=c.volume_step_rate,
+            use_light_tree=c.use_light_tree,
         )
     sc.set_settings(**kw)
     # blendrt 独自の光（描画の中でかけるもの）
@@ -191,7 +234,7 @@ def instance_cache_key(inst, ob):
     return ("obj", ob.original.name)
 
 
-def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None):
+def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None, lightgroups=False):
     """depsgraph から blendrt_core.Scene を作る。
 
     cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
@@ -207,13 +250,16 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     seen = set()  # このシーンで使った配列のキー
     gpu_keys = set()  # このシーンで使った uid
     uid_mids = {}  # uid → このシーン内でのメッシュ番号
+    linked = set()  # ライトリンクを渡したオブジェクト
+    groups = {g.name: i + 1 for i, g in enumerate(getattr(view_layer, "lightgroups", []))}
 
     for inst in depsgraph.object_instances:
         ob = inst.object
         t = ob.type
         if t == "LIGHT":
             if inst.show_self:
-                add_light(sc, ob, inst.matrix_world)
+                if add_light(sc, ob, inst.matrix_world, lightgroup_of(ob, groups)):
+                    add_light_link(sc, ob, linked)
             continue
         if t in UNSUPPORTED_TYPES:
             skipped.setdefault(UNSUPPORTED_TYPES[t], ob.name)
@@ -272,7 +318,9 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             random_id=rid,
             name=ob.original.name,
             pass_index=ob.pass_index,
+            lightgroup=lightgroup_of(ob, groups),
         )
+        add_light_link(sc, ob, linked)
 
     for what, name in skipped.items():
         sc.add_warning(f"{what}（「{name}」など）は未対応なので描きません")
@@ -280,6 +328,10 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     if with_camera and not set_scene_camera(sc, depsgraph, width, height):
         raise RuntimeError("シーンにアクティブカメラがありません")
     set_settings(sc, scene, width, height, samples)
+    if lightgroups and groups:
+        # ライトグループのパス（F12 だけ）
+        w = view_layer.world_override or scene.world
+        sc.set_lightgroups(len(groups), groups.get(getattr(w, "lightgroup", ""), 0) if w else 0)
 
     # マテリアル: ビューポートでは、変わったときと新しいマテリアルが増えたときだけ書き出して読む
     # （読まなければレンダラーは前回のマテリアルとテクスチャを使う）

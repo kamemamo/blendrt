@@ -9,7 +9,9 @@ use crate::math::*;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+mod links;
 mod nodes;
+pub use links::{resolve as resolve_links, LinkDef, ObjLink};
 pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP};
 use nodes::{Cx, Src, Ty};
 
@@ -304,6 +306,10 @@ pub struct Light {
     pub spot_size: f32,
     pub spot_blend: f32,
     pub sun_angle: f32,
+    /// Soft Falloff（点・スポット）: 半径の球ではなく、受ける点の方を向いた円盤として光る（Cycles の既定）
+    pub soft_falloff: bool,
+    /// ライトリンク・シャドウリンク（照らすセット・影を落とすセット）とライトグループ
+    pub link: ObjLink,
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +428,8 @@ pub struct ObjectInfo {
     pub pass_index: u32,
     /// UV マップがある
     pub has_uv: bool,
+    /// ライトリンク（受け手・遮る側のセット、発光するときのマスク）とライトグループ
+    pub link: ObjLink,
 }
 
 /// 形状の範囲から Blender の自動テクスチャ空間（中心・半径）を求める（BKE_mesh_texspace_calc）
@@ -530,6 +538,7 @@ impl Scene {
                 random: inst.random,
                 pass_index: inst.pass_index,
                 has_uv: src.has_uv,
+                link: inst.link,
             });
             let m = &inst.matrix;
             // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
@@ -562,7 +571,7 @@ impl Scene {
         }
         let nmat = self.materials.len().max(1) as u32;
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0 }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default() }];
         self.objects = objects;
         true
     }
@@ -609,6 +618,8 @@ pub struct Settings {
     pub volume_bounces: u32,
     /// 場所で変わるボリュームの歩幅の倍率（Cycles の Step Rate）
     pub volume_step_rate: f32,
+    /// ライトツリーで光源を選ぶ（Cycles の Light Tree）
+    pub use_light_tree: bool,
     pub clamp_direct: f32,
     pub clamp_indirect: f32,
     pub filter_width: f32,
@@ -617,6 +628,9 @@ pub struct Settings {
     pub look: String,
     pub exposure: f32,
     pub gamma: f32,
+    /// ライトグループの数（パスを作るもの。0 = なし）と、ワールドのライトグループ（0 = なし、1 から）
+    pub lightgroups: u32,
+    pub world_lightgroup: u32,
 }
 
 /// 1 つの形状（ローカル座標）。tri_material はマテリアルスロットの番号
@@ -638,6 +652,8 @@ pub struct SceneInstance {
     pub random: u32,
     /// パスインデックス（Object Index パス用）
     pub pass_index: u32,
+    /// ライトリンクとライトグループ
+    pub link: ObjLink,
 }
 
 pub struct Scene {
@@ -734,6 +750,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         transparent_bounces: prop_i("transparent_max_bounces", 8) as u32,
         volume_bounces: prop_i("volume_bounces", 0).max(0) as u32,
         volume_step_rate: prop_f("volume_step_rate", 1.0).max(0.01),
+        use_light_tree: prop_i("use_light_tree", 1) != 0,
         clamp_direct: prop_f("sample_clamp_direct", 0.0),
         clamp_indirect: prop_f("sample_clamp_indirect", 10.0),
         filter_width: prop_f("filter_width", 1.5),
@@ -742,6 +759,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         look: vs.and_then(|v| v.string("look")).unwrap_or_default(),
         exposure: vs.map(|v| v.f32_or("exposure", 0.0)).unwrap_or(0.0),
         gamma: vs.map(|v| v.f32_or("gamma", 1.0)).unwrap_or(1.0),
+        lightgroups: 0,
+        world_lightgroup: 0,
     };
 
     // --- オブジェクトを集める ---
@@ -769,6 +788,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let mut objects = Vec::new();
     let mut lights = Vec::new();
     let mut object_count = 0;
+    let mut obj_names: Vec<String> = Vec::new();
     for (ob, m) in &instances {
         let ty = ob.i32_or("type", -1);
         match ty {
@@ -783,7 +803,9 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                         random: object_random_id(&ob.id_name()),
                         pass_index: ob.i32_or("index", 0).max(0) as u32,
                         has_uv,
+                        link: ObjLink::default(),
                     });
+                    obj_names.push(ob.id_name());
                 }
             }
             OB_LAMP => {
@@ -794,6 +816,37 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
             OB_CAMERA | OB_EMPTY => {}
             2 | 3 | 4 => ld.warn(format!("オブジェクト「{}」: カーブ/サーフェス/テキストは未対応です（メッシュに変換してください）", ob.id_name())),
             _ => ld.warn(format!("オブジェクト「{}」: 種類 {} は未対応です", ob.id_name(), ty)),
+        }
+    }
+
+    // --- ライトリンク・シャドウリンク（Object.light_linking のコレクション） ---
+    let mut defs: Vec<LinkDef> = Vec::new();
+    let mut seen_em = HashSet::new();
+    for (ob, _) in &instances {
+        let ty = ob.i32_or("type", -1);
+        if (ty != OB_MESH && ty != OB_LAMP) || !seen_em.insert(ob.off) {
+            continue;
+        }
+        let Some(ll) = ob.deref("light_linking") else { continue };
+        let receivers = ll.deref("receiver_collection").map(|c| link_members(&c));
+        let blockers = ll.deref("blocker_collection").map(|c| link_members(&c));
+        if receivers.is_some() || blockers.is_some() {
+            defs.push(LinkDef { emitter: ob.id_name(), receivers, blockers });
+        }
+    }
+    if !defs.is_empty() {
+        let names: Vec<&str> = obj_names.iter().map(|s| s.as_str()).collect();
+        let t = resolve_links(&defs, &names, &mut ld.warnings);
+        for (o, n) in objects.iter_mut().zip(&obj_names) {
+            if let Some(l) = t.get(n) {
+                o.link = *l;
+            }
+        }
+        for l in &mut lights {
+            if let Some(k) = t.get(&l.name) {
+                l.link.light_mask = k.light_mask;
+                l.link.shadow_mask = k.shadow_mask;
+            }
         }
     }
 
@@ -811,7 +864,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
         meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0 }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default() }],
         objects,
         keep_textures: false,
         materials: ld.materials,
@@ -942,6 +995,41 @@ fn collect_collection<'a>(
     }
 }
 
+/// ライトリンクのコレクションの中身を（オブジェクト名, 含める）に並べる。
+/// 子コレクションの中は、その子コレクションの状態（含める / 除く）がすべてに効く（Blender と同じ）
+fn link_members(c: &View) -> Vec<(String, bool)> {
+    fn state(v: &View) -> bool {
+        v.sub("light_linking").map(|l| l.i32_or("link_state", 0) == 0).unwrap_or(true)
+    }
+    fn all(c: &View, inc: bool, out: &mut Vec<(String, bool)>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        for co in c.listbase("gobject") {
+            if let Some(ob) = co.deref("ob") {
+                out.push((ob.id_name(), inc));
+            }
+        }
+        for ch in c.listbase("children") {
+            if let Some(cc) = ch.deref("collection") {
+                all(&cc, inc, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for co in c.listbase("gobject") {
+        if let Some(ob) = co.deref("ob") {
+            out.push((ob.id_name(), state(&co)));
+        }
+    }
+    for ch in c.listbase("children") {
+        if let Some(cc) = ch.deref("collection") {
+            all(&cc, state(&ch), &mut out, 1);
+        }
+    }
+    out
+}
+
 /// オブジェクトのワールド行列（親をたどる）
 fn object_world(ob: &View, depth: u32) -> M4 {
     let loc = add(ob.f32s::<3>("loc").unwrap_or([0.0; 3]), ob.f32s::<3>("dloc").unwrap_or([0.0; 3]));
@@ -1065,6 +1153,8 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
             size_x: sx,
             size_y: sy,
             ellipse: shape == 2 || shape == 3,
+            // Light::mode の LA_USE_SOFT_FALLOFF（1 << 21）
+            soft_falloff: la.i32_or("mode", 1 << 21) & (1 << 21) != 0,
         },
     ))
 }
@@ -1080,6 +1170,7 @@ pub struct LightShape {
     pub size_x: f32,
     pub size_y: f32,
     pub ellipse: bool,
+    pub soft_falloff: bool,
 }
 
 /// ワールド行列 m（列ごと）とライトの値から Light を作る
@@ -1103,6 +1194,8 @@ pub fn make_light(name: String, kind: LightKind, m: &M4, s: LightShape) -> Light
         spot_size: s.spot_size,
         spot_blend: s.spot_blend,
         sun_angle: s.sun_angle,
+        soft_falloff: s.soft_falloff,
+        link: ObjLink::default(),
     }
 }
 

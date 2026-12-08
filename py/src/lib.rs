@@ -113,8 +113,10 @@ impl PyScene {
 
     /// メッシュを置く。matrix は行優先の 16 個（mathutils の並び）、slots はスロットごとのマテリアル名。
     /// random_id は複製のインスタンスの乱数（DepsgraphObjectInstance.random_id）。無ければ name から Cycles と同じく作る
-    /// pass_index はオブジェクトのパスインデックス（Object Index パス用）
-    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0))]
+    /// pass_index はオブジェクトのパスインデックス（Object Index パス用）。
+    /// name はライトリンクでも使う。lightgroup はライトグループの番号（0 = なし、1 から）
+    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0, lightgroup=0))]
+    #[allow(clippy::too_many_arguments)]
     fn add_instance(
         &self,
         mesh: usize,
@@ -123,14 +125,25 @@ impl PyScene {
         random_id: Option<u32>,
         name: Option<String>,
         pass_index: u32,
+        lightgroup: u32,
     ) -> PyResult<()> {
         let m = mat16(matrix, "matrix")?;
         let random = random_id.unwrap_or_else(|| name.as_deref().map(blendrt::scene::object_random_id).unwrap_or(0));
-        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index).map_err(err))
+        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index, name, lightgroup).map_err(err))
+    }
+
+    /// ライトリンク・シャドウリンク。emitter はライトか発光するオブジェクトの名前、
+    /// receivers / blockers は（オブジェクト名, 含める）の並び（子コレクションまでたどったもの。None はリンクなし）
+    #[pyo3(signature = (emitter, receivers=None, blockers=None))]
+    fn add_light_link(&self, emitter: String, receivers: Option<Vec<(String, bool)>>, blockers: Option<Vec<(String, bool)>>) -> PyResult<()> {
+        self.with(|h| {
+            h.add_light_link(blendrt::scene::LinkDef { emitter, receivers, blockers });
+            Ok(())
+        })
     }
 
     /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）
-    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false))]
+    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0))]
     #[allow(clippy::too_many_arguments)]
     fn add_light(
         &self,
@@ -145,6 +158,8 @@ impl PyScene {
         size_x: f32,
         size_y: f32,
         ellipse: bool,
+        soft_falloff: bool,
+        lightgroup: u32,
     ) -> PyResult<()> {
         let kind = match kind {
             "POINT" => LightKind::Point,
@@ -154,9 +169,9 @@ impl PyScene {
             k => return Err(PyValueError::new_err(format!("ライトの種類 {k} は未対応です"))),
         };
         let m = mat16(matrix, "matrix")?;
-        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse };
+        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff };
         self.with(|h| {
-            h.add_light(name, kind, &m, shape);
+            h.add_light(name, kind, &m, shape, lightgroup);
             Ok(())
         })
     }
@@ -199,7 +214,7 @@ impl PyScene {
     }
 
     /// 描画の設定（Cycles の値）
-    #[pyo3(signature = (width, height, samples=128, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_bounces=8, clamp_direct=0.0, clamp_indirect=10.0, filter_width=1.5, filter_glossy=1.0, volume_bounces=0, volume_step_rate=1.0))]
+    #[pyo3(signature = (width, height, samples=128, max_bounces=12, diffuse_bounces=4, glossy_bounces=4, transmission_bounces=12, transparent_bounces=8, clamp_direct=0.0, clamp_indirect=10.0, filter_width=1.5, filter_glossy=1.0, volume_bounces=0, volume_step_rate=1.0, use_light_tree=true))]
     #[allow(clippy::too_many_arguments)]
     fn set_settings(
         &self,
@@ -217,9 +232,11 @@ impl PyScene {
         filter_glossy: f32,
         volume_bounces: u32,
         volume_step_rate: f32,
+        use_light_tree: bool,
     ) -> PyResult<()> {
         self.with(|h| {
             let s = h.settings_mut();
+            s.use_light_tree = use_light_tree;
             s.volume_bounces = volume_bounces;
             s.volume_step_rate = volume_step_rate.max(0.01);
             s.width = width.max(1);
@@ -234,6 +251,17 @@ impl PyScene {
             s.clamp_indirect = clamp_indirect;
             s.filter_width = filter_width;
             s.filter_glossy = filter_glossy;
+            Ok(())
+        })
+    }
+
+    /// ライトグループのパスを作る: count はグループの数、world はワールドのグループ（0 = なし、1 から）
+    #[pyo3(signature = (count, world=0))]
+    fn set_lightgroups(&self, count: u32, world: u32) -> PyResult<()> {
+        self.with(|h| {
+            let s = h.settings_mut();
+            s.lightgroups = count.min(64);
+            s.world_lightgroup = world;
             Ok(())
         })
     }
@@ -469,6 +497,9 @@ impl PyRenderer {
             d.set_item("Object Index", PyBytes::new(py, &to_bytes1(&p.object_index)))?;
             d.set_item("Material Index", PyBytes::new(py, &to_bytes1(&p.material_index)))?;
         }
+        // ライトグループ（グループ 1 から順に、RGBA。デノイズしない）
+        let groups: Vec<Bound<'py, PyBytes>> = p.lightgroups.iter().map(|g| PyBytes::new(py, &to_bytes(g))).collect();
+        d.set_item("Lightgroups", groups)?;
         Ok(d)
     }
 

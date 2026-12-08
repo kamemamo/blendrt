@@ -6,8 +6,8 @@
 use crate::blend::BlendFile;
 use crate::math::*;
 use crate::scene::{
-    compute_tangents, load_material_lib, make_light, Camera, Geometry, Light, LightKind, LightShape, MaterialLib,
-    Scene, SceneInstance, SceneMesh, Settings, World,
+    compute_tangents, load_material_lib, make_light, resolve_links, Camera, Geometry, Light, LightKind, LightShape,
+    LinkDef, MaterialLib, ObjLink, Scene, SceneInstance, SceneMesh, Settings, World,
 };
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -37,6 +37,10 @@ struct Instance {
     random: u32,
     /// パスインデックス
     pass_index: u32,
+    /// オブジェクト名（ライトリンクで使う）
+    name: Option<String>,
+    /// ライトグループ（0 = なし、1 から）
+    lightgroup: u32,
 }
 
 /// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
@@ -49,6 +53,8 @@ pub struct HostScene {
     meshes: Vec<HostMesh>,
     instances: Vec<Instance>,
     lights: Vec<Light>,
+    /// ライトリンク・シャドウリンクの指定
+    links: Vec<LinkDef>,
     camera: Option<Camera>,
     settings: Settings,
     lib: Option<MaterialLib>,
@@ -80,6 +86,7 @@ impl HostScene {
             meshes: Vec::new(),
             instances: Vec::new(),
             lights: Vec::new(),
+            links: Vec::new(),
             camera: None,
             settings: Settings {
                 light_fx: Default::default(),
@@ -93,6 +100,7 @@ impl HostScene {
                 transparent_bounces: 8,
                 volume_bounces: 0,
                 volume_step_rate: 1.0,
+                use_light_tree: true,
                 clamp_direct: 0.0,
                 clamp_indirect: 10.0,
                 filter_width: 1.5,
@@ -101,6 +109,8 @@ impl HostScene {
                 look: String::new(),
                 exposure: 0.0,
                 gamma: 1.0,
+                lightgroups: 0,
+                world_lightgroup: 0,
             },
             lib: None,
             keep_textures: false,
@@ -149,7 +159,9 @@ impl HostScene {
         Ok(self.meshes.len() - 1)
     }
 
-    /// random は Object Info の Random の元（Cycles の random_id）
+    /// random は Object Info の Random の元（Cycles の random_id）。
+    /// name はライトリンクで受け手・遮る側・発光するものを探す名前、lightgroup はライトグループ（0 = なし）
+    #[allow(clippy::too_many_arguments)]
     pub fn add_instance(
         &mut self,
         mesh: usize,
@@ -157,17 +169,28 @@ impl HostScene {
         slots: Vec<Option<String>>,
         random: u32,
         pass_index: u32,
+        name: Option<String>,
+        lightgroup: u32,
     ) -> Result<()> {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup });
         Ok(())
     }
 
-    pub fn add_light(&mut self, name: String, kind: LightKind, matrix_row_major: &[f32; 16], shape: LightShape) {
+    /// lightgroup はライトグループ（0 = なし、1 から）
+    pub fn add_light(&mut self, name: String, kind: LightKind, matrix_row_major: &[f32; 16], shape: LightShape, lightgroup: u32) {
         let m = m4_from_row_major(matrix_row_major);
-        self.lights.push(make_light(name, kind, &m, shape));
+        let mut l = make_light(name, kind, &m, shape);
+        l.link.lightgroup = lightgroup;
+        self.lights.push(l);
+    }
+
+    /// ライトリンク・シャドウリンク: emitter（ライトか発光するオブジェクトの名前）が照らす・影を落とさせる
+    /// オブジェクトの（名前, 含める）の並び。None はリンクなし
+    pub fn add_light_link(&mut self, def: LinkDef) {
+        self.links.push(def);
     }
 
     /// カメラ（またはビューポート）の視点を、視点→ワールド行列と投影行列で決める
@@ -261,6 +284,13 @@ impl HostScene {
             .map(|hm| SceneMesh { key: hm.key, geo: hm.data.map(|m| mesh_geometry(&m)) })
             .collect();
 
+        // ライトリンク: 名前 → セットとマスク
+        let link_table: std::collections::HashMap<String, ObjLink> = if self.links.is_empty() {
+            Default::default()
+        } else {
+            let names: Vec<&str> = self.instances.iter().filter_map(|i| i.name.as_deref()).collect();
+            resolve_links(&self.links, &names, &mut warnings)
+        };
         let instances = self
             .instances
             .iter()
@@ -286,9 +316,17 @@ impl HostScene {
                 if materials.is_empty() {
                     materials.push(0);
                 }
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index }
+                let mut link = inst.name.as_deref().and_then(|n| link_table.get(n)).copied().unwrap_or_default();
+                link.lightgroup = inst.lightgroup;
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link }
             })
             .collect();
+        for l in &mut self.lights {
+            if let Some(k) = link_table.get(&l.name) {
+                l.link.light_mask = k.light_mask;
+                l.link.shadow_mask = k.shadow_mask;
+            }
+        }
 
         let st = &self.settings;
         Ok(Scene {
@@ -314,6 +352,7 @@ impl HostScene {
                 transparent_bounces: st.transparent_bounces,
                 volume_bounces: st.volume_bounces,
                 volume_step_rate: st.volume_step_rate,
+                use_light_tree: st.use_light_tree,
                 clamp_direct: st.clamp_direct,
                 clamp_indirect: st.clamp_indirect,
                 filter_width: st.filter_width,
@@ -322,6 +361,8 @@ impl HostScene {
                 look: st.look.clone(),
                 exposure: st.exposure,
                 gamma: st.gamma,
+                lightgroups: st.lightgroups,
+                world_lightgroup: st.world_lightgroup,
             },
             warnings,
             object_count: self.instances.len(),
