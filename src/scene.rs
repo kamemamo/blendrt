@@ -15,6 +15,7 @@ mod links;
 mod mesh;
 mod modifiers;
 mod nodes;
+pub(crate) use nodes::XYZ_TO_REC709;
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
 pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP};
@@ -52,6 +53,13 @@ impl Input {
         match self {
             Input::Const(v) => v[0],
             _ => 0.5,
+        }
+    }
+    /// 定数ならその値、場所で変わるなら d（ノードプログラムが上書きする）
+    pub fn scalar_or(&self, d: f32) -> f32 {
+        match self {
+            Input::Const(v) => v[0],
+            _ => d,
         }
     }
     pub fn color(&self) -> V3 {
@@ -130,7 +138,34 @@ pub struct Material {
     pub volume_only: bool,
     /// ノードプログラムが読む属性の名前（形状から GPU に載せるもの）
     pub attrs: Vec<String>,
+    /// 異方性（Principled・Metallic は 0..1、Glossy・Glass は −1..1）と接線の回転（1 で 1 周）
+    pub anisotropic: Input,
+    pub aniso_rotation: Input,
+    /// 異方性の接線（ワールド座標）を求めるノードプログラムのオペランド
+    pub tangent: Option<u32>,
+    /// BSDF の方式のフラグ（BSDF_*）
+    pub bsdf_flags: u32,
+    /// 薄膜（Thin Film）の厚さ（nm）と IOR
+    pub thin_film_thickness: f32,
+    pub thin_film_ior: f32,
+    pub sheen_roughness: f32,
+    /// 拡散の粗さ（Oren-Nayar）
+    pub diffuse_roughness: f32,
+    /// Metallic BSDF の Physical Conductor の n, k
+    pub conductor_n: V3,
+    pub conductor_k: V3,
 }
+
+/// 異方性を Glossy / Glass の式で（α_x = r(1−a), α_y = r/(1−a)）。なければ Principled の式
+pub const BSDF_GLOSSY_ANISO: u32 = 1;
+/// 多重散乱の補正なし（GGX。既定の Multiscatter GGX なら補正する）
+pub const BSDF_NO_MS: u32 = 2;
+/// ガラスは反射・屈折とも色を掛ける（Glass ノード。Principled は屈折に √ベースカラー）
+pub const BSDF_GLASS_TINT: u32 = 4;
+/// 金属のフレネル（bit4-5）: 0 F82 ティント, 1 一定の色（Glossy）, 2 導体の n, k
+pub const BSDF_METAL_CONST: u32 = 1 << 4;
+pub const BSDF_METAL_CONDUCTOR: u32 = 2 << 4;
+pub const BSDF_METAL_MASK: u32 = 3 << 4;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +234,16 @@ impl Default for Material {
             volume: None,
             volume_only: false,
             attrs: Vec::new(),
+            anisotropic: Input::c(0.0),
+            aniso_rotation: Input::c(0.0),
+            tangent: None,
+            bsdf_flags: 0,
+            thin_film_thickness: 0.0,
+            thin_film_ior: 1.33,
+            sheen_roughness: 0.5,
+            diffuse_roughness: 0.0,
+            conductor_n: [0.0; 3],
+            conductor_k: [0.0; 3],
         }
     }
 }
@@ -264,8 +309,35 @@ impl Material {
             volume: None,
             volume_only: false,
             attrs: Vec::new(),
+            anisotropic: Input::lerp(a.anisotropic, b.anisotropic, t),
+            aniso_rotation: Input::lerp(a.aniso_rotation, b.aniso_rotation, t),
+            tangent: match (a.tangent, b.tangent) {
+                (Some(x), Some(y)) => Some(if t < 0.5 { x } else { y }),
+                (x, y) => x.or(y),
+            },
+            bsdf_flags: mix_bsdf_flags(a, b, t),
+            thin_film_thickness: l(a.thin_film_thickness, b.thin_film_thickness),
+            thin_film_ior: l(a.thin_film_ior, b.thin_film_ior),
+            sheen_roughness: if a.sheen_weight > 0.0 && b.sheen_weight <= 0.0 {
+                a.sheen_roughness
+            } else if b.sheen_weight > 0.0 && a.sheen_weight <= 0.0 {
+                b.sheen_roughness
+            } else {
+                l(a.sheen_roughness, b.sheen_roughness)
+            },
+            diffuse_roughness: l(a.diffuse_roughness, b.diffuse_roughness),
+            conductor_n: lv(a.conductor_n, b.conductor_n),
+            conductor_k: lv(a.conductor_k, b.conductor_k),
         }
     }
+}
+
+/// 混ぜた BSDF の方式: 金属のフレネルは金属の多い方、ほかは混ぜる割合の多い方のもの
+fn mix_bsdf_flags(a: &Material, b: &Material, t: f32) -> u32 {
+    let main = if t < 0.5 { a.bsdf_flags } else { b.bsdf_flags };
+    let (ma, mb) = (a.metallic.scalar() * (1.0 - t), b.metallic.scalar() * t);
+    let metal = if ma >= mb { a.bsdf_flags } else { b.bsdf_flags };
+    (main & !BSDF_METAL_MASK) | (metal & BSDF_METAL_MASK)
 }
 
 pub enum TexData {
@@ -627,7 +699,8 @@ impl Scene {
                     geo.uvs.push(src.uvs[i]);
                     let tg = src.tangents[i];
                     let d = normalize(xform_dir(m, [tg[0], tg[1], tg[2]]));
-                    geo.tangents.push([d[0], d[1], d[2], tg[3]]);
+                    // 鏡像では cross(N, T) が逆向きになるので、従接線の符号も裏返す
+                    geo.tangents.push([d[0], d[1], d[2], tg[3] * sgn]);
                 }
                 let slot = (src.tri_material[t] as usize).min(ns - 1);
                 geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
@@ -1579,33 +1652,13 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     Some((loc, size, pm.uv.is_some()))
 }
 
-/// geo の start 以降の三角形にタンジェントを付ける（ノーマルマップ用。
-/// 三角形ごとに UV から求め、法線に直交化）
+/// geo の start 以降の三角形に MikkTSpace のタンジェントを付ける（角ごと。Cycles と同じく
+/// 三角形にした後のメッシュで、角の法線と UV から求める。UV が無ければ位置を球に写した座標）
 pub fn compute_tangents(geo: &mut Geometry, start: usize, has_uv: bool) {
     let end = geo.positions.len();
-    for t in (start..end).step_by(3) {
-        let mut tan = [1.0, 0.0, 0.0, 1.0];
-        if has_uv {
-            let (p0, p1, p2) = (geo.positions[t], geo.positions[t + 1], geo.positions[t + 2]);
-            let (u0, u1, u2) = (geo.uvs[t], geo.uvs[t + 1], geo.uvs[t + 2]);
-            let e1 = sub(p1, p0);
-            let e2 = sub(p2, p0);
-            let (du1, dv1, du2, dv2) = (u1[0] - u0[0], u1[1] - u0[1], u2[0] - u0[0], u2[1] - u0[1]);
-            let det = du1 * dv2 - du2 * dv1;
-            if det.abs() > 1e-12 {
-                let r = 1.0 / det;
-                let tv = mul(sub(mul(e1, dv2), mul(e2, dv1)), r);
-                let bv = mul(sub(mul(e2, du1), mul(e1, du2)), r);
-                let n = normalize(cross(e1, e2));
-                let tv = normalize(sub(tv, mul(n, dot(n, tv))));
-                let sign = if dot(cross(n, tv), bv) < 0.0 { -1.0 } else { 1.0 };
-                tan = [tv[0], tv[1], tv[2], sign];
-            }
-        }
-        for _ in 0..3 {
-            geo.tangents.push(tan);
-        }
-    }
+    let uvs = if has_uv { Some(&geo.uvs[start..end]) } else { None };
+    let t = crate::mikktspace::tangents(&geo.positions[start..end], &geo.normals[start..end], uvs);
+    geo.tangents.extend(t);
 }
 
 /// 多角形を三角形に分ける。pts は多角形の頂点、n は面法線。
@@ -1893,6 +1946,15 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.coat_tint = eval_rgb(cx, fr, node, "Coat Tint", [1.0; 3]);
             m.sheen_weight = eval_float(cx, fr, node, "Sheen Weight", 0.0);
             m.sheen_tint = eval_rgb(cx, fr, node, "Sheen Tint", [1.0; 3]);
+            m.sheen_roughness = eval_float(cx, fr, node, "Sheen Roughness", 0.5);
+            m.diffuse_roughness = eval_float(cx, fr, node, "Diffuse Roughness", 0.0);
+            m.thin_film_thickness = eval_float(cx, fr, node, "Thin Film Thickness", 0.0);
+            m.thin_film_ior = eval_float(cx, fr, node, "Thin Film IOR", 1.33);
+            read_aniso(cx, fr, node, &mut m, "Anisotropic", "Anisotropic Rotation", false);
+            m.bsdf_flags |= distribution_flags(cx, node, "Principled BSDF");
+            if eval_float(cx, fr, node, "Thin Wall", 0.0) > 0.5 {
+                cx.warn("Principled BSDF の Thin Wall は未対応です（厚みのある面として描きます）".into());
+            }
             m.emission_color = eval_input(cx, fr, node, "Emission Color", [1.0; 4]);
             match eval_input(cx, fr, node, "Emission Strength", [0.0; 4]) {
                 Input::Const(v) => m.emission_strength = v[0],
@@ -1951,12 +2013,46 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
             m.specular_level = 0.0;
             m.roughness = Input::c(1.0);
+            // Cycles 4.3 以降: Roughness > 0 なら Oren-Nayar
+            m.diffuse_roughness = eval_float(cx, fr, node, "Roughness", 0.0);
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => {
+            // フレネルは一定（色そのもの）。多重散乱の補正は Multiscatter GGX のとき
             m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
             m.metallic = Input::c(1.0);
             m.roughness = eval_input(cx, fr, node, "Roughness", [0.5; 4]);
+            m.bsdf_flags |= BSDF_GLOSSY_ANISO | BSDF_METAL_CONST | distribution_flags(cx, node, "Glossy BSDF");
+            read_aniso(cx, fr, node, &mut m, "Anisotropy", "Rotation", true);
+            read_normal(cx, fr, node, &mut m);
+        }
+        "ShaderNodeBsdfMetallic" => {
+            m.metallic = Input::c(1.0);
+            m.roughness = eval_input(cx, fr, node, "Roughness", [0.5; 4]);
+            m.bsdf_flags |= distribution_flags(cx, node, "Metallic BSDF");
+            // fresnel_type（custom2）: 0 Physical Conductor, 1 F82
+            if node.i32_or("custom2", 1) == 0 {
+                m.bsdf_flags |= BSDF_METAL_CONDUCTOR;
+                m.conductor_n = eval_rgb(cx, fr, node, "IOR", [2.757, 2.513, 2.231]);
+                m.conductor_k = eval_rgb(cx, fr, node, "Extinction", [3.867, 3.404, 3.009]);
+            } else {
+                m.base_color = eval_input(cx, fr, node, "Base Color", [0.617, 0.577, 0.540, 1.0]);
+                m.specular_tint = eval_rgb(cx, fr, node, "Edge Tint", [0.695, 0.726, 0.770]);
+            }
+            m.thin_film_thickness = eval_float(cx, fr, node, "Thin Film Thickness", 0.0);
+            m.thin_film_ior = eval_float(cx, fr, node, "Thin Film IOR", 1.33);
+            read_aniso(cx, fr, node, &mut m, "Anisotropy", "Rotation", false);
+            read_normal(cx, fr, node, &mut m);
+        }
+        "ShaderNodeBsdfSheen" => {
+            // シーンだけ（下の層なし）
+            m.black_diffuse_off();
+            m.sheen_weight = 1.0;
+            m.sheen_tint = eval_rgb(cx, fr, node, "Color", [0.8, 0.8, 0.8]);
+            m.sheen_roughness = eval_float(cx, fr, node, "Roughness", 0.5);
+            if node.i32_or("custom1", 1) == 0 {
+                cx.warn("Sheen BSDF の Ashikhmin は未対応です（Microfiber で描きます）".into());
+            }
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => {
@@ -1965,6 +2061,18 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.ior = eval_float(cx, fr, node, "IOR", 1.45);
             m.transmission = Input::c(1.0);
             m.dispersion = eval_float(cx, fr, node, "Dispersion", 0.0);
+            m.bsdf_flags |= BSDF_GLOSSY_ANISO | BSDF_GLASS_TINT;
+            if id == "ShaderNodeBsdfGlass" {
+                m.bsdf_flags |= distribution_flags(cx, node, "Glass BSDF");
+            } else {
+                // Refraction BSDF は多重散乱の補正なし（Cycles の bsdf_microfacet_ggx_refraction_setup）
+                m.bsdf_flags |= BSDF_NO_MS;
+            }
+            if id == "ShaderNodeBsdfGlass" {
+                m.thin_film_thickness = eval_float(cx, fr, node, "Thin Film Thickness", 0.0);
+                m.thin_film_ior = eval_float(cx, fr, node, "Thin Film IOR", 1.33);
+                read_aniso(cx, fr, node, &mut m, "Anisotropy", "Rotation", true);
+            }
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeEmission" => {
@@ -2097,10 +2205,49 @@ fn scale_input(cx: &mut Cx, i: Input, k: f32) -> Input {
 }
 
 fn has_prog_inputs(m: &Material) -> bool {
-    [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color]
+    [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color, m.anisotropic, m.aniso_rotation]
         .iter()
         .any(|i| matches!(i, Input::Reg(_)))
         || m.normal.is_some()
+        || m.tangent.is_some()
+}
+
+/// 場所で変わってよい入力（UV で読む画像もプログラムの値にする）
+fn eval_input_prog<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, default: f32) -> Input {
+    match eval_input(cx, fr, node, sock, [default; 4]) {
+        Input::Tex(t) => Input::Reg(cx.image_uv(t.tex, t.channel)),
+        i => i,
+    }
+}
+
+/// 異方性・接線の回転・接線を読む。接線が未接続なら Cycles と同じく Geometry の Tangent（Generated の Z 軸まわり）
+fn read_aniso<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, m: &mut Material, aniso: &str, rot: &str, signed: bool) {
+    m.anisotropic = eval_input_prog(cx, fr, node, aniso, 0.0);
+    m.aniso_rotation = eval_input_prog(cx, fr, node, rot, 0.0);
+    if let Input::Const(v) = m.anisotropic {
+        let off = if signed { v[0].abs() <= 1e-4 } else { v[0] <= 0.0 };
+        if off {
+            return;
+        }
+    }
+    m.tangent = Some(if cx.linked(fr, node, "Tangent") {
+        cx.inp(fr, node, "Tangent", Ty::V)
+    } else {
+        cx.b.emit_op(nodes::OP_GEOM, 2, &[])
+    });
+}
+
+/// 微小面分布（custom1: 0 Beckmann, 2 GGX, 3 Ashikhmin-Shirley, 4 Multiscatter GGX）のフラグ
+fn distribution_flags(cx: &mut Cx, node: &View, what: &str) -> u32 {
+    match node.i32_or("custom1", 4) {
+        4 => 0,
+        2 => BSDF_NO_MS,
+        d => {
+            let name = if d == 0 { "Beckmann" } else { "Ashikhmin-Shirley" };
+            cx.warn(format!("{} の {} は未対応です（GGX で描きます）", what, name));
+            BSDF_NO_MS
+        }
+    }
 }
 
 /// 係数 f（オペランド）でマテリアルを混ぜる。場所で変わる入力は命令で、数値のパラメータは平均で
@@ -2130,6 +2277,8 @@ fn lerp_prog(cx: &mut Cx, a: &Material, b: &Material, f: u32) -> Material {
     r.roughness = mix(cx, a.roughness, b.roughness);
     r.alpha = mix(cx, a.alpha, b.alpha);
     r.transmission = mix(cx, a.transmission, b.transmission);
+    r.anisotropic = mix(cx, a.anisotropic, b.anisotropic);
+    r.aniso_rotation = mix(cx, a.aniso_rotation, b.aniso_rotation);
     if a.emission_strength > 0.0 || b.emission_strength > 0.0 {
         let ea = emission_opd(cx, a);
         let eb = emission_opd(cx, b);
@@ -2507,13 +2656,19 @@ fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Vol
 /// マテリアルの命令列を仕上げて、場所で変わる入力を実際のレジスタにする
 fn finish_program(cx: Cx, m: &mut Material, name: &str) {
     m.attrs = cx.attrs.clone();
-    let mut outs: Vec<u32> = [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color]
-        .iter()
-        .map(|i| i.reg())
-        .filter(|&o| o != OPD_NONE)
-        .collect();
+    let mut outs: Vec<u32> =
+        [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color, m.anisotropic, m.aniso_rotation]
+            .iter()
+            .map(|i| i.reg())
+            .filter(|&o| o != OPD_NONE)
+            .collect();
     if let Some(n) = m.normal {
         outs.push(n);
+    }
+    if let Some(t) = m.tangent
+        && cx.b.const_value(t).is_none()
+    {
+        outs.push(t);
     }
     if outs.is_empty() {
         return;
@@ -2521,12 +2676,22 @@ fn finish_program(cx: Cx, m: &mut Material, name: &str) {
     let Cx { ld, b, .. } = cx;
     match b.finish(&outs) {
         Some((prog, phys)) => {
-            for i in [&mut m.base_color, &mut m.metallic, &mut m.roughness, &mut m.alpha, &mut m.transmission, &mut m.emission_color] {
+            for i in [
+                &mut m.base_color,
+                &mut m.metallic,
+                &mut m.roughness,
+                &mut m.alpha,
+                &mut m.transmission,
+                &mut m.emission_color,
+                &mut m.anisotropic,
+                &mut m.aniso_rotation,
+            ] {
                 if let Input::Reg(o) = *i {
                     *i = Input::Reg(nodes::remap(o, &phys));
                 }
             }
             m.normal = m.normal.map(|o| nodes::remap(o, &phys));
+            m.tangent = m.tangent.map(|o| nodes::remap(o, &phys));
             m.prog = Some(prog);
         }
         None => {
@@ -2536,7 +2701,13 @@ fn finish_program(cx: Cx, m: &mut Material, name: &str) {
                     *i = Input::Const([0.5, 0.5, 0.5, 1.0]);
                 }
             }
+            for i in [&mut m.anisotropic, &mut m.aniso_rotation] {
+                if let Input::Reg(_) = *i {
+                    *i = Input::c(0.0);
+                }
+            }
             m.normal = None;
+            m.tangent = None;
         }
     }
 }

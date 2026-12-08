@@ -251,14 +251,18 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
 ### BSDF（Principled 相当）
 | ローブ | モデル |
 |---|---|
-| 拡散 | Lambert（スペキュラー層のアルベドを Cycles の表で求めて差し引く） |
+| 拡散 | Lambert、Diffuse Roughness > 0 なら Oren-Nayar（Fujii の改良版と多重散乱の項。Cycles と同じ）。スペキュラー層のアルベドを Cycles の表で求めて差し引く |
 | 誘電体スペキュラー | GGX + 実際の誘電体フレネル（Cycles と同じ）。F0 = ((IOR−1)/(IOR+1))² × 2 × スペキュラーレベル × ティント。レベル 0 なら層ごと無し |
-| 金属 | GGX（F0 = ベースカラー） |
-| ガラス | GGX 誘電体（正確なフレネル、反射と屈折を確率で選ぶ） |
+| 金属 | GGX + F82 ティント（F0 = ベースカラー、82° の色 = スペキュラーティント）。Metallic BSDF の Physical Conductor は複素屈折率 n・k の導体フレネル |
+| ガラス | GGX 誘電体（正確なフレネル、反射と屈折を確率で選ぶ）。屈折は √ベースカラーで色づけ、反射はスペキュラーティント |
 | コート | 上に重ねた GGX 誘電体 |
+| シーン | Cycles と同じ LTC の Microfiber（いちばん上の層。その分だけ下の層を減らす） |
 | SSS | Cycles と同じ 3 方式。ランダムウォーク・ランダムウォーク（肌）は `subsurface_random_walk.h` の移植（Dwivedi の誘導、チャンネルの MIS、反対側の面の検出）、Christensen-Burley は面上の円盤サンプリング（`subsurface_disk.h` の移植）。出口は白い拡散面として続ける |
 
-- GGX は可視法線分布でサンプリングし、多重散乱で失われる明るさを補正します。
+- GGX は可視法線分布でサンプリングし、多重散乱で失われる明るさを Cycles の表で補正します（金属・スペキュラー・ガラス）。
+- **異方性**: Principled・Glossy・Metallic・Glass の Anisotropic と回転。接線は Tangent 入力、つないでいなければ
+  MikkTSpace の接線（UV が無ければ放射状）。
+- **薄膜**（Thin Film）: 誘電体・金属・ガラスの上の干渉（Belcour-Barla の式、Cycles と同じ）。
 - アルファは確率的に通り抜けます（透明バウンスとして数える）。
 - **分光**（blendrt 独自）: 最初に分散のある透過面に当たったとき、波長を 380〜720 nm から 1 つ選び、その波長の色の重み
   （CIE 等色関数の近似 → sRGB、平均が白になるよう正規化）を掛けて、以後はその波長の屈折率（コーシーの式、
@@ -332,10 +336,10 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
 - Cycles との差（0〜255 の平均絶対誤差）: test 1.22、features 1.63、heavy 0.96、nodes 0.95。
 
 ### 主な未対応
-- OSL・異方性・薄膜・シーン。Mix Shader はパラメータを混ぜて 1 つの BSDF にする近似。
+- OSL・Principled の Thin Wall。Mix Shader はパラメータを混ぜて 1 つの BSDF にする近似。
 - ヘア・ポイントクラウド・グリースペンシル。CLI では 6 章の表にないモディファイアがかからない。
 - モーションブラー・パノラマカメラ。ワールドのライトリンク、ボリュームの発光のライトグループ。
-- MikkTSpace タンジェント、テクスチャのミップマップ。
+- テクスチャのミップマップ。
 - 光のパス（拡散・光沢・発光など）・ベクトル・Cryptomatte・AOV。
 - ボリュームのオブジェクト（OpenVDB）、ワールドの場所で変わるボリューム、HG 以外の位相関数。
 
@@ -358,6 +362,8 @@ src/
   scene/modifiers.rs      CLI のモディファイア（配列・ミラー・ソリッド化・溶接など）と、スタックの順にかける部分
   scene/subdiv.rs         サブディビジョンサーフェス（OpenSubdiv の規則に合わせた Catmull-Clark）
   scene/boolean.rs        ブーリアン（オペランドが凸な閉じた物体のときだけ）
+  mikktspace.rs           MikkTSpace の接線（Blender と同じ）
+  bsdf_tables.rs          Cycles の BSDF の表（多重散乱・アルベド・シーンの LTC）と薄膜の色の表
   shaders/pathtrace.metal パストレーサー本体（MSL、約 1,400 行）
   shaders/nodes.metal     ノード実行器と、Cycles のシェーダーノードの移植（約 1,300 行）
   denoise.rs              OIDN（dlopen）と À-Trous
@@ -379,6 +385,7 @@ scenes/
   make_calib.py           光源の単位校正用シーン（Cycles の画像も出す）
   make_floor_scene.py     Principled の床を斜めから照らす場面（拡散とスペキュラー層の重ね方の確認用）
   make_mods_scene.py      モディファイアの検証用シーン（24 個の物体）
+  make_bsdf_scene.py      BSDF（異方性・薄膜・シーン・Oren-Nayar・Metallic・色つきガラス）の検証用シーン（18 個の球）
   render_cycles.py        Cycles で参考画像を出し、時間を測る
 examples/
   dump_geo.rs             CLI が組み立てた三角形の角（位置・UV・法線）を書き出す（モディファイアの検証用）
@@ -440,8 +447,9 @@ zstd 圧縮された .blend もそのまま読めます。
 
 | ノード | 扱い |
 |---|---|
-| Principled BSDF | ベースカラー・メタリック・ラフネス・IOR・アルファ・透過・スペキュラー（レベル/ティント）・コート・発光 |
-| Diffuse / Glossy / Glass / Refraction / Emission / Transparent | Principled の特殊な場合として変換 |
+| Principled BSDF | ベースカラー・メタリック・ラフネス・IOR・アルファ・透過・スペキュラー（レベル/ティント）・コート・発光・シーン・Diffuse Roughness・異方性（接線・回転）・薄膜。Thin Wall は未対応（警告） |
+| Diffuse / Glossy / Glass / Refraction / Emission / Transparent | Principled の特殊な場合として変換。Diffuse の Roughness（Oren-Nayar）、Glossy・Glass の異方性、Glass の薄膜も読む |
+| Metallic BSDF / Sheen BSDF | F82 と Physical Conductor（n・k）、異方性、薄膜 / シーンだけの BSDF |
 | Mix Shader | 透明 BSDF との混合はアルファに、それ以外はパラメータの線形補間で近似 |
 | Add Shader | 「BSDF + 発光」の形を正しく扱う |
 | Image Texture | ベースカラー・メタリック・ラフネス・アルファ・発光色に接続可。パック画像・sRGB/Non-Color・補間（最近傍/線形）・拡張（繰り返し/延長/クリップ/ミラー） |
@@ -579,11 +587,12 @@ Blackman-Harris（幅 1.5 px、Cycles と同様に 2 倍の範囲）を逆 CDF �
 ### BSDF（Principled 風）
 | ローブ | モデル |
 |---|---|
-| 拡散 | Lambert。スペキュラー層のアルベドの分だけ減らす（下記） |
+| 拡散 | Lambert、または Oren-Nayar（Fujii の改良版 + 多重散乱の項、`bsdf_oren_nayar.h` の移植）。スペキュラー層のアルベドの分だけ減らす（下記） |
 | 誘電体スペキュラー | GGX + Cycles の一般化シュリック（exponent < 0、実際の誘電体フレネルで F0 と 1 の間を補間）。F0 = ((IOR−1)/(IOR+1))² × 2 × スペキュラーレベル × ティント |
-| 金属 | GGX + Schlick（F0 = ベースカラー） |
-| ガラス | GGX 誘電体 BSDF（Walter 2007 / PBRT-v4）、正確なフレネル、反射と屈折を確率で選択 |
+| 金属 | GGX + F82 ティント（Cycles の `fresnel_f82tint`）。Physical Conductor は n・k の導体フレネル、Glossy BSDF は色そのもの（一定のフレネル） |
+| ガラス | GGX 誘電体 BSDF（Walter 2007 / PBRT-v4）、正確なフレネル、反射と屈折を確率で選択。反射の色 R = F（F0 にスペキュラーティント）、屈折の色 T = √ベースカラー ×（1 − F）で、選ぶ確率は R と T の和の比（Cycles と同じ）。Glass BSDF は両方に色 |
 | コート | GGX 誘電体を上に重ね、下の層をフレネル分だけ減衰 |
+| シーン | LTC の Microfiber（`bsdf_sheen.h`）。表のアルベド × 重み × ティントの分だけ下の層を減らす |
 
 - GGX は可視法線分布のサンプリング（Dupuy & Benyoub 2023 の球冠法）。
 - 多重散乱によるエネルギー損失を補正（Cycles の multiscatter GGX に相当する明るさにする）。
@@ -594,6 +603,20 @@ Blackman-Harris（幅 1.5 px、Cycles と同様に 2 倍の範囲）を逆 CDF �
   （`closure_layer_albedo` / `closure_layering_weight`）。以前は Schlick の F(視線) で減らしていたため、
   斜めから見た拡散が暗くなり、スペキュラーレベル 0.5 の粗い床が Cycles より約 18% 暗くなっていました
   （レベル 0 でも F0 = 0 の Schlick が斜めで反射を残し、場所により 0.74〜1.8 倍ずれていました）。
+- **多重散乱の補正**は Cycles の `microfacet_ggx_preserve_energy` と同じく、表（`ggx_E`・`ggx_E_avg`、ガラスは
+  `ggx_glass_E`・`ggx_glass_inv_E` など）から `1 + Fms·(1 − E)/E` を求めて掛けます。Fss は金属なら F82 の平均、
+  導体は n・k から、ガラスは屈折の色。Distribution が GGX（Multiscatter でない）なら掛けません。Beckmann と
+  Ashikhmin-Shirley は GGX で代用します（警告を出す）。Filter Glossy のぼかしは表を引いた後に α に掛けます（Cycles と同じ順）。
+- **異方性**: Principled・Metallic は `aspect = √(1 − 0.9·a)` で `α_x = r²/aspect, α_y = r²·aspect`、Glossy・Glass は
+  符号つきの a で `α_x = r(1 − a), α_y = r/(1 − a)`（a < 0 なら逆）。接線を BSDF の法線まわりに回転 × 2π だけ回し、
+  `b = normalize(N × T), t = b × N` を座標系にします。接線の既定は Geometry の Tangent（MikkTSpace の接線、
+  `src/mikktspace.rs`）で、ノードプログラムの中で求めます。角ごとの接線は三角形の中で補間し、鏡像のインスタンスでは符号を裏返します。
+- **薄膜**: Belcour & Barla 2017 の干渉の式（`fresnel_iridescence`）。CIE の等色関数を畳み込んだ表で RGB にします。
+  誘電体は F0 を薄膜なしのフレネルとの比で直し、F82 の金属は F0 と F82 から n・k を推定して導体の式で、
+  ガラスの中から出るときは IOR を逆にして求めます。
+- 段階 12 で足した値（異方性・薄膜・シーン・Oren-Nayar・フレネルの種類）は、使うマテリアルのときだけ読みます
+  （フラグで分ける）。接線もノーマルマップかノードプログラムのあるマテリアルのときだけ補間します。どちらも速さのためで、
+  使わないマテリアルでは段階 11 とほぼ同じ命令になります。
 - ラフネス 0 も含めて全部を同じ式で扱う（α の下限 10⁻⁴）。
   → **注意点**: α² = 10⁻⁸ だと float32 では `c²(α²−1)+1` が 0 に潰れて D = ∞ になる。
   `sin² + cos²·α²` の形で計算して回避（最初はこれでガラスのパスの 9 割が死んでいました）。
@@ -772,6 +795,7 @@ Cycles より遅いです（細かく刻むため）。
 |---|---|---|---|---|
 | 光源まわり（ライトツリー・ライトリンク・ライトグループ。PR #1 の後と比べた） | 2.59 → 3.41 秒（+32%） | 4.26 → 5.03 秒（+18%） | 5.10 → 5.84 秒（+15%） | 3.47 → 4.85 秒（+40%） |
 | ノード（属性・Curves・Displacement など） | 3.14 → 3.14 秒（±0%） | 4.61 → 4.79 秒（+4%） | 4.61 → 4.69 秒（+2%） | 4.66 → 4.68 秒（±0%） |
+| BSDF の残り（異方性・薄膜・シーン・F82・Oren-Nayar など） | 3.13 → 3.30 秒（+5%） | 4.76 → 4.91 秒（+3%） | 4.61 → 4.77 秒（+4%） | 4.63 → 4.84 秒（+4%） |
 
 - 光源まわり: test・features・nodes は発光メッシュをライトツリーで選ぶ分（Cycles の既定と同じ。nodes は発光がノードの
   プログラムなので、選んだ点ごとにプログラムを実行する）。heavy は発光メッシュもリンクも無いので、使っていない機能の
@@ -779,6 +803,29 @@ Cycles より遅いです（細かく刻むため）。
 - ノード: 4 つのシーンとも出力はビット単位で同じです。
 - どちらの変更でも Cycles との差（0〜255 の平均絶対誤差）は変わりません（test 1.22、features 1.63、heavy 0.96、nodes 0.95）。
   1 章の表の時間は段階 8 のときの値です。
+- BSDF の残り: 新しい BSDF を使わないシーンでも、コードが増えた分だけ遅くなります。最初は heavy で +22% でしたが、
+  足した値をフラグで分けて読む・導体の n・k をベースカラーとスペキュラーティントの場所に入れる・多重散乱の補正を
+  ローブの重みに畳み込む、でここまで減らしました。
+
+BSDF の残り（段階 12）は `scenes/make_bsdf_scene.py` の 18 個の球（1280×720・1024 spp・デノイズなし）を Cycles と描き比べました。
+全体の平均絶対誤差は 0.77 で、球ごとの明るさ（表示値の平均）の比は次のとおりです。
+
+| 球 | blendrt / Cycles |
+|---|---|
+| 異方性（Principled の既定の接線・UV の接線と回転・ノイズで変わる量と回転、Glossy の正負、Metallic F82） | 0.998〜1.000 |
+| Metallic の Physical Conductor（銅）、F82 のエッジティント | 1.000、0.988 |
+| 薄膜（誘電体・金属・ガラス） | 0.999、0.995、0.976 |
+| シーン（Principled・Principled + コート）、Oren-Nayar（Principled・Diffuse BSDF） | 0.999〜1.000 |
+| Sheen BSDF だけの球 | 0.949（ほぼ黒い球なので比がぶれる。平均絶対誤差は 0.29/255） |
+| ガラス（異方性の Glass BSDF・色つきの Principled） | 0.985、0.994 |
+
+ガラスの球のずれは、透けて見える周りの球の差がたまったものです（薄膜のガラスの球だけを置いた場面では 0.5/255 以内）。
+接線は Blender の `calc_tangents()` と角ごとに比べて、6189 個中 6186 個が 0.1° 以内、符号はすべて一致しました。
+参照シーン（256 spp・デノイズなし）の Cycles との差は、F82・表を使う多重散乱の補正・ガラスの色の扱いを Cycles に
+合わせたことで、test 1.77 → 1.68、features 1.72 → 1.30、heavy 1.79 → 1.71、nodes 0.95 → 0.90、nodes2 0.56 → 0.53、
+mods 1.03 → 1.01 と小さくなりました。アドオンでも同じ絵になります（CLI との差 0.43、ノイズ分）。
+
+![上: Cycles / 下: blendrt（bsdf.blend）](docs/bsdf_compare.png)
 
 ---
 
@@ -796,7 +843,8 @@ Cycles より遅いです（細かく刻むため）。
     Mesh Cache の軸の変換と Integrate。
 - CLI ではカーブ・テキスト・メタボールも未対応（アドオンでは描ける）。ポイントクラウド・ボリュームのオブジェクト
   （OpenVDB）・ヘアはどちらも未対応
-- 未対応のシェーダー: シーン、異方性、薄膜、OSL（Tangent ノードの値は出せるが、使う BSDF が無い）。
+- 未対応のシェーダー: OSL。Principled の Thin Wall（警告を出して無視）。Beckmann・Ashikhmin-Shirley の分布は GGX で、
+  Sheen BSDF の Ashikhmin は Microfiber で代用（警告を出す）。シーンとコートは Cycles と違って発光を弱めない。
 - ボリューム: 位相関数は Henyey-Greenstein だけ（Volume Scatter の Fournier-Forand・Draine・Rayleigh・Mie は HG で代用）。
   ワールドのボリュームは一様なものだけ。重なるボリュームは 4 つまで。場所で変わるボリュームは偏りのあるレイマーチング
   （最大 256 歩）で、Cycles の偏りのない方式とは細部が違います。Mix Shader の異方性は係数で重み付けした平均。
@@ -806,7 +854,6 @@ Cycles より遅いです（細かく刻むため）。
   オブジェクトの色（`color`）だけ。Tangent の UV マップは描画に使う UV だけ。
 - Mix Shader は BSDF そのものを混ぜずに、パラメータを混ぜて 1 つの BSDF にする近似です。
 - CLI ではカスタム法線は無視（シャープ辺と面ごとのスムーズ設定は使う）。アドオンでは Blender が解決したコーナー法線を使う
-- タンジェントは三角形ごとに UV から計算（MikkTSpace ではない）
 - モーションブラー、パノラマカメラは未対応
 - ライトリンク: ワールドのリンクは未対応。ボリュームの中の点はリンクで絞らず、すべての光源に照らされる。
   組み合わせが 64 を超えた分はリンクなしとして扱う（警告を出す）
@@ -826,6 +873,5 @@ Cycles より遅いです（細かく刻むため）。
 - Gabor・Sky・Ambient Occlusion・Bevel のノード、本当に形を動かす Displacement（サブディビジョンとあわせて）
 - シーンに無い機能（ライトツリー・リンク・ライトグループ）のコードを Metal の関数定数で消したパイプラインを作る
   （段階 9 で heavy が約 15% 遅くなった分を取り戻す。切り替えのたびにシェーダーの作り直しが要るので、裏で作る）
-- MikkTSpace タンジェント
 - ビューポートでも、しばらく動かないオブジェクトは 1 つの BLAS にまとめる（インスタンス AS の遅さを減らす）
 - ウィンドウを開いてプログレッシブ表示

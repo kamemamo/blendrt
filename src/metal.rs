@@ -3,7 +3,9 @@
 
 use crate::lighttree;
 use crate::math::*;
-use crate::scene::{invert_affine, texspace_of, Camera, Input, LightKind, ObjLink, Scene, TexData, OPD_NONE};
+use crate::scene::{
+    invert_affine, texspace_of, Camera, Input, LightKind, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -95,6 +97,14 @@ struct GMaterial {
     vprog: [u32; 4],
     /// x 散乱, y 吸収, z 発光 のレジスタ（OPD_NONE = 定数）
     vreg: [u32; 4],
+    /// x 異方性, y 回転, z フラグ（BSDF_*）, w 拡散の粗さ
+    aniso: [f32; 4],
+    /// x 薄膜の厚さ（nm）, y 薄膜の IOR, z シーンの粗さ
+    film: [f32; 4],
+    /// rgb シーン（重み × ティント）
+    sheen: [f32; 4],
+    /// ノードプログラムのレジスタ: 接線, 異方性, 回転, -
+    reg2: [u32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -1815,6 +1825,18 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         if emissive {
             flags |= 2;
         }
+        // 段階 12 で足した BSDF の値（異方性・薄膜・シーン・Oren-Nayar・フラグ）を使うか。使わなければシェーダーは読まない
+        if m.bsdf_flags != 0
+            || !matches!(m.anisotropic, Input::Const(_))
+            || m.anisotropic.scalar_or(0.0) != 0.0
+            || !matches!(m.aniso_rotation, Input::Const(_))
+            || m.aniso_rotation.scalar_or(0.0) != 0.0
+            || m.diffuse_roughness != 0.0
+            || m.thin_film_thickness > 0.0
+            || m.sheen_weight > 1e-5
+        {
+            flags |= 4;
+        }
         // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色、ノードは強さだけ）
         emit.push(emissive.then(|| {
             if emit_tex >= 0 {
@@ -1838,11 +1860,20 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         };
         let reg = |i: &Input| if prog[1] > 0 { i.reg() } else { OPD_NONE };
         let nrm = if prog[1] > 0 { m.normal.unwrap_or(OPD_NONE) } else { OPD_NONE };
-        let bc = m.base_color.color();
+        // 導体（Physical Conductor）は n をベースカラー、k をスペキュラーティントの場所に入れて送る
+        // （Mix Shader でほかと混ざってメタリックが 1 でないときは、拡散がベースカラーを使うので F82 に戻す）
+        let mut bsdf_flags = m.bsdf_flags;
+        let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
+        let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
+        if bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR && !conductor {
+            bsdf_flags &= !BSDF_METAL_MASK;
+        }
+        let bc = if conductor { m.conductor_n } else { m.base_color.color() };
+        let st = if conductor { m.conductor_k } else { m.specular_tint };
         gmats.push(GMaterial {
             base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
             p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],
-            spec: [m.specular_tint[0], m.specular_tint[1], m.specular_tint[2], m.specular_level],
+            spec: [st[0], st[1], st[2], m.specular_level],
             coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
             p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
             emission: [emission[0], emission[1], emission[2], m.dispersion.max(0.0)],
@@ -1854,6 +1885,19 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             prog,
             sss: [m.sss.radius[0], m.sss.radius[1], m.sss.radius[2], if m.sss.method > 0 { m.sss.weight } else { 0.0 }],
             sss2: [m.sss.anisotropy, m.sss.ior, m.sss.alpha, m.sss.method as f32],
+            aniso: [m.anisotropic.scalar_or(0.0), m.aniso_rotation.scalar_or(0.0), bsdf_flags as f32, m.diffuse_roughness],
+            film: [m.thin_film_thickness, m.thin_film_ior, m.sheen_roughness, 0.0],
+            sheen: {
+                // Cycles: Sheen Weight が CLOSURE_WEIGHT_CUTOFF（1e-5）以下ならシーンなし
+                let w = if m.sheen_weight > 1e-5 { m.sheen_weight } else { 0.0 };
+                [w * m.sheen_tint[0].max(0.0), w * m.sheen_tint[1].max(0.0), w * m.sheen_tint[2].max(0.0), 0.0]
+            },
+            reg2: [
+                if prog[1] > 0 { m.tangent.unwrap_or(OPD_NONE) } else { OPD_NONE },
+                reg(&m.anisotropic),
+                reg(&m.aniso_rotation),
+                OPD_NONE,
+            ],
             ..Default::default()
         });
         // ボリューム: 定数の係数と、場所で変わる係数のプログラム
@@ -1901,7 +1945,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         }
     }
     if gmats.is_empty() {
-        gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], vreg: [OPD_NONE; 4], ..Default::default() });
+        gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], vreg: [OPD_NONE; 4], reg2: [OPD_NONE; 4], ..Default::default() });
         emit.push(None);
     }
     if code.is_empty() {
