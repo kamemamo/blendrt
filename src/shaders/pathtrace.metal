@@ -142,6 +142,7 @@ struct Scene {
     device const uint*          prog_code;  // ノードプログラムの命令（16 個ずつ）
     device const float4*        prog_consts;
     device const GObject*       objects;
+    device const float*         bsdf_tab;   // Cycles のマイクロファセットのアルベド表（bsdf_tables.rs）
 };
 
 // ---------------------------------------------------------------------------
@@ -520,6 +521,57 @@ inline float3 ms_comp(float3 f0, float nov, float a) {
     return 1.0f + f0 * (1.0f / e - 1.0f);
 }
 
+// Cycles の lookup_table_read / _2D / _3D（x が最も速く変わる並び、端は止める線形補間）
+#define TAB_GGX_E 0
+#define TAB_GGX_EAVG 1024
+#define TAB_GGX_GEN_SCHLICK_IOR_S 1056
+inline float lut1(device const float* t, float x, int n) {
+    x = saturate(x) * float(n - 1);
+    int i = min(int(x), n - 1);
+    int j = min(i + 1, n - 1);
+    float f = x - float(i);
+    return mix(t[i], t[j], f);
+}
+inline float lut2(device const float* t, float x, float y, int nx, int ny) {
+    y = saturate(y) * float(ny - 1);
+    int i = min(int(y), ny - 1);
+    int j = min(i + 1, ny - 1);
+    float f = y - float(i);
+    return mix(lut1(t + nx * i, x, nx), lut1(t + nx * j, x, nx), f);
+}
+inline float lut3(device const float* t, float x, float y, float z, int nx, int ny, int nz) {
+    z = saturate(z) * float(nz - 1);
+    int i = min(int(z), nz - 1);
+    int j = min(i + 1, nz - 1);
+    float f = z - float(i);
+    return mix(lut2(t + nx * ny * i, x, y, nx, ny), lut2(t + nx * ny * j, x, y, nx, ny), f);
+}
+
+// Principled の誘電体スペキュラー層のアルベド（Cycles の closure_layer_albedo と同じ）。
+// 一般化シュリック（実際の誘電体フレネル）の補間係数を表から読み、多重散乱の暗さの補正
+// （microfacet_ggx_preserve_energy の darkening）を掛ける。f0t はスペキュラーの色を掛けた F0。
+// ms には評価に掛ける多重散乱の補正を返す
+inline float3 spec_layer_albedo(device const float* tab, float3 f0t, float eta, float nov, float alpha,
+                                thread float3& ms) {
+    float rough = sqrt(alpha);                       // alpha_to_roughness_index
+    float y = sqrt(max(nov, 0.0f));                  // mu_to_y_index
+    float z = sqrt(abs((eta - 1.0f) / (eta + 1.0f))); // ior_to_z_index
+    float s = lut3(tab + TAB_GGX_GEN_SCHLICK_IOR_S, rough, y, z, 32, 32, 32);
+    float3 alb = mix(f0t, float3(1.0f), s);
+    // 多重散乱: 層の重みに darkening = (1 + Fms·m) / (1 + m) が掛かる
+    float E = lut2(tab + TAB_GGX_E, rough, y, 32, 32);
+    float Eavg = lut1(tab + TAB_GGX_EAVG, rough, 32);
+    float F0 = sqr((eta - 1.0f) / (eta + 1.0f));
+    float Fss_d = eta < 1.0f ? 0.997118f + eta * (0.1014f - eta * (0.965241f + eta * 0.130607f))
+                             : (eta - 1.0f) / (4.08567f + 1.00071f * eta);
+    float s_avg = saturate((Fss_d - F0) / max(1.0f - F0, 1e-6f));
+    float3 Fss = mix(f0t, float3(1.0f), s_avg);
+    float3 Fms = Fss * Eavg / (1.0f - Fss * (1.0f - Eavg));
+    float m = (1.0f - E) / max(E, 1e-6f);
+    ms = 1.0f + Fms * m;                             // 評価に掛ける多重散乱の補正（energy_scale · darkening）
+    return ms / (1.0f + m) * max3(alb);
+}
+
 // ---------------------------------------------------------------------------
 // BSDF（ローカル座標: z = シェーディング法線。不透明ローブは wo 側に向けた法線）
 // ---------------------------------------------------------------------------
@@ -534,6 +586,8 @@ struct BsdfCtx {
     float  w[6];     // ローブの重み（L_SSS はサブサーフェスの入口。方向は持たない）
     float  p[6];     // ローブの選択確率
     float3 f0_spec;
+    float3 spec_ms;  // 誘電体スペキュラーの多重散乱の補正
+    float  eta_spec; // スペキュラー層の IOR（Specular IOR Level を反映したもの）
     float  eta;      // ガラスの相対屈折率
     float  coat_f0;
 };
@@ -563,7 +617,7 @@ inline float3 ensure_valid_reflection(float3 Ng, float3 I, float3 N) {
     return normalize(Nx * X + Nz * Ng);
 }
 
-inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo) {
+inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo, device const float* tab) {
     BsdfCtx c;
     bool front = dot(wo, ng_front) >= 0.0f;
     c.ng = front ? ng_front : -ng_front;
@@ -580,7 +634,11 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo) {
     c.eta = sf.ior;
 
     float nov = max(dot(c.n, wo), 1e-4f);
-    float f0d = sqr((sf.ior - 1.0f) / (sf.ior + 1.0f)) * 2.0f * sf.spec_level;
+    // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
+    float f0d = sqr((sf.ior - 1.0f) / (sf.ior + 1.0f)) * 2.0f * max(sf.spec_level, 0.0f);
+    float sq = sqrt(clamp(f0d, 0.0f, 0.99f));
+    float eta_s = (1.0f + sq) / (1.0f - sq);
+    bool has_spec = eta_s != 1.0f;
     c.f0_spec = min(float3(f0d) * sf.spec_tint, float3(1.0f));
     c.coat_f0 = sqr((sf.coat_ior - 1.0f) / (sf.coat_ior + 1.0f));
     float coat_f = sf.coat_w * (c.coat_f0 + (1.0f - c.coat_f0) * pow(1.0f - nov, 5.0f));
@@ -589,10 +647,13 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo) {
     float wm = sf.metallic;
     float wg = (1.0f - sf.metallic) * sf.trans;
     float wd = (1.0f - sf.metallic) * (1.0f - sf.trans);
-    float fs = luminance(schlick(c.f0_spec, nov));
-    float wdt = wd * (1.0f - fs) * under;
+    // 拡散とサブサーフェスはスペキュラー層のアルベドの分だけ減らす（Cycles の closure_layering_weight）
+    c.eta_spec = eta_s;
+    c.spec_ms = 1.0f;
+    float fs = has_spec ? luminance(spec_layer_albedo(tab, c.f0_spec, eta_s, nov, sf.alpha_r, c.spec_ms)) : 0.0f;
+    float wdt = wd * max(1.0f - fs, 0.0f) * under;
     c.w[L_DIFFUSE] = wdt * (1.0f - sf.sss_w);
-    c.w[L_SPEC] = wd * under;
+    c.w[L_SPEC] = has_spec ? wd * under : 0.0f;
     c.w[L_METAL] = wm * under;
     c.w[L_GLASS] = wg * under;
     c.w[L_COAT] = coat_f;
@@ -633,8 +694,11 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             float spec_pdf = ggx_Dv(wo, h, a) / (4.0f * max(hov, 1e-6f));
             float base_term = D * G / (4.0f * wo.z * wi.z);
             if (c.w[L_SPEC] > 0.0f) {
-                float3 F = schlick(c.f0_spec, hov);
-                f += c.w[L_SPEC] * F * base_term * ms_comp(c.f0_spec, wo.z, a);
+                // Cycles の一般化シュリック（exponent < 0）: 実際の誘電体フレネルで F0 と 1 の間を補間する
+                float F0r = sqr((c.eta_spec - 1.0f) / (c.eta_spec + 1.0f));
+                float sr = saturate((fresnel_dielectric(hov, c.eta_spec) - F0r) / max(1.0f - F0r, 1e-6f));
+                float3 F = mix(c.f0_spec, float3(1.0f), sr);
+                f += c.w[L_SPEC] * F * base_term * c.spec_ms;
             }
             if (c.w[L_METAL] > 0.0f) {
                 float3 F = schlick(sf.base, hov);
@@ -2316,7 +2380,7 @@ inline void render_impl(
         // Christensen-Burley は拡散反射を経たパスでは拡散面として扱う（Cycles と同じ）
         if (nd > 0u && uint(gm.sss2.w) == 3u) sf.sss_w = 0.0f;
         float3 wo = -rd;
-        BsdfCtx bc = bsdf_setup(sf, h.ns, h.ng, wo);
+        BsdfCtx bc = bsdf_setup(sf, h.ns, h.ng, wo, S.bsdf_tab);
 
         float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
         float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
@@ -2492,7 +2556,7 @@ inline void render_impl(
             h = hx;
             sf = white_diffuse();
             wo = xd;
-            bc = bsdf_setup(sf, h.ns, h.ng, wo);
+            bc = bsdf_setup(sf, h.ns, h.ng, wo, S.bsdf_tab);
             for (int i = 0; i < 6; i++) { bc.w[i] = 0.0f; bc.p[i] = 0.0f; }
             bc.w[L_DIFFUSE] = 1.0f;
             bc.p[L_DIFFUSE] = 1.0f;

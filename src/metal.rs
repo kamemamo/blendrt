@@ -147,7 +147,7 @@ struct GLight {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 18],
+    ptrs: [u64; 19],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -399,6 +399,8 @@ pub struct Renderer {
     meshes: Vec<GpuMesh>,
     tex: Option<TexState>,
     filter: Buf,
+    /// Cycles のマイクロファセットのアルベド表（bsdf_tables）
+    bsdf_tab: Buf,
     /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
@@ -523,6 +525,7 @@ impl Renderer {
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
         let filter = new_buffer(&device, &filter_table())?;
+        let bsdf_tab = new_buffer(&device, &crate::bsdf_tables::all())?;
 
         let st = &sc.settings;
         let acc = new_acc(&device, (st.width * st.height) as usize, false)?;
@@ -536,6 +539,7 @@ impl Renderer {
             meshes: Vec::new(),
             tex: None,
             filter,
+            bsdf_tab,
             scene_bufs: Vec::new(),
             table: SceneTable::default(),
             last: None,
@@ -965,6 +969,7 @@ impl Renderer {
             new_buffer(device, &f.prog_code)?,
             new_buffer(device, &f.prog_consts)?,
             new_buffer(device, &f.gobjs)?,
+            self.bsdf_tab.clone(),
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
