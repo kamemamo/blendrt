@@ -154,7 +154,20 @@ pub struct Material {
     /// Metallic BSDF の Physical Conductor の n, k
     pub conductor_n: V3,
     pub conductor_k: V3,
+    /// Mix / Add Shader で足し合わせる BSDF（Cycles のクロージャ）。空なら自分自身が 1 つの BSDF。
+    /// 葉があるとき、このマテリアル自身の値で使うのはアルファ・発光・ボリューム・パスインデックスだけ
+    pub leaves: Vec<Leaf>,
 }
+
+/// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
+#[derive(Clone, Debug)]
+pub struct Leaf {
+    pub weight: Input,
+    pub m: Material,
+}
+
+/// 1 つのマテリアルで足し合わせる BSDF の数の上限（シェーダーの選び方の都合）
+pub const MAX_LEAVES: usize = 8;
 
 /// 異方性を Glossy / Glass の式で（α_x = r(1−a), α_y = r/(1−a)）。なければ Principled の式
 pub const BSDF_GLOSSY_ANISO: u32 = 1;
@@ -244,6 +257,7 @@ impl Default for Material {
             diffuse_roughness: 0.0,
             conductor_n: [0.0; 3],
             conductor_k: [0.0; 3],
+            leaves: Vec::new(),
         }
     }
 }
@@ -328,6 +342,7 @@ impl Material {
             diffuse_roughness: l(a.diffuse_roughness, b.diffuse_roughness),
             conductor_n: lv(a.conductor_n, b.conductor_n),
             conductor_k: lv(a.conductor_k, b.conductor_k),
+            leaves: Vec::new(),
         }
     }
 }
@@ -2101,7 +2116,7 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                 Src::Out(f2, n, _) => eval_shader(cx, f2, &n, depth + 1),
                 Src::Default(..) => black_material(),
             };
-            // 透明 BSDF との混合はアルファとして扱う
+            // 透明 BSDF との混合はアルファとして扱う（足し合わせる BSDF の重みにも同じ係数を掛ける）
             let at = shader_is(cx, fr, node, "Shader", "ShaderNodeBsdfTransparent");
             let bt = shader_is(cx, fr, node, "Shader_001", "ShaderNodeBsdfTransparent");
             let fac = match fac_in {
@@ -2114,6 +2129,7 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                         let mut r = b;
                         let al = input_opd(cx, r.alpha);
                         r.alpha = Input::Reg(cx.math(2, al, f));
+                        scale_leaves(cx, &mut r.leaves, Fac::Op(f));
                         return r;
                     }
                     if bt && !at {
@@ -2122,6 +2138,10 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                         let inv = cx.math(1, one, f);
                         let al = input_opd(cx, r.alpha);
                         r.alpha = Input::Reg(cx.math(2, al, inv));
+                        scale_leaves(cx, &mut r.leaves, Fac::Op(inv));
+                        return r;
+                    }
+                    if let Some(r) = mix_leaves(cx, &a, &b, Fac::Op(f)) {
                         return r;
                     }
                     return lerp_prog(cx, &a, &b, f);
@@ -2130,22 +2150,29 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             if at && !bt {
                 let mut r = b;
                 r.alpha = scale_input(cx, r.alpha, fac);
+                scale_leaves(cx, &mut r.leaves, Fac::C(fac));
                 return r;
             }
             if bt && !at {
                 let mut r = a;
                 r.alpha = scale_input(cx, r.alpha, 1.0 - fac);
+                scale_leaves(cx, &mut r.leaves, Fac::C(1.0 - fac));
                 return r;
             }
-            if !(0.02..=0.98).contains(&fac) {
-                return if fac < 0.5 { a } else { b };
+            if fac <= 0.0 {
+                return a;
             }
-            // 定数の係数: 定数どうしはそのまま補間し、場所で変わる入力は命令で混ぜる
+            if fac >= 1.0 {
+                return b;
+            }
+            // BSDF を足し合わせる（Cycles と同じ）。数が多すぎるときだけパラメータを混ぜて近似する
+            if let Some(r) = mix_leaves(cx, &a, &b, Fac::C(fac)) {
+                return r;
+            }
             if has_prog_inputs(&a) || has_prog_inputs(&b) {
                 let f = cx.b.kf(fac);
                 return lerp_prog(cx, &a, &b, f);
             }
-            cx.warn("Mix Shader はパラメータの線形補間で近似します".into());
             return Material::lerp(&a, &b, fac);
         }
         "ShaderNodeAddShader" => {
@@ -2159,9 +2186,21 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             };
             return match (a, b) {
                 (Some(a), Some(b)) => {
+                    // BSDF どうしは足し合わせる（Cycles と同じ）。発光は下で足す
+                    let mut leaves = take_leaves(cx, &a);
+                    leaves.extend(take_leaves(cx, &b));
+                    let both = !is_black_bsdf(&a) && !is_black_bsdf(&b);
                     // よくある「BSDF + 発光」は発光を足す
                     let (base, emit) = if a.emission_strength > 0.0 && is_black(&a) { (b, a) } else { (a, b) };
                     let mut r = base;
+                    if both {
+                        if leaves.len() <= MAX_LEAVES {
+                            strip_bsdf(&mut r);
+                            r.leaves = leaves;
+                        } else {
+                            cx.warn(format!("Add Shader で足す BSDF が {} 個を超えるので、最初の側だけを描きます", MAX_LEAVES));
+                        }
+                    }
                     if emit.emission_strength > 0.0 {
                         let consts = matches!(r.emission_color, Input::Const(_)) && matches!(emit.emission_color, Input::Const(_));
                         if consts {
@@ -2210,6 +2249,7 @@ fn has_prog_inputs(m: &Material) -> bool {
         .any(|i| matches!(i, Input::Reg(_)))
         || m.normal.is_some()
         || m.tangent.is_some()
+        || m.leaves.iter().any(|l| matches!(l.weight, Input::Reg(_)) || has_prog_inputs(&l.m))
 }
 
 /// 場所で変わってよい入力（UV で読む画像もプログラムの値にする）
@@ -2294,6 +2334,120 @@ fn lerp_prog(cx: &mut Cx, a: &Material, b: &Material, f: u32) -> Material {
     r
 }
 
+/// 足し合わせの係数（定数か、ノードプログラムのオペランド）
+#[derive(Clone, Copy)]
+enum Fac {
+    C(f32),
+    Op(u32),
+}
+
+/// 光を返さない BSDF（Emission・Holdout の BSDF 側や未接続の入力）。足し合わせる BSDF にしない
+fn is_black_bsdf(m: &Material) -> bool {
+    m.leaves.is_empty()
+        && is_black(m)
+        && matches!(m.metallic, Input::Const(v) if v[0] == 0.0)
+        && matches!(m.transmission, Input::Const(v) if v[0] == 0.0)
+        && m.coat_weight <= 0.0
+        && m.sheen_weight <= 1e-5
+        && m.sss.weight <= 0.0
+}
+
+/// 足し合わせる BSDF の並び。葉があればそれ、なければ自分自身（重みはアルファ）。黒い BSDF は入れない
+fn take_leaves(cx: &mut Cx, m: &Material) -> Vec<Leaf> {
+    if !m.leaves.is_empty() {
+        return m.leaves.clone();
+    }
+    if is_black_bsdf(m) {
+        return Vec::new();
+    }
+    let weight = match m.alpha {
+        Input::Tex(_) => Input::Reg(input_opd(cx, m.alpha)),
+        w => w,
+    };
+    let mut leaf = m.clone();
+    leaf.alpha = Input::c(1.0);
+    leaf.emission_color = Input::rgb([0.0; 3]);
+    leaf.emission_strength = 0.0;
+    leaf.volume = None;
+    leaf.volume_only = false;
+    vec![Leaf { weight, m: leaf }]
+}
+
+/// 葉の重みに係数を掛ける
+fn scale_leaves(cx: &mut Cx, leaves: &mut [Leaf], f: Fac) {
+    for l in leaves.iter_mut() {
+        l.weight = match (f, l.weight) {
+            (Fac::C(k), Input::Const(v)) => Input::c(v[0] * k),
+            (Fac::C(k), w) => scale_input(cx, w, k),
+            (Fac::Op(o), w) => {
+                let wo = input_opd(cx, w);
+                Input::Reg(cx.math(2, wo, o))
+            }
+        };
+    }
+}
+
+/// 葉を持つマテリアル自身の BSDF の値は使わないので、プログラムの値やテクスチャを読まないようにする
+fn strip_bsdf(m: &mut Material) {
+    let k = |i: Input| if matches!(i, Input::Const(_)) { i } else { Input::c(0.5) };
+    m.base_color = if matches!(m.base_color, Input::Const(_)) { m.base_color } else { Input::rgb([0.5; 3]) };
+    m.metallic = k(m.metallic);
+    m.roughness = k(m.roughness);
+    m.transmission = k(m.transmission);
+    m.anisotropic = Input::c(0.0);
+    m.aniso_rotation = Input::c(0.0);
+    m.normal = None;
+    m.normal_map = -1;
+    m.tangent = None;
+}
+
+/// Mix Shader: 両側の BSDF を (1 − f) と f の重みで足し合わせる。発光・アルファは混ぜる。葉が多すぎれば None
+fn mix_leaves(cx: &mut Cx, a: &Material, b: &Material, f: Fac) -> Option<Material> {
+    let mut la = take_leaves(cx, a);
+    let mut lb = take_leaves(cx, b);
+    if la.len() + lb.len() > MAX_LEAVES {
+        cx.warn(format!("Mix Shader で足す BSDF が {} 個を超えるので、パラメータを混ぜて近似します", MAX_LEAVES));
+        return None;
+    }
+    let consts = |m: &Material| matches!(m.alpha, Input::Const(_)) && matches!(m.emission_color, Input::Const(_));
+    let mut r = match f {
+        Fac::C(t) if consts(a) && consts(b) => {
+            scale_leaves(cx, &mut la, Fac::C(1.0 - t));
+            scale_leaves(cx, &mut lb, Fac::C(t));
+            Material::lerp(a, b, t)
+        }
+        _ => {
+            // 場所で変わるアルファ・発光は命令で混ぜる（Material::lerp は片側を選んでしまう）
+            let (o, inv) = match f {
+                Fac::C(t) => (cx.b.kf(t), cx.b.kf(1.0 - t)),
+                Fac::Op(o) => {
+                    let one = cx.b.kf(1.0);
+                    (o, cx.math(1, one, o))
+                }
+            };
+            scale_leaves(cx, &mut la, Fac::Op(inv));
+            scale_leaves(cx, &mut lb, Fac::Op(o));
+            let mut r = Material::lerp(a, b, 0.5);
+            if !matches!((a.alpha, b.alpha), (Input::Const(x), Input::Const(y)) if x == y) {
+                let x = input_opd(cx, a.alpha);
+                let y = input_opd(cx, b.alpha);
+                r.alpha = Input::Reg(cx.lerp(o, x, y));
+            }
+            if a.emission_strength > 0.0 || b.emission_strength > 0.0 {
+                let ea = emission_opd(cx, a);
+                let eb = emission_opd(cx, b);
+                r.emission_color = Input::Reg(cx.lerp(o, ea, eb));
+                r.emission_strength = 1.0;
+            }
+            r
+        }
+    };
+    strip_bsdf(&mut r);
+    la.extend(lb);
+    r.leaves = la;
+    Some(r)
+}
+
 fn is_black(m: &Material) -> bool {
     matches!(m.base_color, Input::Const(c) if c[0] + c[1] + c[2] < 1e-6) && m.specular_level == 0.0
 }
@@ -2328,8 +2482,13 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             };
             if let Some(n) = disp_n {
                 // 法線を書き換えていないマテリアルは、変位のバンプの法線を使う（画像のノーマルマップは Cycles と同じく変位より優先）
-                if m.normal.is_none() && m.normal_map < 0 {
+                if m.normal.is_none() && m.normal_map < 0 && m.leaves.is_empty() {
                     m.normal = Some(n);
+                }
+                for l in &mut m.leaves {
+                    if l.m.normal.is_none() && l.m.normal_map < 0 {
+                        l.m.normal = Some(n);
+                    }
                 }
             }
             finish_program(cx, &mut m, &ma.id_name());
@@ -2656,19 +2815,62 @@ fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Vol
 /// マテリアルの命令列を仕上げて、場所で変わる入力を実際のレジスタにする
 fn finish_program(cx: Cx, m: &mut Material, name: &str) {
     m.attrs = cx.attrs.clone();
-    let mut outs: Vec<u32> =
-        [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color, m.anisotropic, m.aniso_rotation]
-            .iter()
-            .map(|i| i.reg())
-            .filter(|&o| o != OPD_NONE)
-            .collect();
-    if let Some(n) = m.normal {
-        outs.push(n);
+    // プログラムが求める値: マテリアル自身と、足し合わせる BSDF（葉）のもの
+    fn bsdf_outs(m: &Material, outs: &mut Vec<u32>, cx: &Cx) {
+        outs.extend(
+            [m.base_color, m.metallic, m.roughness, m.alpha, m.transmission, m.emission_color, m.anisotropic, m.aniso_rotation]
+                .iter()
+                .map(|i| i.reg())
+                .filter(|&o| o != OPD_NONE),
+        );
+        if let Some(n) = m.normal {
+            outs.push(n);
+        }
+        if let Some(t) = m.tangent
+            && cx.b.const_value(t).is_none()
+        {
+            outs.push(t);
+        }
     }
-    if let Some(t) = m.tangent
-        && cx.b.const_value(t).is_none()
-    {
-        outs.push(t);
+    fn remap_inputs(m: &mut Material, phys: &[u32]) {
+        for i in [
+            &mut m.base_color,
+            &mut m.metallic,
+            &mut m.roughness,
+            &mut m.alpha,
+            &mut m.transmission,
+            &mut m.emission_color,
+            &mut m.anisotropic,
+            &mut m.aniso_rotation,
+        ] {
+            if let Input::Reg(o) = *i {
+                *i = Input::Reg(nodes::remap(o, phys));
+            }
+        }
+        m.normal = m.normal.map(|o| nodes::remap(o, phys));
+        m.tangent = m.tangent.map(|o| nodes::remap(o, phys));
+    }
+    fn drop_regs(m: &mut Material) {
+        for i in [&mut m.base_color, &mut m.metallic, &mut m.roughness, &mut m.alpha, &mut m.transmission, &mut m.emission_color] {
+            if let Input::Reg(_) = *i {
+                *i = Input::Const([0.5, 0.5, 0.5, 1.0]);
+            }
+        }
+        for i in [&mut m.anisotropic, &mut m.aniso_rotation] {
+            if let Input::Reg(_) = *i {
+                *i = Input::c(0.0);
+            }
+        }
+        m.normal = None;
+        m.tangent = None;
+    }
+    let mut outs = Vec::new();
+    bsdf_outs(m, &mut outs, &cx);
+    for l in &m.leaves {
+        bsdf_outs(&l.m, &mut outs, &cx);
+        if let Input::Reg(o) = l.weight {
+            outs.push(o);
+        }
     }
     if outs.is_empty() {
         return;
@@ -2676,38 +2878,24 @@ fn finish_program(cx: Cx, m: &mut Material, name: &str) {
     let Cx { ld, b, .. } = cx;
     match b.finish(&outs) {
         Some((prog, phys)) => {
-            for i in [
-                &mut m.base_color,
-                &mut m.metallic,
-                &mut m.roughness,
-                &mut m.alpha,
-                &mut m.transmission,
-                &mut m.emission_color,
-                &mut m.anisotropic,
-                &mut m.aniso_rotation,
-            ] {
-                if let Input::Reg(o) = *i {
-                    *i = Input::Reg(nodes::remap(o, &phys));
+            remap_inputs(m, &phys);
+            for l in &mut m.leaves {
+                remap_inputs(&mut l.m, &phys);
+                if let Input::Reg(o) = l.weight {
+                    l.weight = Input::Reg(nodes::remap(o, &phys));
                 }
             }
-            m.normal = m.normal.map(|o| nodes::remap(o, &phys));
-            m.tangent = m.tangent.map(|o| nodes::remap(o, &phys));
             m.prog = Some(prog);
         }
         None => {
             ld.warn(format!("マテリアル「{}」のノードが複雑すぎて GPU で評価できません（場所で変わる値は平均的な値にします）", name));
-            for i in [&mut m.base_color, &mut m.metallic, &mut m.roughness, &mut m.alpha, &mut m.transmission, &mut m.emission_color] {
-                if let Input::Reg(_) = *i {
-                    *i = Input::Const([0.5, 0.5, 0.5, 1.0]);
+            drop_regs(m);
+            for l in &mut m.leaves {
+                drop_regs(&mut l.m);
+                if let Input::Reg(_) = l.weight {
+                    l.weight = Input::c(0.5);
                 }
             }
-            for i in [&mut m.anisotropic, &mut m.aniso_rotation] {
-                if let Input::Reg(_) = *i {
-                    *i = Input::c(0.0);
-                }
-            }
-            m.normal = None;
-            m.tangent = None;
         }
     }
 }

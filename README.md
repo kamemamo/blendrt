@@ -336,7 +336,7 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
 - Cycles との差（0〜255 の平均絶対誤差）: test 1.22、features 1.63、heavy 0.96、nodes 0.95。
 
 ### 主な未対応
-- OSL・Principled の Thin Wall。Mix Shader はパラメータを混ぜて 1 つの BSDF にする近似。
+- OSL・Principled の Thin Wall。
 - ヘア・ポイントクラウド・グリースペンシル。CLI では 6 章の表にないモディファイアがかからない。
 - モーションブラー・パノラマカメラ。ワールドのライトリンク、ボリュームの発光のライトグループ。
 - テクスチャのミップマップ。
@@ -386,6 +386,7 @@ scenes/
   make_floor_scene.py     Principled の床を斜めから照らす場面（拡散とスペキュラー層の重ね方の確認用）
   make_mods_scene.py      モディファイアの検証用シーン（24 個の物体）
   make_bsdf_scene.py      BSDF（異方性・薄膜・シーン・Oren-Nayar・Metallic・色つきガラス）の検証用シーン（18 個の球）
+  make_mix_scene.py       Mix / Add Shader の検証用シーン（18 個の球）
   render_cycles.py        Cycles で参考画像を出し、時間を測る
 examples/
   dump_geo.rs             CLI が組み立てた三角形の角（位置・UV・法線）を書き出す（モディファイアの検証用）
@@ -450,8 +451,8 @@ zstd 圧縮された .blend もそのまま読めます。
 | Principled BSDF | ベースカラー・メタリック・ラフネス・IOR・アルファ・透過・スペキュラー（レベル/ティント）・コート・発光・シーン・Diffuse Roughness・異方性（接線・回転）・薄膜。Thin Wall は未対応（警告） |
 | Diffuse / Glossy / Glass / Refraction / Emission / Transparent | Principled の特殊な場合として変換。Diffuse の Roughness（Oren-Nayar）、Glossy・Glass の異方性、Glass の薄膜も読む |
 | Metallic BSDF / Sheen BSDF | F82 と Physical Conductor（n・k）、異方性、薄膜 / シーンだけの BSDF |
-| Mix Shader | 透明 BSDF との混合はアルファに、それ以外はパラメータの線形補間で近似 |
-| Add Shader | 「BSDF + 発光」の形を正しく扱う |
+| Mix Shader | Cycles と同じく BSDF を係数で足し合わせる（下記）。透明 BSDF との混合はアルファに、発光は混ぜる |
+| Add Shader | BSDF どうしは足し合わせ、発光は足す |
 | Image Texture | ベースカラー・メタリック・ラフネス・アルファ・発光色に接続可。パック画像・sRGB/Non-Color・補間（最近傍/線形）・拡張（繰り返し/延長/クリップ/ミラー） |
 | Normal Map | タンジェント空間（OpenGL / DirectX） |
 | RGB / Value / Reroute / Node Group | 値として評価。ノードグループの中もたどる |
@@ -514,7 +515,7 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 | 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、RGB / Vector / Float Curves、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma、Blackbody、Wavelength、Vector Rotate、Vector Transform、Light Falloff |
 | 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Color / Alpha / Random）、Light Path、Fresnel、Layer Weight、Attribute（ジオメトリ）、Color Attribute、Camera Data、Tangent、Wireframe |
 | 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプとして） |
-| シェーダー | Mix Shader の係数が場所で変わる場合（数値の入力は点ごとに混ぜる）、Emission の強さが場所で変わる場合 |
+| シェーダー | Mix Shader の係数が場所で変わる場合（足し合わせる BSDF の重みを点ごとに求める）、Emission の強さが場所で変わる場合 |
 
 - **Generated 座標**: オブジェクトのテクスチャ空間（Blender の自動テクスチャ空間と同じ範囲）で求めます。
   CLI はワールド座標に展開した形状でも、三角形ごとに元のオブジェクトを覚えておいて使います。
@@ -535,14 +536,14 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
   黒体の温度が定数なら CPU で色にします。
 - 近似・未対応: Voronoi の 1D / 4D は 3D で代用、カラーランプの B スプライン / カーディナル・HSV 補間は線形、
   Geometry の Pointiness / Random Per Island、Object Info の Material Index、
-  Texture Coordinate の Window（Camera で代用）、Mix Shader の IOR・スペキュラー・コートなどの数値（平均）。
+  Texture Coordinate の Window（Camera で代用）。
   どれも警告を出します。レジスタが足りない複雑なノードは、場所で変わる値を 0.5 にして警告します。
 
 検証シーン（960×540・256 spp）:
 
 | シーン | 内容 | 描画時間 | Cycles との平均絶対誤差（0〜255） |
 |---|---|---|---|
-| `scenes/nodes.blend`（`scenes/make_nodes_scene.py`、デノイズなし） | テクスチャ・計算・Bump・Mix Shader | 2.33 秒（作った当時。Cycles 2.07 秒、2 回目の計測。いまはライトツリーの分だけ遅く 4.68 秒） | 0.95（ほぼノイズ分。一番大きいのは Mix Shader の球） |
+| `scenes/nodes.blend`（`scenes/make_nodes_scene.py`、デノイズなし） | テクスチャ・計算・Bump・Mix Shader | 2.33 秒（作った当時。Cycles 2.07 秒、2 回目の計測。いまはライトツリーの分だけ遅く 4.68 秒） | 0.95（ほぼノイズ分。一番大きいのは Mix Shader の球）。Mix Shader を BSDF の和にして 0.90 → 0.72（256 spp・デノイズなし） |
 | `scenes/nodes2.blend`（`scenes/make_nodes2_scene.py`） | 属性・Curves・Vector Rotate / Transform・Displacement・Wireframe など | 4.66 秒 | 0.53（アドオンの F12 で 0.41） |
 
 nodes2.blend のノードを 1 つずつ発光で描いて値を直接比べたシーンでは、差は 0.21〜0.25（ほぼノイズ分）です。
@@ -617,6 +618,13 @@ Blackman-Harris（幅 1.5 px、Cycles と同様に 2 倍の範囲）を逆 CDF �
 - 段階 12 で足した値（異方性・薄膜・シーン・Oren-Nayar・フレネルの種類）は、使うマテリアルのときだけ読みます
   （フラグで分ける）。接線もノーマルマップかノードプログラムのあるマテリアルのときだけ補間します。どちらも速さのためで、
   使わないマテリアルでは段階 11 とほぼ同じ命令になります。
+- **Mix / Add Shader**（`src/scene.rs` の `mix_leaves`、シェーダーの `eval_surface`）: Cycles と同じく、混ぜる BSDF を
+  それぞれ「葉」として持ち、重み（係数の積 × その BSDF のアルファ）を付けます。葉は GPU のマテリアル表の後ろに並べ、
+  重みはノードプログラムの値か定数です。Cycles はすべての葉を評価して足しますが、blendrt は当たった点ごとに
+  重みに比例した確率で葉を 1 つ選び、その BSDF だけで光源サンプリングと次の方向を決めて、スループットに
+  「重みの和 / 不透明度」を掛けます。期待値は Cycles と同じで偏りはありませんが、混ぜた面はそのぶんノイズが多めです。
+  発光・アルファ・ボリュームはマテリアル全体で 1 つ（混ぜた値）です。Mix Shader の無いマテリアルは今までと同じ道を通り、
+  乱数も使わないので、絵はビット単位で同じです。
 - ラフネス 0 も含めて全部を同じ式で扱う（α の下限 10⁻⁴）。
   → **注意点**: α² = 10⁻⁸ だと float32 では `c²(α²−1)+1` が 0 に潰れて D = ∞ になる。
   `sin² + cos²·α²` の形で計算して回避（最初はこれでガラスのパスの 9 割が死んでいました）。
@@ -796,6 +804,7 @@ Cycles より遅いです（細かく刻むため）。
 | 光源まわり（ライトツリー・ライトリンク・ライトグループ。PR #1 の後と比べた） | 2.59 → 3.41 秒（+32%） | 4.26 → 5.03 秒（+18%） | 5.10 → 5.84 秒（+15%） | 3.47 → 4.85 秒（+40%） |
 | ノード（属性・Curves・Displacement など） | 3.14 → 3.14 秒（±0%） | 4.61 → 4.79 秒（+4%） | 4.61 → 4.69 秒（+2%） | 4.66 → 4.68 秒（±0%） |
 | BSDF の残り（異方性・薄膜・シーン・F82・Oren-Nayar など） | 3.13 → 3.30 秒（+5%） | 4.76 → 4.91 秒（+3%） | 4.61 → 4.77 秒（+4%） | 4.63 → 4.84 秒（+4%） |
+| Mix / Add Shader を BSDF の和にする | 3.37 → 3.32 秒（−1%） | 4.98 → 4.81 秒（−3%） | 4.93 → 4.85 秒（−2%） | 4.86 → 4.77 秒（−2%） |
 
 - 光源まわり: test・features・nodes は発光メッシュをライトツリーで選ぶ分（Cycles の既定と同じ。nodes は発光がノードの
   プログラムなので、選んだ点ごとにプログラムを実行する）。heavy は発光メッシュもリンクも無いので、使っていない機能の
@@ -827,6 +836,24 @@ mods 1.03 → 1.01 と小さくなりました。アドオンでも同じ絵に�
 
 ![上: Cycles / 下: blendrt（bsdf.blend）](docs/bsdf_compare.png)
 
+Mix / Add Shader（段階 13）は `scenes/make_mix_scene.py` の 18 個の球（1280×720・1024 spp・デノイズなし）で比べました。
+全体の平均絶対誤差は、パラメータを混ぜていた段階 12 の 5.18 から 0.77 になりました。球ごとの明るさの比（表示値の平均）:
+
+| 球 | 段階 12 / Cycles | 段階 13 / Cycles |
+|---|---|---|
+| 拡散 + 光沢、Add Shader、発光との混合、透明との入れ子の混合 | 0.896〜1.130 | 0.999〜1.000 |
+| 金属 + ガラス、拡散 + Refraction | 1.239、1.062 | 0.973、1.005 |
+| 係数が場所で変わる（ノイズ・Fresnel・Layer Weight・入れ子の Wave） | 1.010〜1.166 | 0.996〜1.000 |
+| 法線の違う BSDF（片方だけバンプ）、テクスチャのアルファを持つ BSDF | 1.063、1.068 | 1.000、0.999 |
+| SSS + 光沢、コート + 拡散、導体 + 拡散、Principled どうし、Add(Mix, 発光) | 1.001〜1.209 | 0.997〜1.000 |
+| 足す BSDF が 9 個（上限を超えたのでパラメータを混ぜる近似のまま） | 1.015 | 1.014 |
+
+金属 + ガラスの 0.973 は、ガラス側の差です（ガラスだけにしても同じ）。透明なガラスを通ったサン・エリアライトの
+コースティクスが間接光のクランプ（10）にかかる量が Cycles と違い、球の影の中が暗くなります（クランプを切ると 0.984。
+10 章）。参照シーンのうち Mix Shader の無い test・features・heavy・mods は段階 12 とビット単位で同じ絵です。
+
+![上: Cycles / 下: blendrt（mix.blend）](docs/mix_compare.png)
+
 ---
 
 ## 10. できないこと・既知の差
@@ -852,7 +879,8 @@ mods 1.03 → 1.01 と小さくなりました。アドオンでも同じ絵に�
   未対応のノード（Gabor、Sky、Ambient Occlusion、Bevel、Point Density など）は出力の既定値で代用します（警告を出す）。
 - Displacement は本当に形を動かさず、いつもバンプとして扱う。Attribute ノードのオブジェクト・ビューレイヤーの種類は
   オブジェクトの色（`color`）だけ。Tangent の UV マップは描画に使う UV だけ。
-- Mix Shader は BSDF そのものを混ぜずに、パラメータを混ぜて 1 つの BSDF にする近似です。
+- Mix / Add Shader で足し合わせる BSDF は 1 つのマテリアルで 8 個まで。超えたら、その Mix Shader はパラメータを混ぜて
+  1 つの BSDF にする近似になります（警告を出す）。Add Shader で足した BSDF のアルファは、片方のものだけを使います。
 - CLI ではカスタム法線は無視（シャープ辺と面ごとのスムーズ設定は使う）。アドオンでは Blender が解決したコーナー法線を使う
 - モーションブラー、パノラマカメラは未対応
 - ライトリンク: ワールドのリンクは未対応。ボリュームの中の点はリンクで絞らず、すべての光源に照らされる。
@@ -863,11 +891,14 @@ mods 1.03 → 1.01 と小さくなりました。アドオンでも同じ絵に�
 - ライトツリーは点・スポット・エリアが 9 個以上のときだけ木に入れる（8 個以下は全部サンプルする）
 - アルファの影はアルファ付きマテリアルがあるときだけ考慮
 - テクスチャはミップマップなし（サンプル数で平均されるので通常は問題なし）
+- 透明なガラス（粗さ 0）を通ったサン・エリアライトのコースティクスは、間接光のクランプ（既定 10）で Cycles より多く
+  削られ、ガラスの球の影の中と、それを透かして見たガラスが暗くなります（検証シーンで球の明るさが 7〜8% 低い。原因は調べ中）
 
 ---
 
 ## 11. これから足すなら
 
+- 透明なガラスを通ったコースティクスがクランプで Cycles より暗くなる原因を調べる（10 章）
 - 凸でないオペランドのブーリアン（CLI）
 - ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
 - Gabor・Sky・Ambient Occlusion・Bevel のノード、本当に形を動かす Displacement（サブディビジョンとあわせて）

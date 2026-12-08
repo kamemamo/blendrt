@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, texspace_of, Camera, Input, LightKind, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
+    invert_affine, texspace_of, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
@@ -103,8 +103,10 @@ struct GMaterial {
     film: [f32; 4],
     /// rgb シーン（重み × ティント）
     sheen: [f32; 4],
-    /// ノードプログラムのレジスタ: 接線, 異方性, 回転, -
+    /// ノードプログラムのレジスタ: 接線, 異方性, 回転, 葉の重み
     reg2: [u32; 4],
+    /// 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）
+    mix: [u32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -1805,9 +1807,8 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
     let mut emit = Vec::new();
     let mut code = Vec::new();
     let mut consts = Vec::new();
+    let mut leaf_jobs = Vec::new();
     for m in &sc.materials {
-        let tex = |i: &Input| i.tex();
-        let ch = |i: &Input| i.channel() as i32;
         let has_alpha = matches!(m.alpha, Input::Tex(_) | Input::Reg(_)) || m.alpha.scalar() < 0.999;
         any_alpha |= has_alpha;
         let emit_tex = m.emission_color.tex();
@@ -1824,18 +1825,6 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         }
         if emissive {
             flags |= 2;
-        }
-        // 段階 12 で足した BSDF の値（異方性・薄膜・シーン・Oren-Nayar・フラグ）を使うか。使わなければシェーダーは読まない
-        if m.bsdf_flags != 0
-            || !matches!(m.anisotropic, Input::Const(_))
-            || m.anisotropic.scalar_or(0.0) != 0.0
-            || !matches!(m.aniso_rotation, Input::Const(_))
-            || m.aniso_rotation.scalar_or(0.0) != 0.0
-            || m.diffuse_roughness != 0.0
-            || m.thin_film_thickness > 0.0
-            || m.sheen_weight > 1e-5
-        {
-            flags |= 4;
         }
         // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色、ノードは強さだけ）
         emit.push(emissive.then(|| {
@@ -1858,48 +1847,21 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             }
             _ => [0; 4],
         };
-        let reg = |i: &Input| if prog[1] > 0 { i.reg() } else { OPD_NONE };
-        let nrm = if prog[1] > 0 { m.normal.unwrap_or(OPD_NONE) } else { OPD_NONE };
-        // 導体（Physical Conductor）は n をベースカラー、k をスペキュラーティントの場所に入れて送る
-        // （Mix Shader でほかと混ざってメタリックが 1 でないときは、拡散がベースカラーを使うので F82 に戻す）
-        let mut bsdf_flags = m.bsdf_flags;
-        let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
-        let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
-        if bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR && !conductor {
-            bsdf_flags &= !BSDF_METAL_MASK;
+        let mut g = pack_bsdf(m, prog, flags);
+        g.emission = [emission[0], emission[1], emission[2], m.dispersion.max(0.0)];
+        g.tex1[0] = emit_tex;
+        if prog[1] > 0 {
+            g.reg1[0] = m.emission_color.reg();
         }
-        let bc = if conductor { m.conductor_n } else { m.base_color.color() };
-        let st = if conductor { m.conductor_k } else { m.specular_tint };
-        gmats.push(GMaterial {
-            base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
-            p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],
-            spec: [st[0], st[1], st[2], m.specular_level],
-            coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
-            p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
-            emission: [emission[0], emission[1], emission[2], m.dispersion.max(0.0)],
-            tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
-            tex1: [emit_tex, m.normal_map, m.pass_index as i32, flags],
-            chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
-            reg0: [reg(&m.base_color), reg(&m.metallic), reg(&m.roughness), reg(&m.alpha)],
-            reg1: [reg(&m.emission_color), nrm, reg(&m.transmission), OPD_NONE],
-            prog,
-            sss: [m.sss.radius[0], m.sss.radius[1], m.sss.radius[2], if m.sss.method > 0 { m.sss.weight } else { 0.0 }],
-            sss2: [m.sss.anisotropy, m.sss.ior, m.sss.alpha, m.sss.method as f32],
-            aniso: [m.anisotropic.scalar_or(0.0), m.aniso_rotation.scalar_or(0.0), bsdf_flags as f32, m.diffuse_roughness],
-            film: [m.thin_film_thickness, m.thin_film_ior, m.sheen_roughness, 0.0],
-            sheen: {
-                // Cycles: Sheen Weight が CLOSURE_WEIGHT_CUTOFF（1e-5）以下ならシーンなし
-                let w = if m.sheen_weight > 1e-5 { m.sheen_weight } else { 0.0 };
-                [w * m.sheen_tint[0].max(0.0), w * m.sheen_tint[1].max(0.0), w * m.sheen_tint[2].max(0.0), 0.0]
-            },
-            reg2: [
-                if prog[1] > 0 { m.tangent.unwrap_or(OPD_NONE) } else { OPD_NONE },
-                reg(&m.anisotropic),
-                reg(&m.aniso_rotation),
-                OPD_NONE,
-            ],
-            ..Default::default()
-        });
+        if !m.leaves.is_empty() {
+            // 葉を持つマテリアル自身の BSDF の値は使わない（アルファと発光だけ読む）
+            g.tex0[0] = -1;
+            g.tex0[1] = -1;
+            g.tex0[2] = -1;
+            g.tex1[1] = -1;
+            leaf_jobs.push((gmats.len(), prog, m.leaves.clone()));
+        }
+        gmats.push(g);
         // ボリューム: 定数の係数と、場所で変わる係数のプログラム
         if let Some(v) = &m.volume {
             let g = gmats.last_mut().unwrap();
@@ -1948,6 +1910,22 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         gmats.push(GMaterial { reg0: [OPD_NONE; 4], reg1: [OPD_NONE; 4], vreg: [OPD_NONE; 4], reg2: [OPD_NONE; 4], ..Default::default() });
         emit.push(None);
     }
+    // 葉はマテリアルの後ろに並べる（三角形からは指さない）。プログラムは親のものを使う
+    for (parent, prog, leaves) in leaf_jobs {
+        gmats[parent].mix = [gmats.len() as u32, leaves.len() as u32, 0, 0];
+        for l in &leaves {
+            let mut g = pack_bsdf(&l.m, prog, 0);
+            g.emission = [0.0, 0.0, 0.0, l.m.dispersion.max(0.0)];
+            g.tex1[0] = -1;
+            g.vreg = [OPD_NONE; 4];
+            match l.weight {
+                Input::Const(v) => g.film[3] = v[0].max(0.0),
+                w => g.reg2[3] = if prog[1] > 0 { w.reg() } else { OPD_NONE },
+            }
+            gmats.push(g);
+            emit.push(None);
+        }
+    }
     if code.is_empty() {
         code.push([0; crate::scene::INST_WORDS]);
     }
@@ -1955,6 +1933,66 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         consts.push([0.0; 4]);
     }
     (gmats, emit, any_alpha, code, consts)
+}
+
+/// BSDF の値を GMaterial に詰める（マテリアル自身と葉で共通。発光・アルファのフラグは flags で渡す）
+fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
+    let tex = |i: &Input| i.tex();
+    let ch = |i: &Input| i.channel() as i32;
+    // 段階 12 で足した BSDF の値（異方性・薄膜・シーン・Oren-Nayar・フラグ）を使うか。使わなければシェーダーは読まない
+    if m.bsdf_flags != 0
+        || !matches!(m.anisotropic, Input::Const(_))
+        || m.anisotropic.scalar_or(0.0) != 0.0
+        || !matches!(m.aniso_rotation, Input::Const(_))
+        || m.aniso_rotation.scalar_or(0.0) != 0.0
+        || m.diffuse_roughness != 0.0
+        || m.thin_film_thickness > 0.0
+        || m.sheen_weight > 1e-5
+    {
+        flags |= 4;
+    }
+    let reg = |i: &Input| if prog[1] > 0 { i.reg() } else { OPD_NONE };
+    let nrm = if prog[1] > 0 { m.normal.unwrap_or(OPD_NONE) } else { OPD_NONE };
+    // 導体（Physical Conductor）は n をベースカラー、k をスペキュラーティントの場所に入れて送る
+    // （Mix Shader でほかと混ざってメタリックが 1 でないときは、拡散がベースカラーを使うので F82 に戻す）
+    let mut bsdf_flags = m.bsdf_flags;
+    let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
+    let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
+    if bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR && !conductor {
+        bsdf_flags &= !BSDF_METAL_MASK;
+    }
+    let bc = if conductor { m.conductor_n } else { m.base_color.color() };
+    let st = if conductor { m.conductor_k } else { m.specular_tint };
+    GMaterial {
+        base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
+        p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],
+        spec: [st[0], st[1], st[2], m.specular_level],
+        coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
+        p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
+        emission: [0.0, 0.0, 0.0, m.dispersion.max(0.0)],
+        tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
+        tex1: [-1, m.normal_map, m.pass_index as i32, flags],
+        chan: [ch(&m.base_color), ch(&m.metallic), ch(&m.roughness), ch(&m.alpha)],
+        reg0: [reg(&m.base_color), reg(&m.metallic), reg(&m.roughness), reg(&m.alpha)],
+        reg1: [OPD_NONE, nrm, reg(&m.transmission), OPD_NONE],
+        prog,
+        sss: [m.sss.radius[0], m.sss.radius[1], m.sss.radius[2], if m.sss.method > 0 { m.sss.weight } else { 0.0 }],
+        sss2: [m.sss.anisotropy, m.sss.ior, m.sss.alpha, m.sss.method as f32],
+        aniso: [m.anisotropic.scalar_or(0.0), m.aniso_rotation.scalar_or(0.0), bsdf_flags as f32, m.diffuse_roughness],
+        film: [m.thin_film_thickness, m.thin_film_ior, m.sheen_roughness, 0.0],
+        sheen: {
+            // Cycles: Sheen Weight が CLOSURE_WEIGHT_CUTOFF（1e-5）以下ならシーンなし
+            let w = if m.sheen_weight > 1e-5 { m.sheen_weight } else { 0.0 };
+            [w * m.sheen_tint[0].max(0.0), w * m.sheen_tint[1].max(0.0), w * m.sheen_tint[2].max(0.0), 0.0]
+        },
+        reg2: [
+            if prog[1] > 0 { m.tangent.unwrap_or(OPD_NONE) } else { OPD_NONE },
+            reg(&m.anisotropic),
+            reg(&m.aniso_rotation),
+            OPD_NONE,
+        ],
+        ..Default::default()
+    }
 }
 
 /// ライトツリーの光源の番号で「三角形」を表す印

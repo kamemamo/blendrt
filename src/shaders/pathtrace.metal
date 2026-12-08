@@ -70,7 +70,8 @@ struct GMaterial {
     float4 aniso;       // x 異方性, y 回転, z フラグ（SF_*）, w 拡散の粗さ
     float4 film;        // x 薄膜の厚さ（nm）, y 薄膜の IOR, z シーンの粗さ
     float4 sheen;       // rgb シーン（重み × ティント）
-    uint4  reg2;        // ノードプログラムの値: 接線, 異方性, 回転, -
+    uint4  reg2;        // ノードプログラムの値: 接線, 異方性, 回転, 葉の重み
+    uint4  mix;         // 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。葉の重みは film.w か reg2.w
 };
 
 struct GTexture {
@@ -117,6 +118,7 @@ struct Hit {
     uint   inst;    // インスタンス番号
     uint   tri;     // 形状の中の三角形番号
     uint   mat;
+    uint   leaf;    // BSDF を読むマテリアル（足し合わせる BSDF から選んだ葉。なければ mat）
     float2 bary;    // 重心座標（2 番目・3 番目のコーナーの重み）
 };
 
@@ -450,6 +452,7 @@ struct Surf {
     float  sheen_r;     // シーンの粗さ
     float  diff_r;      // 拡散の粗さ（Oren-Nayar）
     float  blur;        // Filter Glossy のぼかし（α の下限）
+    float  bsdf_w;      // BSDF 全体に掛ける重み（足し合わせる BSDF から 1 つ選んだときの 重みの和 / 不透明度）
 };
 
 inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
@@ -481,6 +484,7 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
     o.sss_w = clamp(m.sss.w, 0.0f, 1.0f);
     o.T = 0.0f;
     o.blur = 0.0f;
+    o.bsdf_w = 1.0f;
     // 段階 12 の値は、使うマテリアルのときだけ読む
     if ((m.tex1.w & 4) != 0) {
         float4 an = s.mats[mi].aniso, fl = s.mats[mi].film;
@@ -1320,6 +1324,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     h.inst = inst;
     h.tri = t;
     h.mat = tri_material(s, I, M, t);
+    h.leaf = h.mat;
     h.bary = b;
     float w0 = 1.0f - b.x - b.y;
     float3 p0 = xf_point<Inst>(I, float3(M.pos[3 * t]));
@@ -1338,7 +1343,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     // 角ごとの接線（MikkTSpace）と向きの符号を重心座標で補間する（Cycles と同じく符号も補間）
     // 接線を使うのはノーマルマップとノードプログラムだけなので、そのときだけ求める
     device const GMaterial& gm = s.mats[h.mat];
-    if (gm.tex1.y >= 0 || gm.prog.y > 0u) {
+    if (gm.tex1.y >= 0 || gm.prog.y > 0u || gm.mix.y > 0u) {
         float4 tl = M.tan[3 * t] * w0 + M.tan[3 * t + 1] * b.x + M.tan[3 * t + 2] * b.y;
         float3 tw = xf_dir<Inst>(I, tl.xyz);
         float lt = length(tw);
@@ -1352,7 +1357,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
 }
 
 inline void apply_normal_map(constant Scene& s, thread Hit& h) {
-    GMaterial m = s.mats[h.mat];
+    GMaterial m = s.mats[h.leaf];
     if (m.tex1.y < 0 || m.reg1.y != OPD_NONE) return;
     float3 c = tex_sample(s, m.tex1.y, h.uv).xyz * 2.0f - 1.0f;
     float3 n = h.ns;
@@ -1430,36 +1435,14 @@ inline ShadeCtx make_ctx(constant Scene& s, thread const Hit& h, float3 wo, thre
 }
 
 // マテリアルを評価する。ノードプログラムがあれば実行して、その値で上書きする（法線は h.ns に入れる）
-template <bool Inst>
-inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi) {
-    Surf sf = eval_material(s, h.mat, h.uv);
-    GMaterial m = s.mats[h.mat];
-    if (m.prog.y == 0u) return sf;
-    // バンプのフィルタ幅（高さを求める前にずらす量が要る）
-    float fw = 0.0f;
-    if ((m.prog.w & PROG_BUMP) != 0u) {
-        fw = 0.1f;
-        device const uint* code = s.prog_code + m.prog.x * 16u;
-        for (uint pc = 0; pc < m.prog.y; pc++) {
-            if ((code[pc * 16u] & 0xffu) == uint(OP_BUMP)) {
-                uint o = code[pc * 16u + 5u];
-                if (o != OPD_NONE && (o & 0x80000000u) != 0u) fw = s.prog_consts[m.prog.z + (o & 0x0fffffffu)].x;
-                break;
-            }
-        }
-    }
-    ShadeCtx C = make_ctx<Inst>(s, h, wo, pi, fw);
-    float4 R[MAX_REGS];
-    run_prog(s, U, C, m.prog, R);
-    device const float4* K = s.prog_consts + m.prog.z;
+// ノードプログラムの値で BSDF の値を書き換える（マテリアル自身と葉で共通）
+inline void apply_bsdf_regs(thread Surf& sf, thread Hit& h, device const GMaterial& m, thread const float4* R, device const float4* K) {
     if (m.reg0.x != OPD_NONE) sf.base = nd_fetch(R, K, m.reg0.x).xyz;
     if (m.reg0.y != OPD_NONE) sf.metallic = saturate(nd_fetch(R, K, m.reg0.y).x);
     if (m.reg0.z != OPD_NONE) {
         float r = saturate(nd_fetch(R, K, m.reg0.z).x);
         sf.alpha_r = max(r * r, ALPHA_MIN);
     }
-    if (m.reg0.w != OPD_NONE) sf.opacity = nd_fetch(R, K, m.reg0.w).x;
-    if (m.reg1.x != OPD_NONE) sf.emission = m.emission.xyz * max(nd_fetch(R, K, m.reg1.x).xyz, 0.0f);
     if (m.reg1.z != OPD_NONE) sf.trans = saturate(nd_fetch(R, K, m.reg1.z).x);
     if (m.reg1.y != OPD_NONE) {
         float3 n = nd_fetch(R, K, m.reg1.y).xyz;
@@ -1472,7 +1455,64 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
     }
     if (m.reg2.y != OPD_NONE) sf.aniso = nd_fetch(R, K, m.reg2.y).x;
     if (m.reg2.z != OPD_NONE) sf.aniso_rot = nd_fetch(R, K, m.reg2.z).x;
-    return sf;
+}
+
+// 葉の重み（定数か、ノードプログラムの値）
+inline float leaf_weight(constant Scene& s, uint li, thread const float4* R, device const float4* K) {
+    device const GMaterial& l = s.mats[li];
+    return max(l.reg2.w != OPD_NONE ? nd_fetch(R, K, l.reg2.w).x : l.film.w, 0.0f);
+}
+
+// u_leaf: 足し合わせる BSDF から 1 つ選ぶ乱数（Cycles はすべてのクロージャを足すが、ここでは重みに比例した確率で
+// 1 つ選び、重みの和を bsdf_w として掛ける。期待値は同じ）
+template <bool Inst>
+inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf) {
+    Surf sf = eval_material(s, h.mat, h.uv);
+    device const GMaterial& m = s.mats[h.mat];
+    uint nl = m.mix.y;
+    if (m.prog.y == 0u && nl == 0u) return sf;
+    float4 R[MAX_REGS];
+    device const float4* K = s.prog_consts + m.prog.z;
+    if (m.prog.y > 0u) {
+        // バンプのフィルタ幅（高さを求める前にずらす量が要る）
+        float fw = 0.0f;
+        if ((m.prog.w & PROG_BUMP) != 0u) {
+            fw = 0.1f;
+            device const uint* code = s.prog_code + m.prog.x * 16u;
+            for (uint pc = 0; pc < m.prog.y; pc++) {
+                if ((code[pc * 16u] & 0xffu) == uint(OP_BUMP)) {
+                    uint o = code[pc * 16u + 5u];
+                    if (o != OPD_NONE && (o & 0x80000000u) != 0u) fw = s.prog_consts[m.prog.z + (o & 0x0fffffffu)].x;
+                    break;
+                }
+            }
+        }
+        ShadeCtx C = make_ctx<Inst>(s, h, wo, pi, fw);
+        run_prog(s, U, C, m.prog, R);
+        if (m.reg0.w != OPD_NONE) sf.opacity = nd_fetch(R, K, m.reg0.w).x;
+        if (m.reg1.x != OPD_NONE) sf.emission = m.emission.xyz * max(nd_fetch(R, K, m.reg1.x).xyz, 0.0f);
+        if (nl == 0u) {
+            apply_bsdf_regs(sf, h, m, R, K);
+            return sf;
+        }
+    }
+    // 足し合わせる BSDF（葉）から重みに比例した確率で 1 つ選ぶ
+    float wsum = 0.0f;
+    for (uint i = 0; i < nl; i++) wsum += leaf_weight(s, m.mix.x + i, R, K);
+    float target = u_leaf * wsum, acc = 0.0f;
+    uint li = m.mix.x + nl - 1u;
+    for (uint i = 0; i < nl; i++) {
+        acc += leaf_weight(s, m.mix.x + i, R, K);
+        if (target < acc) { li = m.mix.x + i; break; }
+    }
+    Surf ls = eval_material(s, li, h.uv);
+    if (m.prog.y > 0u) apply_bsdf_regs(ls, h, s.mats[li], R, K);
+    h.leaf = li;
+    // 発光・アルファはマテリアル自身のもの。BSDF の重み = 重みの和 / 不透明度（アルファで通り抜けなかった分で割る）
+    ls.emission = sf.emission;
+    ls.opacity = sf.opacity;
+    ls.bsdf_w = wsum / ((m.tex1.w & 1) != 0 ? max(sf.opacity, 1e-6f) : 1.0f);
+    return ls;
 }
 
 // 止まっているオブジェクトを合わせた形状に当たったときは、元のインスタンスと三角形に戻す
@@ -1892,7 +1932,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
             if (m.reg0.w != OPD_NONE && m.prog.y > 0u) {
                 PathInfo spi = shadow_path_info();
                 spi.ray_length = res.distance;
-                op = eval_surface<Inst>(s, U, h, -d, spi).opacity;
+                op = eval_surface<Inst>(s, U, h, -d, spi, 0.5f).opacity;
             } else {
                 op = m.tex0.w >= 0 ? tex_scalar(s, m.tex0.w, m.chan.w, h.uv) : m.p0.w;
             }
@@ -2419,7 +2459,7 @@ inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const 
     uint emi = tri_material(S, EI, EM, ts.tri);
     if (S.mats[emi].prog.y > 0u) {
         Hit eh = make_hit<Inst>(S, ts.inst, ts.tri, ts.b);
-        return eval_surface<Inst>(S, U, eh, -ts.wi, pi).emission;
+        return eval_surface<Inst>(S, U, eh, -ts.wi, pi, 0.5f).emission;
     }
     return eval_material(S, emi, ts.uvl).emission;
 }
@@ -2583,7 +2623,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 float3 le;
                 if (S.mats[emi].prog.y > 0u) {
                     Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
-                    le = eval_surface<Inst>(S, U, eh, -wi, pi).emission;
+                    le = eval_surface<Inst>(S, U, eh, -wi, pi, 0.5f).emission;
                 } else {
                     le = eval_material(S, emi, uvl).emission;
                 }
@@ -2606,7 +2646,7 @@ inline Surf white_diffuse() {
     o.spec_tint = 1.0f; o.spec_level = 0.0f; o.coat_tint = 1.0f; o.coat_w = 0.0f; o.coat_alpha = 1.0f;
     o.coat_ior = 1.5f; o.emission = 0.0f; o.sss_w = 0.0f;
     o.T = 0.0f; o.aniso = 0.0f; o.aniso_rot = 0.0f; o.flags = 0u; o.film_t = 0.0f; o.film_ior = 1.33f;
-    o.sheen = 0.0f; o.sheen_r = 0.5f; o.diff_r = 0.0f; o.blur = 0.0f;
+    o.sheen = 0.0f; o.sheen_r = 0.5f; o.diff_r = 0.0f; o.blur = 0.0f; o.bsdf_w = 1.0f;
     return o;
 }
 
@@ -3291,8 +3331,11 @@ inline void render_impl(
         pi.depth = uint4(bounce, nd, ng, ntr);
         pi.trans_depth = nt;
         pi.foot = ortho ? pix_k : path_len * pix_k;
-        Surf sf = eval_surface<Inst>(S, U, h, -rd, pi);
+        // 足し合わせる BSDF のあるマテリアルだけ、1 つ選ぶ乱数を使う（ないシーンの乱数の並びは変えない）
+        float u_leaf = S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
+        Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf);
         GMaterial gm = S.mats[h.mat];
+        device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
         bool has_alpha = (gm.tex1.w & 1) != 0;
 
         // データパス（Cycles と同じく、カメラから透明な面だけを抜けてきた最初の十分に不透明な面で取る）
@@ -3369,11 +3412,17 @@ inline void render_impl(
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, ce);
         }
 
+        // 足し合わせる BSDF から 1 つ選んだときの重み（発光は足した後に掛ける）
+        if (sf.bsdf_w != 1.0f) {
+            if (!(sf.bsdf_w > 0.0f)) { term = 9; break; }
+            thr *= sf.bsdf_w;
+        }
+
         if (bounce >= U.bounces.x) { term = 9; break; }
 
         // 分光: 分散のある透過面に初めて当たったら波長を 1 つ選び、RGB をその波長の色に絞る。
         // 屈折率は波長ごとにコーシーの式で変える（以降の分散のある面も同じ波長）
-        float disp = max(gm.emission.w, 0.0f) + U.fog.w;
+        float disp = max(lm.emission.w, 0.0f) + U.fog.w;
         if (disp > 0.0f && sf.trans > 0.0f) {
             if (lambda == 0.0f) {
                 float2 ulam = sp.next();
@@ -3395,7 +3444,7 @@ inline void render_impl(
             }
         }
         // Christensen-Burley は拡散反射を経たパスでは拡散面として扱う（Cycles と同じ）
-        if (nd > 0u && uint(gm.sss2.w) == 3u) sf.sss_w = 0.0f;
+        if (nd > 0u && uint(lm.sss2.w) == 3u) sf.sss_w = 0.0f;
         float3 wo = -rd;
         BsdfCtx bc = bsdf_setup(sf, h.ns, h.ng, wo, S.bsdf_tab);
 
@@ -3408,7 +3457,7 @@ inline void render_impl(
             // 導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
             float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
             float3 alb = sf.base * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
-            aov_albedo = clamp(aov_thr * alb, 0.0f, 1.0f);
+            aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
             aov_done = true;
         }
@@ -3541,7 +3590,7 @@ inline void render_impl(
                                 float3 le;
                                 if (S.mats[emi].prog.y > 0u) {
                                     Hit eh = make_hit<Inst>(S, et.x, t, float2(b1, 1.0f - b0 - b1));
-                                    le = eval_surface<Inst>(S, U, eh, -wi, pi).emission;
+                                    le = eval_surface<Inst>(S, U, eh, -wi, pi, 0.5f).emission;
                                 } else {
                                     le = eval_material(S, emi, uvl).emission;
                                 }
@@ -3566,17 +3615,17 @@ inline void render_impl(
             // --- サブサーフェス（Cycles のランダムウォーク）---
             float3 alb = clamp(sf.base, 0.0f, 1.0f);
             thr *= bc.w[L_SSS] * alb / bc.p[L_SSS];
-            uint method = uint(gm.sss2.w);
-            float s_ior = clamp(gm.sss2.y, 1.01f, 3.8f);
-            float s_alpha = method == 2u ? 1.0f : gm.sss2.z;
-            float s_g = method == 1u ? clamp(gm.sss2.x, -0.99f, 0.99f) : clamp(gm.sss2.x, -0.99f, 0.9f);
+            uint method = uint(lm.sss2.w);
+            float s_ior = clamp(lm.sss2.y, 1.01f, 3.8f);
+            float s_alpha = method == 2u ? 1.0f : lm.sss2.z;
+            float s_g = method == 1u ? clamp(lm.sss2.x, -0.99f, 0.99f) : clamp(lm.sss2.x, -0.99f, 0.9f);
             uint2 xid;
             float2 xb;
             float3 xd;
             if (method == 3u) {
                 // Christensen-Burley: 円盤サンプリング（入口の屈折はしない）
                 if (!sss_disk<Accel, Isect, Inst>(S, accel, sp, obj_of(S, h.inst, h.tri), h.p, bc.ng,
-                                                  dot(wo, h.ng) < 0.0f, gm.sss.xyz, thr, xid, xb, xd)) { dead = true; break; }
+                                                  dot(wo, h.ng) < 0.0f, lm.sss.xyz, thr, xid, xb, xd)) { dead = true; break; }
             } else {
             // 入口: 粗い誘電体の屈折で中へ進む向きを選ぶ（肌は半分の確率で拡散）
             float2 ue = sp.next();
@@ -3599,12 +3648,12 @@ inline void render_impl(
             }
             if (dot(bc.ng, D) >= 0.0f) { dead = true; break; }
             if (!sss_walk<Accel, Isect, Inst>(S, accel, sp, obj_of(S, h.inst, h.tri), h.p, p_in, bc.n, D, alb,
-                                              gm.sss.xyz, s_g, s_ior, method, thr, xid, xb, xd)) { dead = true; break; }
+                                              lm.sss.xyz, s_g, s_ior, method, thr, xid, xb, xd)) { dead = true; break; }
             }
             // 出口: 白い拡散面（法線マップ・ノードの法線は使う）。発光は足さない（Cycles と同じ）
             Hit hx = make_hit<Inst>(S, xid.x, xid.y, xb);
-            if (S.mats[hx.mat].reg1.y != OPD_NONE && S.mats[hx.mat].prog.y > 0u) {
-                Surf tmp = eval_surface<Inst>(S, U, hx, xd, pi);
+            if ((S.mats[hx.mat].reg1.y != OPD_NONE && S.mats[hx.mat].prog.y > 0u) || S.mats[hx.mat].mix.y > 0u) {
+                Surf tmp = eval_surface<Inst>(S, U, hx, xd, pi, 0.5f);
                 (void)tmp;
             }
             apply_normal_map(S, hx);
