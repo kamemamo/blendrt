@@ -1,17 +1,21 @@
 //! .blend からレンダリング用のシーンを組み立てる。
 //!
 //! 出力はワールド座標に展開した三角形と、マテリアル・テクスチャ・ライト・カメラ・ワールド。
-//! Blender の「評価済み」データではなく保存されているメッシュを読むので、
-//! モディファイアは適用されない（警告を出す）。
+//! Blender の「評価済み」データではなく保存されているメッシュを読み、
+//! 主なモディファイア（scene/modifiers.rs）は自前でかける。
 
 use crate::blend::{BlendFile, View};
 use crate::math::*;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+mod boolean;
 mod curves;
 mod links;
+mod mesh;
+mod modifiers;
 mod nodes;
+mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
 pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP};
 use nodes::{Cx, Src, Ty};
@@ -771,6 +775,11 @@ struct Loader<'a> {
     tex_index: HashMap<(usize, bool, u32), i32>,
     warnings: Vec<String>,
     warned: HashSet<String>,
+    /// モディファイアをかけた後のメッシュ（オブジェクト, 読む属性）
+    evaluated: HashMap<(usize, Vec<String>), std::rc::Rc<mesh::PolyMesh>>,
+    /// 今のフレーム（サブフレーム込み）と 1 秒あたりのフレーム数（Mesh Cache 用）
+    frame: f32,
+    fps: f32,
 }
 
 impl<'a> Loader<'a> {
@@ -795,6 +804,9 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         tex_index: HashMap::new(),
         warnings: Vec::new(),
         warned: HashSet::new(),
+        evaluated: HashMap::new(),
+        frame: 1.0,
+        fps: 24.0,
     };
     if f.version < 405 {
         ld.warn(format!(
@@ -806,6 +818,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
 
     // --- 設定 ---
     let r = sc.sub("r").context("RenderData がありません")?;
+    ld.frame = r.i32_or("cfra", 1) as f32 + r.f32_or("subframe", 0.0);
+    ld.fps = r.i32_or("frs_sec", 24) as f32 / r.f32_or("frs_sec_base", 1.0).max(1e-6);
     // Blender と同じく整数で割る（BKE_render_resolution）。アドオンで描画結果の大きさを合わせるため
     let pct = r.i32_or("size", 100).max(1);
     let width = (r.i32_or("xsch", 1920) * pct / 100).max(1) as u32;
@@ -977,6 +991,9 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
         tex_index: HashMap::new(),
         warnings: Vec::new(),
         warned: HashSet::new(),
+        evaluated: HashMap::new(),
+        frame: 1.0,
+        fps: 24.0,
     };
     let mut by_name = HashMap::new();
     for ma in f.ids("MA") {
@@ -1492,62 +1509,8 @@ impl<'a> MeshAttrs<'a> {
     }
 }
 
-/// メッシュのオブジェクトをワールド座標で geo に足す（三角形の元のオブジェクトは obj）。
-/// 足したらテクスチャ空間（中心・半径）を返す
-fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geometry, obj: u32) -> Option<(V3, V3, bool)> {
-    let name = ob.id_name();
-    let me = ob.deref("data")?;
-    if me.type_name() != "Mesh" {
-        return None;
-    }
-    let mods = ob.listbase("modifiers");
-    if !mods.is_empty() {
-        // 各モディファイアの構造体は先頭に ModifierData（modifier）を持ち、名前はその中にある
-        let names: Vec<String> = mods.iter().filter_map(|m| m.string("name").or_else(|| m.sub("modifier")?.string("name"))).collect();
-        ld.warn(format!(
-            "オブジェクト「{}」: モディファイア（{}）は適用されません。適用してから保存してください",
-            name,
-            names.join(", ")
-        ));
-    }
-
-    let nv = me.i32_or("totvert", 0).max(0) as usize;
-    let nf = me.i32_or("totpoly", me.i32_or("faces_num", 0)).max(0) as usize;
-    let nl = me.i32_or("totloop", me.i32_or("corners_num", 0)).max(0) as usize;
-    if nv == 0 || nf == 0 {
-        return None;
-    }
-    let attrs = MeshAttrs { me };
-    let Some(pos) = attrs.get("position") else {
-        ld.warn(format!("メッシュ「{}」: 頂点位置が読めません（Blender 3.4 より古い形式？）", me.id_name()));
-        return None;
-    };
-    let Some(cv) = attrs.get(".corner_vert") else {
-        ld.warn(format!("メッシュ「{}」: 面の頂点が読めません", me.id_name()));
-        return None;
-    };
-    let offs = me.deref_bytes("poly_offset_indices").or_else(|| me.deref_bytes("face_offset_indices"))?;
-    let face_off = |i: usize| -> usize {
-        if i == nf {
-            return nl;
-        }
-        let o = i * 4;
-        if o + 4 > offs.len() { nl } else { i32::from_le_bytes(offs[o..o + 4].try_into().unwrap()).max(0) as usize }
-    };
-    let sharp_face = attrs.get("sharp_face");
-    if attrs.get("sharp_edge").is_some() {
-        ld.warn(format!("メッシュ「{}」: シャープ辺は無視して、面ごとのスムーズ設定だけを使います", me.id_name()));
-    }
-    let mat_idx = attrs.get("material_index");
-    let uv_name = me
-        .deref_cstr("default_uv_map_attribute")
-        .or_else(|| me.deref_cstr("active_uv_map_attribute"))
-        .filter(|s| !s.is_empty());
-    let uv = uv_name
-        .and_then(|n| attrs.get(&n))
-        .or_else(|| attrs.uv_names().first().and_then(|n| attrs.get(n)));
-
-    // マテリアルスロット
+/// オブジェクトのマテリアルスロット（スロット番号 → マテリアル番号）
+fn object_slots<'a>(ld: &mut Loader<'a>, ob: &View<'a>, me: &View<'a>) -> Vec<u32> {
     let totcol = ob.i32_or("totcol", 0).max(me.i32_or("totcol", 0)).max(0) as usize;
     let matbits = ob.deref_bytes("matbits");
     let ob_mats = ob.ptr_bytes(ob.ptr("mat"));
@@ -1555,7 +1518,7 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     let mut slots: Vec<u32> = Vec::with_capacity(totcol.max(1));
     for i in 0..totcol {
         let use_ob = matbits.map(|b| i < b.len() && b[i] != 0).unwrap_or(false);
-        let (src, owner_view) = if use_ob { (ob_mats, ob) } else { (me_mats, &me) };
+        let (src, owner_view) = if use_ob { (ob_mats, ob) } else { (me_mats, me) };
         let ptr = src
             .filter(|b| (i + 1) * 8 <= b.len())
             .map(|b| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
@@ -1569,7 +1532,34 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     if slots.is_empty() {
         slots.push(0);
     }
+    slots
+}
 
+/// オブジェクトのメッシュにモディファイアをかけたもの（ローカル座標）。同じオブジェクトは 1 回だけ作る
+fn evaluated_mesh<'a>(ld: &mut Loader<'a>, ob: &View<'a>, wanted: &[String], depth: u32) -> Option<std::rc::Rc<mesh::PolyMesh>> {
+    let key = (ob.off, wanted.to_vec());
+    if let Some(pm) = ld.evaluated.get(&key) {
+        return Some(pm.clone());
+    }
+    let me = ob.deref("data")?;
+    if me.type_name() != "Mesh" {
+        return None;
+    }
+    let mut pm = mesh::read_poly_mesh(ld, &me, wanted)?;
+    modifiers::apply(ld, ob, &mut pm, wanted, depth);
+    let pm = std::rc::Rc::new(pm);
+    ld.evaluated.insert(key, pm.clone());
+    Some(pm)
+}
+
+/// メッシュのオブジェクトをワールド座標で geo に足す（三角形の元のオブジェクトは obj）。
+/// 足したらテクスチャ空間（中心・半径）を返す
+fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geometry, obj: u32) -> Option<(V3, V3, bool)> {
+    let me = ob.deref("data")?;
+    if me.type_name() != "Mesh" {
+        return None;
+    }
+    let slots = object_slots(ld, ob, &me);
     // マテリアルの Attribute / Color Attribute ノードが読む属性
     let mut wanted: Vec<String> = Vec::new();
     for &si in &slots {
@@ -1579,119 +1569,14 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
             }
         }
     }
-    let mut attr_src: Vec<(String, Attr, i32, i32)> = Vec::new();
-    for w in &wanted {
-        let real = if w == DEFAULT_COLOR_ATTR {
-            match me.deref_cstr("default_color_attribute").or_else(|| me.deref_cstr("active_color_attribute")) {
-                Some(n) if !n.is_empty() => n,
-                _ => continue,
-            }
-        } else {
-            w.clone()
-        };
-        let Some((a, ty, dom)) = attrs.typed(&real) else { continue };
-        if dom == 1 || !(0..=3).contains(&dom) {
-            ld.warn(format!("メッシュ「{}」: 属性「{}」は辺の属性なので読めません", me.id_name(), real));
-            continue;
-        }
-        if a.value(0, ty).is_none() {
-            ld.warn(format!("メッシュ「{}」: 属性「{}」の型は未対応です", me.id_name(), real));
-            continue;
-        }
-        attr_src.push((w.clone(), a, ty, dom));
+    let pm = evaluated_mesh(ld, ob, &wanted, 0)?;
+    if pm.nf() == 0 {
+        return None;
     }
-    let mut attr_vals: Vec<Vec<[f32; 4]>> = vec![Vec::new(); attr_src.len()];
-
-    // ワールド座標の頂点と、頂点法線（スムーズ用）
-    let wp: Vec<V3> = (0..nv).map(|i| xform_point(m, [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)])).collect();
-    let flip = determinant3(m) < 0.0;
-    let mut vn = vec![[0.0f32; 3]; nv];
-    let mut face_n = Vec::with_capacity(nf);
-    for f in 0..nf {
-        let (s, e) = (face_off(f), face_off(f + 1));
-        // Newell 法で面法線
-        let mut n = [0.0f32; 3];
-        for c in s..e {
-            let a = wp[(cv.i32(c).max(0) as usize).min(nv - 1)];
-            let b = wp[(cv.i32(if c + 1 == e { s } else { c + 1 }).max(0) as usize).min(nv - 1)];
-            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
-        }
-        let n = normalize(n);
-        face_n.push(n);
-        // 角度で重み付けした頂点法線（Blender と同じ）
-        let k = e - s;
-        for c in s..e {
-            let vi = cv.i32(c).max(0) as usize;
-            let vp = cv.i32(if c == s { e - 1 } else { c - 1 }).max(0) as usize;
-            let vx = cv.i32(if c + 1 == e { s } else { c + 1 }).max(0) as usize;
-            if vi >= nv || vp >= nv || vx >= nv || k < 3 {
-                continue;
-            }
-            let d1 = normalize(sub(wp[vp], wp[vi]));
-            let d2 = normalize(sub(wp[vx], wp[vi]));
-            let ang = dot(d1, d2).clamp(-1.0, 1.0).acos();
-            vn[vi] = add(vn[vi], mul(n, ang));
-        }
-    }
-    for n in vn.iter_mut() {
-        *n = normalize(*n);
-    }
-
-    // 三角形化（Blender と同じく四角形は 0-2 対角線、凹なら 1-3。5 角形以上は耳切り法）
-    let has_uv = uv.is_some();
-    let start = geo.positions.len();
-    let mut tris: Vec<[usize; 3]> = Vec::new();
-    for f in 0..nf {
-        let (s, e) = (face_off(f), face_off(f + 1));
-        if e < s + 3 {
-            continue;
-        }
-        let smooth = !sharp_face.as_ref().map(|a| a.bool(f)).unwrap_or(false);
-        let mi = mat_idx.as_ref().map(|a| a.i32(f)).unwrap_or(0).max(0) as usize;
-        let mat = slots[mi.min(slots.len() - 1)];
-        let corners: Vec<usize> = (s..e).collect();
-        let pts: Vec<V3> = corners.iter().map(|&c| wp[(cv.i32(c).max(0) as usize).min(nv - 1)]).collect();
-        tris.clear();
-        triangulate(&pts, face_n[f], &mut tris);
-        for t in &tris {
-            let mut cs = [corners[t[0]], corners[t[1]], corners[t[2]]];
-            if flip {
-                cs.swap(1, 2);
-            }
-            for &c in &cs {
-                let vi = (cv.i32(c).max(0) as usize).min(nv - 1);
-                geo.positions.push(wp[vi]);
-                geo.normals.push(if smooth { vn[vi] } else { face_n[f] });
-                let u = match &uv {
-                    Some(a) => [a.f32x(c, 0, 2), a.f32x(c, 1, 2)],
-                    None => [0.0, 0.0],
-                };
-                geo.uvs.push(u);
-                for ((_, a, ty, dom), vals) in attr_src.iter().zip(attr_vals.iter_mut()) {
-                    let idx = match dom {
-                        0 => vi,
-                        2 => f,
-                        _ => c,
-                    };
-                    vals.push(a.value(idx, *ty).unwrap_or([0.0, 0.0, 0.0, 1.0]));
-                }
-            }
-            geo.tri_material.push(mat);
-            geo.tri_object.push(obj);
-        }
-    }
-    compute_tangents(geo, start, has_uv);
-    let new_attrs = attr_src
-        .iter()
-        .zip(attr_vals)
-        .map(|((name, _, ty, _), data)| GeoAttr { name: name.clone(), float2: matches!(ty, 4 | 6), data })
-        .collect();
-    geo.append_attrs(start, new_attrs);
-    // 自動のテクスチャ空間（ローカル座標の頂点の範囲）
-    let (loc, size) = texspace_of((0..nv).map(|i| [pos.f32x(i, 0, 3), pos.f32x(i, 1, 3), pos.f32x(i, 2, 3)]));
-    Some((loc, size, has_uv))
+    pm.emit(geo, m, pm.slots.as_deref().unwrap_or(&slots), obj);
+    // 自動のテクスチャ空間（モディファイアをかけた後の頂点の範囲。Blender の評価後のメッシュと同じ）
+    let (loc, size) = texspace_of(pm.pos.iter().copied());
+    Some((loc, size, pm.uv.is_some()))
 }
 
 /// geo の start 以降の三角形にタンジェントを付ける（ノーマルマップ用。

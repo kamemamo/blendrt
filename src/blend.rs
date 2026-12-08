@@ -415,6 +415,24 @@ impl<'a> View<'a> {
         }
     }
 
+    /// リストの次の要素へのポインタ。モディファイアのように next が先頭の埋め込み構造体
+    /// （ModifierData modifier など）の中にあるときは、その中を見る
+    pub fn link_next(&self) -> u64 {
+        let mut v = *self;
+        for _ in 0..4 {
+            if v.def().field("next").is_some() {
+                return v.ptr("next");
+            }
+            let Some(f) = v.def().fields.first() else { return 0 };
+            if f.is_ptr || f.offset != 0 {
+                return 0;
+            }
+            let Some(s) = v.sub(&f.name.clone()) else { return 0 };
+            v = s;
+        }
+        0
+    }
+
     /// 埋め込み構造体フィールド
     pub fn sub(&self, name: &str) -> Option<View<'a>> {
         let f = self.def().field(name)?;
@@ -491,7 +509,7 @@ impl<'a> View<'a> {
         while p != 0 && guard < 1_000_000 {
             let Some(b) = self.block_of(p) else { break };
             let Some(v) = self.file.view_of_block(b) else { break };
-            p = v.ptr("next");
+            p = v.link_next();
             out.push(v);
             guard += 1;
         }
