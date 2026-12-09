@@ -5,6 +5,7 @@ use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
     invert_affine, texspace_of, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
+    PROG_RT,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
@@ -298,7 +299,8 @@ const FC_SSS: u32 = 1 << 9; // サブサーフェス
 const FC_EXT: u32 = 1 << 10; // 段階 12 の BSDF
 const FC_DISP: u32 = 1 << 11; // 分散
 const FC_FILM: u32 = 1 << 12; // 透過フィルム・データパス
-const FC_COUNT: usize = 13;
+const FC_RT: u32 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
+const FC_COUNT: usize = 14;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -347,6 +349,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
         }
         if m.prog[1] > 0 {
             f |= FC_NODES;
+            if m.prog[3] & PROG_RT != 0 {
+                f |= FC_RT;
+            }
         }
         if m.mix[1] > 0 {
             f |= FC_MIX;
@@ -1082,6 +1087,8 @@ impl Renderer {
                 u.vol_we = [0.0; 4];
             }
         }
+        // AO ノードの既定の距離（ワールドの AO の Distance）
+        u.vol_we[3] = w.ao_distance;
         // 発光するボリューム（散乱の上限を超えて散乱した先の発光を拾う必要がある）
         let emissive_volumes = sc.materials.iter().any(|m| {
             m.volume.as_ref().is_some_and(|v| match &v.emission {
@@ -2215,6 +2222,9 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         || m.sheen_weight > 1e-5
     {
         flags |= 4;
+    }
+    if !m.bump_correction {
+        flags |= 32;
     }
     let reg = |i: &Input| if prog[1] > 0 { i.reg() } else { OPD_NONE };
     let nrm = if prog[1] > 0 { m.normal.unwrap_or(OPD_NONE) } else { OPD_NONE };

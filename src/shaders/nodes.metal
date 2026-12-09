@@ -25,7 +25,7 @@ enum NodeOp : uint {
     OP_FRESNEL = 31, OP_LAYERW = 32, OP_BUMP = 33, OP_NORMALMAP = 34,
     OP_ATTR = 35, OP_VROT = 36, OP_VXFORM = 37, OP_BLACKBODY = 38, OP_LUT = 39, OP_LFALLOFF = 40,
     OP_CAMDATA = 41, OP_SETN = 42, OP_DISP = 43, OP_VDISP = 44, OP_CURVES = 45, OP_TANGENT = 46,
-    OP_WIRE = 47,
+    OP_WIRE = 47, OP_AO = 48, OP_BEVEL = 49,
 };
 
 // ノードが読む、シェーディングする点の情報
@@ -1076,8 +1076,17 @@ inline void tri_corners(constant Scene& S, thread const ShadeCtx& C, thread floa
     }
 }
 
+// ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）ための道具。NoTrace はレイを飛ばせない所（影レイ・光源の
+// サンプル・ボリューム）で使い、Cycles と同じく AO = 1、Bevel = シェーディング法線にする（Cycles もこれらの評価では
+// KERNEL_FEATURE_NODE_RAYTRACE を外す）。レイを飛ばせる版（NodeTrace）は交差の関数の後で定義する
+struct NoTrace {};
+inline bool nd_rt(thread NoTrace&) { return false; }
+inline float nd_ao(thread NoTrace&, constant Scene&, thread const ShadeCtx&, float3, float3, float, uint) { return 1.0f; }
+inline float3 nd_bevel(thread NoTrace&, constant Scene&, thread const ShadeCtx& C, float3, float, uint) { return C.N; }
+
 // プログラムを最後まで実行する（結果はレジスタ R に残る）
-inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C, uint4 prog, thread float4* R) {
+template <typename TR>
+inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C, uint4 prog, thread float4* R, thread TR& tr) {
     device const uint* code = S.prog_code + prog.x * 16u;
     device const float4* K = S.prog_consts + prog.z;
     device const GObject& O = S.objects[C.obj];
@@ -1562,6 +1571,30 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
                     if (dot(crs, crs) < dot(edge, edge) * pw) { f = 1.0f; break; }
                 }
                 r = float4(f);
+                break;
+            }
+            case OP_AO: {
+                // mode: bit0-7 サンプル数, bit8 Inside, bit9 Only Local, bit10 ワールドの距離, bit11 Normal あり,
+                // bit12-13 バンプのずらし方。結果 1 = AO, 結果 2 = 色 × AO
+                float ao = 1.0f;
+                if (FC_RT && nd_rt(tr)) {
+                    float dist = (mode & 0x400u) != 0u ? U.vol_we.w : AF(1);
+                    float3 n = (mode & 0x800u) != 0u ? safe_norm(AV(2)) : C.N;
+                    ao = nd_ao(tr, S, C, nd_pos(C, (mode >> 12) & 3u), n, dist, mode);
+                }
+                if (w[2] != OPD_NONE) R[min(w[2], MAX_REGS - 1u)] = float4(AV(0) * ao, 1.0f);
+                r = float4(ao);
+                break;
+            }
+            case OP_BEVEL: {
+                // mode: bit0-7 サンプル数, bit8 Normal あり, bit12-13 バンプのずらし方
+                float3 n = C.N;
+                if (FC_RT && nd_rt(tr)) {
+                    n = nd_bevel(tr, S, C, nd_pos(C, (mode >> 12) & 3u), AF(0), mode & 0xffu);
+                    // 入力の法線を保つ（Cycles と同じく、求めた法線とシェーディング法線の差を足す）
+                    if ((mode & 0x100u) != 0u) n = safe_norm(AV(1) + (n - C.N));
+                }
+                r = float4(n, 0.0f);
                 break;
             }
             default: break;

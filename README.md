@@ -319,12 +319,16 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
 - **Displacement / Vector Displacement**: マテリアル出力の Displacement につながった高さをバンプとして
   法線に反映します（Cycles の「Bump Only」と同じ。「Displacement」「Displacement and Bump」も
   バンプで近似して警告を出します）。
+- **Ambient Occlusion・Bevel**（段階 18）: ノードの実行の中から光線を飛ばします（Cycles の `svm/ao.h`・`svm/bevel.h` の移植）。
+  影の光線・光源の発光・ボリュームの中では、Cycles と同じく AO は 1、Bevel は元の法線になります。
 
 ### Cycles に合わせた細部
 - ライトはカメラから直接は見えない（反射・屈折には映る）。
 - Filter Glossy、直接光・間接光のクランプ、バウンス上限（全体・拡散・光沢・透過・透明）は Cycles の設定をそのまま使う。
   クランプは Cycles と同じく RGB の和を設定の 3 倍で抑える（1 色あたりの値になる）。
-- `ensure_valid_reflection` で、法線が傾いても反射方向が面の下に潜らないようにする。
+- `ensure_valid_reflection` で、法線が傾いても反射方向が面の下に潜らないようにする（光沢・ガラス・コートだけ。拡散と
+  シーンは Cycles と同じく元の法線のまま）。バンプなどで傾いた法線には Cycles の `bump_shadowing_term` を掛ける。
+- フラットな面は三角形ごとの幾何法線で陰影をつける（平らでない n 角形でも Cycles と同じ）。
 
 ### デノイズ・色管理・描画後の効果
 - デノイズは OIDN（Blender 同梱のものを dlopen）。デバイスとフィルタは画像の大きさごとに使い回します。
@@ -525,6 +529,7 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 | 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、RGB / Vector / Float Curves、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma、Blackbody、Wavelength、Vector Rotate、Vector Transform、Light Falloff |
 | 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Color / Alpha / Random）、Light Path、Fresnel、Layer Weight、Attribute（ジオメトリ）、Color Attribute、Camera Data、Tangent、Wireframe |
 | 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプとして） |
+| 光線を飛ばす | Ambient Occlusion（Color / AO、Inside・Only Local、Distance 0 はワールドの AO の距離）、Bevel（Radius・Samples・Normal） |
 | シェーダー | Mix Shader の係数が場所で変わる場合（足し合わせる BSDF の重みを点ごとに求める）、Emission の強さが場所で変わる場合 |
 
 - **Generated 座標**: オブジェクトのテクスチャ空間（Blender の自動テクスチャ空間と同じ範囲）で求めます。
@@ -540,6 +545,17 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
   CustomData の両方）を、アドオンは `Mesh.attributes` を `foreach_get` で読みます。辺の属性は未対応（警告）。
 - **Displacement**: 高さを 3 回（その点・x 方向・y 方向）コンパイルし、Bump ノードと同じ計算で法線を
   作って、表面のノードより前に法線を置き換えます（`OP_SETN`）。表面のノードが読む Normal はこの法線です。
+- **Ambient Occlusion**（`OP_AO`）: Cycles の `svm_ao` と同じく、法線のまわりの余弦分布で Samples 本の光線を
+  Distance まで飛ばし、当たらなかった割合を返します（Inside は法線を裏返す。Only Local は同じオブジェクトだけを数え、
+  Metal の `intersection_query` で候補の三角形を全部見る）。Distance が 0 でつながっていなければ、ワールドの
+  AO の距離（World の Light Settings の Distance）を使います（ワールドが無ければ無限）。
+- **Bevel**（`OP_BEVEL`）: Cycles の `svm_bevel` と同じく、幾何法線と 2 本の接線のうち 1 つを 0.5 / 0.25 / 0.25 の確率で
+  軸に選び、半径 Radius の円盤の中の点（三次の分布、Newton 法で逆関数）から軸に沿って光線を飛ばして、同じオブジェクトの
+  面に当たった点を最大 4 個（リザーバーで選ぶ）集め、MIS の重みを付けた滑らかな法線の和を正規化します。Normal を
+  つなぐと `normalize(Normal + (Bevel の法線 − 元の法線))`。光沢の後など、パスの pdf の最小値が 8 より小さいときは
+  元の法線を返します（Cycles と同じ）。
+- AO・Bevel の乱数は、パスの乱数とは別の種から「画素の番号 × 本数 + 何本め」で引くので、パスの乱数の並びは変わりません。
+  使うマテリアルがあるときだけ、関数定数 `FC_RT` で光線を飛ばすコードを入れます（無いシーンは段階 17 と同じ命令）。
 - **Curves**: Blender の `curvemap_make_table`（ベジエのハンドル・外挿）をそのまま移植し、257 点の表にして
   GPU で線形補間します。
 - **Wavelength・Blackbody**: Cycles と同じ表（CIE の等色関数・黒体の近似式）を Rec.709 に変換して使います。
@@ -665,6 +681,12 @@ Blackman-Harris（幅 1.5 px、Cycles と同様に 2 倍の範囲）を逆 CDF �
   「重みの和 / 不透明度」を掛けます。期待値は Cycles と同じで偏りはありませんが、混ぜた面はそのぶんノイズが多めです。
   発光・アルファ・ボリュームはマテリアル全体で 1 つ（混ぜた値）です。Mix Shader の無いマテリアルは今までと同じ道を通り、
   乱数も使わないので、絵はビット単位で同じです。
+- **法線の使い分け**（段階 18）: Cycles と同じく、拡散・シーンは入力の法線そのまま、光沢・ガラス・コートは
+  `ensure_valid_specular_reflection` で曲げた法線を使い、`bsdf_eval` は各ローブの法線との cos 項を含めて返します。
+  法線が滑らかな法線（`sd->N`）から傾いているときは Cycles の `bump_shadowing_term` と同じく、滑らかな法線から見て
+  光の向きと BSDF の法線が逆の側なら捨て（評価ではすべてのローブ、BSDF サンプリングでは選んだローブが拡散のときだけ）、
+  拡散とシーンには `α² = 0.125·tan²θ`（θ は 2 つの法線の角度）の GGX の遮蔽 G1 を掛けます。マテリアルの
+  Bump Map Correction を切ると、曲げる処理と G1 を使いません（Cycles と同じ）。
 - ラフネス 0 も含めて全部を同じ式で扱う（α の下限 10⁻⁴）。
   → **注意点**: α² = 10⁻⁸ だと float32 では `c²(α²−1)+1` が 0 に潰れて D = ∞ になる。
   `sin² + cos²·α²` の形で計算して回避（最初はこれでガラスのパスの 9 割が死んでいました）。
@@ -749,7 +771,9 @@ Principled BSDF の拡散のうち Subsurface Weight の分を「SSS のロー�
   Cycles と同じ式 `α ≥ ½·√(1 − pdf_min)`。
 - **クランプ**: 間接光 10（既定）。「1 回の反射で届いた光」までを直接光として扱う（Cycles と同じ分類）。
   上限は RGB の和に対して設定の 3 倍（Cycles の `integrator.cpp` と同じ。1 色あたりの値で比べることになる）。
-- **ensure_valid_specular_reflection**: ノーマルマップで法線が傾いても反射方向が面の下に潜らないよう補正。
+- **ensure_valid_specular_reflection**: ノーマルマップで法線が傾いても反射方向が面の下に潜らないよう補正（光沢・ガラス・
+  コートだけ。マテリアルの Bump Map Correction で切れる）。
+- パスの pdf の最小値（Filter Glossy と Bevel が使う）は、ボリュームと霧の散乱でも位相関数の pdf で更新する（Cycles と同じ）。
 - バウンス上限: 全体 12、拡散 4、光沢 4、透過 12、透明 8（.blend の設定を読む）。上限を N とすると、Cycles と同じく
   N + 1 回めの散乱の光線まで飛ばし、その先では発光・光源・背景と透明な面の通り抜けだけを数えて終える
   （`PATH_RAY_TERMINATE_AFTER_TRANSPARENT`。光源サンプリングの MIS の相手になる、反射で当たる側を落とさない）。
@@ -869,6 +893,7 @@ Cycles より遅いです（細かく刻むため）。
 | 粗いガラスの評価・発光三角形の選び方・バウンスの上限を Cycles に合わせる | 3.14 → 3.31 秒（+5%） | 4.46 → 4.50 秒（+1%） | 4.97 → 5.10 秒（+3%） | 4.50 → 4.54 秒（+1%） |
 | 使わない機能のコードを関数定数で消す | 3.31 → 2.67 秒（**−19%**） | 4.50 → 2.03 秒（**−55%**） | 5.13 → 3.42 秒（**−33%**） | 4.53 → 3.88 秒（**−14%**） |
 | Emission Sampling・透明バウンスの上限を Cycles に合わせる | 2.67 → 2.67 秒（±0%） | 2.03 → 2.04 秒（±0%） | 3.46 → 3.43 秒（−1%） | 3.89 → 3.90 秒（±0%） |
+| AO・Bevel、拡散の法線と bump_shadowing を Cycles に合わせる | 2.70 → 2.83 秒（+5%） | 2.05 → 2.15 秒（+5%） | 3.50 → 3.69 秒（+5%） | 3.95 → 4.11 秒（+4%） |
 
 - 光源まわり: test・features・nodes は発光メッシュをライトツリーで選ぶ分（Cycles の既定と同じ。nodes は発光がノードの
   プログラムなので、選んだ点ごとにプログラムを実行する）。heavy は発光メッシュもリンクも無いので、使っていない機能の
@@ -1036,6 +1061,44 @@ Emission Sampling と透明バウンスの上限（段階 17）は、Cycles 5.3 
   0.007 変わりました。Cycles との差（test 1.519、features 1.241、heavy 1.136、nodes 0.668、nodes2 0.499、mods 0.952）は
   変わりません。アドオンの F12（デノイズなし）でも CLI と同じ値になります（Back の床のノイズ 0.0721 / CLI 0.0724）。
 
+Ambient Occlusion・Bevel（段階 18）は、立方体 2 つと球と床の場面を Cycles 5.3 と描き比べました（1024 spp・デノイズなし、
+画面を 4×3 に分けた区画ごとの平均の比も見る）。
+
+| 場面 | 平均の比（blendrt / Cycles） | 平均絶対誤差 |
+|---|---|---|
+| AO を色にする（既定・Inside・Only Local・Normal をつなぐ・Distance 0 でワールドの距離・Color の出力・4 本） | 0.9999〜1.0000 | 0.0003〜0.0011 |
+| AO の値を拡散の色に使う | 1.0000 | 0.0018 |
+| Bevel の法線を色にする（半径 0.1 / 0.3、Normal をつなぐ、2 本、黒い床） | 0.9997〜1.0000（区画ごとに ±0.1%） | 0.0004〜0.0021 |
+| Bevel の法線で照らす（Principled・Diffuse BSDF・サンだけ・空だけ） | 1.0001 | 0.0001〜0.0024 |
+| 同じ（金属 粗さ 0.15、8 本 / 64 本） | 1.0008 / 0.9999 | 0.0041 / 0.0021 |
+| 同じ（床を鏡にして映った Bevel） | 1.0008 | 0.0020 |
+| Bevel の半径 0（Bevel なしと同じ。Principled・金属・鏡） | 0.9998〜1.0000 | 0.0016〜0.0021 |
+
+![上: Cycles / 下: blendrt（左から AO、AO の Only Local、Bevel の法線、Bevel の法線で照らした場面）](docs/ao_bevel_compare.png)
+
+Bevel で傾いた法線を照らして比べる中で、Cycles と違っていた所が 4 つ見つかったので合わせました。
+
+- 拡散の法線: Cycles の拡散・シーンは入力の法線をそのまま使い、`ensure_valid_specular_reflection` で曲げるのは光沢・
+  ガラス・コートだけです。blendrt は全部のローブに曲げた法線を使い、cos 項も曲げた法線で掛けていたので、Bevel の縁
+  （見る向きに対して法線が大きく傾く所）が 0.1〜0.5% 明るくなっていました。`bsdf_eval` がローブごとの法線との cos 項を
+  含めて返すようにしました。
+- bump_shadowing: Cycles は BSDF の法線が滑らかな法線から傾いているとき、`bump_shadowing_term` で光の向きが逆の側なら
+  捨て、拡散には GGX の遮蔽 G1 を掛けます。同じにしました（マテリアルの Bump Map Correction で切れる）。
+- フラットな面の法線: Cycles はフラットな面を三角形ごとの幾何法線で描きます。blendrt は Blender の面法線（n 角形全体の
+  Newell 法）を使っていたので、平らでない n 角形（features.blend の六角柱の上面）で向きが違いました（Geometry の Normal で
+  (0, 0.50, 0.87)。Cycles は (0, 0, 1)）。CLI もアドオンも三角形の幾何法線にしました（アドオンは `loop_triangles` の
+  `use_smooth` を渡す）。
+- 鏡像のメッシュ（CLI）: 負のスケールのオブジェクトで、コーナーの法線が内向きになっていました（三角形の向きは直していた
+  ので陰影はほぼ合っていましたが、Geometry の Normal と AO の向きが逆でした）。
+- ほかに、ボリュームと霧で散乱したときもパスの pdf の最小値を位相関数の pdf で更新するようにしました（Cycles と同じ。
+  Filter Glossy と Bevel が使う）。
+
+参照シーン（.blend の設定のまま・OIDN）の Cycles との差は features 1.241 → 0.829（法線マップの床と六角柱の上面）、
+nodes 0.668 → 0.564（バンプの球）、mods 0.952 → 0.939 で、test 1.519、heavy 1.136、nodes2 0.498 は変わりません。
+bsdf.blend・mix.blend（1024 spp・デノイズなし）は段階 17 と同じ（比 1.0019 / 0.9990）です。アドオンの F12 でも CLI と
+同じ値になります（AO の Distance 0 の場面 1.0000、Bevel で照らした場面 1.0001、床を鏡にした場面 1.0008）。
+描画は 4〜5% 遅くなりました（AO・Bevel の無いシーンでも。拡散を別の法線で評価し、bump_shadowing の判定が増えた分）。
+
 ---
 
 ## 10. できないこと・既知の差
@@ -1058,7 +1121,10 @@ Emission Sampling と透明バウンスの上限（段階 17）は、Cycles 5.3 
   ワールドのボリュームは一様なものだけ。重なるボリュームは 4 つまで。場所で変わるボリュームは偏りのあるレイマーチング
   （最大 256 歩）で、Cycles の偏りのない方式とは細部が違います。Mix Shader の異方性は係数で重み付けした平均。
 - SSS: Burley の出口の候補は 1 本の光線で最大 8 個。
-  未対応のノード（Gabor、Sky、Ambient Occlusion、Bevel、Point Density など）は出力の既定値で代用します（警告を出す）。
+  未対応のノード（Gabor、Sky、Point Density など）は出力の既定値で代用します（警告を出す）。
+- Bevel のサンプル数が少ない（8 本の既定など）と、鋭いハイライトが Cycles と少し違う所に出ることがあります。平均の
+  法線は Cycles と同じですが、Cycles は本数ぶんの乱数を層別した列から引くので、1 サンプルの法線のばらつき方が違うためです
+  （64 本ならそろう）。
 - Displacement は本当に形を動かさず、いつもバンプとして扱う。Attribute ノードのオブジェクト・ビューレイヤーの種類は
   オブジェクトの色（`color`）だけ。Tangent の UV マップは描画に使う UV だけ。
 - Mix / Add Shader で足し合わせる BSDF は 1 つのマテリアルで 8 個まで。超えたら、その Mix Shader はパラメータを混ぜて
@@ -1082,6 +1148,6 @@ Emission Sampling と透明バウンスの上限（段階 17）は、Cycles 5.3 
 
 - 凸でないオペランドのブーリアン（CLI）
 - ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
-- Gabor・Sky・Ambient Occlusion・Bevel のノード、本当に形を動かす Displacement（サブディビジョンとあわせて）
+- Gabor・Sky のノード、本当に形を動かす Displacement（サブディビジョンとあわせて）
 - ビューポートでも、しばらく動かないオブジェクトは 1 つの BLAS にまとめる（インスタンス AS の遅さを減らす）
 - ウィンドウを開いてプログレッシブ表示

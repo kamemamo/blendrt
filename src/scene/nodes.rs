@@ -62,6 +62,8 @@ pub const OP_VDISP: u32 = 44;
 pub const OP_CURVES: u32 = 45;
 pub const OP_TANGENT: u32 = 46;
 pub const OP_WIRE: u32 = 47;
+pub const OP_AO: u32 = 48;
+pub const OP_BEVEL: u32 = 49;
 
 /// GPU のレジスタ数
 pub const MAX_REGS: usize = 32;
@@ -77,6 +79,8 @@ const IDX_MASK: u32 = (1 << 28) - 1;
 
 /// プログラムが使う機能（GPU 側で準備が要るもの）
 pub const PROG_BUMP: u32 = 1;
+/// ノードの中でレイを飛ばす（Ambient Occlusion・Bevel。Cycles の SD_HAS_RAYTRACE）
+pub const PROG_RT: u32 = 2;
 
 /// 1 つのマテリアルのプログラム
 #[derive(Clone, Debug, Default)]
@@ -1169,6 +1173,48 @@ impl<'a, 'l> Cx<'a, 'l> {
                 let size = self.inp(fr, n, "Size", F);
                 let v = self.variant as u32;
                 val(self.b.emit1(OP_WIRE, (c1 & 1) | (v << 4), &[size]), F)
+            }
+            "ShaderNodeAmbientOcclusion" => {
+                // 1 つの命令で [AO, 色] を出す（AO と Color の両方を使っても 1 回だけレイを飛ばす）
+                let key0 = (fr, n.off, "__ao0".to_string(), self.variant);
+                let key1 = (fr, n.off, "__ao1".to_string(), self.variant);
+                let d = match (self.memo.get(&key0), self.memo.get(&key1)) {
+                    (Some(a), Some(b)) => [a.o, b.o],
+                    _ => {
+                        let color = self.inp(fr, n, "Color", C);
+                        let dist_linked = self.linked(fr, n, "Distance");
+                        let dist = self.inp(fr, n, "Distance", F);
+                        let has_n = self.linked(fr, n, "Normal");
+                        let nn = if has_n { self.inp(fr, n, "Normal", V) } else { self.b.kf(0.0) };
+                        // Cycles と同じく、Distance がつながっていなくて 0 ならワールドの AO の距離を使う
+                        let global = !dist_linked && self.b.const_value(dist).is_some_and(|v| v[0] == 0.0);
+                        // custom1 = サンプル数, custom2 bit0 Inside, bit1 Only Local
+                        let mode = c1.clamp(1, 255)
+                            | ((c2 & 3) << 8)
+                            | ((global as u32) << 10)
+                            | ((has_n as u32) << 11)
+                            | ((self.variant as u32) << 12);
+                        self.b.flags |= PROG_RT;
+                        let d = self.b.emit(OP_AO, mode, &[Arg::O(color), Arg::O(dist), Arg::O(nn)], 2);
+                        self.memo.insert(key0, Val { o: d[0], ty: F });
+                        self.memo.insert(key1, Val { o: d[1], ty: C });
+                        d
+                    }
+                };
+                if out == "AO" {
+                    val(d[0], F)
+                } else {
+                    val(d[1], C)
+                }
+            }
+            "ShaderNodeBevel" => {
+                let radius = self.inp(fr, n, "Radius", F);
+                let has_n = self.linked(fr, n, "Normal");
+                let nn = if has_n { self.inp(fr, n, "Normal", V) } else { self.b.kf(0.0) };
+                // custom1 = サンプル数
+                let mode = c1.clamp(1, 255) | ((has_n as u32) << 8) | ((self.variant as u32) << 12);
+                self.b.flags |= PROG_RT;
+                val(self.b.emit1(OP_BEVEL, mode, &[radius, nn]), V)
             }
             "ShaderNodeDisplacement" => {
                 let h = self.inp(fr, n, "Height", F);

@@ -80,8 +80,9 @@ impl PyScene {
     /// uvs: float32 (コーナー数×2) か None, tri_slot: int32 (三角形数)。
     /// key（0 以外）を付けると、次からは add_mesh_ref(key) で GPU に載っている形状を使い回せる。
     /// attrs は Attribute / Color Attribute ノードが読む属性の（名前, float2, float32 (コーナー数×4)）の並び。
-    /// 値は [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)、色はリニア）
-    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0, attrs=None))]
+    /// 値は [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)、色はリニア）。
+    /// tri_flat: int32 (三角形数) か None。0 以外の三角形はフラットな面で、Cycles と同じく三角形の幾何法線で陰影をつける
+    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0, attrs=None, tri_flat=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_mesh(
         &self,
@@ -94,6 +95,7 @@ impl PyScene {
         tri_slot: &Bound<'_, PyAny>,
         key: u64,
         attrs: Option<Vec<(String, bool, Bound<'_, PyAny>)>>,
+        tri_flat: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<usize> {
         let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
         let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
@@ -110,7 +112,11 @@ impl PyScene {
             let d = chunks::<4, f32>(to_vec(py, &data, "attrs")?, "attrs")?;
             av.push((name, float2, d));
         }
-        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, attrs: av };
+        let tri_flat: Vec<bool> = match tri_flat {
+            Some(t) => to_vec::<i32>(py, t, "tri_flat")?.into_iter().map(|v| v != 0).collect(),
+            None => Vec::new(),
+        };
+        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }
 

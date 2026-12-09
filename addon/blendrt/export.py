@@ -135,6 +135,10 @@ def mesh_arrays(me, attr_names=frozenset(), warnings=None):
     me.loop_triangles.foreach_get("loops", tri_corners)
     tri_slot = np.empty(nt, np.int32)
     me.loop_triangles.foreach_get("material_index", tri_slot)
+    # フラットな面の三角形（Cycles と同じく三角形の幾何法線で陰影をつける）
+    smooth = np.empty(nt, bool)
+    me.loop_triangles.foreach_get("use_smooth", smooth)
+    tri_flat = (~smooth).astype(np.int32)
     # コーナー法線（スムーズ / フラット / シャープ辺 / カスタム法線を Blender が解決したもの）
     normals = np.empty(nl * 3, np.float32)
     me.corner_normals.foreach_get("vector", normals)
@@ -144,7 +148,7 @@ def mesh_arrays(me, attr_names=frozenset(), warnings=None):
         uvs = np.empty(nl * 2, np.float32)
         layer.data.foreach_get("uv", uvs)
     attrs = mesh_attrs(me, attr_names, corner_vert, warnings if warnings is not None else [])
-    return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs
+    return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs, tri_flat
 
 
 def object_slots(ob):
@@ -408,7 +412,7 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             elif uid and uid in cache.gpu_keys:
                 mid = sc.add_mesh_ref(uid)
             else:
-                mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None)
+                mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None, tri_flat=arrays[2])
             if uid:
                 gpu_keys.add(uid)
                 uid_mids[uid] = mid

@@ -18,7 +18,7 @@ mod nodes;
 pub(crate) use nodes::XYZ_TO_REC709;
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
-pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP};
+pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP, PROG_RT};
 use nodes::{Cx, Src, Ty};
 
 // ----------------------------------------------------------------------------
@@ -159,6 +159,8 @@ pub struct Material {
     pub leaves: Vec<Leaf>,
     /// Cycles の Emission Sampling（EMISSION_SAMPLING_*: 0 None, 1 Auto, 2 Front, 3 Back, 4 Front & Back）
     pub emission_sampling: u8,
+    /// Cycles の Bump Map Correction（既定 true）。切ると曲げた法線の反射を直さず、拡散の遮蔽の項もかけない
+    pub bump_correction: bool,
 }
 
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
@@ -263,6 +265,7 @@ impl Default for Material {
             conductor_k: [0.0; 3],
             leaves: Vec::new(),
             emission_sampling: EMISSION_SAMPLING_AUTO,
+            bump_correction: true,
         }
     }
 }
@@ -383,6 +386,7 @@ impl Material {
             conductor_k: lv(a.conductor_k, b.conductor_k),
             leaves: Vec::new(),
             emission_sampling: EMISSION_SAMPLING_AUTO,
+            bump_correction: true,
         }
     }
 }
@@ -526,7 +530,12 @@ pub struct World {
     pub rotation_z: f32,
     /// ワールドのボリューム（一様なものだけ）: 散乱係数, 吸収係数, 発光, 異方性
     pub volume: Option<WorldVolume>,
+    /// AO の Distance（Ambient Occlusion ノードの Distance が 0 のときに使う。Cycles と同じ）
+    pub ao_distance: f32,
 }
+
+/// ワールドが無いときの AO の距離（Cycles と同じく、どこまでも遮るものを探す）
+pub const NO_WORLD_AO_DISTANCE: f32 = 1e30;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldVolume {
@@ -1077,7 +1086,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE },
     };
 
     if geo.tri_count() == 0 {
@@ -1136,7 +1145,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -2507,8 +2516,16 @@ fn shader_is<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, id
 fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     let mut m = read_material_nodes(ld, ma);
     // Emission Sampling（Cycles の設定。既定は Auto）
-    if let Some(v) = cycles_props(ma).get("emission_sampling") {
+    let props = cycles_props(ma);
+    if let Some(v) = props.get("emission_sampling") {
         m.emission_sampling = (*v as i64).clamp(0, 4) as u8;
+    }
+    // Bump Map Correction（足し合わせる BSDF の葉にも同じ値を入れる）
+    if let Some(v) = props.get("use_bump_map_correction") {
+        m.bump_correction = *v != 0.0;
+        for l in &mut m.leaves {
+            l.m.bump_correction = m.bump_correction;
+        }
     }
     m
 }
@@ -2961,6 +2978,7 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         env_tex: -1,
         rotation_z: 0.0,
         volume: None,
+        ao_distance: w.f32_or("aodist", 10.0),
     };
     let Some(nt) = w.deref("nodetree") else { return world };
     // ボリューム（一様なものだけ。Cycles もワールドのボリュームでは属性を読まない）

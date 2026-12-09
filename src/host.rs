@@ -25,6 +25,8 @@ pub struct MeshData {
     pub uvs: Option<Vec<[f32; 2]>>,
     /// 三角形ごとのマテリアルスロット番号
     pub tri_slot: Vec<u32>,
+    /// 三角形ごとのフラットな面か（空ならすべてスムーズとして扱う）。フラットな三角形は Cycles と同じく幾何法線で陰影をつける
+    pub tri_flat: Vec<bool>,
     /// 属性（名前, float2, コーナーごとの [x, y, z, アルファ]）
     pub attrs: Vec<(String, bool, Vec<[f32; 4]>)>,
 }
@@ -151,6 +153,9 @@ impl HostScene {
         }
         if m.tri_slot.len() != m.tri_corners.len() {
             bail!("三角形のマテリアル番号の数が三角形の数と違います");
+        }
+        if !m.tri_flat.is_empty() && m.tri_flat.len() != m.tri_corners.len() {
+            bail!("フラットな面の印の数が三角形の数と違います");
         }
         if m.corner_vert.iter().any(|&v| v >= nv) || m.tri_corners.iter().flatten().any(|&c| c >= nc) {
             bail!("メッシュの添字が範囲外です");
@@ -282,7 +287,7 @@ impl HostScene {
             materials: vec![Default::default()],
             textures: Vec::new(),
             by_name: Default::default(),
-            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None },
+            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: crate::scene::NO_WORLD_AO_DISTANCE },
             warnings: Vec::new(),
         };
         let lib = self.lib.as_ref().unwrap_or(&empty);
@@ -392,10 +397,18 @@ fn mesh_geometry(me: &MeshData) -> Geometry {
     geo.tangents.reserve(ntri * 3);
     geo.tri_material.reserve(ntri);
     for (t, tc) in me.tri_corners.iter().enumerate() {
+        // フラットな面は三角形の幾何法線（平らでない n 角形では Blender のコーナー法線＝面法線と違う）
+        let tri_n = if me.tri_flat.get(t).copied().unwrap_or(false) {
+            let p = tc.map(|c| me.positions[me.corner_vert[c as usize] as usize]);
+            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            (length(n) > 0.0).then(|| normalize(n))
+        } else {
+            None
+        };
         for &corner in tc {
             let corner = corner as usize;
             geo.positions.push(me.positions[me.corner_vert[corner] as usize]);
-            geo.normals.push(normalize(me.corner_normals[corner]));
+            geo.normals.push(tri_n.unwrap_or_else(|| normalize(me.corner_normals[corner])));
             geo.uvs.push(me.uvs.as_ref().map(|u| u[corner]).unwrap_or([0.0, 0.0]));
         }
         geo.tri_material.push(me.tri_slot[t]);

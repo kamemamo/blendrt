@@ -36,6 +36,7 @@ FEATURE(FC_SSS, 9)     // サブサーフェス
 FEATURE(FC_EXT, 10)    // 段階 12 の BSDF（異方性・薄膜・シーンなど）
 FEATURE(FC_DISP, 11)   // 分散
 FEATURE(FC_FILM, 12)   // 透過フィルム・データパス
+FEATURE(FC_RT, 13)     // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -61,7 +62,7 @@ struct Uniforms {
     float4 lens;         // x 絞りの羽根の数（0 = 円）, y 羽根の回転, z 1/縦横比, w 猫目ボケの強さ
     float4 vol_ws;       // ワールドのボリューム: rgb 散乱係数, w 異方性
     float4 vol_wa;       // rgb 吸収係数, w 1 = ワールドのボリュームあり
-    float4 vol_we;       // rgb 発光
+    float4 vol_we;       // rgb 発光, w AO ノードの既定の距離（ワールドの AO の Distance）
     uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
     uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
 };
@@ -75,7 +76,8 @@ struct GMaterial {
     float4 emission;    // rgb 発光（色×強さ）
     int4   tex0;        // ベースカラー, メタリック, ラフネス, アルファ のテクスチャ番号（-1 なし）
     int4   tex1;        // 発光, ノーマルマップ, パスインデックス, フラグ(bit0 アルファあり, bit1 発光, bit2 aniso・film・sheen を使う,
-                        //   bit3 表を光源としてサンプルする, bit4 裏をサンプルする（Emission Sampling）)
+                        //   bit3 表を光源としてサンプルする, bit4 裏をサンプルする（Emission Sampling）,
+                        //   bit5 Bump Map Correction を切ってある)
     int4   chan;        // 上の 4 つのテクスチャチャンネル（0 カラー, 1 アルファ）
     uint4  reg0;        // ノードプログラムの値（0xffffffff = 使わない）: ベースカラー, メタリック, ラフネス, アルファ
     uint4  reg1;        // 発光, 法線, 透過, -
@@ -133,6 +135,7 @@ struct Hit {
     float3 p;
     float3 ng;      // 幾何法線（三角形の表向き）
     float3 ns;      // シェーディング法線
+    float3 nsm;     // ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N。bump_shadowing_term 用）
     float2 uv;
     float4 tangent;
     uint   inst;    // インスタンス番号
@@ -447,6 +450,7 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 // ---------------------------------------------------------------------------
 // マテリアル
 // ---------------------------------------------------------------------------
+#define SF_NO_BUMP_CORR 128u // Surf.flags: マテリアルの Bump Map Correction が切ってある
 struct Surf {
     float3 base;
     float  metallic;
@@ -520,6 +524,7 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
         o.aniso = 0.0f; o.aniso_rot = 0.0f; o.flags = 0u; o.diff_r = 0.0f;
         o.film_t = 0.0f; o.film_ior = 1.33f; o.sheen_r = 0.5f; o.sheen = 0.0f;
     }
+    if ((m.tex1.w & 32) != 0) o.flags |= SF_NO_BUMP_CORR;
     return o;
 }
 
@@ -820,6 +825,7 @@ enum Lobe { L_DIFFUSE = 0, L_SPEC = 1, L_METAL = 2, L_GLASS = 3, L_COAT = 4, L_S
 #define SF_GLASS_TINT 4u     // ガラスは反射・屈折とも色を掛ける（Glass ノード。Principled は屈折に √色）
 #define SF_METAL_SHIFT 4u    // bit4-5: 金属のフレネル（0 F82 ティント, 1 一定の色, 2 導体の n, k）
 #define SF_REFR_ONLY 64u     // 屈折だけでフレネルなし（Refraction ノード。透過は 1、全反射なら 0）
+// SF_NO_BUMP_CORR（128）は eval_material で使うので Surf の前で定義する
 
 struct BsdfCtx {
     device const float* tab;
@@ -828,6 +834,14 @@ struct BsdfCtx {
     float3 n_out;    // ガラス用（外側を向く法線）
     float3 tg, bg;
     float3 ng;       // 幾何法線（wo 側）
+    // 拡散・シーンの法線。Cycles と同じく反射を直す前の法線のまま（直すのは光沢・ガラス・SSS・コートだけ）
+    float3 nd;
+    // Cycles の bump_shadowing_term: BSDF の法線がなめらかな法線 nsm（wo 側）と違うとき、nsm から見て裏の向きを
+    // 捨て、拡散を GGX の遮蔽の項でなめらかに暗くする（bump_a2 < 0 ならなめらかにしない）。
+    // bumped は光沢などの法線 n、bumped_d は拡散の法線 nd について
+    float3 nsm;
+    bool   bumped, bumped_d;
+    float  bump_a2;
     float  w[NLOBE]; // ローブの重み（L_SSS はサブサーフェスの入口。方向は持たない）
     float  p[NLOBE]; // ローブの選択確率
     float  ax, ay;   // GGX α（異方性込み）
@@ -976,17 +990,31 @@ inline void glass_coeff(thread const BsdfCtx& c, Surf sf, float cosi, thread flo
     if ((sf.flags & SF_GLASS_TINT) != 0u) Rc *= sf.base;
 }
 
-inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo, device const float* tab) {
+// nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
+inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab) {
     BsdfCtx c;
     c.tab = tab;
     bool front = dot(wo, ng_front) >= 0.0f;
     c.ng = front ? ng_front : -ng_front;
+    bool corr = (sf.flags & SF_NO_BUMP_CORR) == 0u;
     // シェーディング法線を wo 側へ。wo より裏を向いていたら幾何法線に戻す
     float3 n = dot(ns, c.ng) < 0.0f ? -ns : ns;
     float3 n_bsdf = n;
-    n = ensure_valid_reflection(c.ng, wo, n);
+    c.nd = n;
+    // 反射が面の下に潜らないよう曲げる（Cycles の maybe_ensure_valid_specular_reflection。Bump Map Correction を
+    // 切ったマテリアルでは曲げない）
+    if (corr) n = ensure_valid_reflection(c.ng, wo, n);
     if (dot(n, wo) <= 1e-4f) n = c.ng;
     c.n = n;
+    // Cycles と同じく sd->N は裏から当たったら裏返す
+    c.nsm = front ? nsm : -nsm;
+    c.bumped = any(c.n != c.nsm);
+    c.bumped_d = any(c.nd != c.nsm);
+    c.bump_a2 = -1.0f;
+    if (c.bumped_d && corr) {
+        float cd = abs(dot(c.nsm, c.nd));
+        if (cd < 1.0f) c.bump_a2 = saturate(0.125f * (1.0f / (cd * cd) - 1.0f));
+    }
     // ガラスは「外向き」の法線と、wo が外にあるかで向きを決める
     float3 nout = dot(ns, ng_front) < 0.0f ? -ns : ns;
     c.n_out = nout;
@@ -1163,11 +1191,46 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 ng_front, float3 wo, device
     return c;
 }
 
-// 評価: f（cos 項を含まない）と混合 pdf
-inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf) {
+// 評価: f（各ローブの法線との cos 項を含む。拡散・シーンは nd、ほかは n）と混合 pdf
+// slobe: BSDF サンプリングで選んだローブ（-1 = 光源サンプリングなどの評価）
+inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf, int slobe = -1) {
     float3 f = 0.0f;
     pdf = 0.0f;
     bool refl_geo = dot(wi_w, c.ng) > 0.0f;   // 幾何的に同じ側か
+    // Cycles の bump_shadowing_term: なめらかな法線から見て wi と BSDF の法線が逆の側なら捨てる。評価ではすべての
+    // ローブ、サンプリングでは選んだローブが拡散のときだけ（選んだ光沢・ガラスはそのまま）
+    bool on_d = true, on_s = true, on_m = true, on_c = true, on_g = true;
+    float gd = 1.0f;   // 拡散（拡散・シーン）に掛ける遮蔽の項
+    float cNsI = dot(c.nsm, wi_w);
+    if (c.bumped && cNsI * dot(c.nsm, c.n) * dot(c.n, wi_w) < 0.0f) {
+        on_s = slobe == L_SPEC; on_m = slobe == L_METAL; on_c = slobe == L_COAT; on_g = slobe == L_GLASS;
+    }
+    if (c.bumped_d) {
+        if (cNsI * dot(c.nsm, c.nd) * dot(c.nd, wi_w) < 0.0f) {
+            on_d = false;
+        } else if (c.bump_a2 >= 0.0f) {
+            float ci = abs(cNsI);
+            if (ci < 1e-6f) on_d = false;
+            else if (ci < 1.0f) gd = 1.0f / (1.0f + 0.5f * (sqrt(1.0f + c.bump_a2 * (1.0f / (ci * ci) - 1.0f)) - 1.0f));
+        }
+    }
+
+    // 拡散（法線 nd。Cycles の拡散は見る向きを問わず、光の向きが nd の表にあれば評価する）
+    if (refl_geo && c.p[L_DIFFUSE] > 0.0f && on_d) {
+        float nl = dot(c.nd, wi_w), nv = dot(c.nd, wo_w);
+        if (nl > 0.0f && (c.on_b <= 0.0f || nv > 0.0f)) {
+            if (c.on_b > 0.0f) {
+                // Oren-Nayar（Fujii）と多重散乱の項
+                float t = dot(wi_w, wo_w) - nl * nv;
+                if (t > 0.0f) t /= max(nl, nv) + 1.17549435e-38f;
+                float El = c.on_a * PI + c.on_b * oren_nayar_G(nl);
+                f += gd * nl * c.w[L_DIFFUSE] * sf.base * (float3(c.on_a + c.on_b * t) + c.on_ms * (1.0f - El));
+            } else {
+                f += gd * nl * c.w[L_DIFFUSE] * sf.base * INV_PI;
+            }
+            pdf += c.p[L_DIFFUSE] * nl * INV_PI;
+        }
+    }
 
     // 不透明ローブ
     float3 wo = to_local(wo_w, c.t, c.b, c.n);
@@ -1175,53 +1238,40 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     if (refl_geo && wi.z > 0.0f && wo.z > 0.0f) {
         float3 h = normalize(wo + wi);
         float hov = max(dot(h, wo), 0.0f);
-        if (c.p[L_DIFFUSE] > 0.0f) {
-            if (c.on_b > 0.0f) {
-                // Oren-Nayar（Fujii）と多重散乱の項
-                float nl = wi.z, nv = wo.z;
-                float t = dot(wi, wo) - nl * nv;
-                if (t > 0.0f) t /= max(nl, nv) + 1.17549435e-38f;
-                float El = c.on_a * PI + c.on_b * oren_nayar_G(nl);
-                f += c.w[L_DIFFUSE] * sf.base * (float3(c.on_a + c.on_b * t) + c.on_ms * (1.0f - El));
-            } else {
-                f += c.w[L_DIFFUSE] * sf.base * INV_PI;
-            }
-            pdf += c.p[L_DIFFUSE] * wi.z * INV_PI;
-        }
-        if (c.p[L_SPEC] > 0.0f || c.p[L_METAL] > 0.0f) {
+        bool use_s = c.p[L_SPEC] > 0.0f && on_s, use_m = c.p[L_METAL] > 0.0f && on_m;
+        if (use_s || use_m) {
             float D = ggx_D(h, c.ax, c.ay), G = ggx_G(wo, wi, c.ax, c.ay);
             float spec_pdf = ggx_Dv(wo, h, c.ax, c.ay) / (4.0f * max(hov, 1e-6f));
-            float base_term = D * G / (4.0f * wo.z * wi.z);
-            if (c.p[L_SPEC] > 0.0f) f += c.spec_w * spec_fresnel(c, hov) * base_term;
-            if (c.p[L_METAL] > 0.0f) f += c.metal_w * metal_fresnel(c, sf, hov) * base_term;
-            pdf += (c.p[L_SPEC] + c.p[L_METAL]) * spec_pdf;
+            float base_term = D * G / (4.0f * wo.z);
+            if (use_s) { f += c.spec_w * spec_fresnel(c, hov) * base_term; pdf += c.p[L_SPEC] * spec_pdf; }
+            if (use_m) { f += c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
         }
-        if (c.p[L_COAT] > 0.0f) {
+        if (c.p[L_COAT] > 0.0f && on_c) {
             float a = sf.coat_alpha;
             float D = ggx_D(h, a, a), G = ggx_G(wo, wi, a, a);
             float F = fresnel_dielectric(hov, sf.coat_ior);
-            f += sf.coat_w * F * D * G / (4.0f * wo.z * wi.z);
+            f += sf.coat_w * F * D * G / (4.0f * wo.z);
             pdf += c.p[L_COAT] * ggx_Dv(wo, h, a, a) / (4.0f * max(hov, 1e-6f));
         }
-        // コートの下の色付け
-        f *= mix(float3(1.0f), sf.coat_tint, sf.coat_w);
-        // シーン（LTC）
-        if (c.p[L_SHEEN] > 0.0f) {
-            float3 st, sb;
-            sheen_frame(c.n, wo_w, st, sb);
-            float3 lo = to_local(wi_w, st, sb, c.n);
-            if (lo.z > 0.0f) {
-                float a = c.sheen_a, b = c.sheen_b;
-                float len2 = sqr(a * lo.x + b * lo.z) + sqr(a * lo.y) + sqr(lo.z);
-                float val = INV_PI * sqr(a / len2);   // cos 項なし
-                f += c.sheen_w * val;
-                pdf += c.p[L_SHEEN] * val * lo.z;
-            }
+    }
+    // コートの下の色付け
+    f *= mix(float3(1.0f), sf.coat_tint, sf.coat_w);
+    // シーン（LTC。法線は拡散と同じ nd）
+    if (refl_geo && c.p[L_SHEEN] > 0.0f && on_d) {
+        float3 st, sb;
+        sheen_frame(c.nd, wo_w, st, sb);
+        float3 lo = to_local(wi_w, st, sb, c.nd);
+        if (lo.z > 0.0f) {
+            float a = c.sheen_a, b = c.sheen_b;
+            float len2 = sqr(a * lo.x + b * lo.z) + sqr(a * lo.y) + sqr(lo.z);
+            float val = INV_PI * sqr(a / len2);
+            f += gd * lo.z * c.sheen_w * val;
+            pdf += c.p[L_SHEEN] * val * lo.z;
         }
     }
 
     // ガラス（GGX 誘電体 BSDF, Walter 2007 / PBRT v4）
-    if (c.p[L_GLASS] > 0.0f) {
+    if (c.p[L_GLASS] > 0.0f && on_g) {
         float3 go = to_local(wo_w, c.tg, c.bg, c.n_out);
         float3 gi = to_local(wi_w, c.tg, c.bg, c.n_out);
         float ax = c.ax, ay = c.ay;
@@ -1245,13 +1295,13 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
                 float pr = (Rc.x + Rc.y + Rc.z) / max(Rc.x + Rc.y + Rc.z + Tc.x + Tc.y + Tc.z, 1e-12f);
                 if (reflect) {
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) / abs(4.0f * ci * co);
-                    f += c.glass_w * Rc * val;
+                    f += c.glass_w * Rc * val * abs(dot(wi_w, c.n));
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) / (4.0f * abs(dot(go, wm))) * pr;
                 } else {
                     float denom = sqr(dot(gi, wm) + dot(go, wm) / etap) * ci * co;
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) * abs(dot(gi, wm) * dot(go, wm) / denom);
                     // Cycles と同じく η² で割らない（入って出るパスでは打ち消し合うので平均は同じ。1 サンプルの値の分布が Cycles とそろい、クランプのかかり方も同じになる）
-                    f += c.glass_w * Tc * val;
+                    f += c.glass_w * Tc * val * abs(dot(wi_w, c.n));
                     float dwm = abs(dot(gi, wm)) / sqr(dot(gi, wm) + dot(go, wm) / etap);
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) * dwm * (1.0f - pr);
                 }
@@ -1301,23 +1351,27 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         float z = sqrt(max(0.0f, 1.0f - dot(d, d)));
         float3 lo = normalize(float3(d.x - z * c.sheen_b, d.y, z * c.sheen_a));
         float3 st, sb;
-        sheen_frame(c.n, wo_w, st, sb);
-        wi_w = normalize(to_world(lo, st, sb, c.n));
-        if (dot(wi_w, c.n) <= 0.0f) return false;
+        sheen_frame(c.nd, wo_w, st, sb);
+        wi_w = normalize(to_world(lo, st, sb, c.nd));
+        if (dot(wi_w, c.nd) <= 0.0f) return false;
+    } else if (lobe == L_DIFFUSE) {
+        // 拡散は nd のまわりの余弦分布
+        float2 d = sample_disk(u);
+        float3 dt, db;
+        make_frame(c.nd, dt, db);
+        wi_w = normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), dt, db, c.nd));
+        if (dot(wi_w, c.nd) <= 0.0f) return false;
     } else {
         float3 wo = to_local(wo_w, c.t, c.b, c.n);
         float3 wi;
-        if (lobe == L_DIFFUSE) {
-            float2 d = sample_disk(u);
-            wi = float3(d, sqrt(max(0.0f, 1.0f - dot(d, d))));
-        } else {
+        {
             float3 h = lobe == L_COAT ? ggx_sample_vndf(wo, sf.coat_alpha, u) : ggx_sample_vndf(wo, c.ax, c.ay, u);
             wi = reflect(-wo, h);
         }
         if (wi.z <= 0.0f) return false;
         wi_w = normalize(to_world(wi, c.t, c.b, c.n));
     }
-    f = bsdf_eval(c, sf, wo_w, wi_w, pdf);
+    f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
     return pdf > 0.0f && max3(f) > 0.0f;
 }
 
@@ -1376,6 +1430,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     float3 n = xf_normal<Inst>(I, float3(M.nrm[3 * t]) * w0 + float3(M.nrm[3 * t + 1]) * b.x + float3(M.nrm[3 * t + 2]) * b.y);
     float lnn = length(n);
     h.ns = lnn > 0.0f ? n / lnn : h.ng;
+    h.nsm = h.ns;
     h.uv = M.uv[3 * t] * w0 + M.uv[3 * t + 1] * b.x + M.uv[3 * t + 2] * b.y;
     // 角ごとの接線（MikkTSpace）と向きの符号を重心座標で補間する（Cycles と同じく符号も補間）
     // 接線を使うのはノーマルマップとノードプログラムだけなので、そのときだけ求める
@@ -1502,8 +1557,10 @@ inline float leaf_weight(constant Scene& s, uint li, thread const float4* R, dev
 
 // u_leaf: 足し合わせる BSDF から 1 つ選ぶ乱数（Cycles はすべてのクロージャを足すが、ここでは重みに比例した確率で
 // 1 つ選び、重みの和を bsdf_w として掛ける。期待値は同じ）
-template <bool Inst>
-inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf) {
+// tr: ノードの中でレイを飛ばす道具（NodeTrace）か、飛ばさない（NoTrace）
+template <bool Inst, typename TR>
+inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf,
+                         thread TR& tr) {
     Surf sf = eval_material(s, h.mat, h.uv);
     device const GMaterial& m = s.mats[h.mat];
     uint nl = FC_MIX ? m.mix.y : 0u;
@@ -1526,7 +1583,9 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             }
         }
         ShadeCtx C = make_ctx<Inst>(s, h, wo, pi, fw);
-        run_prog(s, U, C, m.prog, R);
+        run_prog(s, U, C, m.prog, R, tr);
+        // 変位から作ったバンプは Cycles と同じく sd->N そのものを変える（ほかのノードの法線は閉包の法線）
+        h.nsm = C.backfacing != 0u ? -C.N : C.N;
         if (m.reg0.w != OPD_NONE) sf.opacity = nd_fetch(R, K, m.reg0.w).x;
         if (m.reg1.x != OPD_NONE) sf.emission = m.emission.xyz * max(nd_fetch(R, K, m.reg1.x).xyz, 0.0f);
         if (nl == 0u) {
@@ -1740,7 +1799,8 @@ __attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms&
             C.depth = pi.depth;
             C.trans_depth = pi.trans_depth;
             float4 R[MAX_REGS];
-            run_prog(S, U, C, m.vprog, R);
+            NoTrace nt;
+            run_prog(S, U, C, m.vprog, R, nt);
             device const float4* K = S.prog_consts + m.vprog.z;
             if (m.vreg.x != OPD_NONE) s = max(nd_fetch(R, K, m.vreg.x).xyz, 0.0f);
             if (m.vreg.y != OPD_NONE) a = max(nd_fetch(R, K, m.vreg.y).xyz, 0.0f);
@@ -1975,7 +2035,8 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
             if (FC_NODES && m.reg0.w != OPD_NONE && m.prog.y > 0u) {
                 PathInfo spi = shadow_path_info();
                 spi.ray_length = res.distance;
-                op = eval_surface<Inst>(s, U, h, -d, spi, 0.5f).opacity;
+                NoTrace nt;
+                op = eval_surface<Inst>(s, U, h, -d, spi, 0.5f, nt).opacity;
             } else {
                 op = m.tex0.w >= 0 ? tex_scalar(s, m.tex0.w, m.chan.w, h.uv) : m.p0.w;
             }
@@ -2587,7 +2648,8 @@ inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const 
     uint emi = tri_material(S, EI, EM, ts.tri);
     if (FC_NODES && S.mats[emi].prog.y > 0u) {
         Hit eh = make_hit<Inst>(S, ts.inst, ts.tri, ts.b);
-        return eval_surface<Inst>(S, U, eh, -ts.wi, pi, 0.5f).emission;
+        NoTrace nt;
+        return eval_surface<Inst>(S, U, eh, -ts.wi, pi, 0.5f, nt).emission;
     }
     return eval_material(S, emi, ts.uvl).emission;
 }
@@ -2819,6 +2881,209 @@ inline bool sss_isect(constant Scene& S, Accel accel, uint obj, float3 o, float3
         o = offset_ray(o + d * res.distance, d);
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// ノードの中でレイを飛ばす（Ambient Occlusion・Bevel。Cycles の kernel/svm/ao.h, bevel.h の移植）
+// ---------------------------------------------------------------------------
+template <typename Accel, typename Isect, bool Inst>
+struct NodeTrace {
+    Accel accel;
+    uint seed;       // 画素の乱数の種
+    uint index;      // サンプル番号
+    uint dim;        // シェーディングした時点の乱数の次元（パスの乱数の並びは変えない）
+    float min_pdf;   // ここまでの最小 BSDF pdf（Bevel はぼけた間接光線では法線を変えない）
+};
+template <typename Accel, typename Isect, bool Inst>
+inline NodeTrace<Accel, Isect, Inst> make_node_trace(Accel accel, thread const Sampler& sp, float min_pdf) {
+    NodeTrace<Accel, Isect, Inst> t;
+    t.accel = accel;
+    t.seed = sp.pixel_seed;
+    t.index = sp.index;
+    t.dim = sp.dim;
+    t.min_pdf = min_pdf;
+    return t;
+}
+template <typename Accel, typename Isect, bool Inst>
+inline bool nd_rt(thread NodeTrace<Accel, Isect, Inst>&) { return true; }
+
+// n 本のうち i 本めの乱数（Cycles の path_branched_rng_2D と同じく、サンプル番号 × n + i の列を使う）
+inline float2 nd_branch_rng(uint seed, uint index, uint dim, uint i, uint n, uint kind) {
+    Sampler b;
+    b.pixel_seed = hash_u(seed ^ kind);
+    b.index = index * n + i;
+    b.dim = dim;
+    return b.next();
+}
+
+// 同じオブジェクトの面だけを調べる（Cycles の scene_intersect_local）。intersection_query ですべての候補の三角形を
+// 見て、ほかのオブジェクトは除く（近い順に当たりを追うと、ほかのオブジェクトの面と重なった面を飛ばしてしまう）
+template <typename I> struct NdQuery;
+template <> struct NdQuery<intersector<triangle_data>> { typedef intersection_query<triangle_data> Q; };
+template <> struct NdQuery<intersector<triangle_data, instancing>> { typedef intersection_query<triangle_data, instancing> Q; };
+inline uint2 nd_q_raw(thread intersection_query<triangle_data>& q) { return uint2(0u, q.get_candidate_primitive_id()); }
+inline uint2 nd_q_raw(thread intersection_query<triangle_data, instancing>& q) {
+    return uint2(q.get_candidate_instance_id(), q.get_candidate_primitive_id());
+}
+template <typename Accel, typename Isect, bool Inst>
+inline bool nd_local_any(constant Scene& S, Accel accel, uint obj, float3 o, float3 d, float tmax) {
+    intersection_params pr;
+    pr.assume_geometry_type(geometry_type::triangle);
+    pr.force_opacity(forced_opacity::non_opaque);
+    pr.accept_any_intersection(false);
+    typename NdQuery<Isect>::Q q(ray(o, d, 0.0f, tmax), accel, pr);
+    while (q.next()) {
+        if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+        uint2 raw = nd_q_raw(q);
+        uint2 id = Inst ? resolve_hit(S, raw.x, raw.y) : raw;
+        if (obj_of(S, id.x, id.y) == obj) { q.abort(); return true; }
+    }
+    return false;
+}
+
+template <typename Accel, typename Isect, bool Inst>
+inline float nd_ao(thread NodeTrace<Accel, Isect, Inst>& tr, constant Scene& S, thread const ShadeCtx& C, float3 P, float3 N,
+                   float dist, uint mode) {
+    uint ns = mode & 0xffu;
+    if (!(dist > 0.0f) || ns < 1u || C.tri == 0xffffffffu) return 1.0f;
+    if ((mode & 0x100u) != 0u) N = -N;
+    bool local = (mode & 0x200u) != 0u;
+    float3 T, B;
+    make_frame(N, T, B);
+    Isect is;
+    is.assume_geometry_type(geometry_type::triangle);
+    is.force_opacity(forced_opacity::opaque);
+    is.accept_any_intersection(true);
+    uint unocc = 0;
+    for (uint i = 0; i < ns; i++) {
+        // 法線のまわりの余弦分布（Cycles と同じく円盤の点を半球へ上げる）
+        float2 d = sample_disk(nd_branch_rng(tr.seed, tr.index, tr.dim, i, ns, 0x9e3779b9u));
+        float3 D = T * d.x + B * d.y + N * sqrt(max(1.0f - dot(d, d), 0.0f));
+        // Cycles は当たった三角形自身を除いて点から飛ばす。ここでは向かう側の面へ少しずらす
+        float3 o = offset_ray(P, dot(D, C.Ng) >= 0.0f ? C.Ng : -C.Ng);
+        bool occ;
+        if (local) {
+            occ = nd_local_any<Accel, Isect, Inst>(S, tr.accel, C.obj, o, D, dist);
+        } else {
+            // Cycles と同じく、アルファ・透過に関係なく形状に当たれば遮られたとする
+            occ = is.intersect(ray(o, D, 0.0f, dist), tr.accel).type != intersection_type::none;
+        }
+        if (!occ) unocc++;
+    }
+    return float(unocc) / float(ns);
+}
+
+// Bevel の距離の分布（3 次の BSSRDF の形）
+inline float bevel_cubic_eval(float radius, float r) {
+    if (r >= radius) return 0.0f;
+    float r5 = (radius * radius) * (radius * radius) * radius;
+    float f = radius - r;
+    return 10.0f * f * f * f / (r5 * PI);
+}
+// 10x^2 - 20x^3 + 15x^4 - 4x^5 = xi をニュートン法で解く
+inline float bevel_cubic_root(float xi) {
+    float x = 0.25f;
+    for (int i = 0; i < 10; i++) {
+        float x2 = x * x, x3 = x2 * x, nx = 1.0f - x;
+        float f = 10.0f * x2 - 20.0f * x3 + 15.0f * x2 * x2 - 4.0f * x2 * x3 - xi;
+        float fd = 20.0f * (x * nx) * (nx * nx);
+        if (abs(f) < 1e-6f || fd == 0.0f) break;
+        x = saturate(x - f / fd);
+    }
+    return x;
+}
+
+// 三角形の点・幾何法線・補間した法線（ワールド。make_hit と同じ式で、要るものだけ）
+template <bool Inst>
+inline void nd_tri_geom(constant Scene& s, uint2 id, float2 b, thread float3& p, thread float3& ng, thread float3& ns) {
+    device const GInstance& I = s.insts[id.x];
+    device const GMesh& M = s.meshes[I.info.x];
+    uint t = id.y;
+    float w0 = 1.0f - b.x - b.y;
+    float3 p0 = xf_point<Inst>(I, float3(M.pos[3 * t]));
+    float3 p1 = xf_point<Inst>(I, float3(M.pos[3 * t + 1]));
+    float3 p2 = xf_point<Inst>(I, float3(M.pos[3 * t + 2]));
+    p = p0 * w0 + p1 * b.x + p2 * b.y;
+    float3 g = cross(p1 - p0, p2 - p0);
+    if (Inst && (I.info.w & 1u) != 0u) g = -g;
+    float lg = length(g);
+    ng = lg > 0.0f ? g / lg : float3(0.0f, 0.0f, 1.0f);
+    float3 n = xf_normal<Inst>(I, float3(M.nrm[3 * t]) * w0 + float3(M.nrm[3 * t + 1]) * b.x + float3(M.nrm[3 * t + 2]) * b.y);
+    float ln = length(n);
+    ns = ln > 0.0f ? n / ln : ng;
+}
+
+// 近くの面の法線を、円盤から同じオブジェクトへ飛ばしたレイで集めて平均する
+template <typename Accel, typename Isect, bool Inst>
+inline float3 nd_bevel(thread NodeTrace<Accel, Isect, Inst>& tr, constant Scene& S, thread const ShadeCtx& C, float3 P,
+                       float radius, uint ns) {
+    if (!(radius > 0.0f) || ns < 1u || C.tri == 0xffffffffu) return C.N;
+    // ぼけた間接光線では法線を変えない（Cycles と同じ）
+    if (tr.min_pdf < 8.0f) return C.N;
+    intersection_params pr;
+    pr.assume_geometry_type(geometry_type::triangle);
+    pr.force_opacity(forced_opacity::non_opaque);
+    pr.accept_any_intersection(false);
+    uint lcg = hash_u(hash_combine(hash_combine(tr.seed, tr.index), tr.dim ^ 0x64c6a40eu));
+    float3 sum = 0.0f;
+    for (uint i = 0; i < ns; i++) {
+        float2 u = nd_branch_rng(tr.seed, tr.index, tr.dim, i, ns, 0x85ebca6bu);
+        // 法線・2 つの接線のどれかを軸に選ぶ（法線 1/2、接線 1/4 ずつ）
+        float3 dN = C.Ng, dT, dB;
+        make_frame(dN, dT, dB);
+        float pN, pT, pB;
+        if (u.x < 0.5f) {
+            pN = 0.5f; pT = 0.25f; pB = 0.25f;
+            u.x *= 2.0f;
+        } else if (u.x < 0.75f) {
+            float3 tmp = dN; dN = dT; dT = tmp;
+            pN = 0.25f; pT = 0.5f; pB = 0.25f;
+            u.x = (u.x - 0.5f) * 4.0f;
+        } else {
+            float3 tmp = dN; dN = dB; dB = tmp;
+            pN = 0.25f; pT = 0.25f; pB = 0.5f;
+            u.x = (u.x - 0.75f) * 4.0f;
+        }
+        float phi = 2.0f * PI * u.x;
+        float dr = bevel_cubic_root(u.y) * radius;
+        float dh = sqrt(max(radius * radius - dr * dr, 0.0f));
+        float disk_pdf = bevel_cubic_eval(radius, dr);
+        if (!(disk_pdf > 0.0f)) continue;
+        float3 o = P + dN * dh + dT * (dr * cos(phi)) + dB * (dr * sin(phi));
+        float3 d = -dN;
+        float tmax = 2.0f * dh;
+        // 同じオブジェクトの当たりを集め、多ければ 4 つを無作為に残す（Cycles の LOCAL_MAX_HITS と同じ）
+        uint nh = 0;
+        uint2 hid[4];
+        float2 hb[4];
+        typename NdQuery<Isect>::Q q(ray(o, d, 0.0f, tmax), tr.accel, pr);
+        while (q.next()) {
+            if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+            uint2 raw = nd_q_raw(q);
+            uint2 id = Inst ? resolve_hit(S, raw.x, raw.y) : raw;
+            if (obj_of(S, id.x, id.y) != C.obj) continue;
+            uint slot = nh;
+            if (nh >= 4u) {
+                lcg = lcg * 1103515245u + 12345u;
+                slot = lcg % (nh + 1u);
+            }
+            nh++;
+            if (slot < 4u) { hid[slot] = id; hb[slot] = q.get_candidate_triangle_barycentric_coord(); }
+        }
+        uint ne = min(nh, 4u);
+        for (uint k = 0; k < ne; k++) {
+            float3 hp, hng, hns;
+            nd_tri_geom<Inst>(S, hid[k], hb[k], hp, hng, hns);
+            // 3 つの軸の多重重点サンプリング（パワーヒューリスティック）
+            float qN = pN * abs(dot(dN, hng)), qT = pT * abs(dot(dT, hng)), qB = pB * abs(dot(dB, hng));
+            float w = qN / (qN * qN + qT * qT + qB * qB);
+            if (nh > 4u) w *= float(nh) * 0.25f;
+            w *= bevel_cubic_eval(radius, length(hp - P)) / disk_pdf;
+            sum += w * hns;
+        }
+    }
+    float3 N = safe_normalize3(sum);
+    return all(N == 0.0f) ? C.N : (C.backfacing != 0u ? -N : N);
 }
 
 // 中を歩いて同じオブジェクトの面から出るまで追う。P 入口の点, P0 歩き始める点（少し中）, N 入口の法線（外向き）,
@@ -3321,6 +3586,7 @@ inline void render_impl(
                     }
                     if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; break; }
                     prev_pdf = hg_phase(dot(rd, wi), g);
+                    min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
                     prev_n = 0.0f;
                     prev_recv = 64u;
                     pflags = 4u | 32u;
@@ -3379,6 +3645,7 @@ inline void render_impl(
                     }
                     if (max3(thr) <= 0.0f) { term = 6; break; }
                     prev_pdf = hg_phase(dot(rd, wi), U.fog.z);
+                    min_pdf = min(min_pdf, prev_pdf);
                     prev_n = 0.0f;
                     prev_recv = 64u;
                     pflags = 4u | 32u;
@@ -3450,7 +3717,8 @@ inline void render_impl(
         pi.foot = ortho ? pix_k : path_len * pix_k;
         // 足し合わせる BSDF のあるマテリアルだけ、1 つ選ぶ乱数を使う（ないシーンの乱数の並びは変えない）
         float u_leaf = FC_MIX && S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
-        Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf);
+        NodeTrace<Accel, Isect, Inst> ndt = make_node_trace<Accel, Isect, Inst>(accel, sp, min_pdf);
+        Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf, ndt);
         GMaterial gm = S.mats[h.mat];
         device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
         bool has_alpha = FC_ALPHA && (gm.tex1.w & 1) != 0;
@@ -3585,7 +3853,7 @@ inline void render_impl(
         // Christensen-Burley は拡散反射を経たパスでは拡散面として扱う（Cycles と同じ）
         if (nd > 0u && uint(lm.sss2.w) == 3u) sf.sss_w = 0.0f;
         float3 wo = -rd;
-        BsdfCtx bc = bsdf_setup(sf, h.ns, h.ng, wo, S.bsdf_tab);
+        BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
 
         float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
         float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
@@ -3627,19 +3895,18 @@ inline void render_impl(
                     if (!sample_light(Lt, h.p, sf.trans > 0.0f ? float3(0.0f) : bc.n, ulg, ls)) continue;
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
-                    float cosi = abs(dot(ls.wi, bc.n));
-                    if (max3(f) <= 0.0f || cosi <= 0.0f) continue;
+                    if (max3(f) <= 0.0f) continue;
                     float3 o = dot(ls.wi, bc.ng) > 0.0f ? p_out : p_in;
                     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ls.wi, ls.dist * 0.9999f, dot(ls.wi, bc.ng) > 0.0f ? vs : vs_in, Lt.link.zw);
                     if (max3(vis) <= 0.0f) continue;
                     float3 c;
                     if (ls.pdf == 0.0f) {
-                        c = f * cosi * ls.Li * vis / n_light_inv;
+                        c = f * ls.Li * vis / n_light_inv;
                     } else {
                         // シャドウリンクのある光源は反射で当たっても数えないので、光源サンプリングだけで数える
                         float pl = ls.pdf * n_light_inv;
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
-                        c = f * cosi * ls.Li * vis * mw / pl;
+                        c = f * ls.Li * vis * mw / pl;
                     }
                     float3 cc = clamp_contrib(thr * c, limit);
                     L += cc;
@@ -3653,13 +3920,12 @@ inline void render_impl(
                     if (pe > 0.0f) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
-                        float cosi = abs(dot(wi, bc.n));
-                        if (max3(f) > 0.0f && cosi > 0.0f) {
+                        if (max3(f) > 0.0f) {
                             float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 le = env_eval(S, U, wi);
-                                float3 ce = clamp_contrib(thr * f * cosi * le * vis * power_heuristic(pe, pb) / pe, limit);
+                                float3 ce = clamp_contrib(thr * f * le * vis * power_heuristic(pe, pb) / pe, limit);
                                 L += ce;
                                 if (lg_on) lgo.add(U.pass.w, ce);
                             }
@@ -3676,14 +3942,13 @@ inline void render_impl(
                         !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri)) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
-                        float cosi = abs(dot(ep.wi, bc.n));
-                        if (max3(f) > 0.0f && cosi > 0.0f) {
+                        if (max3(f) > 0.0f) {
                             float3 o = dot(ep.wi, bc.ng) > 0.0f ? p_out : p_in;
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
                                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
                                 float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
-                                float3 c = f * cosi * le * vis * mw / ep.pdf;
+                                float3 c = f * le * vis * mw / ep.pdf;
                                 float3 cc = clamp_contrib(thr * c, limit);
                                 L += cc;
                                 if (lg_on) lgo.add(ep.lg, cc);
@@ -3705,14 +3970,13 @@ inline void render_impl(
                         float3 wi = ts.wi;
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
-                        float cosi = abs(dot(wi, bc.n));
-                        if (pl > 0.0f && max3(f) > 0.0f && cosi > 0.0f) {
+                        if (pl > 0.0f && max3(f) > 0.0f) {
                             float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
                                 float3 le = emit_tri_le<Inst>(S, U, ts, pi);
                                 float mw = all(em_mask.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
-                                float3 cc = clamp_contrib(thr * f * cosi * le * vis * mw / pl, limit);
+                                float3 cc = clamp_contrib(thr * f * le * vis * mw / pl, limit);
                                 L += cc;
                                 if (lg_on) lgo.add(S.objects[eo].link.z, cc);
                             }
@@ -3769,14 +4033,15 @@ inline void render_impl(
             // 出口: 白い拡散面（法線マップ・ノードの法線は使う）。発光は足さない（Cycles と同じ）
             Hit hx = make_hit<Inst>(S, xid.x, xid.y, xb);
             if ((FC_NODES && S.mats[hx.mat].reg1.y != OPD_NONE && S.mats[hx.mat].prog.y > 0u) || (FC_MIX && S.mats[hx.mat].mix.y > 0u)) {
-                Surf tmp = eval_surface<Inst>(S, U, hx, xd, pi, 0.5f);
+                NodeTrace<Accel, Isect, Inst> ntx = make_node_trace<Accel, Isect, Inst>(accel, sp, min_pdf);
+                Surf tmp = eval_surface<Inst>(S, U, hx, xd, pi, 0.5f, ntx);
                 (void)tmp;
             }
             apply_normal_map(S, hx);
             h = hx;
             sf = white_diffuse();
             wo = xd;
-            bc = bsdf_setup(sf, h.ns, h.ng, wo, S.bsdf_tab);
+            bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
             for (int i = 0; i < NLOBE; i++) { bc.w[i] = 0.0f; bc.p[i] = 0.0f; }
             bc.w[L_DIFFUSE] = 1.0f;
             bc.p[L_DIFFUSE] = 1.0f;
@@ -3786,7 +4051,6 @@ inline void render_impl(
             vs_in = vs;
         }
         if (dead) { term = 1; break; }
-        float cosi = abs(dot(wi, bc.n));
         bool transmit = dot(wi, bc.ng) < 0.0f;
         {
             bool diffuse_lobe = lobe == L_DIFFUSE || lobe == L_SHEEN;   // シーンは Cycles でも拡散のラベル
@@ -3796,7 +4060,7 @@ inline void render_impl(
             if (!diffuse_lobe && la <= 2.0f * ALPHA_MIN) nf |= 16u;
             pflags = nf;
         }
-        float3 wgt = f * cosi / pdf;
+        float3 wgt = f / pdf;
         thr *= wgt;
         if (!aov_done) aov_thr *= clamp(wgt, 0.0f, 1.0f);
         if (!all(isfinite(thr))) { term = 2; break; }

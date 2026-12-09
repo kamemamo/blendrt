@@ -272,7 +272,14 @@ impl PolyMesh {
             }
             face_n.push(normalize(n));
         }
-        let corner_n = self.corner_normals(&wp, &face_n);
+        // 鏡像ではワールドの頂点の並びが逆回りになり、面法線（Newell 法）が内向きになる。三角形分割には並びと
+        // 合った向きのまま使い、コーナーの法線は外向きに戻す（三角形の向きも下で戻す）
+        let mut corner_n = self.corner_normals(&wp, &face_n);
+        if flip {
+            for n in &mut corner_n {
+                *n = mul(*n, -1.0);
+            }
+        }
 
         let start = geo.positions.len();
         let mut tris: Vec<[usize; 3]> = Vec::new();
@@ -292,10 +299,19 @@ impl PolyMesh {
                 if flip {
                     cs.swap(1, 2);
                 }
+                // フラットな面は、Cycles と同じく三角形ごとの幾何法線で陰影をつける（平らでない n 角形では
+                // Blender の面法線と違う）
+                let tri_n = if self.face_smooth[f] {
+                    None
+                } else {
+                    let p = cs.map(|c| wp[self.corner_vert[c] as usize]);
+                    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                    (length(n) > 0.0).then(|| normalize(n))
+                };
                 for &c in &cs {
                     let vi = self.corner_vert[c] as usize;
                     geo.positions.push(wp[vi]);
-                    geo.normals.push(corner_n[c]);
+                    geo.normals.push(tri_n.unwrap_or(corner_n[c]));
                     geo.uvs.push(self.uv.as_ref().map(|u| u[c]).unwrap_or([0.0, 0.0]));
                 }
                 geo.tri_material.push(mat);
