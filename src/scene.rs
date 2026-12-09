@@ -205,6 +205,8 @@ pub const BSDF_METAL_CONDUCTOR: u32 = 2 << 4;
 pub const BSDF_METAL_MASK: u32 = 3 << 4;
 /// 屈折だけでフレネルを掛けない（Refraction BSDF。Cycles の fresnel_type NONE: 透過は 1、全反射なら 0）
 pub const BSDF_REFR_ONLY: u32 = 1 << 6;
+/// 拡散を裏側へ通す（Translucent BSDF。段階 30）: 拡散のローブが、光が来た側と反対の面の側へ出る
+pub const BSDF_TRANSLUCENT: u32 = 1 << 8;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2488,6 +2490,14 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             m.roughness = Input::c(1.0);
             // Cycles 4.3 以降: Roughness > 0 なら Oren-Nayar
             m.diffuse_roughness = eval_float(cx, fr, node, "Roughness", 0.0);
+            read_normal(cx, fr, node, &mut m);
+        }
+        "ShaderNodeBsdfTranslucent" => {
+            // 裏へ通す拡散（Cycles の bsdf_translucent: 余弦 / π で、光と見る向きが面の反対の側）。障子の和紙など
+            m.base_color = eval_input(cx, fr, node, "Color", [0.8, 0.8, 0.8, 1.0]);
+            m.specular_level = 0.0;
+            m.roughness = Input::c(1.0);
+            m.bsdf_flags |= BSDF_TRANSLUCENT;
             read_normal(cx, fr, node, &mut m);
         }
         "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => {

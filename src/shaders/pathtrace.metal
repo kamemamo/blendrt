@@ -959,6 +959,7 @@ enum Lobe { L_DIFFUSE = 0, L_SPEC = 1, L_METAL = 2, L_GLASS = 3, L_COAT = 4, L_S
 #define SF_GLASS_TINT 4u     // ガラスは反射・屈折とも色を掛ける（Glass ノード。Principled は屈折に √色）
 #define SF_METAL_SHIFT 4u    // bit4-5: 金属のフレネル（0 F82 ティント, 1 一定の色, 2 導体の n, k）
 #define SF_REFR_ONLY 64u     // 屈折だけでフレネルなし（Refraction ノード。透過は 1、全反射なら 0）
+#define SF_TRANSLUCENT 256u  // 拡散を裏側へ通す（Translucent ノード。段階 30）
 // SF_NO_BUMP_CORR（128）は eval_material で使うので Surf の前で定義する
 
 struct BsdfCtx {
@@ -1000,6 +1001,8 @@ struct BsdfCtx {
     float  sheen_a, sheen_b;
     // Shadow Terminator の Shading Offset の周波数の倍率（1 以下なら何もしない。段階 29）
     float  term_f;
+    // 拡散の向き: 1 = 表（ふつうの拡散）、−1 = 裏（Translucent。段階 30）
+    float  dsign;
 };
 
 // Cycles の shift_cos_in（Appleseed の影の境目の回避）: 光の向きの余弦 cos_in を周波数 f 倍にずらした値と元の比。
@@ -1141,6 +1144,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     BsdfCtx c;
     c.tab = tab;
     c.term_f = 1.0f;
+    c.dsign = (sf.flags & SF_TRANSLUCENT) != 0u ? -1.0f : 1.0f;
     bool front = dot(wo, ng_front) >= 0.0f;
     c.ng = front ? ng_front : -ng_front;
     bool corr = (sf.flags & SF_NO_BUMP_CORR) == 0u;
@@ -1373,9 +1377,10 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         sh_g = shift_cos_in(dot(c.n_out, wi_w), c.term_f);
     }
 
-    // 拡散（法線 nd。Cycles の拡散は見る向きを問わず、光の向きが nd の表にあれば評価する）
+    // 拡散（法線 nd。Cycles の拡散は見る向きを問わず、光の向きが nd の表にあれば評価する）。
+    // Translucent（dsign = −1）は光の向きが nd の裏にあれば評価する（Cycles の bsdf_translucent_eval）
     if (c.p[L_DIFFUSE] > 0.0f && on_d) {
-        float nl = dot(c.nd, wi_w), nv = dot(c.nd, wo_w);
+        float nl = dot(c.nd, wi_w) * c.dsign, nv = dot(c.nd, wo_w);
         if (nl > 0.0f && (c.on_b <= 0.0f || nv > 0.0f)) {
             if (c.on_b > 0.0f) {
                 // Oren-Nayar（Fujii）と多重散乱の項
@@ -1510,12 +1515,13 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         wi_w = normalize(to_world(lo, st, sb, c.nd));
         if (dot(wi_w, c.nd) <= 0.0f) return false;
     } else if (lobe == L_DIFFUSE) {
-        // 拡散は nd のまわりの余弦分布
+        // 拡散は nd のまわりの余弦分布（Translucent は −nd のまわり）
+        float3 nd = c.nd * c.dsign;
         float2 d = sample_disk(u);
         float3 dt, db;
-        make_frame(c.nd, dt, db);
-        wi_w = normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), dt, db, c.nd));
-        if (dot(wi_w, c.nd) <= 0.0f) return false;
+        make_frame(nd, dt, db);
+        wi_w = normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), dt, db, nd));
+        if (dot(wi_w, nd) <= 0.0f) return false;
     } else {
         float3 wo = to_local(wo_w, c.t, c.b, c.n);
         float3 wi;
@@ -1527,7 +1533,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         wi_w = normalize(to_world(wi, c.t, c.b, c.n));
     }
     // 幾何法線との整合（Cycles の各 BSDF の sample と同じ）: 屈折なら幾何の面の裏、反射なら表に出る向きだけ
-    bool refract = lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f;
+    bool refract = (lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f) || (lobe == L_DIFFUSE && c.dsign < 0.0f);
     if ((dot(wi_w, c.ng) < 0.0f) != refract) return false;
     f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
     return pdf > 0.0f && max3(f) > 0.0f;
@@ -4255,6 +4261,8 @@ inline void render_impl(
         // Shadow Terminator（x Geometry Offset, y Shading Offset の倍率）
         float2 term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
         bc.term_f = term.y;
+        // 光が両側から来うる面（透過・Translucent）。光源の選び方で面の裏を捨てない
+        bool two_sided = sf.trans > 0.0f || bc.dsign < 0.0f;
         float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
         float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
         // 光沢がほぼ鏡面だけなら光源サンプリングは無駄なので省く
@@ -4303,7 +4311,7 @@ inline void render_impl(
                     LightSample ls;
                     float2 ulg = sp.next();
                     if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
-                    if (!sample_light(Lt, h.p, sf.trans > 0.0f ? float3(0.0f) : bc.n, ulg, ls)) continue;
+                    if (!sample_light(Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
@@ -4349,7 +4357,7 @@ inline void render_impl(
                 if (FC_LT && U.lt.x > 0u) {
                     float2 us = sp.next();
                     float2 ul = sp.next();
-                    bool tr = sf.trans > 0.0f;
+                    bool tr = two_sided;
                     EmitPick ep;
                     if (lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep) &&
                         !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) && (ep.tri || !ph_drop)) {
@@ -4492,7 +4500,7 @@ inline void render_impl(
         if (transmit && (vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
         after_scatter = false;
         prev_pdf = pdf;
-        prev_n = sf.trans > 0.0f ? float3(0.0f) : bc.n;
+        prev_n = two_sided ? float3(0.0f) : bc.n;
         prev_p = h.p;
         prev_recv = recv;
         min_pdf = min(min_pdf, pdf);

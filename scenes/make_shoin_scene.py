@@ -1,0 +1,229 @@
+# 段階 30（障子の和紙: Translucent）の検証用シーン。桂離宮の古書院の二の間を参考にした、簡略化した書院の一室。
+# 寸法は京間（1 畳 = 1.91 × 0.955 m）の 12 畳で、実物の間取り・寸法を写したものではない。
+# 東の障子の外に広縁と軒があり、低い朝の太陽（Sky Texture の Multiple Scattering）が軒の下から障子の下の方に当たる。
+# 部屋の中には太陽の光が直接は入らず、障子の和紙を透かした光と、その照り返しだけで明るくなる。
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py
+import bpy, os, math
+from mathutils import Vector
+
+here = os.path.dirname(os.path.abspath(__file__))
+bpy.ops.wm.read_factory_settings(use_empty=True)
+sc = bpy.context.scene
+sc.render.engine = "CYCLES"
+sc.render.resolution_x = 1280
+sc.render.resolution_y = 720
+sc.cycles.samples = 1024
+sc.cycles.max_bounces = 12
+sc.cycles.diffuse_bounces = 8
+sc.cycles.sample_clamp_indirect = 0.0   # 物理的に正しい明るさで比べる（クランプは光を捨てる）
+sc.view_settings.view_transform = "AgX"
+
+KEN = 1.91          # 1 間
+W = 2 * KEN         # 部屋の奥行き（x。東の障子が x = W）
+L = 3 * KEN         # 部屋の幅（y）
+H = 3.0             # 天井の高さ
+UCHI = 1.76         # 内法（鴨居の下まで）
+EN = KEN            # 広縁の奥行き
+GROUND = -1.2       # 庭の地面（床は高い）
+
+
+# ---------------------------------------------------------------------------
+# マテリアル
+# ---------------------------------------------------------------------------
+def principled(name, color, rough, **kw):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*color, 1)
+    b.inputs["Roughness"].default_value = rough
+    for k, v in kw.items():
+        b.inputs[k].default_value = v
+    return m
+
+
+def washi(name):
+    """障子紙: 拡散の反射と Translucent（裏へ通す拡散）を半々に混ぜる。吸収は少ない"""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.remove(nt.nodes["Principled BSDF"])
+    d = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    d.inputs["Color"].default_value = (0.88, 0.87, 0.83, 1)
+    t = nt.nodes.new("ShaderNodeBsdfTranslucent")
+    t.inputs["Color"].default_value = (0.88, 0.86, 0.80, 1)
+    mx = nt.nodes.new("ShaderNodeMixShader")
+    mx.inputs["Fac"].default_value = 0.5
+    nt.links.new(d.outputs[0], mx.inputs[1])
+    nt.links.new(t.outputs[0], mx.inputs[2])
+    nt.links.new(mx.outputs[0], nt.nodes["Material Output"].inputs["Surface"])
+    return m
+
+
+def tatami(name):
+    """畳: い草の目（Wave の縞）で色を少し変える。縞は物体の x 方向に並ぶ"""
+    m = principled(name, (0.52, 0.47, 0.28), 0.55)
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    wv = nt.nodes.new("ShaderNodeTexWave")
+    wv.wave_type = "BANDS"
+    wv.bands_direction = "X"
+    wv.inputs["Scale"].default_value = 60.0
+    wv.inputs["Distortion"].default_value = 0.0
+    ramp = nt.nodes.new("ShaderNodeMixRGB")
+    ramp.inputs["Color1"].default_value = (0.46, 0.42, 0.24, 1)
+    ramp.inputs["Color2"].default_value = (0.56, 0.51, 0.31, 1)
+    nt.links.new(tc.outputs["Object"], wv.inputs["Vector"])
+    nt.links.new(wv.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs[0], b.inputs["Base Color"])
+    return m
+
+
+M_TATAMI = tatami("Tatami")
+M_HERI = principled("TatamiHeri", (0.06, 0.055, 0.05), 0.6)         # 畳縁
+M_WOOD = principled("Hinoki", (0.50, 0.37, 0.24), 0.45)             # 柱・鴨居・敷居・框
+M_KUMIKO = principled("Kumiko", (0.62, 0.50, 0.36), 0.5)            # 組子（白っぽい杉）
+M_CEIL = principled("Tenjo", (0.36, 0.26, 0.17), 0.5)               # 竿縁天井の板
+M_TSUCHI = principled("Tsuchikabe", (0.60, 0.50, 0.36), 1.0)        # 土壁
+M_FUSUMA = principled("Fusuma", (0.74, 0.71, 0.62), 0.7)            # 襖紙
+M_EN = principled("Engawa", (0.42, 0.30, 0.19), 0.3)                # 広縁の板（磨いた床）
+M_NOKI = principled("Noki", (0.30, 0.22, 0.15), 0.6)                # 軒裏
+M_GROUND = principled("Niwa", (0.16, 0.20, 0.09), 0.9)              # 庭（苔）
+M_WASHI = washi("Washi")
+
+
+# ---------------------------------------------------------------------------
+# 形
+# ---------------------------------------------------------------------------
+def box(name, x0, x1, y0, y1, z0, z1, mat):
+    """軸に沿った直方体"""
+    v = [(x, y, z) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
+    f = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(v, [], f)
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(ob)
+    ob.data.materials.append(mat)
+    return ob
+
+
+def quad(name, verts, mat):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], [(0, 1, 2, 3)])
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(ob)
+    ob.data.materials.append(mat)
+    return ob
+
+
+# 畳 12 枚（長い辺が x。縁は長い辺に沿う）と、床の下地
+HERI = 0.028
+k = 0
+for ix in range(2):
+    for iy in range(6):
+        x0, x1 = ix * KEN, (ix + 1) * KEN
+        y0, y1 = iy * KEN / 2, (iy + 1) * KEN / 2
+        ob = box(f"Tatami{k}", x0 + 0.002, x1 - 0.002, y0 + HERI, y1 - HERI, 0.0, 0.055, M_TATAMI)
+        box(f"Heri{k}a", x0 + 0.002, x1 - 0.002, y0 + 0.002, y0 + HERI, 0.0, 0.054, M_HERI)
+        box(f"Heri{k}b", x0 + 0.002, x1 - 0.002, y1 - HERI, y1 - 0.002, 0.0, 0.054, M_HERI)
+        k += 1
+box("Yuka", -0.2, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
+
+# 柱（4 寸角）: 部屋の四隅と 1 間ごと、広縁の外の側
+P = 0.06
+posts = [(x, y) for x in (0.0, W) for y in (0.0, KEN, 2 * KEN, L)] + [(x, y) for x in (KEN,) for y in (0.0, L)]
+posts += [(W + EN, y) for y in (0.0, KEN, 2 * KEN, L)]
+for i, (x, y) in enumerate(posts):
+    box(f"Hashira{i}", x - P, x + P, y - P, y + P, GROUND if x > W + 1 else 0.0, H if x <= W else 2.55, M_WOOD)
+
+# 天井（竿縁天井: 板と、x の向きに通る竿縁）
+quad("Tenjo", [(0, 0, H), (0, L, H), (W, L, H), (W, 0, H)], M_CEIL)
+for i in range(1, 13):
+    y = i * L / 13
+    box(f"Saobuchi{i}", 0.0, W, y - 0.02, y + 0.02, H - 0.04, H, M_WOOD)
+
+# 東: 敷居・鴨居・長押、その上の小壁
+box("Shikii", W - 0.07, W + 0.02, 0.0, L, 0.0, 0.045, M_WOOD)
+box("Kamoi", W - 0.07, W + 0.02, 0.0, L, UCHI, UCHI + 0.06, M_WOOD)
+box("Nageshi", W - 0.10, W - 0.06, 0.0, L, UCHI + 0.06, UCHI + 0.16, M_WOOD)
+box("KokabeE", W - 0.06, W + 0.02, 0.0, L, UCHI + 0.06, H, M_TSUCHI)
+
+
+# 障子 6 枚（腰付き。紙は外側の面、組子は部屋の側）
+def shoji(i, y0, y1, x):
+    KAMACHI, KOSHI = 0.03, 0.30
+    z0, z1 = 0.045, UCHI
+    box(f"Kamachi{i}L", x - 0.03, x, y0, y0 + KAMACHI, z0, z1, M_WOOD)
+    box(f"Kamachi{i}R", x - 0.03, x, y1 - KAMACHI, y1, z0, z1, M_WOOD)
+    box(f"Kamachi{i}T", x - 0.03, x, y0, y1, z1 - KAMACHI, z1, M_WOOD)
+    box(f"Koshi{i}", x - 0.03, x, y0, y1, z0, z0 + KOSHI, M_WOOD)
+    # 紙: 外側の面（x）に 1 枚
+    quad(f"Washi{i}", [(x, y0, z0 + KOSHI), (x, y1, z0 + KOSHI), (x, y1, z1), (x, y0, z1)], M_WASHI)
+    # 組子: 縦 3 本、横 9 本
+    for j in range(1, 4):
+        y = y0 + (y1 - y0) * j / 4
+        box(f"KumikoV{i}_{j}", x - 0.022, x, y - 0.006, y + 0.006, z0 + KOSHI, z1, M_KUMIKO)
+    for j in range(1, 10):
+        z = z0 + KOSHI + (z1 - z0 - KOSHI) * j / 10
+        box(f"KumikoH{i}_{j}", x - 0.022, x, y0, y1, z - 0.006, z + 0.006, M_KUMIKO)
+
+
+for i in range(6):
+    # 2 本の溝に交互に入れ、隣と框の幅だけ重ねる（すき間から日が差し込まない）
+    y0 = max(i * KEN / 2 - 0.015, 0.0)
+    y1 = min((i + 1) * KEN / 2 + 0.015, L)
+    shoji(i, y0, y1, W - (0.005 if i % 2 == 0 else 0.04))
+
+# 北: 土壁（内法の上は小壁）。南: 襖 4 枚と小壁。西: 土壁
+quad("KabeN", [(0, L, 0), (W, L, 0), (W, L, H), (0, L, H)], M_TSUCHI)
+quad("KabeW", [(0, 0, 0), (0, L, 0), (0, L, H), (0, 0, H)], M_TSUCHI)
+for i in range(4):
+    x0, x1 = i * W / 4, (i + 1) * W / 4
+    box(f"Fusuma{i}", x0 + 0.01, x1 - 0.01, -0.02, 0.0, 0.0, UCHI, M_FUSUMA)
+    box(f"FusumaWaku{i}", x0, x0 + 0.018, -0.005, 0.012, 0.0, UCHI, M_WOOD)
+box("KamoiS", 0.0, W, -0.02, 0.06, UCHI, UCHI + 0.06, M_WOOD)
+box("NageshiS", 0.0, W, 0.06, 0.10, UCHI + 0.06, UCHI + 0.16, M_WOOD)
+box("NageshiN", 0.0, W, L - 0.10, L - 0.06, UCHI + 0.06, UCHI + 0.16, M_WOOD)
+box("KokabeS", 0.0, W, -0.02, 0.0, UCHI + 0.06, H, M_TSUCHI)
+
+# 広縁: 板の床は上で敷いた。軒は外へ下がる。広縁の天井は 2.55 m
+quad("EnTenjo", [(W, -0.2, 2.55), (W, L + 0.2, 2.55), (W + EN + 0.1, L + 0.2, 2.55), (W + EN + 0.1, -0.2, 2.55)], M_NOKI)
+quad("Noki", [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + 1.3, L + 1.0, 2.25), (W + EN + 1.3, -1.0, 2.25)], M_NOKI)
+box("Yane", W, W + EN + 1.3, -1.0, L + 1.0, 2.6, 2.7, M_NOKI)
+box("EnGeta", W + EN - 0.05, W + EN + 0.12, -0.2, L + 0.2, -0.3, -0.18, M_WOOD)
+# 広縁の両端は壁で閉じる
+quad("EnKabeS", [(W, -0.2, 0), (W, -0.2, 2.55), (W + EN + 0.1, -0.2, 2.55), (W + EN + 0.1, -0.2, 0)], M_TSUCHI)
+quad("EnKabeN", [(W, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 2.55), (W, L + 0.2, 2.55)], M_TSUCHI)
+# 庭
+quad("Niwa", [(-30, -30, GROUND), (60, -30, GROUND), (60, 60, GROUND), (-30, 60, GROUND)], M_GROUND)
+
+# ---------------------------------------------------------------------------
+# 空と太陽: 東南東から仰角 22° の朝の太陽（Sky Texture の Multiple Scattering）
+# ---------------------------------------------------------------------------
+w = bpy.data.worlds.new("Sora")
+sc.world = w
+w.use_nodes = True
+nt = w.node_tree
+sky = nt.nodes.new("ShaderNodeTexSky")
+sky.sky_type = "MULTIPLE_SCATTERING"
+sky.sun_elevation = math.radians(22.0)
+sky.sun_rotation = math.radians(70.0)    # 東（+x）から少し南（Cycles で影の向きを確かめた）
+nt.links.new(sky.outputs["Color"], nt.nodes["Background"].inputs["Color"])
+nt.nodes["Background"].inputs["Strength"].default_value = 1.0
+
+# ---------------------------------------------------------------------------
+# カメラ: 座った目の高さで、西の側から障子を見る
+# ---------------------------------------------------------------------------
+cam = bpy.data.cameras.new("Cam")
+cam.lens = 18.0
+co = bpy.data.objects.new("Cam", cam)
+sc.collection.objects.link(co)
+co.location = (0.45, 0.9, 1.0)
+look = Vector((W, 3.4, 1.15))
+co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
+sc.camera = co
+sc.view_settings.exposure = -2.5
+
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(here, "shoin.blend"))
