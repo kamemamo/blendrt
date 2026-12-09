@@ -170,6 +170,8 @@ pub struct Material {
     pub bump_correction: bool,
     /// 和紙（blendrt 独自、段階 33）: 拡散透過のうちまっすぐ抜ける成分と繊維のむら。拡散透過のある BSDF だけに効く
     pub washi: Option<Washi>,
+    /// い草（blendrt 独自、段階 34）: 面を、並んだい草の莖（細い円柱）の層として描く。拡散と誘電体のスペキュラーだけの BSDF に効く
+    pub igusa: Option<Igusa>,
 }
 
 /// 和紙の設定（段階 33。マテリアルのアドオンの設定 "blendrt" から読む）
@@ -188,6 +190,27 @@ pub struct Washi {
 impl Default for Washi {
     fn default() -> Self {
         Washi { direct: 0.05, spread: 5f32.to_radians(), fiber: 0.5, fiber_size: 0.01 }
+    }
+}
+
+/// い草の設定（段階 34。マテリアルのアドオンの設定 "blendrt" から読む）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Igusa {
+    /// 莖の向き（オブジェクトの軸。0 X, 1 Y, 2 Z）
+    pub dir: u32,
+    /// 莖の太さ（m。オブジェクトの座標で。莖ごとの色とゆがみの単位）
+    pub diameter: f32,
+    /// 目の幅（m。経糸の間隔）
+    pub me: f32,
+    /// 目のくぼみ（経糸のところで莖が沈む強さ。0 = なし、1 で最大 34°）
+    pub depth: f32,
+    /// 莖ごとの色のばらつき（0 = なし）
+    pub var: f32,
+}
+
+impl Default for Igusa {
+    fn default() -> Self {
+        Igusa { dir: 1, diameter: 0.0013, me: 0.015, depth: 0.5, var: 0.2 }
     }
 }
 
@@ -234,6 +257,9 @@ pub const BSDF_TRANSLUCENT: u32 = 1 << 8;
 pub const BSDF_DTRANS: u32 = 1 << 9;
 /// 和紙（段階 33）: 拡散透過にまっすぐ抜ける成分と繊維のむらを足す。値は GPU のマテリアルの washi に入れる
 pub const BSDF_WASHI: u32 = 1 << 10;
+/// い草（段階 34）: 面を莖（円柱）の層として描く。bit 12-13 に莖の向きの軸。値は GPU のマテリアルの igusa に入れる
+pub const BSDF_IGUSA: u32 = 1 << 11;
+pub const BSDF_IGUSA_DIR_SHIFT: u32 = 12;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,6 +344,7 @@ impl Default for Material {
             emission_sampling: EMISSION_SAMPLING_AUTO,
             bump_correction: true,
             washi: None,
+            igusa: None,
         }
     }
 }
@@ -452,6 +479,7 @@ impl Material {
             emission_sampling: EMISSION_SAMPLING_AUTO,
             bump_correction: true,
             washi: None,
+            igusa: None,
         }
     }
 }
@@ -3053,7 +3081,38 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             l.m.washi = Some(w);
         }
     }
+    // い草（段階 34。アドオンの設定。葉にも同じ値を入れる）
+    if let Some(g) = read_igusa(ma) {
+        m.igusa = Some(g);
+        for l in &mut m.leaves {
+            l.m.igusa = Some(g);
+        }
+    }
     m
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）からい草を読む（段階 34）。use_igusa が入っていなければ None
+fn read_igusa(ma: &View) -> Option<Igusa> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Igusa::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        match p.string("name").as_deref() {
+            Some("use_igusa") => on = v != 0.0,
+            Some("igusa_dir") => w.dir = (v as i64).clamp(0, 2) as u32,
+            Some("igusa_diameter") => w.diameter = v as f32,
+            Some("igusa_me") => w.me = v as f32,
+            Some("igusa_depth") => w.depth = v as f32,
+            Some("igusa_var") => w.var = v as f32,
+            _ => {}
+        }
+    }
+    w.diameter = w.diameter.max(1e-5);
+    w.me = w.me.max(1e-4);
+    w.depth = w.depth.clamp(0.0, 1.0);
+    w.var = w.var.clamp(0.0, 1.0);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から和紙を読む（段階 33）。use_washi が入っていなければ None

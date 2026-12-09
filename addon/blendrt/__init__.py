@@ -243,7 +243,7 @@ def render_window(scene, w, h):
 
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
-    """マテリアルの blendrt の設定（段階 33: 和紙）。名前は CLI の scene.rs の read_washi と同じ"""
+    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草）。名前は CLI の scene.rs の read_washi・read_igusa と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -271,6 +271,40 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="繊維の長さ",
         description="繊維の長さ（オブジェクトの座標で）。楮の繊維はおよそ 5〜15 mm",
         subtype="DISTANCE", default=0.01, min=0.0001, soft_max=0.05,
+    )
+
+    use_igusa: BoolProperty(
+        name="い草",
+        description="面を、横に並んだい草の莖（細い円柱）の層として描く。莖の丸みと隣の莖の影・照り返しで、筋に沿った艶が"
+        "光と視線の向きで変わる（Cycles にはない）。色・ラフネス・IOR は Principled の値を莖の表面に使う",
+        default=False,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_igusa と同じ）
+    igusa_dir: EnumProperty(
+        name="莖の向き",
+        description="莖の軸の向き（オブジェクトの軸）。畳では短い辺の向き",
+        items=[("X", "X", "", 0), ("Y", "Y", "", 1), ("Z", "Z", "", 2)],
+        default="Y",
+    )
+    igusa_diameter: FloatProperty(
+        name="莖の太さ",
+        description="莖の太さ（オブジェクトの座標で）。莖ごとの色のばらつきの単位。い草はおよそ 1〜1.5 mm",
+        subtype="DISTANCE", default=0.0013, min=0.00001, soft_max=0.005,
+    )
+    igusa_me: FloatProperty(
+        name="目の幅",
+        description="目（経糸の間隔）の幅。経糸のところで莖が沈んで筋になる。京間の畳はおよそ 1.5 cm",
+        subtype="DISTANCE", default=0.015, min=0.0001, soft_max=0.05,
+    )
+    igusa_depth: FloatProperty(
+        name="目のくぼみ",
+        description="経糸のところで莖が沈む強さ（莖の傾き。1 で最大 34°）。0 でなし",
+        default=0.5, min=0.0, max=1.0,
+    )
+    igusa_var: FloatProperty(
+        name="色のばらつき",
+        description="莖ごとの明るさと緑みのばらつき（と莖の向きのわずかなゆがみ）。0 でなし",
+        default=0.2, min=0.0, max=1.0,
     )
 
 
@@ -880,6 +914,32 @@ class MATERIAL_PT_blendrt_washi(BlendrtPanel, bpy.types.Panel):
         layout.label(text="拡散透過（Translucent）のある BSDF だけに効きます", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
+    bl_label = "い草（blendrt）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_igusa", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_igusa
+        layout.prop(b, "igusa_dir")
+        layout.prop(b, "igusa_diameter")
+        layout.prop(b, "igusa_me")
+        layout.prop(b, "igusa_depth")
+        layout.prop(b, "igusa_var")
+        layout.label(text="拡散と誘電体のスペキュラーだけを使います（金属・ガラス・コート・シーンは使わない）", icon="INFO")
+
+
 class WORLD_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
     bl_label = "ボリューム"
     bl_context = "world"
@@ -1249,6 +1309,7 @@ classes = (
     MATERIAL_PT_blendrt_volume,
     MATERIAL_PT_blendrt_settings,
     MATERIAL_PT_blendrt_washi,
+    MATERIAL_PT_blendrt_igusa,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

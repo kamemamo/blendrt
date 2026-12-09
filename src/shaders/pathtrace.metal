@@ -118,6 +118,7 @@ struct GMaterial {
     uint4  reg2;        // ノードプログラムの値: 接線, 異方性, 回転, 葉の重み
     uint4  mix;         // 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。葉の重みは film.w か reg2.w
     float4 washi;       // 和紙（段階 33、SF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ, z 繊維のむらの強さ, w 繊維の長さ（m）
+    float4 igusa;       // い草（段階 34、SF_IGUSA のとき）: x 莖の太さ（m）, y 目の幅（m）, z 目のくぼみ, w 色のばらつき
 };
 
 struct GTexture {
@@ -611,6 +612,7 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 #define SF_TRANSLUCENT 256u  // Surf.flags: Translucent ノード（ベースカラーを裏へ通す色にする。段階 30）
 #define SF_DTRANS 512u       // Surf.flags: 拡散透過（段階 31）。裏へ通す色はスペキュラーティントの場所にある
 #define SF_WASHI 1024u       // Surf.flags: 和紙（段階 33）。まっすぐ抜ける割合を film_t、広がりの κ を film_ior の場所に入れる
+#define SF_IGUSA 2048u       // Surf.flags: い草（段階 34）。bit 12-13 に莖の向きの軸（オブジェクト）。莖の軸（ワールド）は T に入れる
 struct Surf {
     float3 base;
     float  metallic;
@@ -1207,6 +1209,46 @@ inline float3 vmf_sample(float3 mu, float k, float2 u) {
     return normalize(a * (st * cos(ph)) + b * (st * sin(ph)) + mu * (1.0f - t));
 }
 
+// ---------------------------------------------------------------------------
+// い草（段階 34）: 面を、横に並んだい草の莖（半径の等しい円柱が接して並ぶ層）として描く。
+// 莖の軸 t（BsdfCtx の tg）、莖の並ぶ向き b（bg）、層の法線 n（n_out。ガラスの枠の場所で、い草では使わない）。
+// 向き v の、断面（t に垂直な面）の中での角度を ψ = atan2(v·b, v·n) とし、莖の円周の点を層の法線からの角度 φ で表す
+// （その点の法線 N(φ) = cosφ n + sinφ b、N·v = |v'| cos(φ − ψ)、|v'| は v の断面への射影の長さ）。
+// 向き ψ から見える（照らされる）のは、どの莖でも φ ∈ igusa_arc(ψ): 莖の輪郭から、隣の莖に隠れる所までで、
+// 射影の幅は莖の間隔 2r の cosψ 倍（層の下は見えない）。面の BSDF は、見えて照らされる弧の上で、莖の表面の BSDF
+// （Principled の拡散と誘電体のスペキュラー）を射影の幅で平均したもの（1 回目の反射。莖の間の 2 回目からは igusa_eval で
+// 歩いて足す）:
+//   f·cos = 1 / (2 wo·n) ∫ [ ρ/π w_d(N·wo) (N·wi)(N·wo) + w_s(N·wo) F(h·wo) D(N·h) G(N·wo, N·wi) / 4 ] dφ
+// ---------------------------------------------------------------------------
+inline float2 igusa_arc(float psi) {
+    float e = asin(clamp(2.0f * cos(psi) - 1.0f, -1.0f, 1.0f));
+    return psi >= 0.0f ? float2(psi - 0.5f * PI, psi + e) : float2(psi - e, psi + 0.5f * PI);
+}
+
+// 莖の表面の、Principled の誘電体スペキュラー層（bsdf_setup の has_spec のところと同じ式）。N·wo ごとに求め直す:
+// ws はスペキュラーの重み（多重散乱の補正込み）、wdf は拡散に掛ける重み（スペキュラー層のアルベドの残り）
+inline void igusa_layer(thread const BsdfCtx& c, Surf sf, float nov, thread float3& ws, thread float& wdf) {
+    ws = 0.0f; wdf = 1.0f;
+    float eta_s = c.eta_spec;
+    if (eta_s == 1.0f) return;
+    nov = max(nov, 1e-4f);
+    float m = 0.0f;
+    float3 spec_ms = 1.0f;
+    if ((sf.flags & SF_NO_MS) == 0u) {
+        float3 Fss = mix(c.f0_spec, float3(1.0f),
+                         saturate(((eta_s < 1.0f ? 0.997118f + eta_s * (0.1014f - eta_s * (0.965241f + eta_s * 0.130607f))
+                                                 : (eta_s - 1.0f) / (4.08567f + 1.00071f * eta_s)) - F0_from_ior(eta_s))
+                                  / max(1.0f - F0_from_ior(eta_s), 1e-6f)));
+        m = ggx_ms_missing(c.tab, c.rough, nov);
+        spec_ms = ggx_ms_factor(c.tab, c.rough, nov, Fss);
+    }
+    float z = sqrt(abs((eta_s - 1.0f) / (eta_s + 1.0f)));
+    float s = lut3(c.tab + TAB_GGX_GEN_SCHLICK_IOR_S, c.rough, sqrt(nov), z, 32, 32, 32);
+    float3 alb = mix(c.f0_spec, float3(1.0f), s);
+    ws = spec_ms;
+    wdf = max(1.0f - luminance(spec_ms / (1.0f + m) * max3(alb)), 0.0f);
+}
+
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
@@ -1420,12 +1462,261 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     if (sum <= 0.0f) { pd = 1.0f; sum = 1.0f; }
     c.p[L_DIFFUSE] = pd / sum; c.p[L_SPEC] = ps / sum; c.p[L_METAL] = pm / sum;
     c.p[L_GLASS] = pg / sum; c.p[L_COAT] = pc / sum; c.p[L_SSS] = pss / sum; c.p[L_SHEEN] = psh / sum;
+    if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) {
+        // い草（段階 34）: 莖の軸 t（Surf.T。目のくぼみで層から傾く）、並ぶ向き b = n × t、層の法線 n' = t × b
+        float3 Tt = normalize(sf.T);
+        float3 bb = cross(c.nd, Tt);
+        if (length(bb) < 1e-6f) make_frame(c.nd, Tt, bb);
+        c.tg = Tt;
+        c.bg = normalize(bb);
+        c.n_out = cross(c.tg, c.bg);
+        c.film_t = 0.0f; c.film_ior = 0.0f;
+        // ローブの選び方は層の法線での重みで決める（拡散かスペキュラーか。莖の上の点は igusa_sample で選ぶ）
+        float3 ws;
+        float wdf;
+        igusa_layer(c, sf, dot(c.n_out, wo), ws, wdf);
+        float pd2 = wdf * max(luminance(sf.base), 0.05f);
+        float ps2 = c.eta_spec != 1.0f ? max(1.0f - wdf, 0.02f) : 0.0f;
+        for (int i = 0; i < NLOBE; i++) { c.w[i] = 0.0f; c.p[i] = 0.0f; }
+        c.w[L_DIFFUSE] = wdf; c.w[L_SPEC] = ps2 > 0.0f ? 1.0f : 0.0f;
+        c.p[L_DIFFUSE] = pd2 / (pd2 + ps2); c.p[L_SPEC] = ps2 / (pd2 + ps2);
+    }
     return c;
+}
+
+// 莖の上の点（法線 N）の BSDF（Principled の拡散と誘電体のスペキュラー）: f·(N·wi) と、局所のサンプリング
+// （確率 p[L_DIFFUSE] で余弦、残りで GGX の可視法線）の pdf
+inline float3 igusa_point(thread const BsdfCtx& c, Surf sf, float3 N, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    float co = dot(N, wo), ci = dot(N, wi);
+    if (co <= 1e-6f || ci <= 0.0f) return 0.0f;
+    float3 ws;
+    float wdf;
+    igusa_layer(c, sf, co, ws, wdf);
+    float3 h = normalize(wo + wi);
+    float ch = dot(N, h), al = c.ax;
+    float D = ggx_D(float3(sqrt(max(1.0f - ch * ch, 0.0f)), 0.0f, ch), al, al);
+    float lo = ggx_lambda(float3(sqrt(max(1.0f - co * co, 0.0f)), 0.0f, co), al, al);
+    float li = ggx_lambda(float3(sqrt(max(1.0f - ci * ci, 0.0f)), 0.0f, ci), al, al);
+    pdf = c.p[L_DIFFUSE] * ci * INV_PI + c.p[L_SPEC] * D / ((1.0f + lo) * 4.0f * co);
+    return max(sf.base, 0.0f) * (INV_PI * wdf * ci) + ws * spec_fresnel(c, dot(h, wo)) * (D / ((1.0f + lo + li) * 4.0f * co));
+}
+
+// 莖の上の点の局所のサンプリング（ul でローブ、u で向き）
+inline float3 igusa_dir(thread const BsdfCtx& c, float3 N, float3 wo, float ul, float2 u) {
+    float3 t, b;
+    make_frame(N, t, b);
+    if (ul < c.p[L_DIFFUSE]) {
+        float2 d = sample_disk(u);
+        return normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), t, b, N));
+    }
+    float3 wl = to_local(wo, t, b, N);
+    if (wl.z <= 0.0f) return 0.0f;
+    return normalize(to_world(reflect(-wl, ggx_sample_vndf(wl, c.ax, u)), t, b, N));
+}
+
+// 断面（莖の半径を 1、中心 (0, 0)、隣は (±2, 0)）で、莖の点 φ から向き (ex, ey)（d の断面への射影）へ出る光線が
+// 隣の莖に当たるか。当たれば、その莖の上の点の角度を返す（莖は接しているので、下へ向かう光線は必ず隣に当たる）
+inline bool igusa_hit(float phi, float ex, float ey, thread float& phi2) {
+    float l = sqrt(ex * ex + ey * ey);
+    if (l < 1e-6f) return false;   // 莖に沿った向き
+    ex /= l; ey /= l;
+    float qx = sin(phi) - (ex >= 0.0f ? 2.0f : -2.0f), qy = cos(phi);
+    float B = ex * qx + ey * qy, disc = B * B - (qx * qx + qy * qy - 1.0f);
+    if (ey > 0.0f && (disc <= 0.0f || B >= 0.0f)) return false;
+    float t = -B - sqrt(max(disc, 0.0f));
+    phi2 = atan2(qx + t * ex, qy + t * ey);
+    return true;
+}
+
+inline float ig_rnd(thread uint& s) {
+    s = hash_u(s + 0x9e3779b9u);
+    return float(s >> 8) * (1.0f / 16777216.0f);
+}
+
+// 莖の間の跳ね返り（2 回目から。段階 34）の数え方: 見える弧の上で射影の幅に比例して選んだ点 φ0 から、局所の BSDF で
+// 向きを選んで光線を飛ばし、隣の莖に当たるたびにまた選ぶ（断面の 2 次元の幾何で当たる点を求める）。評価では、当たった
+// 点ごとに wi の向きの寄与（その点が wi から照らされる弧にあれば）を足す（重みの期待値が 2 回目からの f·cos）。
+// 乱数は向きから作る（評価には乱数の引数がないため）。サンプリングでは、抜け出た向きをそのまま wi にする
+#define IG_WALK 32
+
+// い草の層の評価（段階 34。式は igusa_arc の注釈）。照らされて見える弧の上の拡散は 4 点の Gauss-Legendre
+// （スペキュラー層の残りが N·wo で変わるので閉じた式にしない）、スペキュラーは GGX の山を平らにする置き換えをして
+// 積分する。pdf は igusa_sample の選び方（見える弧の上で射影の幅に比例して φ を選び、その点の法線で余弦か GGX の
+// 可視法線から選ぶ）の、φ について積分した密度（拡散は閉じた式）
+inline float3 igusa_eval1(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    float3 B = c.bg, N = c.n_out;
+    float ox = dot(wo, B), oy = dot(wo, N), ix = dot(wi, B), iy = dot(wi, N);
+    if (oy <= 1e-4f || iy <= 0.0f) return 0.0f;
+    float po = atan2(ox, oy), pi2 = atan2(ix, iy);
+    float lo = sqrt(ox * ox + oy * oy), li = sqrt(ix * ix + iy * iy);
+    float2 ao = igusa_arc(po), ai = igusa_arc(pi2);
+    float a = max(ao.x, ai.x), b = min(ao.y, ai.y);
+    float3 h = normalize(wo + wi);
+    float hx = dot(h, B), hy = dot(h, N);
+    float lh2 = hx * hx + hy * hy;
+    float ph = atan2(hx, hy);
+    float al = c.ax;
+    float3 f = 0.0f;
+    float3 wsp = 0.0f;
+    if (b > a) {
+        // 拡散: ∫ (N·wi)(N·wo) dφ は閉じた式。スペキュラー層の残り（N·wo でゆっくり変わる）は弧の中央の N·wo で求める
+        const float gx[4] = {-0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f};
+        const float gw[4] = {0.34785485f, 0.65214515f, 0.65214515f, 0.34785485f};
+        float m = 0.5f * (a + b), r = 0.5f * (b - a), sd = 0.0f;
+        float wdf;
+        for (int k = 0; k < 4; k++) {
+            float p = m + r * gx[k];
+            float co = lo * cos(p - po), ci = li * cos(p - pi2);
+            float3 ws;
+            igusa_layer(c, sf, co, ws, wdf);
+            sd += gw[k] * wdf * max(ci, 0.0f) * max(co, 0.0f);
+        }
+        f += max(sf.base, 0.0f) * (INV_PI * sd * r);
+        // スペキュラーの重み（多重散乱の補正）は、ハイライトの中心の N·wo で求める
+        igusa_layer(c, sf, lo * cos(clamp(ph, a, b) - po), wsp, wdf);
+    }
+    // スペキュラー: φ = φh + atan(β tan u) と置き換えて GGX の山を平らにし（β は α と、莖の法線を h に一番近づけたときの
+    // tanθ_h から）、見える弧のうち N·h > 0 の範囲を、照らされる弧の端で 3 つまでに分けて各 6 点の Gauss-Legendre
+    const float hx6[3] = {0.23861919f, 0.66120939f, 0.93246951f};
+    const float hw6[3] = {0.46791393f, 0.36076157f, 0.17132449f};
+    float t2 = (1.0f - lh2) / max(lh2, 1e-8f);
+    float be = sqrt(al * al + t2);
+    float v0 = max(ao.x, ph - 0.5f * PI), v1 = min(ao.y, ph + 0.5f * PI);
+    float sph = sin(ph), cph = cos(ph);
+    float se = 0.0f, sp = 0.0f;
+    if (v1 > v0) {
+        float ca = clamp(a, v0, v1), cb = clamp(max(a, b), v0, v1);
+        float ub[4];
+        float vv[4] = {v0, ca, cb, v1};
+        for (int j = 0; j < 4; j++) ub[j] = atan(tan(clamp(vv[j] - ph, -0.5f * PI + 1e-5f, 0.5f * PI - 1e-5f)) / be);
+        for (int j = 0; j < 3; j++) {
+            if (ub[j + 1] - ub[j] <= 1e-7f) continue;
+            bool lit = j == 1;
+            float m = 0.5f * (ub[j] + ub[j + 1]), r = 0.5f * (ub[j + 1] - ub[j]);
+            float e = 0.0f, q = 0.0f;
+            for (int k = 0; k < 6; k++) {
+                float uu = m + r * (k < 3 ? -hx6[2 - k] : hx6[k - 3]);
+                float wk = hw6[k < 3 ? 2 - k : k - 3];
+                float su = sin(uu), cu = cos(uu);
+                // p = φh + δ、tanδ = β tan u（sin・cos は回転で求める）
+                float q2 = cu * cu + be * be * su * su, rq = rsqrt(q2);
+                float cd = cu * rq, sdl = be * su * rq;
+                float jac = be / q2;
+                float sn = sph * cd + cph * sdl, cs = cph * cd - sph * sdl;
+                float co = ox * sn + oy * cs, ci = ix * sn + iy * cs, ch = hx * sn + hy * cs;
+                if (co <= 0.0f || ch <= 0.0f) continue;
+                float D = ggx_D(float3(sqrt(max(1.0f - ch * ch, 0.0f)), 0.0f, ch), al, al) * jac;
+                float lmo = ggx_lambda(float3(sqrt(max(1.0f - co * co, 0.0f)), 0.0f, co), al, al);
+                q += wk * D / (1.0f + lmo);
+                if (lit && ci > 0.0f) e += wk * D / (1.0f + lmo + ggx_lambda(float3(sqrt(max(1.0f - ci * ci, 0.0f)), 0.0f, ci), al, al));
+            }
+            se += e * r;
+            sp += q * r;
+        }
+    }
+    float inv = 0.5f / oy;
+    f += wsp * spec_fresnel(c, dot(h, wo)) * (0.25f * se);
+    f *= inv;
+    // pdf: 拡散は ∫ (N·wo)(N·wi) / π dφ を見える弧と N·wi > 0 の範囲で（閉じた式）
+    float d0 = max(ao.x, pi2 - 0.5f * PI), d1 = min(ao.y, pi2 + 0.5f * PI);
+    float pdd = 0.0f;
+    if (d1 > d0) {
+        float cd = cos(po - pi2);
+        pdd = lo * li * (0.5f * (d1 - d0) * cd + 0.25f * (sin(2.0f * d1 - po - pi2) - sin(2.0f * d0 - po - pi2)));
+    }
+    pdf = inv * (c.p[L_DIFFUSE] * INV_PI * max(pdd, 0.0f) + c.p[L_SPEC] * 0.25f * sp);
+    // MIS の pdf: 跳ね返ってから抜け出る向きの分を、層の法線のまわりの余弦で近似して混ぜる（サンプリングの重みは
+    // 歩いた重みそのものなので、この pdf は MIS の重みにだけ効き、値は偏らない）
+    pdf = 0.8f * pdf + 0.2f * iy * INV_PI;
+    return f;
+}
+
+inline float3 igusa_eval(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, thread float& pdf) {
+    float3 f = igusa_eval1(c, sf, wo, wi, pdf);
+    if (!(pdf > 0.0f)) return f;
+    float3 B = c.bg, N = c.n_out;
+    float ox = dot(wo, B), oy = dot(wo, N);
+    float po = atan2(ox, oy);
+    float2 ao = igusa_arc(po), ai = igusa_arc(atan2(dot(wi, B), dot(wi, N)));
+    uint rs = hash_u(as_type<uint>(wo.x) ^ hash_u(as_type<uint>(wo.y) ^ hash_u(as_type<uint>(wi.x) ^ hash_u(as_type<uint>(wi.z)))));
+    float phi = po + asin(clamp(mix(sin(ao.x - po), sin(ao.y - po), ig_rnd(rs)), -1.0f, 1.0f));
+    float3 w = wo, beta = 1.0f, fms = 0.0f;
+    for (int k = 0; k < IG_WALK; k++) {
+        float3 Np = cos(phi) * N + sin(phi) * B;
+        float ul = ig_rnd(rs);
+        float2 u2 = float2(ig_rnd(rs), ig_rnd(rs));
+        float3 d = igusa_dir(c, Np, w, ul, u2);
+        float pl;
+        float3 fl = igusa_point(c, sf, Np, w, d, pl);
+        if (!(pl > 0.0f) || max3(fl) <= 0.0f) break;
+        beta *= fl / pl;
+        float phi2;
+        if (!igusa_hit(phi, dot(d, B), dot(d, N), phi2)) break;
+        phi = phi2;
+        w = -d;
+        if (phi >= ai.x && phi <= ai.y) {
+            float pd2;
+            fms += beta * igusa_point(c, sf, cos(phi) * N + sin(phi) * B, w, wi, pd2);
+        }
+        if (k >= 2) {
+            float q = min(max3(beta), 0.95f);
+            if (ig_rnd(rs) >= q) break;
+            beta /= q;
+        }
+    }
+    return f + fms;
+}
+
+// い草の層のサンプリング: 見える弧の上で射影の幅に比例して莖の点 φ を選び（ローブを選んだ乱数の残りで）、その点の
+// 法線で拡散なら余弦、スペキュラーなら GGX の可視法線から選ぶ。隣の莖に隠れる向きもそのまま評価する（値が 0 か小さい）
+inline bool igusa_sample(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, float ul,
+                         thread float3& wi, thread float3& f, thread float& pdf, thread int& lobe) {
+    float3 B = c.bg, N = c.n_out;
+    float ox = dot(wo, B), oy = dot(wo, N);
+    if (oy <= 1e-4f) return false;
+    float po = atan2(ox, oy);
+    float2 ao = igusa_arc(po);
+    float pd = c.p[L_DIFFUSE];
+    bool dif = ul < pd;
+    lobe = dif ? L_DIFFUSE : L_SPEC;
+    float uf = dif ? ul / max(pd, 1e-8f) : (ul - pd) / max(1.0f - pd, 1e-8f);
+    float phi = po + asin(clamp(mix(sin(ao.x - po), sin(ao.y - po), saturate(uf)), -1.0f, 1.0f));
+    uint rs = hash_u(as_type<uint>(u.x) ^ hash_u(as_type<uint>(u.y) ^ hash_u(as_type<uint>(ul))));
+    float3 w = wo, beta = 1.0f, d = 0.0f;
+    bool out = false;
+    for (int k = 0; k < IG_WALK; k++) {
+        float3 Np = cos(phi) * N + sin(phi) * B;
+        // 1 回目はローブを選んだ乱数（dif）と u、2 回目からは作った乱数で選ぶ
+        float ulk = k == 0 ? (dif ? 0.0f : 1.0f) : ig_rnd(rs);
+        float2 uk = k == 0 ? u : float2(ig_rnd(rs), ig_rnd(rs));
+        d = igusa_dir(c, Np, w, ulk, uk);
+        float pl;
+        float3 fl = igusa_point(c, sf, Np, w, d, pl);
+        if (!(pl > 0.0f) || max3(fl) <= 0.0f) return false;
+        beta *= fl / pl;
+        float phi2;
+        if (!igusa_hit(phi, dot(d, B), dot(d, N), phi2)) { out = true; break; }
+        phi = phi2;
+        w = -d;
+        if (k >= 2) {
+            float q = min(max3(beta), 0.95f);
+            if (ig_rnd(rs) >= q) return false;
+            beta /= q;
+        }
+    }
+    if (!out || dot(d, N) <= 0.0f || dot(d, c.ng) <= 0.0f) return false;
+    wi = d;
+    igusa_eval1(c, sf, wo, wi, pdf);
+    f = beta * pdf;
+    return pdf > 0.0f && max3(f) > 0.0f;
 }
 
 // 評価: f（各ローブの法線との cos 項を含む。拡散・シーンは nd、ほかは n）と混合 pdf
 // slobe: BSDF サンプリングで選んだローブ（-1 = 光源サンプリングなどの評価）
 inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf, int slobe = -1) {
+    if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_eval(c, sf, wo_w, wi_w, pdf);
     float3 f = 0.0f;
     pdf = 0.0f;
     // Cycles と同じく、評価では幾何法線を見ない（なめらかな法線の側だけで決め、幾何の面の裏へ光が漏れるのを許す。
@@ -1565,6 +1856,7 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
 // サンプリング: 方向を返す。lobe に種類、pdf に混合 pdf、f に評価値
 inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u, float ul,
                         thread float3& wi_w, thread float3& f, thread float& pdf, thread int& lobe) {
+    if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_sample(c, sf, wo_w, u, ul, wi_w, f, pdf, lobe);
     // ローブ選択
     float acc = 0.0f;
     lobe = L_DIFFUSE;
@@ -1934,6 +2226,39 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             sf.base = max(R + T - Tm, 0.0f);
             sf.spec_tint = Tm;
             sf.film_t = pow(saturate(sf.film_t), m);
+        }
+    }
+    if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) {
+        // い草（段階 34）: 莖ごとの色とゆがみ、目（経糸）のくぼみで傾く莖の軸。オブジェクトの座標で、莖の軸に沿った v と
+        // 莖の並ぶ向きの u（幾何法線に一番近い軸と莖の軸を除いた軸）
+        float4 gp = s.mats[h.leaf].igusa;
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p);
+        float3 on = obj_normal(O, h.ng);
+        float3 an = abs(on);
+        uint nax = an.x >= an.y && an.x >= an.z ? 0u : an.y >= an.z ? 1u : 2u;
+        uint tax = (sf.flags >> 12) & 3u;
+        if (tax == nax || tax > 2u) {
+            sf.flags &= ~SF_IGUSA;   // 莖が面に立つ向き: ふつうの BSDF にする
+        } else {
+            uint uax = 3u - tax - nax;
+            int si = int(floor(q[uax] / gp.x));
+            uint hs = hash_u(uint(si) * 0x9e3779b9u + 0x7f4a7c15u);
+            uint hs2 = hash_u(hs);
+            float r1 = float(hs & 0xffffu) * (1.0f / 65536.0f), r2 = float(hs >> 16) * (1.0f / 65536.0f);
+            float r3 = float(hs2 & 0xffffu) * (1.0f / 65536.0f);
+            // 莖ごとの明るさと緑み
+            sf.base *= (1.0f + 0.5f * gp.w * (2.0f * r1 - 1.0f)) * float3(1.0f, 1.0f + 0.25f * gp.w * (2.0f * r2 - 1.0f), 1.0f);
+            // 目: 経糸の線（v が目の幅の整数倍）のところで莖が沈む（幅が目の 0.12 倍のガウスの形のくぼみの勾配で傾く）
+            float v = q[tax];
+            float x = (v - gp.y * round(v / gp.y)) / (0.12f * gp.y);
+            float tilt = gp.z * 0.6f * x * exp(0.5f * (1.0f - x * x));
+            float yaw = 0.15f * gp.w * (2.0f * r3 - 1.0f);   // 莖の向きのゆがみ（色のばらつき 0.2 で ±1.7°）
+            float3 et = 0.0f, eu = 0.0f, en = 0.0f;
+            et[tax] = 1.0f; eu[uax] = 1.0f; en[nax] = on[nax] >= 0.0f ? 1.0f : -1.0f;
+            sf.T = normalize(obj_dir(O, et * cos(tilt) + en * sin(tilt) + eu * yaw));
         }
     }
     return sf;

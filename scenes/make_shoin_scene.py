@@ -4,8 +4,10 @@
 # 部屋の中には太陽の光が直接は入らず、障子の和紙を透かした光と、その照り返しだけで明るくなる。
 # 段階 33: 障子紙の反射と透過を市販の障子紙の測定値（可視光で反射 57%・透過 42% ほど）に合わせ、blendrt の「和紙」
 # （まっすぐ抜ける成分と繊維のむら）を入れる。
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi]]
+# 段階 34: 畳を blendrt の「い草」（並んだい草の莖の層。莖の丸みと隣の莖の影・照り返しの艶、目のくぼみ、莖ごとの色）にする。
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
+#   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 import bpy, os, math, sys
 from mathutils import Vector
 
@@ -13,6 +15,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 out_path = args[0] if args else os.path.join(here, "shoin.blend")
 use_washi = "nowashi" not in args[1:]
+use_igusa = "noigusa" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
@@ -71,7 +74,14 @@ def washi(name):
 
 
 def tatami(name):
-    """畳: い草の目（Wave の縞）で色を少し変える。縞は物体の x 方向に並ぶ"""
+    """畳: 長い辺が x で、い草の莖は短い辺（y）の向きに並ぶ。
+    い草（段階 34）: 莖の表面は少し艶のある Principled（ラフネス 0.35）で、莖の太さ 1.3 mm・目の幅 1.5 cm。
+    noigusa: 段階 33 までの、い草の目（Wave の縞）で色を少し変えたラフネス 0.55 の Principled"""
+    if use_igusa:
+        m = principled(name, (0.52, 0.47, 0.28), 0.35)
+        m["blendrt"] = {"use_igusa": 1, "igusa_dir": 1, "igusa_diameter": 0.0013, "igusa_me": 0.015,
+                        "igusa_depth": 0.5, "igusa_var": 0.2}
+        return m
     m = principled(name, (0.52, 0.47, 0.28), 0.55)
     nt = m.node_tree
     b = nt.nodes["Principled BSDF"]
