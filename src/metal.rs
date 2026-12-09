@@ -2079,20 +2079,38 @@ fn upload_textures(device: &ProtocolObject<dyn MTLDevice>, sc: &Scene) -> Result
     let mut env_marg = vec![0f32; 2];
     let mut env_cond = vec![0f32; 2];
     let mut env_pdf = vec![0f32; 1];
-    if let Some(sky) = &w.sky {
-        if let Some((ew, eh, m, c, p)) = sky_importance(sky, w.sky_sun[3] > 0.0) {
-            env_info = [ew, eh, 1, 0];
-            env_marg = m;
-            env_cond = c;
-            env_pdf = p;
+    // Cycles と同じく、ワールドが場所で変わる（環境テクスチャか空）ときだけ重点マップを作って光源として選ぶ。
+    // Sampling が None なら光源として選ばない（env_info.z = 2）。一様な色のワールドは一様に選ぶ（z = 0）
+    let varying = w.sky.is_some() || w.env_tex >= 0;
+    if varying && w.sampling == 0 {
+        env_info = [0, 0, 2, 0];
+    } else if varying {
+        // 大きさ: Manual なら Map Resolution。Auto は Cycles の device_update_background と同じく、
+        // 太陽の円盤で sun guiding する空なら 512×256、それ以外（環境テクスチャ・円盤の無い空）は
+        // 少なくとも 4096×2048（環境テクスチャはその画像の大きさと比べて大きい方）。
+        // 画像より細かいマップで Linear 補間の広がりを捉えるので、明るい画素の隣でとがった値が出ない
+        let (mw, mh) = if w.sampling == 2 {
+            (w.map_resolution as usize, (w.map_resolution / 2).max(1) as usize)
+        } else if w.sky.is_some() {
+            if w.sky_sun[3] > 0.0 { (512, 256) } else { (4096, 2048) }
+        } else {
+            let t = &sc.textures[w.env_tex as usize];
+            ((t.width as usize).max(4096), (t.height as usize).max(2048))
+        };
+        let map = match &w.sky {
+            Some(sky) => sky_importance(sky, w.sky_sun[3] > 0.0, mw, mh),
+            None => env_importance(&sc.textures[w.env_tex as usize], w.rotation_z, mw, mh),
+        };
+        match map {
+            Some((ew, eh, m, c, p)) => {
+                env_info = [ew, eh, 1, 0];
+                env_marg = m;
+                env_cond = c;
+                env_pdf = p;
+            }
+            // 真っ黒（Cycles は pdf 0 で、光源として選ばれない）
+            None => env_info = [0, 0, 2, 0],
         }
-    } else if w.env_tex >= 0 {
-        let t = &sc.textures[w.env_tex as usize];
-        let (ew, eh, m, c, p) = env_importance(t);
-        env_info = [ew, eh, 1, 0];
-        env_marg = m;
-        env_cond = c;
-        env_pdf = p;
     }
     Ok(TexState {
         texs: new_buffer(device, &gtex)?,
@@ -2402,14 +2420,14 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
     glights
 }
 
-/// 環境マップの重点サンプリング表: (幅, 高さ, 行の CDF, 行ごとの列 CDF, pdf_uv)
-fn env_importance(t: &crate::scene::Texture) -> (u32, u32, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let sw = t.width as usize;
-    let sh = t.height as usize;
-    let w = sw.clamp(1, 1024);
-    let h = sh.clamp(1, 512);
-    let px = |x: usize, y: usize| -> [f32; 3] {
-        let i = y * sw + x;
+/// 環境テクスチャの重点マップ（w×h の正距円筒、行 0 が上、向きの空間）。Cycles の shade_background_pixels と
+/// background_cdf と同じく、画素の中心の向きでワールドを評価し（GPU の env_eval と同じ回転と補間）、
+/// RGB の絶対値の平均 × sin θ にする
+fn env_importance(t: &crate::scene::Texture, rot: f32, w: usize, h: usize) -> Option<(u32, u32, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    use std::f32::consts::PI;
+    let (tw, th) = (t.width as i64, t.height as i64);
+    let fetch = |x: i64, y: i64| -> [f32; 3] {
+        let i = (y * tw + x) as usize;
         match &t.data {
             TexData::Hdr(p) => [p[i][0], p[i][1], p[i][2]],
             TexData::Ldr(p) => {
@@ -2422,35 +2440,53 @@ fn env_importance(t: &crate::scene::Texture) -> (u32, u32, Vec<f32>, Vec<f32>, V
             }
         }
     };
-    let mut lum = vec![0f32; w * h];
-    for y in 0..h {
-        let y0 = y * sh / h;
-        let y1 = ((y + 1) * sh / h).max(y0 + 1);
-        let v = 1.0 - (y as f32 + 0.5) / h as f32;
-        let sin_t = ((v - 0.5) * std::f32::consts::PI).cos();
-        for x in 0..w {
-            let x0 = x * sw / w;
-            let x1 = ((x + 1) * sw / w).max(x0 + 1);
-            let mut s = 0.0f32;
-            let mut n = 0.0f32;
-            for yy in y0..y1.min(sh) {
-                for xx in x0..x1.min(sw) {
-                    s += luminance(px(xx, yy)).max(0.0);
-                    n += 1.0;
-                }
-            }
-            lum[y * w + x] = (s / n.max(1.0) + 1e-4) * sin_t.max(0.0);
+    // pathtrace.metal の tex_sample_mode（mode 4: 横は繰り返し、縦はクランプ）と同じ
+    let sample = |u: f32, v: f32| -> [f32; 3] {
+        let fx = u * tw as f32;
+        let fy = (1.0 - v) * th as f32;
+        let wx = |x: i64| x.rem_euclid(tw);
+        let cy = |y: i64| y.clamp(0, th - 1);
+        if t.closest {
+            return fetch(wx(fx.floor() as i64), cy(fy.floor() as i64));
         }
+        let (fx, fy) = (fx - 0.5, fy - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (ax, ay) = (fx - x0, fy - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let (c00, c10) = (fetch(wx(x0), cy(y0)), fetch(wx(x0 + 1), cy(y0)));
+        let (c01, c11) = (fetch(wx(x0), cy(y0 + 1)), fetch(wx(x0 + 1), cy(y0 + 1)));
+        std::array::from_fn(|k| {
+            let a = c00[k] + (c10[k] - c00[k]) * ax;
+            let b = c01[k] + (c11[k] - c01[k]) * ax;
+            a + (b - a) * ay
+        })
+    };
+    let (cr, sr) = ((-rot).cos(), (-rot).sin());
+    let lum: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (u, v) = ((x as f32 + 0.5) / w as f32, 1.0 - (y as f32 + 0.5) / h as f32);
+            let (phi, th) = ((0.5 - u) * 2.0 * PI, (v - 0.5) * PI);
+            let d = [th.cos() * phi.cos(), th.cos() * phi.sin(), th.sin()];
+            // 回転（env_eval の rotate_z(d, -rotation_z)）→ 正距円筒の UV（dir_to_equirect）
+            let dl = [cr * d[0] - sr * d[1], sr * d[0] + cr * d[1], d[2]];
+            let tu = 0.5 - dl[1].atan2(dl[0]) * (0.5 / PI);
+            let tv = 0.5 + dl[2].clamp(-1.0, 1.0).asin() / PI;
+            let c = sample(tu - tu.floor(), tv);
+            (c[0].abs() + c[1].abs() + c[2].abs()) / 3.0 * th.cos().max(0.0)
+        })
+        .collect();
+    if !(lum.iter().map(|&v| v as f64).sum::<f64>() > 0.0) {
+        return None;
     }
-    importance_cdf(w, h, lum)
+    Some(importance_cdf(w, h, lum))
 }
 
-/// Sky Texture の重点サンプリング表。Cycles と同じく画素の中心で評価し、RGB の平均 × sin θ にする。
-/// 大きさも Cycles の自動の値（sun guiding のとき 512×256、ほかは 1024×512）。sun guiding のときは
-/// 太陽の円盤を除く（円盤は別に円錐から選ぶ）。行 0 が上
-fn sky_importance(sky: &crate::sky::Sky, sun_guiding: bool) -> Option<(u32, u32, Vec<f32>, Vec<f32>, Vec<f32>)> {
+/// Sky Texture の重点マップ（w×h、行 0 が上）。Cycles と同じく画素の中心で評価し、RGB の平均 × sin θ にする。
+/// sun guiding のときは太陽の円盤を除く（円盤は別に円錐から選ぶ）
+fn sky_importance(sky: &crate::sky::Sky, sun_guiding: bool, w: usize, h: usize) -> Option<(u32, u32, Vec<f32>, Vec<f32>, Vec<f32>)> {
     use std::f32::consts::PI;
-    let (w, h) = if sun_guiding { (512usize, 256usize) } else { (1024, 512) };
     let lum: Vec<f32> = (0..w * h)
         .into_par_iter()
         .map(|i| {

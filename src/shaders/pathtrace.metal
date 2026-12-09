@@ -470,13 +470,12 @@ inline float3 env_eval(constant Scene& s, constant Uniforms& U, float3 d) {
     return tex_sample_mode(s, int(U.misc.y) - 1, dir_to_equirect(dl), 4u).xyz * U.world.xyz;
 }
 
-// 重点マップの方向の立体角 pdf
+// 重点マップの方向の立体角 pdf。マップは向きの空間（環境テクスチャの回転を含めて Cycles と同じく評価したもの）
 inline float env_map_pdf(constant Scene& s, constant Uniforms& U, float3 d) {
-    if (U.env.z == 0u) {
+    if (U.env.z != 1u) {
         return 1.0f / (4.0f * PI);
     }
-    float3 dl = rotate_z(d, -U.world.w);
-    float2 uv = dir_to_equirect(dl);
+    float2 uv = dir_to_equirect(d);
     uint w = U.env.x, h = U.env.y;
     uint x = min(uint(uv.x * float(w)), w - 1);
     uint y = min(uint((1.0f - uv.y) * float(h)), h - 1);
@@ -497,7 +496,7 @@ inline uint upper_bound(device const float* cdf, uint n, float u) {
 }
 
 inline float3 env_map_sample(constant Scene& s, constant Uniforms& U, float2 u, thread float& pdf) {
-    if (U.env.z == 0u) {
+    if (U.env.z != 1u) {
         float z = 1.0f - 2.0f * u.x;
         float r = sqrt(max(0.0f, 1.0f - z * z));
         float phi = 2.0f * PI * u.y;
@@ -514,11 +513,15 @@ inline float3 env_map_sample(constant Scene& s, constant Uniforms& U, float2 u, 
     float fy = (u.y - m0) / max(m1 - m0, 1e-12f);
     float fx = (u.x - c0) / max(c1 - c0, 1e-12f);
     float2 uv = float2((float(col) + fx) / float(w), 1.0f - (float(row) + fy) / float(h));
-    float3 dl = equirect_to_dir(uv);
     float sin_t = cos((uv.y - 0.5f) * PI);
     float pdf_uv = s.env_pdf[row * w + col];
     pdf = sin_t > 1e-6f ? pdf_uv / (2.0f * PI * PI * sin_t) : 0.0f;
-    return rotate_z(dl, U.world.w);
+    return equirect_to_dir(uv);
+}
+
+// ワールドを光源として選ぶか（Cycles の背景光。World の Sampling が None か、場所で変わるのに真っ黒なら選ばない）
+inline bool env_light_on(constant Uniforms& U) {
+    return U.env.z != 2u && (U.misc.y != 0u || max3(U.world.xyz) > 0.0f);
 }
 
 // ワールドの太陽の円盤（Cycles の sun guiding）。円錐の中で一様に（Cycles の sample_uniform_cone）
@@ -2861,9 +2864,11 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
     if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
         // 環境光: 環境の重点サンプリングと位相関数のサンプリングを MIS で合わせる
         // （前方散乱が強いと位相関数が鋭くなり、環境だけで選ぶとばらつく）
+        // （ワールドを光源として選ばないときは、位相関数のサンプリングだけ）
+        bool env_nee = env_light_on(U);
         float2 ue = sp.next();
-        float pe;
-        float3 wi = env_sample(S, U, ue, pe);
+        float pe = 0.0f;
+        float3 wi = env_nee ? env_sample(S, U, ue, pe) : float3(0.0f, 0.0f, 1.0f);
         if (pe > 0.0f) {
             float ph = hg_phase(dot(rd, wi), g);
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, INFINITY, vs);
@@ -2878,7 +2883,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float pp = hg_phase(dot(rd, wp), g);
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wp, INFINITY, vs);
         if (max3(vis) > 0.0f) {
-            float3 ce = env_eval(S, U, wp) * vis * power_heuristic(pp, env_pdf(S, U, wp));
+            float3 ce = env_eval(S, U, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
             c += ce;
             if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
         }
@@ -3792,7 +3797,7 @@ inline void render_impl(
             }
             float3 le = env_eval(S, U, rd);
             float w = direct_w;
-            if (prev_pdf > 0.0f) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
+            if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * le * w;
             if (lg_on) lgo.add(U.pass.w, clamp_contrib(c, limit_hit));
             // サンの円盤
@@ -4030,8 +4035,10 @@ inline void render_impl(
                 // --- 環境光 ---
                 if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
                     float2 ue = sp.next();
-                    float pe;
-                    float3 wi = env_sample(S, U, ue, pe);
+                    // 光源として選ばないときは乱数だけ進める（pe = 0 で何もしない）
+                    float pe = 0.0f;
+                    float3 wi = float3(0.0f, 0.0f, 1.0f);
+                    if (env_light_on(U)) wi = env_sample(S, U, ue, pe);
                     if (pe > 0.0f) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);

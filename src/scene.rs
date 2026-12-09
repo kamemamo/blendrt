@@ -538,6 +538,10 @@ pub struct World {
     pub sky_tex: i32,
     /// 太陽の向きと円盤の半径（Cycles の sun guiding。w = 0 なら使わない）
     pub sky_sun: [f32; 4],
+    /// World の Sampling（Cycles の sampling_method）: 0 None（光源として選ばない）, 1 Auto, 2 Manual
+    pub sampling: u32,
+    /// Manual のときの重点マップの幅（Map Resolution。高さは半分）
+    pub map_resolution: u32,
 }
 
 /// ワールドが無いときの AO の距離（Cycles と同じく、どこまでも遮るものを探す）
@@ -1092,7 +1096,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4] },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024 },
     };
 
     if geo.tri_count() == 0 {
@@ -1151,7 +1155,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4] });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024 });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -2988,7 +2992,14 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         sky: None,
         sky_tex: -1,
         sky_sun: [0.0; 4],
+        sampling: 1,
+        map_resolution: 1024,
     };
+    {
+        let cy = cycles_props(w);
+        world.sampling = cy.get("sampling_method").map_or(1, |&v| v as u32).min(2);
+        world.map_resolution = cy.get("sample_map_resolution").map_or(1024, |&v| v.max(4.0) as u32);
+    }
     let Some(nt) = w.deref("nodetree") else { return world };
     // ボリューム（一様なものだけ。Cycles もワールドのボリュームでは属性を読まない）
     {
@@ -3028,11 +3039,17 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
                 world.env_tex = t;
                 world.color = [1.0; 3];
             }
-            // Mapping ノードの Z 回転だけ拾う
+            // Mapping ノードの Z 回転だけ拾う。rotation_z は「向きを −rotation_z 回してから画像を引く」角度。
+            // Point・Vector・Normal は向きを +回転 で回し、Texture は逆（−回転）に回す（Cycles の mapping）
             if let Src::Out(_, mp, _) = cx.resolve(efr, &src, "Vector") {
                 if node_idname(&mp) == "ShaderNodeMapping" {
                     if let Some(r) = socket_default(&mp, "Rotation", false) {
-                        world.rotation_z = r[2];
+                        let texture = mp.i32_or("custom1", 0) == 1;
+                        world.rotation_z = if texture { r[2] } else { -r[2] };
+                        let loc = socket_default(&mp, "Location", false).unwrap_or([0.0; 4]);
+                        if r[0] != 0.0 || r[1] != 0.0 || loc[..3].iter().any(|&v| v != 0.0) {
+                            cx.warn("ワールドの Mapping は Z 回転だけ使います（X・Y 回転と移動は無視）".into());
+                        }
                     }
                 }
             }
