@@ -17,6 +17,7 @@ mod mesh;
 mod modifiers;
 mod nodes;
 mod patch;
+pub mod polyfill;
 pub(crate) use nodes::XYZ_TO_REC709;
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};

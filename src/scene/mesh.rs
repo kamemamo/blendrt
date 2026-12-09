@@ -311,9 +311,10 @@ impl PolyMesh {
             let mi = self.face_mat[f] as usize;
             let mat = slots[mi.min(slots.len() - 1)];
             let corners: Vec<usize> = r.collect();
-            let pts: Vec<V3> = corners.iter().map(|&c| wp[self.corner_vert[c] as usize]).collect();
+            // Blender と同じ分け方（ローカル座標で。Cycles は Blender の corner_tris を使う）
+            let pts: Vec<V3> = corners.iter().map(|&c| self.pos[self.corner_vert[c] as usize]).collect();
             tris.clear();
-            triangulate(&pts, face_n[f], &mut tris);
+            super::polyfill::tessellate(&pts, &mut tris);
             for t in &tris {
                 let mut cs = [corners[t[0]], corners[t[1]], corners[t[2]]];
                 if flip {
@@ -357,9 +358,9 @@ impl PolyMesh {
                     continue;
                 }
                 let corners: Vec<usize> = r.collect();
-                let pts: Vec<V3> = corners.iter().map(|&c| wp[self.corner_vert[c] as usize]).collect();
+                let pts: Vec<V3> = corners.iter().map(|&c| self.pos[self.corner_vert[c] as usize]).collect();
                 tris.clear();
-                triangulate(&pts, face_n[f], &mut tris);
+                super::polyfill::tessellate(&pts, &mut tris);
                 for t in &tris {
                     let mut cs = [corners[t[0]], corners[t[1]], corners[t[2]]];
                     if flip {

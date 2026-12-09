@@ -248,8 +248,10 @@ fn classify(n_sharp: usize, vsharp: bool) -> Rule {
 
 pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
     let mut lv = base_level(pm, o);
-    for _ in 0..levels {
+    for i in 0..levels {
+        let sizes: Vec<usize> = (0..lv.nf()).map(|f| lv.face(f).len()).collect();
         lv = refine(&lv, o);
+        grid_order(&mut lv, &sizes, i == 0);
     }
     if o.limit {
         let corners = smooth_corners(&lv, o);
@@ -297,6 +299,32 @@ pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
         slots: pm.slots.take(),
         ..Default::default()
     };
+}
+
+/// 子の面の角の順番を Blender（OpenSubdiv の ptex の格子）と同じにする。四角形の三角形への分け方（0-2 の対角線）が
+/// 角の順番で決まるので、Cycles と同じ三角形にするのに要る。
+/// refine は子を「角 → 次の辺の点 → 面の点 → 前の辺の点」の順に作る。Blender は四角形の面全体を 1 つの格子にして、
+/// 子をその格子の小さい方の角から並べるので、角 k の子は 0・3・2・1 番めから始まる。四角形でない元の面は角ごとの
+/// 格子で、その角から始まる（refine の順のまま）。sizes は親の面の角の数、first は元の面を分けた段か
+fn grid_order(lv: &mut Level, sizes: &[usize], first: bool) {
+    let mut j = 0;
+    for &n in sizes {
+        for k in 0..n {
+            let s = if first && n != 4 { 0 } else { (4 - k % 4) % 4 };
+            if s != 0 {
+                let r = lv.face(j);
+                lv.cv[r.clone()].rotate_left(s);
+                lv.ce[r.clone()].rotate_left(s);
+                if !lv.fv.is_empty() {
+                    lv.fv[r.clone()].rotate_left(s);
+                }
+                for d in lv.cattrs.iter_mut() {
+                    d[r.clone()].rotate_left(s);
+                }
+            }
+            j += 1;
+        }
+    }
 }
 
 /// PolyMesh から細分化の段 0 を作る（辺の鋭さ・頂点の鋭さ・UV の値の番号）
