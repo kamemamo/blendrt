@@ -3266,7 +3266,9 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
                     // 放射照度 S を出す一様な円盤の放射輝度
                     let k = 1.0 / (std::f32::consts::PI * half.sin().powi(2));
                     gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
-                    gl.spot = [0.0, 0.0, half.cos(), 0.0];
+                    // w: 1 − cos(半角) を 2 sin²(半角 / 2) で求める（角度が小さいとき、float の 1 − cos は桁が落ちる。段階 33 の直し）
+                    let om = 2.0 * (half as f64 * 0.5).sin().powi(2);
+                    gl.spot = [0.0, 0.0, half.cos(), om as f32];
                 }
             }
             LightKind::Area => {
@@ -3600,8 +3602,8 @@ fn photon_setup(
         let dir = [l.dir[0], l.dir[1], l.dir[2]];
         let p = match l.pos[3] as i32 {
             1 => {
-                let cmax = l.spot[2];
-                let e = if cmax >= 0.9999999 { avg } else { avg * 2.0 * PI * (1.0 - cmax) };
+                let om = l.spot[3];
+                let e = if om <= 0.0 { avg } else { avg * 2.0 * PI * om };
                 e * PI * sum_r2
             }
             3 => {
@@ -3709,8 +3711,8 @@ fn ghost_sources(lights: &[GLight], u: &Uniforms, env_l: f32) -> Vec<[f32; 4]> {
         let dir = [l.dir[0], l.dir[1], l.dir[2]];
         let e = match l.pos[3] as i32 {
             1 => {
-                let cmax = l.spot[2];
-                let e = if cmax >= 0.999_999_9 { lum } else { lum * 2.0 * std::f32::consts::PI * (1.0 - cmax) };
+                let om = l.spot[3];
+                let e = if om <= 0.0 { lum } else { lum * 2.0 * std::f32::consts::PI * om };
                 e * front([-dir[0], -dir[1], -dir[2]])
             }
             ty => {

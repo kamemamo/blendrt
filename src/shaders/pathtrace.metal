@@ -130,7 +130,7 @@ struct GLight {
     float4 u;           // xyz U 軸（全長）, w 楕円フラグ
     float4 v;           // xyz V 軸（全長）, w 面積
     float4 strength;    // rgb 放射輝度（球・エリア・サン）または放射強度（半径 0 の点）
-    float4 spot;        // x cos(スポット半角), y スポットのぼかし幅, z cos(サン半角), w Soft Falloff（1 = 受ける点を向いた円盤）
+    float4 spot;        // x cos(スポット半角), y スポットのぼかし幅, z cos(サン半角), w Soft Falloff（1 = 受ける点を向いた円盤）。サンでは w = 1 − cos(半角)（0 = 角度なし）
     uint4  ext;         // x ライトツリーの光源番号（0xffffffff = 入っていない）, y ライトグループ（0 = なし）
     uint4  link;        // xy 照らすライトセット（64 bit）, zw 影を落とすシャドウセット（64 bit）
 };
@@ -328,6 +328,16 @@ inline float3 sample_cone(float2 u, float cos_max, float3 axis) {
     float3 t, b;
     make_frame(axis, t, b);
     return normalize(t * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + axis * cos_t);
+}
+
+// 円錐の中を一様に選ぶ。om = 1 − cos(半角) を直接受け取る（サンの小さな円盤で、1 − cos を float で引くと桁が落ちるため）
+inline float3 sample_cone_om(float2 u, float om, float3 axis) {
+    float t = u.x * om;                         // 1 − cosθ
+    float sin_t = sqrt(max(0.0f, t * (2.0f - t)));
+    float phi = 2.0f * PI * u.y;
+    float3 a, b;
+    make_frame(axis, a, b);
+    return normalize(a * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + axis * (1.0f - t));
 }
 
 inline float2 sample_disk(float2 u) {
@@ -2678,12 +2688,12 @@ inline bool sample_light(GLight L, float3 x, float3 n, float2 u, thread LightSam
     if (type == 1) {
         // サン
         float3 axis = -L.dir.xyz;
-        float cmax = L.spot.z;
-        if (cmax >= 0.9999999f) {
+        float om = L.spot.w;
+        if (om <= 0.0f) {
             ls.wi = axis; ls.pdf = 0.0f; ls.Li = L.strength.xyz;
         } else {
-            ls.wi = sample_cone(u, cmax, axis);
-            ls.pdf = 1.0f / (2.0f * PI * (1.0f - cmax));
+            ls.wi = sample_cone_om(u, om, axis);
+            ls.pdf = 1.0f / (2.0f * PI * om);
             ls.Li = L.strength.xyz;
         }
         ls.dist = INFINITY;
@@ -2852,11 +2862,13 @@ inline bool hit_light(GLight L, float3 o, float3 d, float tmax, float3 n, thread
 
 // サンを逃げたレイで評価
 inline bool hit_sun(GLight L, float3 d, thread float3& Le, thread float& pdf) {
-    float cmax = L.spot.z;
-    if (cmax >= 0.9999999f) return false;
-    if (dot(d, -L.dir.xyz) < cmax) return false;
+    float om = L.spot.w;
+    if (om <= 0.0f) return false;
+    // 1 − cos(d と軸の角度) = |d − 軸|² / 2（d は長さ 1）。内積と cos(半角) で比べると、小さな円盤で桁が落ちる
+    float3 e = d + L.dir.xyz;
+    if (0.5f * dot(e, e) > om) return false;
     Le = L.strength.xyz;
-    pdf = 1.0f / (2.0f * PI * (1.0f - cmax));
+    pdf = 1.0f / (2.0f * PI * om);
     return true;
 }
 
@@ -5187,12 +5199,12 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         int type = int(L.pos.w);
         if (type == 1) {
             // サン: 放射照度 E（円盤なら放射輝度 × 立体角）
-            float cmax = L.spot.z;
+            float om = L.spot.w;
             float3 ws = -L.dir.xyz;
             float3 E = L.strength.xyz;
-            if (cmax < 0.9999999f) {
-                ws = sample_cone(u1, cmax, ws);
-                E *= 2.0f * PI * (1.0f - cmax);
+            if (om > 0.0f) {
+                ws = sample_cone_om(u1, om, ws);
+                E *= 2.0f * PI * om;
             }
             d = -ws;
             float pa;
@@ -5560,12 +5572,12 @@ inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scen
         En = env_eval(S, U, ws) / pe;
         wd = -ws;
     } else if (type == 1) {
-        float cmax = L.spot.z;
+        float om = L.spot.w;
         float3 ws = -L.dir.xyz;
         En = L.strength.xyz;
-        if (cmax < 0.9999999f) {
-            ws = sample_cone(u1, cmax, ws);
-            En *= 2.0f * PI * (1.0f - cmax);
+        if (om > 0.0f) {
+            ws = sample_cone_om(u1, om, ws);
+            En *= 2.0f * PI * om;
         }
         wd = -ws;
     } else if (type == 3) {
