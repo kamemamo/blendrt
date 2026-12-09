@@ -472,6 +472,10 @@ pub struct Camera {
     pub blade_rotation: f32,
     /// 絞りの縦横比（1 より大きいと縦長のボケ）
     pub aperture_ratio: f32,
+    /// レンズの設計データで描く（段階 21。None なら Cycles と同じ薄いレンズ）
+    pub lens: Option<crate::lens::LensSpec>,
+    /// 用意したレンズ（Scene::prepare_lens が解像度とあわせて作る）
+    pub lens_gpu: Option<std::sync::Arc<crate::lens::LensGpu>>,
 }
 
 impl Camera {
@@ -492,7 +496,26 @@ impl Camera {
             blades: 0,
             blade_rotation: 0.0,
             aperture_ratio: 1.0,
+            lens: None,
+            lens_gpu: None,
         }
+    }
+
+    /// 画面の半幅・半高（透視は tan、平行投影はワールドの長さ）と、長い方の値。センサーフィットを入れる
+    pub fn half_extent(&self, width: u32, height: u32) -> (f32, f32, f32) {
+        let (wf, hf) = (width as f32, height as f32);
+        let horizontal = match self.sensor_fit {
+            1 => true,
+            2 => false,
+            _ => wf >= hf,
+        };
+        let s = if self.ortho {
+            self.ortho_scale * 0.5
+        } else {
+            let sensor = if self.sensor_fit == 2 { self.sensor_y } else { self.sensor_x };
+            0.5 * sensor / self.lens_mm
+        };
+        if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
     }
 
     /// Blender のビューポートの視点で置き換える。
@@ -518,6 +541,8 @@ impl Camera {
         self.shift = [sx * 0.5, sy * half_h / (2.0 * half_w)];
         self.clip_start = clip_start;
         self.aperture_radius = 0.0;
+        self.lens = None;
+        self.lens_gpu = None;
     }
 }
 
@@ -905,6 +930,49 @@ pub struct Scene {
     pub object_count: usize,
 }
 
+impl Scene {
+    /// カメラのレンズ（段階 21）を、解像度とピント・絞りにあわせて用意する。カメラと解像度が決まった後に呼ぶ。
+    /// 用意できなければ警告して、Cycles と同じ薄いレンズで描く
+    pub fn prepare_lens(&mut self) {
+        let cam = &mut self.camera;
+        cam.lens_gpu = None;
+        let Some(spec) = cam.lens.clone() else { return };
+        if cam.ortho {
+            self.warnings.push("平行投影のカメラにはレンズを使えないので、そのまま描きます".into());
+            return;
+        }
+        let (w, h) = (self.settings.width.max(1), self.settings.height.max(1));
+        let (hw, hh, hmax) = cam.half_extent(w, h);
+        let f = spec.focal_mm.max(1e-3) * 1e-3;
+        // シフトはフィルムの点を動かす（センサーを動かすのと同じ）ので、射出瞳の表はその分まで作る
+        let sx = (cam.shift[0] * 2.0 * hmax / hw).abs();
+        let sy = (cam.shift[1] * 2.0 * hmax / hh).abs();
+        let params = crate::lens::LensParams {
+            spec,
+            fstop: if cam.aperture_radius > 0.0 { Some(f / (2.0 * cam.aperture_radius)) } else { None },
+            focus: cam.focus_distance,
+            shape: crate::lens::StopShape {
+                blades: if cam.blades >= 3 { cam.blades } else { 0 },
+                rotation: cam.blade_rotation,
+                inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3),
+            },
+            film_half: [hw * f, hh * f],
+            film_extent: [hw * f * (1.0 + sx), hh * f * (1.0 + sy)],
+        };
+        match crate::lens::prepare(&params) {
+            Ok(g) => {
+                for wmsg in &g.warnings {
+                    if !self.warnings.contains(wmsg) {
+                        self.warnings.push(wmsg.clone());
+                    }
+                }
+                cam.lens_gpu = Some(std::sync::Arc::new(g));
+            }
+            Err(e) => self.warnings.push(format!("レンズを用意できないので、薄いレンズで描きます（{e:#}）")),
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 読み込み
 // ----------------------------------------------------------------------------
@@ -1178,6 +1246,20 @@ fn cycles_props(sc: &View) -> HashMap<String, f64> {
     out
 }
 
+/// ID のアドオンの設定のグループ（IDProperty。system_properties を先に見る）
+fn idprop_group<'a>(sc: &View<'a>, name: &str) -> Option<View<'a>> {
+    let id = sc.sub("id")?;
+    for key in ["system_properties", "properties"] {
+        let Some(root) = id.deref_as(key, "IDProperty") else { continue };
+        for g in idprop_children(&root) {
+            if g.string("name").as_deref() == Some(name) {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
 fn idprop_children<'a>(p: &View<'a>) -> Vec<View<'a>> {
     if p.i32_or("type", -1) != 6 {
         return vec![];
@@ -1363,7 +1445,56 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
         blades,
         blade_rotation,
         aperture_ratio,
+        lens: if ty == 0 { read_lens(ld, &ca, lens) } else { None },
+        lens_gpu: None,
     })
+}
+
+/// カメラデータのアドオンの設定（IDProperty "blendrt"）からレンズを読む（段階 21）
+fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::LensSpec> {
+    let g = idprop_group(ca, "blendrt")?;
+    let mut kind = 0;
+    let mut file = String::new();
+    let mut dispersion = true;
+    for p in idprop_children(&g) {
+        match p.string("name").as_deref() {
+            Some("lens_type") => kind = idprop_number(&p).unwrap_or(0.0) as u32,
+            Some("lens_dispersion") => dispersion = idprop_number(&p).unwrap_or(1.0) != 0.0,
+            Some("lens_file") if p.i32_or("type", -1) == 0 => {
+                file = p.sub("data").and_then(|d| d.deref_cstr("pointer")).unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+    let design = match kind {
+        0 => return None,
+        5 => {
+            if file.is_empty() {
+                ld.warn("レンズのファイルが指定されていないので、薄いレンズで描きます".into());
+                return None;
+            }
+            let path = ld.f.resolve_path(&file);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    ld.warn(format!("レンズのファイル {} を読めないので、薄いレンズで描きます（{e}）", path.display()));
+                    return None;
+                }
+            };
+            match crate::lens::parse(&text) {
+                Ok(mut d) => {
+                    d.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    d
+                }
+                Err(e) => {
+                    ld.warn(format!("レンズのファイル {} を読めないので、薄いレンズで描きます（{e:#}）", path.display()));
+                    return None;
+                }
+            }
+        }
+        k => crate::lens::preset(k)?,
+    };
+    Some(crate::lens::LensSpec { design, dispersion, focal_mm })
 }
 
 fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {

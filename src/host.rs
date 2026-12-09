@@ -235,6 +235,30 @@ impl HostScene {
         }
     }
 
+    /// カメラのレンズ（段階 21）: kind 1〜4 は組み込み、5 は text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ
+    pub fn set_lens(&mut self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32) {
+        let design = match kind {
+            0 => return,
+            5 => match crate::lens::parse(text) {
+                Ok(mut d) => {
+                    d.name = name.to_string();
+                    d
+                }
+                Err(e) => {
+                    self.warn(format!("レンズのファイル {name} を読めないので、薄いレンズで描きます（{e:#}）"));
+                    return;
+                }
+            },
+            k => match crate::lens::preset(k) {
+                Some(d) => d,
+                None => return,
+            },
+        };
+        if let Some(cam) = &mut self.camera {
+            cam.lens = Some(crate::lens::LensSpec { design, dispersion, focal_mm });
+        }
+    }
+
     /// マテリアルとワールドを .blend から読む
     pub fn load_materials(&mut self, path: &Path, world_name: Option<&str>) -> Result<()> {
         let f = BlendFile::open(path)?;

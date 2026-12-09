@@ -159,7 +159,19 @@ fn run() -> Result<()> {
         None => sc.settings.samples = sc.settings.samples.min(1024),
     }
 
+    sc.prepare_lens();
     print_summary(&sc, t_load.as_secs_f64());
+    if let (Some(l), Some(g)) = (&sc.camera.lens, &sc.camera.lens_gpu) {
+        println!(
+            "レンズ: {}（{} 面）焦点距離 {:.1} mm、F{:.2}、ピントの位置は近軸より {:+.3} mm{}",
+            l.design.name,
+            g.surf.len(),
+            g.efl * 1e3,
+            g.fstop,
+            g.focus_shift * 1e3,
+            if g.info2[1] > 0.0 { "、色収差あり" } else { "" }
+        );
+    }
     for w in &sc.warnings {
         eprintln!("警告: {w}");
     }

@@ -212,6 +212,15 @@ impl PyScene {
         })
     }
 
+    /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ
+    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0))]
+    fn set_lens(&self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32) -> PyResult<()> {
+        self.with(|h| {
+            h.set_lens(kind, text, name, dispersion, focal_mm);
+            Ok(())
+        })
+    }
+
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0))]
     fn set_light_fx(
@@ -362,6 +371,7 @@ impl PyRenderer {
         let (state, info) = py
             .detach(|| -> anyhow::Result<_> {
                 let (mut sc, lib) = host.into_scene()?;
+                sc.prepare_lens();
                 if flatten {
                     sc.flatten();
                 }

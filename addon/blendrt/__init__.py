@@ -24,7 +24,7 @@ import time
 import bpy
 import gpu
 import numpy as np
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
 from . import export
@@ -211,6 +211,31 @@ def render_window(scene, w, h):
 # ---------------------------------------------------------------------------
 # レンダーエンジン
 # ---------------------------------------------------------------------------
+
+
+class BlendrtCameraSettings(bpy.types.PropertyGroup):
+    """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
+
+    # 番号は .blend に残る値（CLI の scene.rs の read_lens と同じ）
+    lens_type: EnumProperty(
+        name="レンズ",
+        description="実在のレンズの設計データ（面の並び）を光線でたどって描く。収差・周辺減光・玉ボケの形が出る（Cycles にはない）",
+        items=(
+            ("NONE", "なし（薄いレンズ）", "Cycles と同じ理想的なレンズ", 0),
+            ("DGAUSS50", "ダブルガウス 50mm F2", "標準レンズの代表的な形（US 2,673,491）。色収差あり", 1),
+            ("WIDE22", "広角 22mm", "広角レンズ（Nakamura）", 2),
+            ("FISHEYE10", "魚眼 10mm", "魚眼レンズ（Muller）。強い樽型の歪み", 3),
+            ("TELE250", "望遠 250mm", "望遠レンズ（Sigler）", 4),
+            ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率・有効径 [・アッベ数]、mm）", 5),
+        ),
+        default="NONE",
+    )
+    lens_file: StringProperty(name="ファイル", subtype="FILE_PATH", description="レンズの設計データのファイル")
+    lens_dispersion: BoolProperty(
+        name="色収差",
+        default=True,
+        description="アッベ数のあるガラスで波長ごとに曲げる（色のにじみが出る。小さな光源ではノイズが増える）",
+    )
 
 
 class BlendrtRenderEngine(bpy.types.RenderEngine):
@@ -929,6 +954,34 @@ class WORLD_PT_blendrt_mist(BlendrtPanel, bpy.types.Panel):
         layout.prop(mist, "falloff", text="減衰")
 
 
+class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
+    bl_label = "レンズの設計（blendrt）"
+    bl_context = "data"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.camera is not None and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        cam = context.camera
+        st = cam.blendrt
+        col = layout.column()
+        col.prop(st, "lens_type")
+        if st.lens_type == "FILE":
+            col.prop(st, "lens_file")
+        if st.lens_type != "NONE":
+            col.prop(st, "lens_dispersion")
+            if cam.type != "PERSP":
+                col.label(text="透視投影のカメラだけで使えます", icon="ERROR")
+            else:
+                col.label(text="焦点距離・F 値・ピント・絞りの形はカメラの設定を使う", icon="INFO")
+                col.label(text="ビューポートは薄いレンズのまま（F12 で反映）")
+
+
 class DATA_PT_blendrt_light(BlendrtPanel, bpy.types.Panel):
     bl_label = "ライト"
     bl_context = "data"
@@ -1018,6 +1071,7 @@ def remove_compat():
 classes = (
     BlendrtPreferences,
     BlendrtSceneSettings,
+    BlendrtCameraSettings,
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
     RENDER_PT_blendrt_light_paths,
@@ -1036,6 +1090,7 @@ classes = (
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
+    DATA_PT_blendrt_camera_lens,
     DATA_PT_blendrt_light,
 )
 
@@ -1044,6 +1099,7 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.blendrt = PointerProperty(type=BlendrtSceneSettings)
+    bpy.types.Camera.blendrt = PointerProperty(type=BlendrtCameraSettings)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -1056,5 +1112,6 @@ def unregister():
         s.close()
     remove_compat()
     del bpy.types.Scene.blendrt
+    del bpy.types.Camera.blendrt
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

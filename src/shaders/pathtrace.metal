@@ -39,6 +39,7 @@ FEATURE(FC_FILM, 12)   // 透過フィルム・データパス
 FEATURE(FC_RT, 13)     // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
 FEATURE(FC_SKY, 14)    // Sky Texture（ワールド・マテリアル）
 FEATURE(FC_GABOR, 15)  // Gabor Texture
+FEATURE(FC_LENS, 16)   // レンズの設計データで描くカメラ
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -70,6 +71,12 @@ struct Uniforms {
     float4 sky[8];       // Sky Texture のワールド: sky.rs の Sky::p
     uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）
     float4 bg_sun;       // ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
+    float4 lens_film;    // レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
+    float4 lens_info;    // x 面の数（0 = レンズなし）, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化
+    float4 lens_info2;   // x 入射瞳の z（カメラの位置）, y 1 = 波長を選ぶ（色収差）
+    float4 lens_surf[24];  // 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
+    float4 lens_iv[6];     // 面ごとの 1/アッベ数（4 つずつ）
+    float4 lens_pupil[64]; // フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
 };
 
 struct GMaterial {
@@ -1840,6 +1847,79 @@ inline float2 sample_aperture(constant Uniforms& U, float2 u) {
 }
 
 // ---------------------------------------------------------------------------
+// レンズの設計データで描くカメラ（段階 21。lens.rs の Lens::trace_back と同じ計算）
+// レンズ座標: 光軸 z、シーン側 → フィルム側が +z、最初の面の頂点が z = 0。曲率半径は正なら中心がフィルム側
+// ---------------------------------------------------------------------------
+constant uint LENS_PUPIL_N = 64u;
+
+// 面 i のフィルム側の媒質の屈折率（lam > 0 なら波長ごと）
+inline float lens_ior(constant Uniforms& U, int i, float lam) {
+    float n = U.lens_surf[i].w;
+    if (n <= 1.0f) return 1.0f;
+    float iv = U.lens_iv[i >> 2][i & 3];
+    return (iv > 0.0f && lam > 0.0f) ? dispersive_ior(n, iv, lam) : n;
+}
+
+// 絞りの中か（q は絞りの半径を 1 とした位置。sample_aperture と同じ形: 羽根・回転・縦横比）
+inline bool lens_in_stop(constant Uniforms& U, float2 q) {
+    q.x /= U.lens.z;
+    float r2 = dot(q, q);
+    float n = U.lens.x;
+    if (n < 3.0f) return r2 <= 1.0f;
+    float sector = 2.0f * PI / n;
+    float phi = atan2(q.y, q.x) - U.lens.y;
+    float m = phi - sector * rint(phi / sector);
+    return sqrt(r2) * cos(m) <= cos(PI / n);
+}
+
+// フィルムの点 o から向き d（フィルム側からシーン側へ, d.z < 0）の光線を、後ろの面から順にたどる。
+// 有効径・絞りの外に出るか全反射したら false
+inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d, float lam) {
+    int n = int(U.lens_info.x);
+    for (int i = n - 1; i >= 0; i--) {
+        float4 sf = U.lens_surf[i];
+        float R = sf.y, ap = sf.z;
+        float3 p, nrm;
+        if (R == 0.0f) {
+            float t = (sf.x - o.z) / d.z;
+            if (!(t >= 0.0f)) return false;
+            p = o + t * d;
+            if (sf.w == 0.0f) {
+                // 絞り: 曲げずに、形の中だけを通す
+                if (!lens_in_stop(U, p.xy / U.lens_info.y)) return false;
+                o = p;
+                continue;
+            }
+            if (dot(p.xy, p.xy) > ap * ap) return false;
+            nrm = float3(0.0f, 0.0f, 1.0f);
+        } else {
+            float3 c = float3(0.0f, 0.0f, sf.x + R);
+            float3 oc = o - c;
+            float b = dot(oc, d);
+            float cc = dot(oc, oc) - R * R;
+            float disc = b * b - cc;
+            if (disc < 0.0f) return false;
+            // 桁落ちしない解き方。頂点に近い方の交点（フィルム側へ曲率の中心があれば遠い方）
+            float q = -b - copysign(sqrt(disc), b);
+            float ta = q, tb = q != 0.0f ? cc / q : 0.0f;
+            float t = R > 0.0f ? max(ta, tb) : min(ta, tb);
+            if (!(t > 0.0f)) return false;
+            p = o + t * d;
+            if (dot(p.xy, p.xy) > ap * ap) return false;
+            nrm = normalize(p - c);
+            if (dot(nrm, d) > 0.0f) nrm = -nrm;
+        }
+        float eta = lens_ior(U, i, lam) / (i > 0 ? lens_ior(U, i - 1, lam) : 1.0f);
+        float cosi = -dot(d, nrm);
+        float sin2t = eta * eta * max(0.0f, 1.0f - cosi * cosi);
+        if (sin2t >= 1.0f) return false;
+        d = normalize(eta * d + (eta * cosi - sqrt(1.0f - sin2t)) * nrm);
+        o = p;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // ボリューム（段階 8）
 // ---------------------------------------------------------------------------
 // 光線がいま中にいる、ボリュームのあるオブジェクト（オブジェクトとマテリアルの組）。
@@ -3499,9 +3579,43 @@ inline void render_impl(
     float3 ro, rd;
     float2 ul = sp.next();
     bool blocked = false;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
+    float lam_cam = 0.0f;   // レンズの色収差で選んだ波長（0 = 選ばない）
+    float3 lens_w = 1.0f;   // レンズを通った光の重み（周辺減光と波長の色）
     if (U.cam_shift.z > 0.5f) {
         ro = U.cam_pos.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy;
         rd = U.cam_fwd.xyz;
+    } else if (FC_LENS && U.lens_info.x > 0.0f) {
+        // フィルムの点（レンズは像を倒立させるので、画面と逆向きに置く）から、後ろの面の頂点の平面にある
+        // 射出瞳の範囲の点へ向けて光線を出し、レンズの面を順にたどる
+        float2 pf = -float2(sx, sy) * U.lens_film.xy;
+        float r = length(pf);
+        uint b = min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u);
+        float4 bx = U.lens_pupil[b];
+        if (U.lens_info2.y > 0.0f) lam_cam = 380.0f + 340.0f * sp.next().x;
+        if (!(bx.z > bx.x)) {
+            blocked = true;
+            ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
+        } else {
+            // 表は +x 軸の上のフィルムの点で作ってあるので、フィルムの点の向きに回す
+            float2 q = mix(bx.xy, bx.zw, ul);
+            float2 cs = r > 0.0f ? pf / r : float2(1.0f, 0.0f);
+            float2 pl = float2(cs.x * q.x - cs.y * q.y, cs.y * q.x + cs.x * q.y);
+            float3 o = float3(pf, U.lens_film.w);
+            float3 d = normalize(float3(pl, U.lens_info.z) - o);
+            // 放射照度の重み: cos⁴θ × 範囲の面積 / 距離²（中心の画素で 1 になるよう正規化）
+            float dz = U.lens_film.w - U.lens_info.z;
+            float c2 = d.z * d.z;
+            float w = c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w;
+            if (!lens_trace(U, o, d, lam_cam)) {
+                blocked = true;
+                ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
+            } else {
+                float3 R = normalize(U.cam_right.xyz), Up = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
+                ro = U.cam_pos.xyz + R * o.x + Up * o.y - F * (o.z - U.lens_info2.x);
+                rd = normalize(R * d.x + Up * d.y - F * d.z);
+                lens_w = w * (lam_cam > 0.0f ? spectral_weight(lam_cam) : float3(1.0f));
+            }
+        }
     } else {
         ro = U.cam_pos.xyz;
         rd = normalize(U.cam_fwd.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy);
@@ -3581,11 +3695,12 @@ inline void render_impl(
     // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
     uint pflags = 1u;
     float path_len = 0.0f;
-    float lambda = 0.0f;   // 分光: 分散のある面で選んだ波長（nm。0 = まだ RGB のまま）
+    float lambda = lam_cam; // 分光: 分散のある面（とレンズ）で選んだ波長（nm。0 = まだ RGB のまま）
     bool after_scatter = false; // 霧・ボリュームの中で散乱してから、まだ面で反射していない
     uint vb = 0;            // ボリュームの中で散乱した回数
     bool vol_term = false;  // 散乱の上限を超えて散乱した: この先はボリュームの発光だけを拾って、次の面で終える（Cycles と同じ）
     if (blocked) thr = 0.0f;
+    else thr *= lens_w;
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
     // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）

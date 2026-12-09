@@ -7,6 +7,7 @@ pub mod bsdf_tables;
 pub mod denoise;
 pub mod effects;
 pub mod host;
+pub mod lens;
 pub mod lighttree;
 pub mod math;
 #[cfg(target_os = "macos")]

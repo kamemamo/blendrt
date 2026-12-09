@@ -246,7 +246,34 @@ def set_scene_camera(sc, depsgraph, width, height):
     sc.set_camera(flat(view_to_world), flat(proj), cd.clip_start, aperture, focus)
     if dof.use_dof:
         sc.set_aperture_shape(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio)
+    set_camera_lens(sc, cd)
     return True
+
+
+# レンズの選択肢の番号（.blend に残る値。CLI の scene.rs の read_lens と同じ）
+LENS_FILE = 5
+
+
+def set_camera_lens(sc, cd):
+    """カメラのレンズの設計データ（段階 21）を Scene に入れる"""
+    st = getattr(cd, "blendrt", None)
+    if st is None or st.lens_type == "NONE" or cd.type != "PERSP":
+        return
+    kind = st.bl_rna.properties["lens_type"].enum_items[st.lens_type].value
+    text, name = "", ""
+    if kind == LENS_FILE:
+        if not st.lens_file:
+            sc.add_warning("レンズのファイルが指定されていないので、薄いレンズで描きます")
+            return
+        path = bpy.path.abspath(st.lens_file)
+        name = os.path.basename(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError as e:
+            sc.add_warning(f"レンズのファイル {path} を読めないので、薄いレンズで描きます（{e}）")
+            return
+    sc.set_lens(kind, text, name, st.lens_dispersion, cd.lens)
 
 
 def set_settings(sc, scene, width, height, samples):

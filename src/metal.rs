@@ -27,7 +27,7 @@ type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 // --- GPU 構造体（pathtrace.metal と同じ並び） ---
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Uniforms {
     cam_pos: [f32; 4],
     cam_right: [f32; 4],
@@ -70,6 +70,25 @@ struct Uniforms {
     skyi: [u32; 4],
     /// ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
     bg_sun: [f32; 4],
+    /// レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
+    lens_film: [f32; 4],
+    /// x 面の数（0 = レンズなし）, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化
+    lens_info: [f32; 4],
+    /// x 入射瞳の z（カメラの位置）, y 1 = 波長を選ぶ（色収差）
+    lens_info2: [f32; 4],
+    /// 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
+    lens_surf: [[f32; 4]; crate::lens::LENS_MAX],
+    /// 面ごとの 1/アッベ数（4 つずつ）
+    lens_iv: [[f32; 4]; crate::lens::LENS_MAX / 4],
+    /// フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
+    lens_pupil: [[f32; 4]; crate::lens::PUPIL_N],
+}
+
+impl Default for Uniforms {
+    fn default() -> Self {
+        // すべて数の並びなので、0 で埋めたものが既定値
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 #[repr(C)]
@@ -308,7 +327,8 @@ const FC_FILM: u32 = 1 << 12; // 透過フィルム・データパス
 const FC_RT: u32 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
 const FC_SKY: u32 = 1 << 14; // Sky Texture（ワールド・マテリアル）
 const FC_GABOR: u32 = 1 << 15; // Gabor Texture
-const FC_COUNT: usize = 16;
+const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
+const FC_COUNT: usize = 17;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -651,25 +671,12 @@ pub struct Renderer {
 
 /// カメラを GPU の値（位置・右・上・前・シフト・焦点）にする
 fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
-    let (wf, hf) = (width as f32, height as f32);
     let right = normalize([cam.world[0][0], cam.world[0][1], cam.world[0][2]]);
     let up = normalize([cam.world[1][0], cam.world[1][1], cam.world[1][2]]);
     let fwd = normalize(mul([cam.world[2][0], cam.world[2][1], cam.world[2][2]], -1.0));
     let pos = [cam.world[3][0], cam.world[3][1], cam.world[3][2]];
     // センサーフィット
-    let horizontal = match cam.sensor_fit {
-        1 => true,
-        2 => false,
-        _ => wf >= hf,
-    };
-    let (half_w, half_h, half_max) = if cam.ortho {
-        let s = cam.ortho_scale * 0.5;
-        if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
-    } else {
-        let sensor = if cam.sensor_fit == 2 { cam.sensor_y } else { cam.sensor_x };
-        let t = 0.5 * sensor / cam.lens_mm;
-        if horizontal { (t, t * hf / wf, t) } else { (t * wf / hf, t, t) }
-    };
+    let (half_w, half_h, half_max) = cam.half_extent(width, height);
     // シフトは長い辺に対する割合
     let shift = [cam.shift[0] * 2.0 * half_max / half_w, cam.shift[1] * 2.0 * half_max / half_h];
     u.cam_pos = [pos[0], pos[1], pos[2], 0.0];
@@ -681,6 +688,22 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     u.lens[0] = if cam.blades >= 3 { cam.blades as f32 } else { 0.0 };
     u.lens[1] = cam.blade_rotation;
     u.lens[2] = 1.0 / cam.aperture_ratio.max(1e-3);
+    // レンズの設計データ（段階 21）。表は Scene::prepare_lens が同じ解像度で作ったもの
+    u.lens_info = [0.0; 4];
+    if let Some(g) = cam.lens_gpu.as_deref().filter(|_| !cam.ortho) {
+        u.lens_film = g.film;
+        u.lens_info = g.info;
+        u.lens_info2 = g.info2;
+        u.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
+        u.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
+        for (i, (s, iv)) in g.surf.iter().zip(&g.inv_v).enumerate() {
+            u.lens_surf[i] = *s;
+            u.lens_iv[i / 4][i % 4] = *iv;
+        }
+        for (i, b) in g.pupil.iter().enumerate() {
+            u.lens_pupil[i] = *b;
+        }
+    }
     u.dims[0] = width;
     u.dims[1] = height;
     u.win = [0, 0, width, height];
@@ -835,6 +858,9 @@ impl Renderer {
         }
         if u.skyi[0] != 0 {
             f |= FC_SKY;
+        }
+        if u.lens_info[0] > 0.0 {
+            f |= FC_LENS;
         }
         f
     }
