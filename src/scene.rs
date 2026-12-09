@@ -18,7 +18,7 @@ mod nodes;
 pub(crate) use nodes::XYZ_TO_REC709;
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
-pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP, PROG_RT};
+pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP, PROG_GABOR, PROG_RT, PROG_SKY};
 use nodes::{Cx, Src, Ty};
 
 // ----------------------------------------------------------------------------
@@ -532,6 +532,12 @@ pub struct World {
     pub volume: Option<WorldVolume>,
     /// AO の Distance（Ambient Occlusion ノードの Distance が 0 のときに使う。Cycles と同じ）
     pub ao_distance: f32,
+    /// Background の Color につないだ Sky Texture（color は 1 にする）
+    pub sky: Option<std::sync::Arc<crate::sky::Sky>>,
+    /// その表（Single / Multiple Scattering）のテクスチャ番号（-1 = なし）
+    pub sky_tex: i32,
+    /// 太陽の向きと円盤の半径（Cycles の sun guiding。w = 0 なら使わない）
+    pub sky_sun: [f32; 4],
 }
 
 /// ワールドが無いときの AO の距離（Cycles と同じく、どこまでも遮るものを探す）
@@ -1086,7 +1092,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4] },
     };
 
     if geo.tri_count() == 0 {
@@ -1145,7 +1151,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4] });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -2979,6 +2985,9 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         rotation_z: 0.0,
         volume: None,
         ao_distance: w.f32_or("aodist", 10.0),
+        sky: None,
+        sky_tex: -1,
+        sky_sun: [0.0; 4],
     };
     let Some(nt) = w.deref("nodetree") else { return world };
     // ボリューム（一様なものだけ。Cycles もワールドのボリュームでは属性を読まない）
@@ -3028,11 +3037,50 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
                 }
             }
         }
+        Src::Out(sfr, src, _) if node_idname(&src) == "ShaderNodeTexSky" => {
+            let linked = matches!(cx.resolve(sfr, &src, "Vector"), Src::Out(..));
+            if let Some(st) = src.deref("storage") {
+                let inp = sky_input(&st);
+                // Cycles と同じく、Sun Disc が入っていれば種類によらず、光の 8 割を太陽の円盤の向きから選ぶ
+                if inp.sun_disc && !linked && inp.sun_size > 0.0 {
+                    world.sky_sun = crate::sky::sun_guide(&inp);
+                }
+                let sky = crate::sky::Sky::new(&inp);
+                if let Some(t) = sky.lut_texture() {
+                    world.sky_tex = cx.ld.textures.len() as i32;
+                    cx.ld.textures.push(t);
+                }
+                world.sky = Some(std::sync::Arc::new(sky));
+                world.color = [1.0; 3];
+            }
+            if linked {
+                cx.warn("ワールドの Sky Texture の Vector の入力は未対応です（光線の向きを使います）".into());
+            }
+        }
         _ => {
             world.color = eval_rgb(&mut cx, fr, &bg, "Color", world.color);
         }
     }
     world
+}
+
+/// Sky Texture ノードの設定（DNA の NodeTexSky）
+pub(crate) fn sky_input(st: &View) -> crate::sky::SkyInput {
+    crate::sky::SkyInput {
+        kind: st.i32_or("sky_model", 3).clamp(0, 3) as u32,
+        sun_direction: st.f32s::<3>("sun_direction").unwrap_or([0.0, 0.0, 1.0]),
+        turbidity: st.f32_or("turbidity", 2.2),
+        ground_albedo: st.f32_or("ground_albedo", 0.3),
+        sun_disc: st.i32_or("sun_disc", 1) != 0,
+        sun_size: st.f32_or("sun_size", 0.009512),
+        sun_intensity: st.f32_or("sun_intensity", 1.0),
+        sun_elevation: st.f32_or("sun_elevation", 15f32.to_radians()),
+        sun_rotation: st.f32_or("sun_rotation", 0.0),
+        altitude: st.f32_or("altitude", 0.0),
+        air_density: st.f32_or("air_density", 1.0),
+        aerosol_density: st.f32_or("dust_density", 1.0),
+        ozone_density: st.f32_or("ozone_density", 1.0),
+    }
 }
 
 // ----------------------------------------------------------------------------

@@ -64,6 +64,8 @@ pub const OP_TANGENT: u32 = 46;
 pub const OP_WIRE: u32 = 47;
 pub const OP_AO: u32 = 48;
 pub const OP_BEVEL: u32 = 49;
+pub const OP_SKY: u32 = 50;
+pub const OP_GABOR: u32 = 51;
 
 /// GPU のレジスタ数
 pub const MAX_REGS: usize = 32;
@@ -81,6 +83,10 @@ const IDX_MASK: u32 = (1 << 28) - 1;
 pub const PROG_BUMP: u32 = 1;
 /// ノードの中でレイを飛ばす（Ambient Occlusion・Bevel。Cycles の SD_HAS_RAYTRACE）
 pub const PROG_RT: u32 = 2;
+/// Sky Texture を使う
+pub const PROG_SKY: u32 = 4;
+/// Gabor Texture を使う
+pub const PROG_GABOR: u32 = 8;
 
 /// 1 つのマテリアルのプログラム
 #[derive(Clone, Debug, Default)]
@@ -984,6 +990,44 @@ impl<'a, 'l> Cx<'a, 'l> {
                     val(d, C)
                 }
             }
+            "ShaderNodeTexSky" => {
+                let Some(st) = st else { return val(self.b.konst([0.0, 0.0, 0.0, 1.0]), C) };
+                let inp = crate::scene::sky_input(&st);
+                // Single / Multiple Scattering には Vector の入力が無い（Cycles は Generated を使う）
+                let v = if inp.kind >= crate::sky::SKY_SINGLE_SCATTERING {
+                    self.texco(0)
+                } else {
+                    self.vector_in(fr, n, "Vector", 0)
+                };
+                let sky = crate::sky::Sky::new(&inp);
+                let lut = match sky.lut_texture() {
+                    Some(t) => {
+                        self.ld.textures.push(t);
+                        (self.ld.textures.len() - 1) as u32
+                    }
+                    None => u32::MAX,
+                };
+                let rows: Vec<[f32; 4]> = sky.p.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                let k = self.b.table(&rows);
+                self.b.flags |= PROG_SKY;
+                let d = self.b.emit(OP_SKY, sky.kind, &[Arg::O(v), Arg::Raw(k), Arg::Raw(lut)], 1)[0];
+                val(d, C)
+            }
+            "ShaderNodeTexGabor" => {
+                let ty = sti("type", 0).min(1);
+                let v = self.vector_in(fr, n, "Vector", 0);
+                let mut a = vec![v];
+                for (s, t) in [("Scale", F), ("Frequency", F), ("Anisotropy", F), ("Orientation 2D", F), ("Orientation 3D", V)] {
+                    a.push(self.inp(fr, n, s, t));
+                }
+                self.b.flags |= PROG_GABOR;
+                let d = self.b.emit1(OP_GABOR, ty, &a);
+                match out {
+                    "Phase" => val(opd_ch(d, 1), F),
+                    "Intensity" => val(opd_ch(d, 2), F),
+                    _ => val(opd_ch(d, 0), F),
+                }
+            }
             "ShaderNodeTexWhiteNoise" => {
                 let v = self.vector_in(fr, n, "Vector", 0);
                 let w = self.inp(fr, n, "W", F);
@@ -1364,9 +1408,10 @@ const CIE_COLOR_MATCH: [[f32; 3]; 81] = [
     [0.0, 0.0, 0.0],
 ];
 
-/// Blender の XYZ → シーンリニア（Linear Rec.709）。OCIO の aces_interchange から求めたもの
+/// Blender の XYZ → シーンリニア（Linear Rec.709）。Cycles 5.3 と同じく、OCIO の aces_interchange → scene_linear に
+/// ACES AP0 → CIE XYZ D65（Bradford）の逆を掛けたもの
 pub(crate) const XYZ_TO_REC709: [[f32; 3]; 3] = [
-    [3.209712796, -1.557516836, -0.495827807],
-    [-0.97098714, 1.885172979, 0.039485692],
-    [0.05971689, -0.210083065, 1.143105897],
+    [3.240_970, -1.537_384_4, -0.498_611_4],
+    [-0.969_243_47, 1.875_967, 0.041_554_68],
+    [0.055_629_88, -0.203_976_5, 1.056_971_1],
 ];

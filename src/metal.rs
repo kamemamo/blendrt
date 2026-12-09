@@ -5,7 +5,7 @@ use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
     invert_affine, texspace_of, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
-    PROG_RT,
+    PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::rc::Retained;
@@ -64,6 +64,12 @@ struct Uniforms {
     /// ライトツリー（段階 9）: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）,
     /// z 先頭に並べたサンの数（bit0 のとき）, w 作るときの指定（bit0 点・スポット・エリアも入れる, bit2 ライトツリーを使う）
     lt: [u32; 4],
+    /// Sky Texture のワールド（段階 19）: Sky::p の 32 個
+    sky: [[f32; 4]; 8],
+    /// x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）
+    skyi: [u32; 4],
+    /// ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
+    bg_sun: [f32; 4],
 }
 
 #[repr(C)]
@@ -300,7 +306,9 @@ const FC_EXT: u32 = 1 << 10; // 段階 12 の BSDF
 const FC_DISP: u32 = 1 << 11; // 分散
 const FC_FILM: u32 = 1 << 12; // 透過フィルム・データパス
 const FC_RT: u32 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
-const FC_COUNT: usize = 14;
+const FC_SKY: u32 = 1 << 14; // Sky Texture（ワールド・マテリアル）
+const FC_GABOR: u32 = 1 << 15; // Gabor Texture
+const FC_COUNT: usize = 16;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -349,9 +357,17 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
         }
         if m.prog[1] > 0 {
             f |= FC_NODES;
-            if m.prog[3] & PROG_RT != 0 {
-                f |= FC_RT;
-            }
+        }
+        // 面とボリュームのプログラムが使う機能
+        let pf = (if m.prog[1] > 0 { m.prog[3] } else { 0 }) | (if m.vprog[1] > 0 { m.vprog[3] } else { 0 });
+        if pf & PROG_RT != 0 {
+            f |= FC_RT;
+        }
+        if pf & PROG_SKY != 0 {
+            f |= FC_SKY;
+        }
+        if pf & PROG_GABOR != 0 {
+            f |= FC_GABOR;
         }
         if m.mix[1] > 0 {
             f |= FC_MIX;
@@ -817,6 +833,9 @@ impl Renderer {
         if u.pass[0] & 3 != 0 {
             f |= FC_FILM;
         }
+        if u.skyi[0] != 0 {
+            f |= FC_SKY;
+        }
         f
     }
 
@@ -1113,6 +1132,19 @@ impl Renderer {
         u.pass[2] = st.lightgroups;
         u.pass[3] = if st.world_lightgroup <= st.lightgroups { st.world_lightgroup } else { 0 };
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
+        match &w.sky {
+            Some(sky) => {
+                for i in 0..8 {
+                    u.sky[i] = [sky.p[i * 4], sky.p[i * 4 + 1], sky.p[i * 4 + 2], sky.p[i * 4 + 3]];
+                }
+                u.skyi = [sky.kind + 1, w.sky_tex as u32, 0, 0];
+                u.bg_sun = w.sky_sun;
+            }
+            None => {
+                u.skyi = [0; 4];
+                u.bg_sun = [0.0; 4];
+            }
+        }
         // クランプは RGB の和と比べるので、Cycles と同じく 3 倍にしておく（1 色あたりの値になる）
         u.clampv = [
             st.clamp_direct * 3.0,
@@ -2047,7 +2079,14 @@ fn upload_textures(device: &ProtocolObject<dyn MTLDevice>, sc: &Scene) -> Result
     let mut env_marg = vec![0f32; 2];
     let mut env_cond = vec![0f32; 2];
     let mut env_pdf = vec![0f32; 1];
-    if w.env_tex >= 0 {
+    if let Some(sky) = &w.sky {
+        if let Some((ew, eh, m, c, p)) = sky_importance(sky, w.sky_sun[3] > 0.0) {
+            env_info = [ew, eh, 1, 0];
+            env_marg = m;
+            env_cond = c;
+            env_pdf = p;
+        }
+    } else if w.env_tex >= 0 {
         let t = &sc.textures[w.env_tex as usize];
         let (ew, eh, m, c, p) = env_importance(t);
         env_info = [ew, eh, 1, 0];
@@ -2403,6 +2442,33 @@ fn env_importance(t: &crate::scene::Texture) -> (u32, u32, Vec<f32>, Vec<f32>, V
             lum[y * w + x] = (s / n.max(1.0) + 1e-4) * sin_t.max(0.0);
         }
     }
+    importance_cdf(w, h, lum)
+}
+
+/// Sky Texture の重点サンプリング表。Cycles と同じく画素の中心で評価し、RGB の平均 × sin θ にする。
+/// 大きさも Cycles の自動の値（sun guiding のとき 512×256、ほかは 1024×512）。sun guiding のときは
+/// 太陽の円盤を除く（円盤は別に円錐から選ぶ）。行 0 が上
+fn sky_importance(sky: &crate::sky::Sky, sun_guiding: bool) -> Option<(u32, u32, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    use std::f32::consts::PI;
+    let (w, h) = if sun_guiding { (512usize, 256usize) } else { (1024, 512) };
+    let lum: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (u, v) = ((x as f32 + 0.5) / w as f32, 1.0 - (y as f32 + 0.5) / h as f32);
+            let (phi, th) = ((0.5 - u) * 2.0 * PI, (v - 0.5) * PI);
+            let c = sky.eval_ex([th.cos() * phi.cos(), th.cos() * phi.sin(), th.sin()], !sun_guiding);
+            (c[0].abs() + c[1].abs() + c[2].abs()) / 3.0 * th.cos().max(0.0)
+        })
+        .collect();
+    if !(lum.iter().map(|&v| v as f64).sum::<f64>() > 0.0) {
+        return None;
+    }
+    Some(importance_cdf(w, h, lum))
+}
+
+/// 明るさ × sin θ の表（w×h、行 0 が上）から、周辺分布・条件付き分布の CDF と画素の pdf を作る
+fn importance_cdf(w: usize, h: usize, lum: Vec<f32>) -> (u32, u32, Vec<f32>, Vec<f32>, Vec<f32>) {
     let total: f64 = lum.iter().map(|&v| v as f64).sum();
     let mut marg = vec![0f32; h + 1];
     let mut cond = vec![0f32; h * (w + 1)];

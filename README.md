@@ -275,7 +275,8 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
   d 線の IOR とアッベ数から）で進む（hero-wavelength を 1 本に絞った方法）。
 
 ### 光源
-- 点（球）・スポット・サン（角度あり）・エリア（矩形・円・楕円）・発光メッシュ・HDRI 環境（輝度 × sinθ の 2D 分布）。
+- 点（球）・スポット・サン（角度あり）・エリア（矩形・円・楕円）・発光メッシュ・HDRI 環境（輝度 × sinθ の 2D 分布）・
+  Sky Texture の空（Cycles と同じく、太陽の円盤は 8 割の確率で円錐から、残りは空の重点マップから選ぶ）。
 - 光源サンプリングと BSDF サンプリングを、パワーヒューリスティックの多重重点サンプリングで合成します。
 - 単位換算は Cycles と同じで、明るさは Cycles と 0〜1.7% 以内で一致します。
 - **Soft Falloff**: 半径のある点・スポットライトを、Cycles と同じく「受ける点の方を向いた半径 r の円盤」として
@@ -321,6 +322,8 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
   バンプで近似して警告を出します）。
 - **Ambient Occlusion・Bevel**（段階 18）: ノードの実行の中から光線を飛ばします（Cycles の `svm/ao.h`・`svm/bevel.h` の移植）。
   影の光線・光源の発光・ボリュームの中では、Cycles と同じく AO は 1、Bevel は元の法線になります。
+- **Sky Texture・Gabor Texture**（段階 19）: Sky は 4 つのモデル（Preetham・Hosek-Wilkie・Single Scattering・
+  Multiple Scattering）すべて、Gabor は 2D / 3D と 3 つの出力。ワールドの Background につないだ Sky も描けます（下記）。
 
 ### Cycles に合わせた細部
 - ライトはカメラから直接は見えない（反射・屈折には映る）。
@@ -378,6 +381,8 @@ src/
   scene/boolean.rs        ブーリアン（オペランドが凸な閉じた物体のときだけ）
   mikktspace.rs           MikkTSpace の接線（Blender と同じ）
   bsdf_tables.rs          Cycles の BSDF の表（多重散乱・アルベド・シーンの LTC）と薄膜の色の表
+  sky.rs                  Sky Texture の 4 つのモデルの事前計算（Blender の intern/sky の移植）と CPU での評価
+  sky_hosek_data.rs       Hosek-Wilkie の係数表（BSD-3-Clause）
   shaders/pathtrace.metal パストレーサー本体（MSL、約 1,400 行）
   shaders/nodes.metal     ノード実行器と、Cycles のシェーダーノードの移植（約 1,300 行）
   denoise.rs              OIDN（dlopen）と À-Trous
@@ -404,6 +409,7 @@ scenes/
   render_cycles.py        Cycles で参考画像を出し、時間を測る
 examples/
   dump_geo.rs             CLI が組み立てた三角形の角（位置・UV・法線）を書き出す（モディファイアの検証用）
+  sky_eval.rs             Sky Texture を CPU で評価して正距円筒の画像にする（空の検証用）
 ```
 
 処理の流れ:
@@ -472,6 +478,7 @@ zstd 圧縮された .blend もそのまま読めます。
 | RGB / Value / Reroute / Node Group | 値として評価。ノードグループの中もたどる |
 | 手続き型テクスチャなど（下記） | **GPU 上のノード実行器**で、当たった点ごとに評価 |
 | World: Background + Environment Texture | 正距円筒 HDRI、Mapping ノードの Z 回転 |
+| World: Background + Sky Texture | 4 つのモデルすべて（Vector は光線の向き。つないだ Vector は未対応で警告） |
 
 ### モディファイア（CLI、`src/scene/modifiers.rs` ほか）
 
@@ -525,7 +532,7 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 
 | 種類 | 対応ノード |
 |---|---|
-| テクスチャ | Noise（1〜4D、fBM / Multifractal / Hybrid / Ridged / Hetero Terrain、Distortion）、Voronoi（2D / 3D、F1 / F2 / Smooth F1 / 辺までの距離 / 球の半径、4 種類の距離）、Gradient、Checker、Wave、Magic、White Noise、Brick、Image（任意の座標で） |
+| テクスチャ | Noise（1〜4D、fBM / Multifractal / Hybrid / Ridged / Hetero Terrain、Distortion）、Voronoi（2D / 3D、F1 / F2 / Smooth F1 / 辺までの距離 / 球の半径、4 種類の距離）、Gradient、Checker、Wave、Magic、White Noise、Brick、Image（任意の座標で）、Gabor（2D / 3D、Value / Phase / Intensity）、Sky（Preetham / Hosek-Wilkie / Single Scattering / Multiple Scattering） |
 | 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、RGB / Vector / Float Curves、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma、Blackbody、Wavelength、Vector Rotate、Vector Transform、Light Falloff |
 | 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Color / Alpha / Random）、Light Path、Fresnel、Layer Weight、Attribute（ジオメトリ）、Color Attribute、Camera Data、Tangent、Wireframe |
 | 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプとして） |
@@ -559,7 +566,21 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 - **Curves**: Blender の `curvemap_make_table`（ベジエのハンドル・外挿）をそのまま移植し、257 点の表にして
   GPU で線形補間します。
 - **Wavelength・Blackbody**: Cycles と同じ表（CIE の等色関数・黒体の近似式）を Rec.709 に変換して使います。
-  黒体の温度が定数なら CPU で色にします。
+  黒体の温度が定数なら CPU で色にします。XYZ → Rec.709 の行列は Cycles 5.3 と同じく、OCIO の `aces_interchange` →
+  `scene_linear` に ACES AP0 → CIE XYZ D65（Bradford）の逆を掛けたもの（段階 18 までは白色点 E の古い行列で、
+  Wavelength・薄膜・空の色が少しずれていました）。
+- **Sky Texture**（`OP_SKY`、段階 19）: 事前計算（Preetham の係数、Hosek-Wilkie の係数と放射輝度、Single / Multiple
+  Scattering の 512×256 の空の表と太陽の色）は CPU で行い、点ごとの評価は Cycles の `svm/sky.h` を移植した `sky_eval` で
+  GPU で行います。事前計算は Blender 5.3 の `intern/sky` をそのまま移植しました（`src/sky.rs`。Preetham / Hosek-Wilkie は
+  Cycles の `shader_nodes.cpp`（Apache-2.0）と `sky_hosek.cpp`・`sky_hosek_data.h`（BSD-3-Clause, Lukas Hosek and
+  Alexander Wilkie）、Single Scattering は `sky_single_scattering.cpp`（Apache-2.0, Blender Authors）、Multiple Scattering は
+  `sky_multiple_scattering.cpp`（MIT, Fernando García Liñán / Blender Authors））。float の定数は元のソースの書き方の
+  ままにし（短く書くと f32 に丸めた値が変わることがある）、計算の順番も合わせています。太陽の標高と回転は Cycles の
+  `simplify_settings` と同じく折り返します。マテリアルの中では Single / Multiple Scattering に Vector の入力が無いので、
+  Cycles と同じく Generated を使います。
+- **Gabor Texture**（`OP_GABOR`、段階 19）: Cycles の `svm/gabor.h` の移植（1 つのセルに 8 個のインパルス、Hann 窓を
+  掛けたガウスのフェーザー、2D は 3×3、3D は 3×3×3 のセル）。Value・Phase・Intensity を 1 命令で求めます。
+- Sky・Gabor は使うマテリアル（またはワールドの空）があるときだけ、関数定数 `FC_SKY`・`FC_GABOR` でコードを入れます。
 - 近似・未対応: Voronoi の 1D / 4D は 3D で代用、カラーランプの B スプライン / カーディナル・HSV 補間は線形、
   Geometry の Pointiness / Random Per Island、Object Info の Material Index、
   Texture Coordinate の Window（Camera で代用）。
@@ -607,7 +628,7 @@ M3 以降は GPU のレイトレーシングハードウェアがそのまま効
 ふつうはシャドウリンクのある光源でだけ目立つ）。
 
 ### 使わない機能を消したパイプライン（段階 16）
-シェーダーは機能ごとに Metal の関数定数（`FC_*`、13 種類）で分岐を囲んであり、シーンが使う機能のビットを与えて
+シェーダーは機能ごとに Metal の関数定数（`FC_*`、16 種類）で分岐を囲んであり、シーンが使う機能のビットを与えて
 パイプラインを作ると、使わない機能のコードは消えます。コードが小さくなるとレジスタが減って同時に走るスレッドが増えるので、
 使わない機能がそのまま速さになります（heavy で −33%）。値を与えなければすべて有効な汎用の版になります。
 
@@ -626,6 +647,9 @@ M3 以降は GPU のレイトレーシングハードウェアがそのまま効
 | `FC_EXT` | 段階 12 の BSDF（異方性・薄膜・シーンなど） | それを使うマテリアルがある |
 | `FC_DISP` | 分散 | 分散のあるマテリアルか、全体の分散がある |
 | `FC_FILM` | 透過フィルム・データパス | どちらかがオン |
+| `FC_RT` | ノードの中で光線を飛ばす（AO・Bevel） | それを使うマテリアルがある |
+| `FC_SKY` | Sky Texture | ワールドの空か、Sky のあるマテリアルがある |
+| `FC_GABOR` | Gabor Texture | Gabor のあるマテリアルがある |
 
 - パイプラインは（カーネル, 機能のビット）ごとに作って取っておき、シーンの機能を含む一番小さいものを使います。
   どの版で描いても同じ絵になるので（参照シーンで汎用の版とビット単位で同じ）、切り替えても累積は続けます。
@@ -717,6 +741,7 @@ Principled BSDF の拡散のうち Subsurface Weight の分を「SSS のロー�
 | エリア | 放射輝度 P / (πA)、片面。矩形・正方形・円・楕円 |
 | 発光メッシュ | ライトツリーで選ぶ（切れば三角形を「面積 × 発光の明るさ」で重点選択）。三角形の上の点は Cycles の `triangle_light_sample` と同じく、一番長い辺が平面までの距離より長ければ立体角で一様に（Arvo の球面三角形）、そうでなければ面積で一様に選ぶ |
 | 環境マップ | 輝度 × sinθ の 2D 分布で重点サンプリング |
+| Sky Texture の空 | Cycles と同じ重点マップ（画素の中心で評価した RGB の平均 × sinθ、自動の大きさ 1024×512。太陽の円盤があれば 512×256 で円盤を除く）。Sun Disc が入っていれば Cycles の sun guiding と同じく、確率 0.8 で太陽の円盤の円錐から一様に選び、二つの方法の pdf を足し合わせる |
 
 光源サンプリングと BSDF サンプリングを**多重重点サンプリング（パワーヒューリスティック）**で合成。
 
@@ -894,6 +919,7 @@ Cycles より遅いです（細かく刻むため）。
 | 使わない機能のコードを関数定数で消す | 3.31 → 2.67 秒（**−19%**） | 4.50 → 2.03 秒（**−55%**） | 5.13 → 3.42 秒（**−33%**） | 4.53 → 3.88 秒（**−14%**） |
 | Emission Sampling・透明バウンスの上限を Cycles に合わせる | 2.67 → 2.67 秒（±0%） | 2.03 → 2.04 秒（±0%） | 3.46 → 3.43 秒（−1%） | 3.89 → 3.90 秒（±0%） |
 | AO・Bevel、拡散の法線と bump_shadowing を Cycles に合わせる | 2.70 → 2.83 秒（+5%） | 2.05 → 2.15 秒（+5%） | 3.50 → 3.69 秒（+5%） | 3.95 → 4.11 秒（+4%） |
+| Sky・Gabor のノード（使わなければ関数定数で消す） | 2.81 → 2.83 秒（+1%） | 2.13 → 2.13 秒（±0%） | 3.67 → 3.63 秒（−1%） | 4.11 → 4.10 秒（±0%） |
 
 - 光源まわり: test・features・nodes は発光メッシュをライトツリーで選ぶ分（Cycles の既定と同じ。nodes は発光がノードの
   プログラムなので、選んだ点ごとにプログラムを実行する）。heavy は発光メッシュもリンクも無いので、使っていない機能の
@@ -1099,6 +1125,43 @@ bsdf.blend・mix.blend（1024 spp・デノイズなし）は段階 17 と同じ�
 同じ値になります（AO の Distance 0 の場面 1.0000、Bevel で照らした場面 1.0001、床を鏡にした場面 1.0008）。
 描画は 4〜5% 遅くなりました（AO・Bevel の無いシーンでも。拡散を別の法線で評価し、bump_shadowing の判定が増えた分）。
 
+Sky・Gabor（段階 19）は、Cycles 5.3 と次のように比べました。
+
+- **空の色そのもの**: CPU の `Sky::eval`（`examples/sky_eval.rs`）と、Cycles で描いた空を画素ごとに比べました。Preetham・
+  Hosek-Wilkie は板に「UV から求めた向き」で Sky Texture を貼り、4 つのモデルすべてはワールドの空を正距円筒のパノラマ
+  カメラで描いて（向きは同じカメラで Generated を描いて取る）比べました。空の画素の相対誤差は中央値 0.0000・99% 点
+  0.0000、平均の比は 1.0000（太陽の円盤のある場面は 0.997。円盤の縁の画素が一部だけ覆われる分）。
+  最初は赤が 5% 暗く青が 9% 明るかったので、合わせた色の行列（XYZ → Rec.709）を最小二乗で求めたところ、Cycles 5.3 は
+  白色点 D65 の行列を使っていると分かりました（6 章の Wavelength・Blackbody を参照）。
+- **空で照らす場面**（地面・金属の球・拡散の球 2 つ、256 spp・デノイズなし、Cycles の既定の Clamp Indirect 10）:
+
+  | 空 | 全体の比 | 空（上 1/4） | 下半分（地面と球） |
+  |---|---|---|---|
+  | Preetham | 1.0000 | 1.0000 | 0.9999〜1.0002 |
+  | Hosek-Wilkie | 1.0000 | 1.0000 | 1.0000〜1.0002 |
+  | Single Scattering（太陽の円盤あり） | 1.0003〜1.0004 | 1.0000 | 0.9998〜0.9999 |
+  | Multiple Scattering（太陽の円盤あり） | 1.0002〜1.0003 | 1.0000 | 0.9999〜1.0000 |
+  | Multiple Scattering（夕方・高度 1000 m・大きな円盤） | 0.9999〜1.0000 | 1.0000 | 0.9998〜1.0000 |
+  | Multiple Scattering（円盤なし・空気とエアロゾルの濃さを変える） | 0.9999〜1.0000 | 1.0000 | 0.9998〜1.0000 |
+
+  初めは空の重点マップだけで太陽も選んでいて、太陽の円盤のある場面で下半分が 1.4% 暗くなりました。クランプを切ると
+  1.0002 で合うので、クランプのかかり方が選び方で変わる分です。Cycles の `device_update_background` と
+  `background_light_sample` に合わせて、(1) 確率 0.8 で太陽の円盤の円錐から選ぶ sun guiding、(2) 重点マップは自動の大きさ
+  （円盤があれば 512×256）で画素の中心を評価し、RGB の平均 × sinθ にする、(3) sun guiding のときはマップから円盤を除く
+  （Cycles の `PATH_RAY_IMPORTANCE_BAKE`）、(4) 円錐の向きは `simplify_settings` で折り返した後の回転から求める（Cycles は
+  ノードの値を書き換えてから使うため。元の回転を使うと円錐が太陽からずれる）、を入れて上の表のとおり合いました。
+- **Gabor とマテリアルの中の Sky**（4×3 の板に発光で貼る。2D / 3D の Value・Phase・Intensity、異方性 0.4〜1、
+  Frequency 4、Object 座標、Preetham と Multiple Scattering の Sky、64 spp）: どの板も平均の比 1.0000、平均絶対誤差は
+  0.00003〜0.0023（Phase は 0 と 1 の境目の画素の分）。
+- アドオンの F12 でも同じです（Multiple Scattering の場面 1.0003、Gabor の板 1.0000）。
+- 参照シーン（.blend の設定のまま・OIDN）は test・features・heavy・nodes・mods が段階 18 と同じ絵、nodes2 は
+  Wavelength の色の行列の分だけ変わり、Cycles との差が 0.498 → 0.489 になりました。bsdf.blend・mix.blend（1024 spp・
+  デノイズなし）の全体の比は 1.0019 / 0.9990 のまま、薄膜の球の比はノイズの幅で変わりました（誘電体の赤 1.011 → 1.005、
+  金属の赤 1.004 → 1.007）。
+- 描画の時間は変わりません（使わないシーンでは関数定数で消すため。消さないと 3〜6% 遅くなりました）。
+
+![上: Cycles / 下: blendrt（左から Preetham の空、Multiple Scattering の空、夕方の空、Gabor とマテリアルの Sky）](docs/sky_gabor_compare.png)
+
 ---
 
 ## 10. できないこと・既知の差
@@ -1121,7 +1184,7 @@ bsdf.blend・mix.blend（1024 spp・デノイズなし）は段階 17 と同じ�
   ワールドのボリュームは一様なものだけ。重なるボリュームは 4 つまで。場所で変わるボリュームは偏りのあるレイマーチング
   （最大 256 歩）で、Cycles の偏りのない方式とは細部が違います。Mix Shader の異方性は係数で重み付けした平均。
 - SSS: Burley の出口の候補は 1 本の光線で最大 8 個。
-  未対応のノード（Gabor、Sky、Point Density など）は出力の既定値で代用します（警告を出す）。
+  未対応のノード（Point Density など）は出力の既定値で代用します（警告を出す）。
 - Bevel のサンプル数が少ない（8 本の既定など）と、鋭いハイライトが Cycles と少し違う所に出ることがあります。平均の
   法線は Cycles と同じですが、Cycles は本数ぶんの乱数を層別した列から引くので、1 サンプルの法線のばらつき方が違うためです
   （64 本ならそろう）。
@@ -1138,6 +1201,11 @@ bsdf.blend・mix.blend（1024 spp・デノイズなし）は段階 17 と同じ�
 - ライトグループ: ボリュームの発光はどのグループにも入らない。ライトグループのパスはデノイズしない
 - ライトツリーは点・スポット・エリアが 9 個以上のときだけ木に入れる（8 個以下は全部サンプルする）
 - アルファの影はアルファ付きマテリアルがあるときだけ考慮
+- ワールドの Sky Texture は Background の Color に直接つないだときだけ（間に Mix などを挟むと読めない）。Sky の Vector に
+  つないだ入力（ワールド）とノードの Texture Mapping は使いません。World の Sampling の Manual（Map Resolution の指定）は
+  読まず、いつも Auto の大きさです
+- HDRI の環境マップの重点マップは、Cycles（画像と同じ大きさ、画素の中心の RGB の平均）と違い、1024×512 までに縮めた
+  輝度の平均です（明るさの平均は同じ。クランプが効く場面では、選び方の違いで少し差が出ることがある）
 - テクスチャはミップマップなし（サンプル数で平均されるので通常は問題なし）
 - Emission Sampling の Auto の見積もりは、blendrt が 1 つにまとめた後の発光の色と強さで行うので、ノードの組み方によっては
   Cycles と判断が分かれることがあります（光源としてサンプルするかだけの違いで、明るさの平均は変わらない）
@@ -1148,6 +1216,7 @@ bsdf.blend・mix.blend（1024 spp・デノイズなし）は段階 17 と同じ�
 
 - 凸でないオペランドのブーリアン（CLI）
 - ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
-- Gabor・Sky のノード、本当に形を動かす Displacement（サブディビジョンとあわせて）
+- 本当に形を動かす Displacement（サブディビジョンとあわせて）
+- HDRI の環境マップの重点マップを Cycles と同じ作り方にする（クランプがあるときの差を無くす）
 - ビューポートでも、しばらく動かないオブジェクトは 1 つの BLAS にまとめる（インスタンス AS の遅さを減らす）
 - ウィンドウを開いてプログレッシブ表示

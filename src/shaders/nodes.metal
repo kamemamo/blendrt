@@ -25,7 +25,7 @@ enum NodeOp : uint {
     OP_FRESNEL = 31, OP_LAYERW = 32, OP_BUMP = 33, OP_NORMALMAP = 34,
     OP_ATTR = 35, OP_VROT = 36, OP_VXFORM = 37, OP_BLACKBODY = 38, OP_LUT = 39, OP_LFALLOFF = 40,
     OP_CAMDATA = 41, OP_SETN = 42, OP_DISP = 43, OP_VDISP = 44, OP_CURVES = 45, OP_TANGENT = 46,
-    OP_WIRE = 47, OP_AO = 48, OP_BEVEL = 49,
+    OP_WIRE = 47, OP_AO = 48, OP_BEVEL = 49, OP_SKY = 50, OP_GABOR = 51,
 };
 
 // ノードが読む、シェーディングする点の情報
@@ -308,6 +308,95 @@ inline float4 node_noise(float3 v, float w, float scale, float detail, float rou
     float c1 = noise_select(p + noise_offset(s1, dims), dims, detail, roughness, lacunarity, offset, gain, type, normalize);
     float c2 = noise_select(p + noise_offset(s1 + 1.0f, dims), dims, detail, roughness, lacunarity, offset, gain, type, normalize);
     return float4(value, c1, c2, value);
+}
+
+// ---------------------------------------------------------------------------
+// Gabor Texture（kernel/svm/gabor.h）。x 値, y 位相, z 強さ
+// ---------------------------------------------------------------------------
+constant int GABOR_IMPULSES = 8;
+inline float2 gabor_polar(float r, float a) { return float2(r * cos(a), r * sin(a)); }
+inline float gabor_window(float d2) {
+    float hann = 0.5f + 0.5f * cos(PI * d2);
+    float gauss = exp(-PI * d2);
+    return gauss * hann;
+}
+inline float2 gabor_noise_2d(float2 co, float freq, float iso, float base) {
+    float2 cp = floor(co), lp = co - cp;
+    float2 sum = float2(0.0f);
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            float2 off = float2(float(i), float(j));
+            float2 cell = cp + off, pos = lp - off;
+            float2 n = float2(0.0f);
+            for (int k = 0; k < GABOR_IMPULSES; ++k) {
+                float3 so = float3(cell.x, cell.y, float(k * 3));
+                float3 sc = float3(cell.x, cell.y, float(k * 3 + 1));
+                float3 sw = float3(cell.x, cell.y, float(k * 3 + 2));
+                float ro = (hash_f3(so) - 0.5f) * PI;
+                float orient = base + ro * iso;
+                float2 center = float2(hash_f3(sc), hash_f3(float3(sc.z, sc.x, sc.y)));
+                float2 pk = pos - center;
+                float d2 = dot(pk, pk);
+                if (d2 >= 1.0f) continue;
+                float wgt = hash_f3(sw) < 0.5f ? -1.0f : 1.0f;
+                float ang = 2.0f * PI * dot(pk, gabor_polar(freq, orient));
+                n += wgt * gabor_polar(gabor_window(d2), ang);
+            }
+            sum += n;
+        }
+    }
+    return sum;
+}
+inline float3 gabor_orient_3d(float3 o, float iso, float4 seed) {
+    if (iso == 0.0f) return o;
+    float incl = acos(o.z);
+    float azim = (o.y < 0.0f ? -1.0f : 1.0f) * acos(o.x / length(float2(o.x, o.y)));
+    float2 ra = float2(hash_f4(seed), hash_f4(float4(seed.z, seed.x, seed.w, seed.y))) * PI;
+    incl += ra.x * iso;
+    azim += ra.y * iso;
+    return float3(sin(incl) * cos(azim), sin(incl) * sin(azim), cos(incl));
+}
+inline float2 gabor_noise_3d(float3 co, float freq, float iso, float3 base) {
+    float3 cp = floor(co), lp = co - cp;
+    float2 sum = float2(0.0f);
+    for (int kk = -1; kk <= 1; kk++) {
+        for (int j = -1; j <= 1; j++) {
+            for (int i = -1; i <= 1; i++) {
+                float3 off = float3(float(i), float(j), float(kk));
+                float3 cell = cp + off, pos = lp - off;
+                float2 n = float2(0.0f);
+                for (int k = 0; k < GABOR_IMPULSES; ++k) {
+                    float4 so = float4(cell, float(k * 3));
+                    float4 sc = float4(cell, float(k * 3 + 1));
+                    float4 sw = float4(cell, float(k * 3 + 2));
+                    float3 orient = gabor_orient_3d(base, iso, so);
+                    float3 center = float3(hash_f4(sc), hash_f4(float4(sc.z, sc.x, sc.w, sc.y)), hash_f4(float4(sc.w, sc.z, sc.y, sc.x)));
+                    float3 pk = pos - center;
+                    float d2 = dot(pk, pk);
+                    if (d2 >= 1.0f) continue;
+                    float wgt = hash_f4(sw) < 0.5f ? -1.0f : 1.0f;
+                    float ang = 2.0f * PI * dot(pk, freq * orient);
+                    n += wgt * gabor_polar(gabor_window(d2), ang);
+                }
+                sum += n;
+            }
+        }
+    }
+    return sum;
+}
+// p は Scale を掛けた座標。type 0 = 2D, 1 = 3D
+inline float4 node_gabor(float3 p, float freq, float iso, float orient2, float3 orient3, uint type) {
+    float2 ph;
+    float sd;
+    if (type == 0u) {
+        ph = gabor_noise_2d(p.xy, freq, iso, orient2);
+        sd = sqrt(float(GABOR_IMPULSES) * 0.5f * 0.25f);
+    } else {
+        ph = gabor_noise_3d(p, freq, iso, normalize(orient3));
+        sd = sqrt(float(GABOR_IMPULSES) * 0.5f * (1.0f / (4.0f * 1.41421356237309504880f)));
+    }
+    float norm = 6.0f * sd;
+    return float4((ph.y / norm) * 0.5f + 0.5f, (atan2(ph.y, ph.x) + PI) / (2.0f * PI), length(ph) / norm, 1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1420,19 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
             case OP_MAGIC: {
                 float3 c = node_magic(AV(0), AF(1), int(mode), AF(2));
                 r = float4(c, (c.x + c.y + c.z) * (1.0f / 3.0f));
+                break;
+            }
+            case OP_SKY: {
+                float3 d = AV(0);
+                // Cycles と同じく向きは正規化しない（Preetham / Hosek は acos の前にクランプする）
+                if (FC_SKY) r = float4(sky_eval(S, (device const float*)(K + w[4]), mode, int(w[5]), d), 1.0f);
+                break;
+            }
+            case OP_GABOR: {
+                float3 p = AV(0) * AF(1);
+                float freq = max(0.001f, AF(2));
+                float iso = 1.0f - clamp(AF(3), 0.0f, 1.0f);
+                if (FC_GABOR) r = node_gabor(p, freq, iso, AF(4), AV(5), mode);
                 break;
             }
             case OP_WHITE: {

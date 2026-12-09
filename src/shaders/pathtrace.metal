@@ -37,6 +37,8 @@ FEATURE(FC_EXT, 10)    // 段階 12 の BSDF（異方性・薄膜・シーンな
 FEATURE(FC_DISP, 11)   // 分散
 FEATURE(FC_FILM, 12)   // 透過フィルム・データパス
 FEATURE(FC_RT, 13)     // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
+FEATURE(FC_SKY, 14)    // Sky Texture（ワールド・マテリアル）
+FEATURE(FC_GABOR, 15)  // Gabor Texture
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -65,6 +67,9 @@ struct Uniforms {
     float4 vol_we;       // rgb 発光, w AO ノードの既定の距離（ワールドの AO の Distance）
     uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
     uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
+    float4 sky[8];       // Sky Texture のワールド: sky.rs の Sky::p
+    uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）
+    float4 bg_sun;       // ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
 };
 
 struct GMaterial {
@@ -390,14 +395,83 @@ inline float3 equirect_to_dir(float2 uv) {
     return float3(cos(th) * cos(phi), cos(th) * sin(phi), sin(th));
 }
 
+// ---------------------------------------------------------------------------
+// Sky Texture（Cycles の kernel/svm/sky.h の移植。Apache-2.0, Copyright 2011-2022 Blender Foundation）
+// p は sky.rs の Sky::p と同じ並び。lut は Single / Multiple Scattering の表のテクスチャ番号
+// ---------------------------------------------------------------------------
+// XYZ → シーンリニア（nodes.rs の XYZ_TO_REC709 と同じ）
+inline float3 sky_xyz_to_rgb(float3 c) {
+    return max(float3(dot(float3(3.240970f, -1.5373844f, -0.4986114f), c),
+                      dot(float3(-0.96924347f, 1.875967f, 0.04155468f), c),
+                      dot(float3(0.05562988f, -0.2039765f, 1.0569711f), c)), 0.0f);
+}
+template <typename P>
+inline float sky_perez(P lam, float theta, float gamma) {
+    float ct = cos(theta), cg = cos(gamma);
+    return (1.0f + lam[0] * exp(lam[1] / ct)) * (1.0f + lam[2] * exp(lam[3] * gamma) + lam[4] * cg * cg);
+}
+template <typename P>
+inline float sky_hosek(P c, float theta, float gamma) {
+    float ct = cos(theta), cg = cos(gamma);
+    float exp_m = exp(c[4] * gamma);
+    float ray_m = cg * cg;
+    float mie_m = (1.0f + ray_m) / pow(1.0f + c[8] * c[8] - 2.0f * c[8] * cg, 1.5f);
+    float zenith = sqrt(ct);
+    return (1.0f + c[0] * exp(c[1] / (ct + 0.01f))) * (c[2] + c[3] * exp_m + c[5] * ray_m + c[6] * mie_m + c[7] * zenith);
+}
+// kind: 0 Preetham, 1 Hosek-Wilkie, 2 Single Scattering, 3 Multiple Scattering
+template <typename P>
+inline float3 sky_eval(constant Scene& s, P p, uint kind, int lut, float3 dir) {
+    float theta0 = acos(clamp(dir.z, -1.0f, 1.0f));
+    float phi0 = atan2(dir.y, dir.x);
+    if (kind <= 1u) {
+        float phi = -phi0 + 0.5f * PI;
+        float sun_t = p[1], sun_p = p[0];
+        float cospsi = sin(theta0) * sin(sun_t) * cos(sun_p - phi) + cos(theta0) * cos(sun_t);
+        float gamma = acos(clamp(cospsi, -1.0f, 1.0f));
+        float theta = min(theta0, 0.5f * PI - 0.001f);
+        if (kind == 0u) {
+            float x = p[3] * sky_perez(p + 14, theta, gamma);
+            float y = p[4] * sky_perez(p + 23, theta, gamma);
+            float Y = p[2] * sky_perez(p + 5, theta, gamma);
+            float X = y != 0.0f ? (x / y) * Y : 0.0f;
+            float Z = (y != 0.0f && Y != 0.0f) ? (1.0f - x - y) / y * Y : 0.0f;
+            return sky_xyz_to_rgb(float3(X, Y, Z));
+        }
+        float3 xyz = float3(sky_hosek(p + 5, theta, gamma) * p[2], sky_hosek(p + 14, theta, gamma) * p[3],
+                            sky_hosek(p + 23, theta, gamma) * p[4]);
+        return sky_xyz_to_rgb(xyz) * (2.0f * PI / 683.0f);
+    }
+    float sun_elevation = p[6], sun_rotation = p[7], angular = p[8], intensity = p[9], earth_angle = p[10];
+    float3 xyz = float3(0.0f);
+    float st = sun_elevation - 0.5f * PI, sp = sun_rotation - 0.5f * PI;
+    float3 sun_dir = float3(sin(st) * cos(sp), sin(st) * sin(sp), cos(st));
+    float sun_dir_angle = 2.0f * atan2(length(dir - sun_dir), length(dir + sun_dir));
+    float half_a = angular * 0.5f;
+    float dir_elevation = 0.5f * PI - theta0;
+    if (angular >= 0.0f && sun_dir_angle < half_a && dir_elevation > earth_angle) {
+        float y = (dir_elevation - sun_elevation) / angular + 0.5f;
+        float r = sun_dir_angle / half_a;
+        float limb = 1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r));
+        float3 bottom = float3(p[0], p[1], p[2]), top = float3(p[3], p[4], p[5]);
+        xyz = (bottom + (top - bottom) * y) * intensity * limb;
+    }
+    float x = (-phi0 - 0.5f * PI + sun_rotation) * 0.1591549430918953f;
+    x -= floor(x);
+    float y = copysign(sqrt(abs(dir_elevation) * (2.0f / PI)), dir_elevation) * 0.5f + 0.5f;
+    if (lut >= 0) xyz += tex_sample_mode(s, lut, float2(x, y), 1u).xyz;
+    return sky_xyz_to_rgb(xyz);
+}
+
 inline float3 env_eval(constant Scene& s, constant Uniforms& U, float3 d) {
+    if (FC_SKY && U.skyi.x != 0u) return sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d) * U.world.xyz;
     if (U.misc.y == 0u) return U.world.xyz;
     float3 dl = rotate_z(d, -U.world.w);
     return tex_sample_mode(s, int(U.misc.y) - 1, dir_to_equirect(dl), 4u).xyz * U.world.xyz;
 }
 
-// 方向の立体角 pdf
-inline float env_pdf(constant Scene& s, constant Uniforms& U, float3 d) {
+// 重点マップの方向の立体角 pdf
+inline float env_map_pdf(constant Scene& s, constant Uniforms& U, float3 d) {
     if (U.env.z == 0u) {
         return 1.0f / (4.0f * PI);
     }
@@ -422,7 +496,7 @@ inline uint upper_bound(device const float* cdf, uint n, float u) {
     return lo;
 }
 
-inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thread float& pdf) {
+inline float3 env_map_sample(constant Scene& s, constant Uniforms& U, float2 u, thread float& pdf) {
     if (U.env.z == 0u) {
         float z = 1.0f - 2.0f * u.x;
         float r = sqrt(max(0.0f, 1.0f - z * z));
@@ -445,6 +519,47 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
     float pdf_uv = s.env_pdf[row * w + col];
     pdf = sin_t > 1e-6f ? pdf_uv / (2.0f * PI * PI * sin_t) : 0.0f;
     return rotate_z(dl, U.world.w);
+}
+
+// ワールドの太陽の円盤（Cycles の sun guiding）。円錐の中で一様に（Cycles の sample_uniform_cone）
+constant float SUN_GUIDE_WEIGHT = 0.8f;   // Cycles の sun_weight 4 と map_weight 1 の比
+inline float sun_one_minus_cos(float a) { return a > 0.02f ? 1.0f - cos(a) : 0.5f * a * a; }
+inline float env_sun_pdf(constant Uniforms& U, float3 d) {
+    float3 n = U.bg_sun.xyz;
+    float z = 2.0f * atan2(length(d - n), length(d + n));
+    return z < U.bg_sun.w ? (0.5f * INV_PI) / sun_one_minus_cos(U.bg_sun.w) : 0.0f;
+}
+
+// 方向の立体角 pdf
+inline float env_pdf(constant Scene& s, constant Uniforms& U, float3 d) {
+    if (FC_SKY && U.bg_sun.w > 0.0f) {
+        return SUN_GUIDE_WEIGHT * env_sun_pdf(U, d) + (1.0f - SUN_GUIDE_WEIGHT) * env_map_pdf(s, U, d);
+    }
+    return env_map_pdf(s, U, d);
+}
+
+inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thread float& pdf) {
+    if (FC_SKY && U.bg_sun.w > 0.0f) {
+        if (u.x < SUN_GUIDE_WEIGHT) {
+            u.x /= SUN_GUIDE_WEIGHT;
+            float omc = sun_one_minus_cos(U.bg_sun.w);
+            float2 xy = sample_disk(u);
+            float r2 = dot(xy, xy);
+            float cos_t = 1.0f - r2 * omc;
+            xy *= sqrt(max(omc * (2.0f - omc * r2), 0.0f));
+            float3 t, b;
+            make_frame(U.bg_sun.xyz, t, b);
+            float3 d = xy.x * t + xy.y * b + cos_t * U.bg_sun.xyz;
+            pdf = SUN_GUIDE_WEIGHT * (0.5f * INV_PI) / omc + (1.0f - SUN_GUIDE_WEIGHT) * env_map_pdf(s, U, d);
+            return d;
+        }
+        u.x = (u.x - SUN_GUIDE_WEIGHT) / (1.0f - SUN_GUIDE_WEIGHT);
+        float pm;
+        float3 d = env_map_sample(s, U, u, pm);
+        pdf = (1.0f - SUN_GUIDE_WEIGHT) * pm + SUN_GUIDE_WEIGHT * env_sun_pdf(U, d);
+        return d;
+    }
+    return env_map_sample(s, U, u, pdf);
 }
 
 // ---------------------------------------------------------------------------
