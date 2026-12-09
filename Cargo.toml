@@ -24,4 +24,4 @@ zstd = "0.13"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLBuffer", "MTLResource", "MTLLibrary", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputeCommandEncoder", "MTLCommandEncoder", "MTLComputePipeline", "MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLTypes", "MTLStageInputOutputDescriptor", "MTLArgument", "MTLAllocation", "MTLResidencySet", "std"] }
+objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLBuffer", "MTLResource", "MTLLibrary", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputeCommandEncoder", "MTLCommandEncoder", "MTLComputePipeline", "MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLTypes", "MTLStageInputOutputDescriptor", "MTLArgument", "MTLAllocation", "MTLResidencySet", "MTLFunctionConstantValues", "MTLDataType", "std"] }

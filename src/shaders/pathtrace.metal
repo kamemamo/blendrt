@@ -18,6 +18,25 @@ constant float PI = 3.14159265358979f;
 constant float INV_PI = 0.31830988618379f;
 constant float ALPHA_MIN = 1e-4f;
 
+// 関数定数（段階 16）: シーンで使わない機能のコードを消したパイプラインを作る（番号は metal.rs の FC_* と同じ）。
+// 値を与えない汎用のパイプラインでは、すべて true（どの機能も使える）
+#define FEATURE(name, idx) \
+    constant bool name##_v [[function_constant(idx)]]; \
+    constant bool name = is_function_constant_defined(name##_v) ? name##_v : true;
+FEATURE(FC_LT, 0)      // ライトツリー
+FEATURE(FC_LINKS, 1)   // ライトリンク・シャドウリンク
+FEATURE(FC_LG, 2)      // ライトグループのパス
+FEATURE(FC_VOL, 3)     // ボリューム（ワールド・オブジェクト）
+FEATURE(FC_FOG, 4)     // 霧
+FEATURE(FC_ALPHA, 5)   // 影レイの遅い経路（アルファ・ボリューム）とアルファの通り抜け
+FEATURE(FC_EMIT, 6)    // 発光する面
+FEATURE(FC_NODES, 7)   // ノードプログラム
+FEATURE(FC_MIX, 8)     // 足し合わせる BSDF（Mix / Add Shader）
+FEATURE(FC_SSS, 9)     // サブサーフェス
+FEATURE(FC_EXT, 10)    // 段階 12 の BSDF（異方性・薄膜・シーンなど）
+FEATURE(FC_DISP, 11)   // 分散
+FEATURE(FC_FILM, 12)   // 透過フィルム・データパス
+
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
 // ---------------------------------------------------------------------------
@@ -481,12 +500,12 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
         o.emission *= tex_sample(s, m.tex1.x, uv).xyz;
     }
     o.metallic = clamp(o.metallic, 0.0f, 1.0f);
-    o.sss_w = clamp(m.sss.w, 0.0f, 1.0f);
+    o.sss_w = FC_SSS ? clamp(m.sss.w, 0.0f, 1.0f) : 0.0f;
     o.T = 0.0f;
     o.blur = 0.0f;
     o.bsdf_w = 1.0f;
     // 段階 12 の値は、使うマテリアルのときだけ読む
-    if ((m.tex1.w & 4) != 0) {
+    if (FC_EXT && (m.tex1.w & 4) != 0) {
         float4 an = s.mats[mi].aniso, fl = s.mats[mi].film;
         o.aniso = an.x;
         o.aniso_rot = an.y;
@@ -1360,7 +1379,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     // 角ごとの接線（MikkTSpace）と向きの符号を重心座標で補間する（Cycles と同じく符号も補間）
     // 接線を使うのはノーマルマップとノードプログラムだけなので、そのときだけ求める
     device const GMaterial& gm = s.mats[h.mat];
-    if (gm.tex1.y >= 0 || gm.prog.y > 0u || gm.mix.y > 0u) {
+    if (gm.tex1.y >= 0 || (FC_NODES && gm.prog.y > 0u) || (FC_MIX && gm.mix.y > 0u)) {
         float4 tl = M.tan[3 * t] * w0 + M.tan[3 * t + 1] * b.x + M.tan[3 * t + 2] * b.y;
         float3 tw = xf_dir<Inst>(I, tl.xyz);
         float lt = length(tw);
@@ -1486,11 +1505,12 @@ template <bool Inst>
 inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf) {
     Surf sf = eval_material(s, h.mat, h.uv);
     device const GMaterial& m = s.mats[h.mat];
-    uint nl = m.mix.y;
-    if (m.prog.y == 0u && nl == 0u) return sf;
+    uint nl = FC_MIX ? m.mix.y : 0u;
+    bool hp = FC_NODES && m.prog.y > 0u;
+    if (!hp && nl == 0u) return sf;
     float4 R[MAX_REGS];
     device const float4* K = s.prog_consts + m.prog.z;
-    if (m.prog.y > 0u) {
+    if (hp) {
         // バンプのフィルタ幅（高さを求める前にずらす量が要る）
         float fw = 0.0f;
         if ((m.prog.w & PROG_BUMP) != 0u) {
@@ -1523,7 +1543,7 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         if (target < acc) { li = m.mix.x + i; break; }
     }
     Surf ls = eval_material(s, li, h.uv);
-    if (m.prog.y > 0u) apply_bsdf_regs(ls, h, s.mats[li], R, K);
+    if (hp) apply_bsdf_regs(ls, h, s.mats[li], R, K);
     h.leaf = li;
     // 発光・アルファはマテリアル自身のもの。BSDF の重み = 重みの和 / 不透明度（アルファで通り抜けなかった分で割る）
     ls.emission = sf.emission;
@@ -1568,7 +1588,7 @@ inline float2 fog_span(constant Uniforms& U, float3 o, float3 d, float tmax) {
 
 // 霧を抜ける透過率
 inline float fog_tr(constant Uniforms& U, float3 o, float3 d, float tmax) {
-    if (U.fog.x <= 0.0f) return 1.0f;
+    if (!FC_FOG || U.fog.x <= 0.0f) return 1.0f;
     float2 sp = fog_span(U, o, d, tmax);
     return exp(-U.fog.x * (sp.y - sp.x));
 }
@@ -1841,7 +1861,7 @@ inline float3 vol_tr(constant Scene& S, constant Uniforms& U, thread const VolSt
         float3 st = U.vol_ws.xyz + U.vol_wa.xyz;
         return select(float3(1.0f), float3(0.0f), st > 0.0f);
     }
-    if (vs.n == 0u && U.vol_wa.w <= 0.0f) return 1.0f;
+    if (!FC_VOL || (vs.n == 0u && U.vol_wa.w <= 0.0f)) return 1.0f;
     // 影レイは透過率だけなので、歩幅を 2 倍にして軽くする（位置のずらしで平均は合う）
     uint n = (vol_steps(S, vs, len) + 1u) / 2u;
     float dt = len / float(n);
@@ -1879,7 +1899,7 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu),
                      uint2 tgt = uint2(0xffffffffu)) {
     float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
-    if (U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o, d, tmax);
+    if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o, d, tmax);
     return v;
 }
 
@@ -1897,7 +1917,7 @@ inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
     bool has_tgt = tgt.x != 0xffffffffu;
     // 光源の三角形を指定したときは、光源の点の少し先まで調べる（光源の三角形への当たりは計算誤差で前後する）
     ray r(o, d, 0.0f, has_tgt ? tmax * 1.001f : tmax);
-    if ((U.misc.w & 1u) == 0u && all(sm == 0xffffffffu)) {
+    if ((!FC_ALPHA || (U.misc.w & 1u) == 0u) && (!FC_LINKS || all(sm == 0xffffffffu))) {
         if (!has_tgt) {
             isect.accept_any_intersection(true);
             auto res = isect.intersect(r, accel);
@@ -1921,7 +1941,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
     isect.force_opacity(forced_opacity::opaque);
     ray r(o, d, 0.0f, tmax);
     isect.accept_any_intersection(false);
-    bool vols = U.vol_wa.w > 0.0f || U.vol.y != 0u;
+    bool vols = FC_VOL && (U.vol_wa.w > 0.0f || U.vol.y != 0u);
     VolStack st = vs;
     float uj = vols ? ray_jitter(o, d) : 0.0f;
     float3 tr = 1.0f;
@@ -1946,7 +1966,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
         Hit h = make_hit<Inst>(s, id.x, id.y, res.triangle_barycentric_coord);
         if (!vonly) {
             float op;
-            if (m.reg0.w != OPD_NONE && m.prog.y > 0u) {
+            if (FC_NODES && m.reg0.w != OPD_NONE && m.prog.y > 0u) {
                 PathInfo spi = shadow_path_info();
                 spi.ray_length = res.distance;
                 op = eval_surface<Inst>(s, U, h, -d, spi, 0.5f).opacity;
@@ -2552,7 +2572,7 @@ inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const 
     device const GInstance& EI = S.insts[ts.inst];
     device const GMesh& EM = S.meshes[EI.info.x];
     uint emi = tri_material(S, EI, EM, ts.tri);
-    if (S.mats[emi].prog.y > 0u) {
+    if (FC_NODES && S.mats[emi].prog.y > 0u) {
         Hit eh = make_hit<Inst>(S, ts.inst, ts.tri, ts.b);
         return eval_surface<Inst>(S, U, eh, -ts.wi, pi, 0.5f).emission;
     }
@@ -2567,7 +2587,7 @@ struct LgOut {
     float3 scale;
     float limit;
     void add(uint g, float3 c) const {
-        if (g != 0u && g <= n && all(isfinite(c))) buf[(g - 1u) * npx + pix] += float4(c, 0.0f);
+        if (FC_LG && g != 0u && g <= n && all(isfinite(c))) buf[(g - 1u) * npx + pix] += float4(c, 0.0f);
     }
     // medium_inscatter の中: 倍率と上限を掛けて足す
     void add_s(uint g, float3 c) const {
@@ -2628,7 +2648,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                                thread Sampler& sp, PathInfo pi, float g, thread const VolStack& vs, LgOut lg) {
     float3 c = 0.0f;
     uint nlights = U.dims.w;
-    bool lt_l = (U.lt.y & 1u) != 0u;
+    bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
     float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
     uint first = 0, count = lt_l ? U.lt.z : nlights;
     if (nlights > 8u && !lt_l) {
@@ -2646,7 +2666,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float ph = hg_phase(dot(rd, ls.wi), g);
         float3 cl = ph * ls.Li * vis / ((ls.pdf == 0.0f ? 1.0f : ls.pdf) * n_light_inv);
         c += cl;
-        if (lg.n > 0u) lg.add_s(Lt.ext.y, cl);
+        if (FC_LG && lg.n > 0u) lg.add_s(Lt.ext.y, cl);
     }
     if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
         // 環境光: 環境の重点サンプリングと位相関数のサンプリングを MIS で合わせる
@@ -2660,7 +2680,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             if (max3(vis) > 0.0f) {
                 float3 ce = ph * env_eval(S, U, wi) * vis * power_heuristic(pe, ph) / pe;
                 c += ce;
-                if (lg.n > 0u) lg.add_s(U.pass.w, ce);
+                if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
             }
         }
         float2 up = sp.next();
@@ -2670,10 +2690,10 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         if (max3(vis) > 0.0f) {
             float3 ce = env_eval(S, U, wp) * vis * power_heuristic(pp, env_pdf(S, U, wp));
             c += ce;
-            if (lg.n > 0u) lg.add_s(U.pass.w, ce);
+            if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
         }
     }
-    if (U.lt.x > 0u) {
+    if (FC_LT && U.lt.x > 0u) {
         // ライトツリー（向きを問わない点として選ぶ）
         float2 us = sp.next();
         float2 ul = sp.next();
@@ -2684,11 +2704,11 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
                 float3 ce = hg_phase(dot(rd, ep.wi), g) * le * vis / ep.pdf;
                 c += ce;
-                if (lg.n > 0u) lg.add_s(ep.lg, ce);
+                if (FC_LG && lg.n > 0u) lg.add_s(ep.lg, ce);
             }
         }
     }
-    if (U.misc.z > 0u && (U.lt.y & 2u) == 0u) {
+    if (FC_EMIT && U.misc.z > 0u && (!FC_LT || (U.lt.y & 2u) == 0u)) {
         float2 ut = sp.next();
         float2 ub = sp.next();
         uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
@@ -2701,7 +2721,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 if (max3(vis) > 0.0f) {
                     float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_le<Inst>(S, U, ts, pi) * vis / pl;
                     c += ce;
-                    if (lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
+                    if (FC_LG && lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
                 }
             }
         }
@@ -3060,8 +3080,8 @@ inline void render_impl(
     if (gid.x >= WW || gid.y >= WH) return;
     uint pix = gid.y * WW + gid.x;
     LgOut lgo = {acc_lg, WW * WH, pix, U.pass.z, float3(0.0f), 0.0f};   // ライトグループのパス
-    bool lg_on = U.pass.z > 0u;
-    bool links = (U.lt.w & 8u) != 0u;   // ライトリンク・シャドウリンクがある
+    bool lg_on = FC_LG && U.pass.z > 0u;
+    bool links = FC_LINKS && (U.lt.w & 8u) != 0u;   // ライトリンク・シャドウリンクがある
     uint2 fpx = gid + U.win.xy;
     uint W = U.win.z, H = U.win.w;
     uint fpix = fpx.y * W + fpx.x;
@@ -3112,7 +3132,7 @@ inline void render_impl(
     float3 L = 0.0f;
     VolStack vs;            // いま中にいるボリューム
     vs.n = 0u;
-    if (U.vol.y != 0u && !blocked) {
+    if (FC_VOL && U.vol.y != 0u && !blocked) {
         // カメラが入っているボリューム: Cycles と同じく、カメラの位置から +Z 向きに光線を飛ばし、
         // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
         uint enc_obj[8], enc_mat[8];
@@ -3154,7 +3174,7 @@ inline void render_impl(
     bool term_after = false;
     uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
-    bool lt_l = (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
+    bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
     float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
     // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
     uint pflags = 1u;
@@ -3167,8 +3187,8 @@ inline void render_impl(
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
     // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）
-    bool film_transparent = (U.pass.x & 1u) != 0u;
-    bool data_on = (U.pass.x & 2u) != 0u;
+    bool film_transparent = FC_FILM && (U.pass.x & 1u) != 0u;
+    bool data_on = FC_FILM && (U.pass.x & 2u) != 0u;
     float alpha_out = 1.0f;     // 透過フィルムで背景が見えたら 0
     float mist_acc = 0.0f;      // Σ (1 − ミスト) × 不透明度
     bool data_done = false;
@@ -3215,7 +3235,7 @@ inline void render_impl(
         //  (1) 区間の中の発光を足す
         //  (2) 1 回散乱した直接光を、区間の中の点を 1 つ選んでいつも見積もる（霧と同じ）
         //  (3) Volume Bounces の回数までは透過率の確率で散乱して、その先の間接光を追う。超えたら透過率を掛けて進む
-        if ((U.vol_wa.w > 0.0f || vs.n > 0u) && !blocked) {
+        if (FC_VOL && (U.vol_wa.w > 0.0f || vs.n > 0u) && !blocked) {
             bool inf = !(best < 1e20f);
             VolStack vsg = vs;
             if (inf) vsg.n = 0u;   // 無限に遠くへ抜ける光線はワールドのボリュームだけ（Cycles と同じ）
@@ -3307,7 +3327,7 @@ inline void render_impl(
         // 霧: 次の面（か光源）までの区間で
         //  (1) 1 回散乱した直接光をいつも見積もって足す（光の筋。区間ごとに必ず取るのでノイズが少ない）
         //  (2) 透過率の確率で散乱して、そこから先の間接光を追う（多重散乱。白い霧は光を失わない）
-        if (U.fog.x > 0.0f && !blocked) {
+        if (FC_FOG && U.fog.x > 0.0f && !blocked) {
             float2 span = fog_span(U, ro, rd, best);
             float len = span.y - span.x;
             if (len > 0.0f && term_after) {
@@ -3380,7 +3400,7 @@ inline void render_impl(
             for (uint i = 0; i < nlights; i++) {
                 GLight Lt = S.lights[i];
                 if (int(Lt.pos.w) != 1) continue;
-                if (prev_pdf > 0.0f && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
+                if (FC_LINKS && prev_pdf > 0.0f && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
                 float3 ls; float pl;
                 if (hit_sun(Lt, rd, ls, pl)) {
                     float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
@@ -3397,7 +3417,7 @@ inline void render_impl(
         uint2 id = hit_id<Inst>(S, res);
         Hit h = make_hit<Inst>(S, id.x, id.y, res.triangle_barycentric_coord);
         path_len += res.distance;
-        uint vfl = vol_flags(S, h.mat);
+        uint vfl = FC_VOL ? vol_flags(S, h.mat) : 0u;
         if ((vfl & 8u) != 0u) {
             // ボリュームだけの面: 出入りを記録して通り抜ける（Cycles と同じく透明バウンスには数えない）
             vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
@@ -3411,11 +3431,11 @@ inline void render_impl(
         pi.trans_depth = nt;
         pi.foot = ortho ? pix_k : path_len * pix_k;
         // 足し合わせる BSDF のあるマテリアルだけ、1 つ選ぶ乱数を使う（ないシーンの乱数の並びは変えない）
-        float u_leaf = S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
+        float u_leaf = FC_MIX && S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
         Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf);
         GMaterial gm = S.mats[h.mat];
         device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
-        bool has_alpha = (gm.tex1.w & 1) != 0;
+        bool has_alpha = FC_ALPHA && (gm.tex1.w & 1) != 0;
 
         // データパス（Cycles と同じく、カメラから透明な面だけを抜けてきた最初の十分に不透明な面で取る）
         if (data_on && bounce == 0u) {
@@ -3482,7 +3502,7 @@ inline void render_impl(
             em_on = prev_pdf <= 0.0f ||
                     (mask_has(S.objects[h_obj].mask.xy, prev_recv) && all(S.objects[h_obj].mask.zw == 0xffffffffu));
         }
-        if (max3(sf.emission) > 0.0f && direct_w > 0.0f && em_on) {
+        if (FC_EMIT && max3(sf.emission) > 0.0f && direct_w > 0.0f && em_on) {
             float w = 1.0f;
             if (prev_pdf > 0.0f) {
                 // 光源サンプリングと同じ選び方の pdf（立体角か面積か）× 三角形を選ぶ確率
@@ -3492,7 +3512,7 @@ inline void render_impl(
                 float3 q1 = xf_point<Inst>(HI, float3(HM.pos[3 * h.tri + 1]));
                 float3 q2 = xf_point<Inst>(HI, float3(HM.pos[3 * h.tri + 2]));
                 float sel;
-                if ((U.lt.y & 2u) != 0u) {
+                if (FC_LT && (U.lt.y & 2u) != 0u) {
                     uint en = HI.emit.x == 0xffffffffu ? 0xffffffffu : S.emit_node[HI.emit.x + h.tri];
                     sel = en != 0xffffffffu ? lt_pdf(S, en, prev_p, prev_n, prev_recv) : 0.0f;
                 } else {
@@ -3519,7 +3539,7 @@ inline void render_impl(
 
         // 分光: 分散のある透過面に初めて当たったら波長を 1 つ選び、RGB をその波長の色に絞る。
         // 屈折率は波長ごとにコーシーの式で変える（以降の分散のある面も同じ波長）
-        float disp = max(lm.emission.w, 0.0f) + U.fog.w;
+        float disp = FC_DISP ? max(lm.emission.w, 0.0f) + U.fog.w : 0.0f;
         if (disp > 0.0f && sf.trans > 0.0f) {
             if (lambda == 0.0f) {
                 float2 ulam = sp.next();
@@ -3625,7 +3645,7 @@ inline void render_impl(
                     }
                 }
                 // --- ライトツリー（段階 9）: 点・スポット・エリア・発光三角形から 1 つ選ぶ ---
-                if (U.lt.x > 0u) {
+                if (FC_LT && U.lt.x > 0u) {
                     float2 us = sp.next();
                     float2 ul = sp.next();
                     bool tr = sf.trans > 0.0f;
@@ -3650,7 +3670,7 @@ inline void render_impl(
                     }
                 }
                 // --- 発光メッシュ（ライトツリーを使わないとき） ---
-                if (U.misc.z > 0u && (U.lt.y & 2u) == 0u) {
+                if (FC_EMIT && U.misc.z > 0u && (!FC_LT || (U.lt.y & 2u) == 0u)) {
                     float2 ut = sp.next();
                     float2 ub = sp.next();
                     uint k = upper_bound(S.emit_cdf, U.misc.z, ut.x);
@@ -3683,7 +3703,7 @@ inline void render_impl(
             float2 ub = sp.next();
             float2 ulb = sp.next();
             if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { dead = true; break; }
-            if (lobe != L_SSS) break;
+            if (!FC_SSS || lobe != L_SSS) break;
             if (sss_pass > 0u) { dead = true; break; }
 
             // --- サブサーフェス（Cycles のランダムウォーク）---
@@ -3726,7 +3746,7 @@ inline void render_impl(
             }
             // 出口: 白い拡散面（法線マップ・ノードの法線は使う）。発光は足さない（Cycles と同じ）
             Hit hx = make_hit<Inst>(S, xid.x, xid.y, xb);
-            if ((S.mats[hx.mat].reg1.y != OPD_NONE && S.mats[hx.mat].prog.y > 0u) || S.mats[hx.mat].mix.y > 0u) {
+            if ((FC_NODES && S.mats[hx.mat].reg1.y != OPD_NONE && S.mats[hx.mat].prog.y > 0u) || (FC_MIX && S.mats[hx.mat].mix.y > 0u)) {
                 Surf tmp = eval_surface<Inst>(S, U, hx, xd, pi, 0.5f);
                 (void)tmp;
             }

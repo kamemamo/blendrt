@@ -359,7 +359,8 @@ impl PyRenderer {
                 if flatten {
                     sc.flatten();
                 }
-                let r = blendrt::metal::Renderer::new(&sc)?;
+                // F12 は使わない機能を消したパイプラインができるのを待ち、ビューポートは待たずに描き始める
+                let r = blendrt::metal::Renderer::new_with(&sc, flatten)?;
                 let info = Info { warnings: sc.warnings.clone(), triangles: r.triangle_count() };
                 Ok((State { r, lib, post: Default::default() }, info))
             })

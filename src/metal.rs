@@ -284,6 +284,90 @@ struct InstDesc {
 type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+// シェーダーの関数定数（段階 16）。シーンで使う機能のビット。番号は pathtrace.metal の FEATURE と同じ
+const FC_LT: u32 = 1 << 0; // ライトツリー
+const FC_LINKS: u32 = 1 << 1; // ライトリンク・シャドウリンク
+const FC_LG: u32 = 1 << 2; // ライトグループのパス
+const FC_VOL: u32 = 1 << 3; // ボリューム
+const FC_FOG: u32 = 1 << 4; // 霧
+const FC_ALPHA: u32 = 1 << 5; // アルファ・影レイの遅い経路
+const FC_EMIT: u32 = 1 << 6; // 発光する面
+const FC_NODES: u32 = 1 << 7; // ノードプログラム
+const FC_MIX: u32 = 1 << 8; // 足し合わせる BSDF
+const FC_SSS: u32 = 1 << 9; // サブサーフェス
+const FC_EXT: u32 = 1 << 10; // 段階 12 の BSDF
+const FC_DISP: u32 = 1 << 11; // 分散
+const FC_FILM: u32 = 1 << 12; // 透過フィルム・データパス
+const FC_COUNT: usize = 13;
+const FC_ALL: u32 = (1 << FC_COUNT) - 1;
+
+/// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
+/// Some なら使わない機能のコードを消した版
+fn make_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    mode: usize,
+    feats: Option<u32>,
+) -> Result<Pipeline> {
+    let name = NSString::from_str(["render_prim", "render_inst", "render_merged"][mode]);
+    // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
+    let values = MTLFunctionConstantValues::new();
+    if let Some(f) = feats {
+        for i in 0..FC_COUNT {
+            let on = (f >> i) & 1 != 0;
+            unsafe { values.setConstantValue_type_atIndex(NonNull::from(&on).cast(), MTLDataType::Bool, i) };
+        }
+    }
+    let func = library
+        .newFunctionWithName_constantValues_error(&name, &values)
+        .map_err(|e| anyhow!("{name} 関数を作れません: {}", e.localizedDescription()))?;
+    let t0 = Instant::now();
+    let p = device
+        .newComputePipelineStateWithFunction_error(&func)
+        .map_err(|e| anyhow!("パイプライン作成に失敗: {}", e.localizedDescription()))?;
+    if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+        let which = feats.map_or("汎用".to_string(), |f| format!("機能 {f:#06x}"));
+        eprintln!("パイプライン {name}（{which}）: {:.2} 秒", t0.elapsed().as_secs_f64());
+    }
+    Ok(p)
+}
+
+/// マテリアルが使う機能のビット（FC_*）
+fn material_features(gmats: &[GMaterial]) -> u32 {
+    let mut f = 0;
+    for m in gmats {
+        if m.tex1[3] & 1 != 0 {
+            f |= FC_ALPHA;
+        }
+        if m.emission[..3].iter().any(|&e| e != 0.0) {
+            f |= FC_EMIT;
+        }
+        if m.emission[3] > 0.0 {
+            f |= FC_DISP;
+        }
+        if m.prog[1] > 0 {
+            f |= FC_NODES;
+        }
+        if m.mix[1] > 0 {
+            f |= FC_MIX;
+        }
+        if m.sss[3] > 0.0 {
+            f |= FC_SSS;
+        }
+        if m.tex1[3] & 4 != 0 {
+            f |= FC_EXT;
+        }
+    }
+    f
+}
+
+/// 裏のスレッドで作っている、使わない機能を消したパイプライン
+struct SpecJob {
+    mode: usize,
+    feats: u32,
+    handle: std::thread::JoinHandle<Result<SendBox<Pipeline>>>,
+}
+
 /// GPU に載せた形状（BLAS 付き）。key が同じなら次の更新でも使い回す
 #[derive(Clone)]
 struct GpuMesh {
@@ -360,6 +444,8 @@ struct Frame {
     glights: Vec<GLight>,
     /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
     direct: bool,
+    /// マテリアルが使う機能（FC_*）
+    mat_feats: u32,
 }
 
 /// 止まっているインスタンスをワールド座標の 1 つの形状に合わせたもの（段階 5）。
@@ -491,6 +577,16 @@ pub struct Renderer {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// [BLAS を直接たどる版, インスタンス AS 版, 合わせた形状の BLAS を直接たどる版]（使うときに作る）
     pipelines: [Option<Pipeline>; 3],
+    /// 使わない機能を消したパイプライン（版, 機能のビット, パイプライン）
+    spec: Vec<(usize, u32, Pipeline)>,
+    /// 裏で作っているもの
+    spec_jobs: Vec<SpecJob>,
+    /// 作れなかったもの（版, 機能のビット）。作り直さない
+    spec_failed: Vec<(usize, u32)>,
+    /// 使わない機能を消したパイプラインができるのを待つ（最終レンダリング）
+    wait_spec: bool,
+    /// 今描いている版（版, 機能のビット。汎用の版は u32::MAX）。BLENDRT_VERBOSE で切り替えを表示する
+    cur_pipe: Option<(usize, u32)>,
     /// 今使う版（0 = BLAS を直接, 1 = インスタンス AS, 2 = 合わせた形状の BLAS を直接）
     mode: usize,
     /// たどる AS（BLAS そのもの、またはインスタンス AS）
@@ -612,6 +708,12 @@ impl Renderer {
     }
 
     pub fn new(sc: &Scene) -> Result<Self> {
+        Self::new_with(sc, true)
+    }
+
+    /// wait_spec: 使わない機能を消したパイプラインができるのを待つ（最終レンダリング）。
+    /// false（ビューポート）なら、機能が変わったときは、できるまで機能を多く含む版で描く
+    pub fn new_with(sc: &Scene, wait_spec: bool) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("Metal デバイスがありません")?;
         if !device.supportsRaytracing() {
             bail!("この GPU は Metal のレイトレーシングに対応していません");
@@ -636,6 +738,11 @@ impl Renderer {
             queue,
             library: lib,
             pipelines: [None, None, None],
+            spec: Vec::new(),
+            spec_jobs: Vec::new(),
+            spec_failed: Vec::new(),
+            wait_spec,
+            cur_pipe: None,
             mode: 0,
             accel: None,
             meshes: Vec::new(),
@@ -669,14 +776,141 @@ impl Renderer {
         if let Some(p) = &self.pipelines[mode] {
             return Ok(p.clone());
         }
-        let name = ["render_prim", "render_inst", "render_merged"][mode];
-        let func = self.library.newFunctionWithName(&NSString::from_str(name)).with_context(|| format!("{name} 関数がありません"))?;
-        let p = self
-            .device
-            .newComputePipelineStateWithFunction_error(&func)
-            .map_err(|e| anyhow!("パイプライン作成に失敗: {}", e.localizedDescription()))?;
+        let p = make_pipeline(&self.device, &self.library, mode, None)?;
         self.pipelines[mode] = Some(p.clone());
         Ok(p)
+    }
+
+    /// 今のシーンが使う機能（FC_*）
+    fn features(&self) -> u32 {
+        let u = &self.uniforms;
+        let mut f = self.frame.as_ref().map_or(FC_ALL, |f| f.mat_feats);
+        if u.lt[0] > 0 {
+            f |= FC_LT;
+        }
+        if u.lt[3] & 8 != 0 {
+            f |= FC_LINKS;
+        }
+        if u.pass[2] > 0 {
+            f |= FC_LG;
+        }
+        if u.vol[1] != 0 || u.vol_wa[3] > 0.0 {
+            f |= FC_VOL;
+        }
+        if u.fog[0] > 0.0 {
+            f |= FC_FOG;
+        }
+        if u.misc[3] & 1 != 0 {
+            f |= FC_ALPHA;
+        }
+        if u.misc[2] > 0 {
+            f |= FC_EMIT;
+        }
+        if u.fog[3] > 0.0 {
+            f |= FC_DISP;
+        }
+        if u.pass[0] & 3 != 0 {
+            f |= FC_FILM;
+        }
+        f
+    }
+
+    /// 裏で作っていたパイプラインができていれば取り込む
+    fn poll_spec(&mut self) {
+        let mut i = 0;
+        while i < self.spec_jobs.len() {
+            if !self.spec_jobs[i].handle.is_finished() {
+                i += 1;
+                continue;
+            }
+            let job = self.spec_jobs.swap_remove(i);
+            self.finish_spec(job);
+        }
+    }
+
+    fn finish_spec(&mut self, job: SpecJob) {
+        match job.handle.join() {
+            Ok(Ok(SendBox(p))) => self.spec.push((job.mode, job.feats, p)),
+            Ok(Err(e)) => {
+                eprintln!("パイプラインを作れません（汎用の版で描きます）: {e}");
+                self.spec_failed.push((job.mode, job.feats));
+            }
+            Err(_) => {
+                eprintln!("パイプラインを作るスレッドが落ちました");
+                self.spec_failed.push((job.mode, job.feats));
+            }
+        }
+    }
+
+    /// 使わない機能を消したパイプラインを裏で作り始める（もうあるか作っている途中なら何もしない）
+    fn start_spec(&mut self, mode: usize, feats: u32) {
+        if self.spec.iter().any(|(m, f, _)| *m == mode && *f == feats)
+            || self.spec_jobs.iter().any(|j| j.mode == mode && j.feats == feats)
+            || self.spec_failed.contains(&(mode, feats))
+            || std::env::var_os("BLENDRT_GENERIC").is_some()
+        {
+            return;
+        }
+        let ctx = SendBox((self.device.clone(), self.library.clone()));
+        let handle = std::thread::spawn(move || {
+            let ctx = ctx;
+            let (device, library) = &ctx.0;
+            make_pipeline(device, library, mode, Some(feats)).map(SendBox)
+        });
+        self.spec_jobs.push(SpecJob { mode, feats, handle });
+    }
+
+    /// 今のシーンを描くパイプライン。使わない機能を消した版のうち、シーンの機能を含む一番小さいものを使う。
+    /// ちょうどの版がまだなければ裏で作り始め、できるまでは含む版（すべての機能を入れた版 FC_ALL を含む）で描く。
+    /// 含む版が 1 つも無いとき（最初）と wait_spec のときは、ちょうどの版ができるのを待つ（すべての機能を入れた版を
+    /// 作るより速い）。どの版で描いても同じ絵になるので、切り替えても累積は続ける
+    fn current_pipeline(&mut self) -> Result<Pipeline> {
+        let mode = self.mode;
+        if std::env::var_os("BLENDRT_GENERIC").is_some() {
+            return self.pipeline(mode);
+        }
+        self.poll_spec();
+        let want = self.features();
+        let find = |s: &Self| {
+            s.spec
+                .iter()
+                .filter(|(m, f, _)| *m == mode && want & !f == 0)
+                .min_by_key(|(_, f, _)| f.count_ones())
+                .map(|(_, f, p)| (*f, p.clone()))
+        };
+        let mut best = find(self);
+        if best.as_ref().is_none_or(|(f, _)| *f != want) {
+            self.start_spec(mode, want);
+            let waiting = self.spec_jobs.iter().position(|j| j.mode == mode && j.feats == want);
+            if let Some(i) = waiting.filter(|_| self.wait_spec || best.is_none()) {
+                let job = self.spec_jobs.swap_remove(i);
+                self.finish_spec(job);
+                best = find(self);
+            }
+        }
+        let (f, p) = match best {
+            Some((f, p)) => {
+                // ビューポート: 後で機能が増えたときに待たずに描けるよう、すべての機能を入れた版を裏で作っておく
+                if f == want && !self.wait_spec {
+                    self.start_spec(mode, FC_ALL);
+                }
+                (f, p)
+            }
+            // 作れなかったときは汎用の版
+            None => (u32::MAX, self.pipeline(mode)?),
+        };
+        if self.cur_pipe != Some((mode, f)) {
+            self.cur_pipe = Some((mode, f));
+            if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+                eprintln!("描くパイプライン: 版 {mode}・機能 {f:#06x}（シーンの機能 {want:#06x}）");
+            }
+        }
+        Ok(p)
+    }
+
+    /// 描き始める前にパイプラインを用意する（CLI の準備の時間に入れる）
+    pub fn prepare(&mut self) -> Result<()> {
+        self.current_pipeline().map(|_| ())
     }
 
     /// 置かれている三角形の数
@@ -931,6 +1165,7 @@ impl Renderer {
         let tex = new_tex.clone().or_else(|| self.tex.clone()).unwrap();
         // 前回のシーンのインスタンス（変わらなかったものを、合わせた形状の候補にする）
         let prev_keys = self.frame.as_ref().map(|f| f.keys.clone());
+        let mat_feats = material_features(&gmats);
         self.frame = Some(Frame {
             ginsts,
             descs,
@@ -943,6 +1178,7 @@ impl Renderer {
             prog_consts,
             glights,
             direct,
+            mat_feats,
         });
         self.meshes = gpu;
         self.tex = Some(tex);
@@ -1186,7 +1422,6 @@ impl Renderer {
             table.ptrs[i] = b.gpuAddress();
         }
         let in_use = stat.is_some();
-        self.pipeline(mode)?;
         self.accel = Some(accel);
         self.mode = mode;
         self.scene_bufs = bufs;
@@ -1196,6 +1431,16 @@ impl Renderer {
         self.uniforms.lt[1] = lt_flags;
         self.merged_in_use = in_use;
         self.n_loose = n_loose;
+        // ビューポート: 使わない機能を消したパイプラインを、描き始めるまでに裏で作っておく。
+        // インスタンス AS で描くときは、後で使う合わせた形状の版も作っておく
+        // （最終レンダリングはこの後にフィルムの設定が変わるので、描き始めるときに作る）
+        if !self.wait_spec {
+            let feats = self.features();
+            self.start_spec(mode, feats);
+            if mode == 1 {
+                self.start_spec(2, feats);
+            }
+        }
         Ok(())
     }
 
@@ -1395,6 +1640,7 @@ impl Renderer {
     pub fn render_more(&mut self, n: u32, mut progress: impl FnMut(u32)) -> Result<()> {
         const CHUNK: u32 = 8;
         self.poll_merge()?;
+        let pipeline = self.current_pipeline()?;
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
@@ -1405,7 +1651,7 @@ impl Renderer {
             let n = CHUNK.min(spp - s);
             let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
             let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
-            enc.setComputePipelineState(self.pipelines[self.mode].as_deref().context("パイプラインがありません")?);
+            enc.setComputePipelineState(&pipeline);
             unsafe {
                 enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
                 enc.setBytes_length_atIndex(

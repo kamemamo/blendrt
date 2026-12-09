@@ -208,6 +208,7 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let t0 = Instant::now();
     let mut r = metal::Renderer::new(sc)?;
+    r.prepare()?;
     let t_build = t0.elapsed();
     println!("GPU: {}（準備 {:.2} 秒）", r.device_name(), t_build.as_secs_f64());
 
