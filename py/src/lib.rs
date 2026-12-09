@@ -339,9 +339,9 @@ impl PyScene {
     }
 
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
-    /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）
+    /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
-                        caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1))]
+                        caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -354,6 +354,7 @@ impl PyScene {
         caustic_photons: u32,
         caustic_radius: f32,
         caustic_roughness: f32,
+        spectral: bool,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -366,6 +367,7 @@ impl PyScene {
                 caustic_photons,
                 caustic_radius,
                 caustic_roughness,
+                spectral,
             };
             Ok(())
         })

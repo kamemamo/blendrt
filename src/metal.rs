@@ -362,7 +362,8 @@ const FC_GABOR: u32 = 1 << 15; // Gabor Texture
 const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
 const FC_PHOTON: u32 = 1 << 17; // コースティクスの光子を集める
 const FC_TL: u32 = 1 << 18; // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
-const FC_COUNT: usize = 19;
+const FC_SPEC: u32 = 1 << 19; // スペクトルで描く（段階 32）
+const FC_COUNT: usize = 20;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -990,6 +991,9 @@ impl Renderer {
         if u.tl[0] > 0 {
             f |= FC_TL;
         }
+        if u.tl[1] != 0 {
+            f |= FC_SPEC;
+        }
         f
     }
 
@@ -1356,6 +1360,7 @@ impl Renderer {
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
+        u.tl[1] = fx.spectral as u32;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
@@ -3755,4 +3760,71 @@ fn photon_r0_2(pos: &[[f32; 3]], bound: [f32; 4], scale: f32) -> f32 {
     let r2 = PH_K * area / (std::f32::consts::PI * pos.len() as f32);
     let r2 = if r2.is_finite() && r2 > 0.0 { r2 } else { fallback };
     r2 * scale * scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHADER;
+
+    /// シェーダーの等色関数（spectral_weight と同じ近似）を、負を切らずに線形 sRGB にしたもの
+    fn wl_w(lam: f64) -> [f64; 3] {
+        let lobe = |x: f64, m: f64, s1: f64, s2: f64| {
+            let t = (x - m) / if x < m { s1 } else { s2 };
+            (-0.5 * t * t).exp()
+        };
+        let x = 1.056 * lobe(lam, 599.8, 37.9, 31.0) + 0.362 * lobe(lam, 442.0, 16.0, 26.7) - 0.065 * lobe(lam, 501.1, 20.4, 26.2);
+        let y = 0.821 * lobe(lam, 568.8, 46.9, 40.5) + 0.286 * lobe(lam, 530.9, 16.3, 31.1);
+        let z = 1.217 * lobe(lam, 437.0, 11.8, 36.0) + 0.681 * lobe(lam, 459.0, 26.0, 13.8);
+        [
+            (3.2406 * x - 1.5372 * y - 0.4986 * z) * 2.64878491,
+            (-0.9689 * x + 1.8758 * y + 0.0415 * z) * 3.34849758,
+            (0.0557 * x - 0.2040 * y + 1.0570 * z) * 3.50331561,
+        ]
+    }
+
+    /// スペクトル（段階 32）の基底の表: 0〜1、和が 1、RGB に戻すとちょうど単位ベクトル。平らなスペクトルは白
+    #[test]
+    fn spectral_basis() {
+        let s = SHADER.split("WL_BASIS[69] = {").nth(1).unwrap().split("};").next().unwrap();
+        let b: Vec<[f64; 3]> = s
+            .lines()
+            .filter(|l| l.contains("float3("))
+            .map(|l| {
+                let v: Vec<f64> = l.split(['(', ')', ',']).filter_map(|t| t.trim().trim_end_matches('f').parse().ok()).collect();
+                [v[0], v[1], v[2]]
+            })
+            .collect();
+        assert_eq!(b.len(), 69);
+        for r in &b {
+            assert!(r.iter().all(|&v| (0.0..=1.0).contains(&v)));
+            assert!((r.iter().sum::<f64>() - 1.0).abs() < 1e-5);
+        }
+        // 0.01 nm 刻みの中点則で (1/340) ∫ B_c(λ) w_k(λ) dλ
+        let n = 34000;
+        let mut back = [[0.0f64; 3]; 3];
+        let mut white = [0.0f64; 3];
+        for i in 0..n {
+            let lam = 380.0 + 340.0 * (i as f64 + 0.5) / n as f64;
+            let x = (lam - 380.0) / 5.0;
+            let j = (x as usize).min(67);
+            let t = x - j as f64;
+            let w = wl_w(lam);
+            for c in 0..3 {
+                let bc = b[j][c] * (1.0 - t) + b[j + 1][c] * t;
+                for k in 0..3 {
+                    back[c][k] += bc * w[k] / n as f64;
+                }
+            }
+            for k in 0..3 {
+                white[k] += w[k] / n as f64;
+            }
+        }
+        for c in 0..3 {
+            assert!((white[c] - 1.0).abs() < 1e-4, "白 {white:?}");
+            for k in 0..3 {
+                let want = if c == k { 1.0 } else { 0.0 };
+                assert!((back[c][k] - want).abs() < 1e-4, "基底 {c} → {:?}", back[c]);
+            }
+        }
+    }
 }

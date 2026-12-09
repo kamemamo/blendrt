@@ -138,6 +138,12 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         "マテリアルの Dispersion にも対応",
         default=0.0, min=0.0, soft_max=0.2, precision=3, step=0.1)
 
+    # ---- スペクトル（段階 32） ----
+    use_spectral: BoolProperty(
+        name="スペクトルで描く", description="RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。色のついた光が色のついた面で"
+        "反射するときや、照り返しを何度も繰り返すときの色が物理的になる。色のノイズが少し増える",
+        default=False)
+
     # ---- コースティクスの光子（段階 22） ----
     use_caustics: BoolProperty(
         name="コースティクス", description="ガラスや鏡で集まった光（コースティクス）を光子で描く。"
@@ -941,6 +947,14 @@ class RENDER_PT_blendrt_lens(BlendrtFxSubPanel, bpy.types.Panel):
         col.prop(b, "dispersion")
 
 
+class RENDER_PT_blendrt_spectral(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "スペクトル"
+    toggle = "use_spectral"
+
+    def draw_props(self, col, b):
+        col.label(text="ボリューム・霧・コースティクスの光子のある場面では RGB で描きます", icon="INFO")
+
+
 class RENDER_PT_blendrt_caustics(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "コースティクス（光子）"
     toggle = "use_caustics"
@@ -1167,6 +1181,7 @@ classes = (
     RENDER_PT_blendrt_glare,
     RENDER_PT_blendrt_diffraction,
     RENDER_PT_blendrt_lens,
+    RENDER_PT_blendrt_spectral,
     RENDER_PT_blendrt_caustics,
     VIEWLAYER_PT_blendrt_passes,
     VIEWLAYER_PT_blendrt_lightgroups,

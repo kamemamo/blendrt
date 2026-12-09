@@ -938,6 +938,8 @@ pub struct LightFx {
     pub caustic_radius: f32,
     /// 鏡・ガラスとみなす粗さの上限（Blender の Roughness）
     pub caustic_roughness: f32,
+    /// スペクトルで描く（段階 32）。RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ
+    pub spectral: bool,
 }
 
 /// 光子の数の既定（1 サンプルごと）
@@ -1029,6 +1031,27 @@ impl Scene {
     pub fn prepare(&mut self) {
         self.prepare_lens();
         self.prepare_caustics();
+        self.prepare_spectral();
+    }
+
+    /// スペクトルで描けるか確かめる（段階 32）。ボリューム・霧・コースティクスの光子とは一緒に使えないので、警告して RGB で描く
+    pub fn prepare_spectral(&mut self) {
+        let fx = &mut self.settings.light_fx;
+        if !fx.spectral {
+            return;
+        }
+        let volumes = self.world.volume.is_some() || self.materials.iter().any(|m| m.volume.is_some());
+        let msg = if volumes {
+            "ボリュームのあるシーンはスペクトルで描けないので、RGB で描きます"
+        } else if fx.fog_density > 0.0 && fx.fog_radius > 0.0 {
+            "霧のあるシーンはスペクトルで描けないので、RGB で描きます"
+        } else if fx.caustic_photons > 0 {
+            "コースティクスの光子とスペクトルは一緒に使えないので、RGB で描きます"
+        } else {
+            return;
+        };
+        fx.spectral = false;
+        self.warnings.push(msg.to_string());
     }
 
     /// コースティクスの光子（段階 22）を使えるか確かめる。使えなければ警告して切る
@@ -1252,10 +1275,11 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_i = |k: &str, d: i32| cy.get(k).map(|v| *v as i32).unwrap_or(d);
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
-    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子だけ（段階 22）
+    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）とスペクトル（段階 32）だけ
     let mut light_fx = LightFx::default();
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
+        let mut spectral = false;
         let (mut n, mut r, mut rough) = (CAUSTIC_PHOTONS_DEFAULT as f64, 1.0, CAUSTIC_ROUGHNESS_DEFAULT as f64);
         for p in idprop_children(&g) {
             let v = idprop_number(&p);
@@ -1264,9 +1288,11 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("caustic_photons"), Some(v)) => n = v,
                 (Some("caustic_radius"), Some(v)) => r = v,
                 (Some("caustic_roughness"), Some(v)) => rough = v,
+                (Some("use_spectral"), Some(v)) => spectral = v != 0.0,
                 _ => {}
             }
         }
+        light_fx.spectral = spectral;
         if on {
             light_fx.caustic_photons = n.max(1.0) as u32;
             light_fx.caustic_radius = r as f32;

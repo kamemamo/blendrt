@@ -42,6 +42,7 @@ FEATURE(FC_GABOR, 15)  // Gabor Texture
 FEATURE(FC_LENS, 16)   // レンズの設計データで描くカメラ
 FEATURE(FC_PHOTON, 17) // コースティクスの光子を集める
 FEATURE(FC_TL, 18)     // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
+FEATURE(FC_SPEC, 19)   // スペクトルで描く（段階 32）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -86,7 +87,7 @@ struct Uniforms {
     float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
-    uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）
+    uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）
 };
 
 struct GMaterial {
@@ -897,8 +898,23 @@ inline float2 fresnel_dielectric_polarized(float cos_i, float eta, thread float&
     cos_phi = float2(rs >= 0.0f ? 1.0f : -1.0f, rp >= 0.0f ? 1.0f : -1.0f);
     return float2(rs * rs, rp * rp);
 }
-inline float iridescence_airy(device const float* tab, int ch, float R12, float R23, float OPD, cplx phasor) {
+inline float iridescence_airy(device const float* tab, int ch, float R12, float R23, float OPD, cplx phasor, float lam) {
     float T121 = 1.0f - R12;
+    if (FC_SPEC && lam > 0.0f) {
+        // スペクトル（段階 32）: 1 つの波長 λ（nm）の反射率。膜の中を往復する光を無限に足し切った Airy の式
+        // |√R12 − T121 √R23 φ e^{iδ} / (1 − √(R12 R23) φ e^{iδ})|²（δ = 2π OPD / λ、φ は往復の反射の位相）。
+        // 等色関数で平均した Cycles の級数（下）は、単色ではこれと同じ値に収束する
+        float d = 2.0f * PI * OPD / lam;
+        cplx t = cmul(phasor, cplx{cos(d), sin(d)});
+        float r123 = sqrt(R12 * R23);
+        float qr = 1.0f - r123 * t.re, qi = -r123 * t.im;
+        float qq = qr * qr + qi * qi;
+        float k = T121 * sqrt(R23) / max(qq, 1e-12f);
+        // t / (1 − q) = t · conj(1 − q) / |1 − q|²
+        float ar = sqrt(R12) - k * (t.re * qr + t.im * qi);
+        float ai = -k * (t.im * qr - t.re * qi);
+        return ar * ar + ai * ai;
+    }
     float R123 = R12 * R23;
     float r123 = sqrt(R123);
     float Rs = sqr(T121) * R23 / (1.0f - R123);
@@ -918,7 +934,7 @@ inline float iridescence_airy(device const float* tab, int ch, float R12, float 
 }
 // 1 チャンネルの薄膜つきの反射率。conductive なら下地は導体（n, k。F82 >= 0 なら F82 モデル）
 inline float fresnel_iridescence(device const float* tab, int ch, bool conductive, float thickness, float film_ior,
-                                 float n, float k, float F82, float cos1) {
+                                 float n, float k, float F82, float cos1, float lam) {
     if (thickness < 1.0f) film_ior = mix(1.0f, film_ior, smoothstep(0.0f, 1.0f, thickness));
     float cos2 = 0.0f;
     float2 ph12;
@@ -938,23 +954,23 @@ inline float fresnel_iridescence(device const float* tab, int ch, bool conductiv
     }
     float OPD = -2.0f * film_ior * thickness * cos2;
     cplx phs = cplx{p23s.re * -ph12.x, p23s.im * -ph12.x};
-    float Rs = iridescence_airy(tab, ch, R12.x, R23s, OPD, phs);
+    float Rs = iridescence_airy(tab, ch, R12.x, R23s, OPD, phs, lam);
     cplx php = cplx{p23p.re * -ph12.y, p23p.im * -ph12.y};
-    float Rp = iridescence_airy(tab, ch, R12.y, R23p, OPD, php);
+    float Rp = iridescence_airy(tab, ch, R12.y, R23p, OPD, php, lam);
     return saturate(0.5f * (Rs + Rp));
 }
 // 導体の薄膜つきフレネル（g >= 0 なら F82 モデル）
 __attribute__((noinline)) float3 fresnel_film_conductor(device const float* tab, float thickness, float film_ior,
-                                                         float3 n, float3 k, float3 g, float cosi) {
+                                                         float3 n, float3 k, float3 g, float cosi, float3 lam) {
     float3 F;
-    for (int i = 0; i < 3; i++) F[i] = fresnel_iridescence(tab, i, true, thickness, film_ior, n[i], k[i], g[i], cosi);
+    for (int i = 0; i < 3; i++) F[i] = fresnel_iridescence(tab, i, true, thickness, film_ior, n[i], k[i], g[i], cosi, lam[i]);
     return F;
 }
 // 誘電体（スペキュラー層・ガラス）の薄膜つきフレネル。F0 の色（スペキュラーティント）で直す
 __attribute__((noinline)) float3 fresnel_film_dielectric(device const float* tab, float thickness, float film_ior, float eta,
-                                      float3 f0, float cosi) {
+                                      float3 f0, float cosi, float3 lam) {
     float3 F;
-    for (int i = 0; i < 3; i++) F[i] = fresnel_iridescence(tab, i, false, thickness, film_ior, eta, 0.0f, -1.0f, cosi);
+    for (int i = 0; i < 3; i++) F[i] = fresnel_iridescence(tab, i, false, thickness, film_ior, eta, 0.0f, -1.0f, cosi, lam[i]);
     float F0r = F0_from_ior(eta);
     if (F0r > 1e-5f && any(F != 1.0f)) {
         for (int i = 0; i < 3; i++) {
@@ -1008,6 +1024,7 @@ struct BsdfCtx {
     float3 metal_w;  // 金属の重み（多重散乱の補正込み）
     // 薄膜
     float  film_t, film_ior;
+    float3 lam;      // スペクトル（段階 32）: 3 つの成分の波長（nm。0 = RGB）
     // ガラスの重み（多重散乱の補正込み）
     float3 glass_w;
     // 拡散（Oren-Nayar。on_b = 0 ならランバート）
@@ -1083,7 +1100,7 @@ inline float3 metal_f82_B(Surf sf) {
 
 // F82 の薄膜: F0 と F82 を Gulbrandsen の r, g とみなして n, k を推定し、導体の薄膜の式で求める
 __attribute__((noinline)) float3 fresnel_film_f82(device const float* tab, float thickness, float film_ior,
-                                                   float3 f0, float3 b, float cosi) {
+                                                   float3 f0, float3 b, float cosi, float3 lam) {
     float3 F;
     for (int i = 0; i < 3; i++) {
         float r = min(f0[i], 0.999f);
@@ -1091,7 +1108,7 @@ __attribute__((noinline)) float3 fresnel_film_f82(device const float* tab, float
         float sr = sqrt(r);
         float n = mix((1.0f + sr) / (1.0f - sr), (1.0f - r) / (1.0f + r), g);
         float k = sqrt(max((r * sqr(n + 1.0f) - sqr(n - 1.0f)) / (1.0f - r), 0.0f));
-        F[i] = fresnel_iridescence(tab, i, true, thickness, film_ior, n, k, g, cosi);
+        F[i] = fresnel_iridescence(tab, i, true, thickness, film_ior, n, k, g, cosi, lam[i]);
     }
     return F;
 }
@@ -1111,17 +1128,17 @@ inline float3 metal_fresnel(thread const BsdfCtx& c, Surf sf, float cosi) {
     bool film = c.film_t > THINFILM_THICKNESS_CUTOFF;
     if (c.metal_mode == 2u) {
         float3 n = max(sf.base, 0.0f), k = max(sf.spec_tint, 0.0f);
-        return film ? fresnel_film_conductor(c.tab, c.film_t, c.film_ior, n, k, float3(-1.0f), cosi) : fresnel_conductor(cosi, n, k);
+        return film ? fresnel_film_conductor(c.tab, c.film_t, c.film_ior, n, k, float3(-1.0f), cosi, c.lam) : fresnel_conductor(cosi, n, k);
     }
     float3 f0 = saturate(sf.base);
     float3 b = metal_f82_B(sf);
-    return film ? fresnel_film_f82(c.tab, c.film_t, c.film_ior, f0, b, cosi) : fresnel_f82(cosi, f0, b);
+    return film ? fresnel_film_f82(c.tab, c.film_t, c.film_ior, f0, b, cosi, c.lam) : fresnel_f82(cosi, f0, b);
 }
 
 // 誘電体スペキュラー層のフレネル（一般化シュリック。exponent < 0 の特別な場合）
 inline float3 spec_fresnel(thread const BsdfCtx& c, float cosi) {
     if (c.film_t > THINFILM_THICKNESS_CUTOFF)
-        return fresnel_film_dielectric(c.tab, c.film_t, c.film_ior, c.eta_spec, c.f0_spec, cosi);
+        return fresnel_film_dielectric(c.tab, c.film_t, c.film_ior, c.eta_spec, c.f0_spec, cosi, c.lam);
     float F0r = F0_from_ior(c.eta_spec);
     float sr = saturate((fresnel_dielectric(cosi, c.eta_spec) - F0r) / max(1.0f - F0r, 1e-6f));
     return mix(c.f0_spec, float3(1.0f), sr);
@@ -1137,7 +1154,7 @@ inline float3 glass_fresnel(thread const BsdfCtx& c, Surf sf, float cosi) {
     float film = c.film_ior;
     if (cosi < 0.0f) { eta = 1.0f / eta; film /= c.eta; cosi = -cosi; }
     float3 f0 = F0_from_ior(c.eta) * glass_tint_r(sf);
-    if (c.film_t > THINFILM_THICKNESS_CUTOFF) return fresnel_film_dielectric(c.tab, c.film_t, film, eta, f0, cosi);
+    if (c.film_t > THINFILM_THICKNESS_CUTOFF) return fresnel_film_dielectric(c.tab, c.film_t, film, eta, f0, cosi, c.lam);
     float F0r = F0_from_ior(eta);
     float s = saturate((fresnel_dielectric(cosi, eta) - F0r) / max(1.0f - F0r, 1e-6f));
     return mix(f0, float3(1.0f), s);
@@ -1157,7 +1174,7 @@ inline void glass_coeff(thread const BsdfCtx& c, Surf sf, float cosi, thread flo
 }
 
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
-inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab) {
+inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
     c.tab = tab;
     c.term_f = 1.0f;
@@ -1226,6 +1243,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     c.ay = max(c.ay, sf.blur);
     bool ms_on = (sf.flags & SF_NO_MS) == 0u;
     c.film_t = sf.film_t;
+    c.lam = lam;
     c.film_ior = sf.film_t > THINFILM_THICKNESS_CUTOFF ? max(sf.film_ior, 1e-5f) : 0.0f;
 
     float nov = max(dot(c.n, wo), 1e-4f);
@@ -1881,6 +1899,158 @@ inline float3 spectral_weight(float lam) {
                       -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
                       0.0557f * X - 0.2040f * Y + 1.0570f * Z);
     return max(c, 0.0f) * float3(1.92985609f, 2.94690356f, 3.11082928f);
+}
+
+// ---------------------------------------------------------------------------
+// スペクトルレンダリング（段階 32）。パスごとに 380〜720 nm から波長を 3 つ選び（エルミートの 1 本目 + 等間隔にずらした
+// 2 本）、thr・L などの float3 の 3 つの成分を「3 つの波長での値」として運ぶ（RGB のときと同じ式がそのまま通る）。
+// RGB の色 c は c.r·B_r(λ) + c.g·B_g(λ) + c.b·B_b(λ) のスペクトルにする（Mallett & Yuksel 2019 の形。基底は
+// tools/spectral_basis.py で求めた、0〜1 で和が 1、下の spec_w で RGB に戻すとちょうど単位ベクトルになるもの）。
+// 線形なので、反射率にも光源の色にも同じ変換を使える
+// ---------------------------------------------------------------------------
+// 380〜720 nm を 5 nm ごと（69 点）。tools/spectral_basis.py で作った
+constant float3 WL_BASIS[69] = {
+    float3(0.065040f, 0.000262f, 0.934698f),
+    float3(0.065205f, 0.000222f, 0.934573f),
+    float3(0.065783f, 0.000109f, 0.934108f),
+    float3(0.066843f, 0.000000f, 0.933157f),
+    float3(0.068323f, 0.000000f, 0.931677f),
+    float3(0.069999f, 0.000000f, 0.930001f),
+    float3(0.071192f, 0.000000f, 0.928808f),
+    float3(0.070920f, 0.000000f, 0.929080f),
+    float3(0.068341f, 0.000000f, 0.931659f),
+    float3(0.063352f, 0.000000f, 0.936648f),
+    float3(0.056711f, 0.000000f, 0.943289f),
+    float3(0.049157f, 0.000000f, 0.950843f),
+    float3(0.040087f, 0.000000f, 0.959913f),
+    float3(0.028730f, 0.000000f, 0.971270f),
+    float3(0.017674f, 0.000000f, 0.982326f),
+    float3(0.009281f, 0.004692f, 0.986027f),
+    float3(0.000000f, 0.033145f, 0.966855f),
+    float3(0.000000f, 0.078373f, 0.921627f),
+    float3(0.000000f, 0.142131f, 0.857869f),
+    float3(0.000000f, 0.220628f, 0.779372f),
+    float3(0.000000f, 0.309663f, 0.690337f),
+    float3(0.000000f, 0.405098f, 0.594902f),
+    float3(0.000000f, 0.503131f, 0.496869f),
+    float3(0.000000f, 0.600351f, 0.399649f),
+    float3(0.000000f, 0.693621f, 0.306379f),
+    float3(0.000000f, 0.779920f, 0.220080f),
+    float3(0.000000f, 0.856192f, 0.143808f),
+    float3(0.000000f, 0.919296f, 0.080704f),
+    float3(0.000000f, 0.966107f, 0.033893f),
+    float3(0.000000f, 0.993766f, 0.006234f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 1.000000f, 0.000000f),
+    float3(0.000000f, 0.984740f, 0.015260f),
+    float3(0.000000f, 0.952799f, 0.047201f),
+    float3(0.057786f, 0.877582f, 0.064632f),
+    float3(0.192671f, 0.751916f, 0.055413f),
+    float3(0.372656f, 0.594404f, 0.032940f),
+    float3(0.566226f, 0.423429f, 0.010345f),
+    float3(0.743538f, 0.256462f, 0.000000f),
+    float3(0.884024f, 0.115976f, 0.000000f),
+    float3(0.974268f, 0.025732f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(1.000000f, 0.000000f, 0.000000f),
+    float3(0.999731f, 0.000229f, 0.000040f),
+    float3(0.999380f, 0.000476f, 0.000145f),
+    float3(0.999091f, 0.000666f, 0.000243f),
+    float3(0.998918f, 0.000776f, 0.000306f),
+    float3(0.998863f, 0.000811f, 0.000326f),
+};
+
+// 波長 λ の基底の値 (B_r, B_g, B_b)
+inline float3 wl_basis(float lam) {
+    float x = clamp((lam - 380.0f) * 0.2f, 0.0f, 68.0f);
+    uint i = min(uint(x), 67u);
+    return mix(WL_BASIS[i], WL_BASIS[i + 1u], x - float(i));
+}
+// 波長 λ のスペクトルを線形 sRGB に戻す重み。spectral_weight と同じ等色関数を、負を切らずに使い、
+// 平らなスペクトル（1）を 380〜720 nm で平均すると (1, 1, 1) になるよう割ってある
+inline float3 wl_w(float lam) {
+    float X = 1.056f * cie_lobe(lam, 599.8f, 37.9f, 31.0f) + 0.362f * cie_lobe(lam, 442.0f, 16.0f, 26.7f)
+            - 0.065f * cie_lobe(lam, 501.1f, 20.4f, 26.2f);
+    float Y = 0.821f * cie_lobe(lam, 568.8f, 46.9f, 40.5f) + 0.286f * cie_lobe(lam, 530.9f, 16.3f, 31.1f);
+    float Z = 1.217f * cie_lobe(lam, 437.0f, 11.8f, 36.0f) + 0.681f * cie_lobe(lam, 459.0f, 26.0f, 13.8f);
+    float3 c = float3(3.2406f * X - 1.5372f * Y - 0.4986f * Z,
+                      -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
+                      0.0557f * X - 0.2040f * Y + 1.0570f * Z);
+    return c * float3(2.64878491f, 3.34849758f, 3.50331561f);
+}
+// 波長の選び方: pdf ∝ 1 / cosh²(0.0072 (λ − 538))（PBRT 第 4 版の SampleVisibleWavelengths を 380〜720 nm に切ったもの）
+constant float WL_T0 = -0.81360436f;   // tanh(0.0072 × (380 − 538))
+constant float WL_T1 = 0.86437659f;    // tanh(0.0072 × (720 − 538))
+inline float wl_lam(float u) { return 538.0f + atanh(mix(WL_T0, WL_T1, u)) / 0.0072f; }
+inline float wl_pdf(float lam) {
+    float c = cosh(0.0072f * (lam - 538.0f));
+    return 0.0072f / (c * c * (WL_T1 - WL_T0));
+}
+// パスの 3 つの波長と、RGB → 3 つの波長の値（up）、3 つの波長の値 → このサンプルの RGB の見積もり（dn）
+struct Wl {
+    float3x3 up;
+    float3x3 dn;
+    float3 lam;
+    float3 ws;      // 3 つの波長の値 v を RGB にしたものの和 = dot(v, ws)（クランプ用）
+};
+inline Wl wl_make(float u) {
+    Wl s;
+    float3 b[3], W[3];
+    for (uint i = 0; i < 3u; i++) {
+        float l = wl_lam(fract(u + float(i) / 3.0f));
+        s.lam[i] = l;
+        b[i] = wl_basis(l);
+        // (1/3) Σ 値(λ_i) w(λ_i) / (340 p(λ_i)) が (1/340) ∫ 値 w dλ の見積もり
+        W[i] = wl_w(l) / (3.0f * 340.0f * wl_pdf(l));
+    }
+    s.up = transpose(float3x3(b[0], b[1], b[2]));
+    s.dn = float3x3(W[0], W[1], W[2]);
+    s.ws = float3(W[0].x + W[0].y + W[0].z, W[1].x + W[1].y + W[1].z, W[2].x + W[2].y + W[2].z);
+    return s;
+}
+// デノイズ用のアルベド。導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
+inline float3 surf_albedo(Surf sf) {
+    float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
+    return (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
+}
+// 面の色を 3 つの波長の値にする（導体の n・k、拡散透過の色も同じく基底の和で波長の間を埋める）
+inline void wl_surf(thread Surf& sf, float3x3 up) {
+    sf.base = up * sf.base;
+    sf.spec_tint = up * sf.spec_tint;
+    sf.coat_tint = up * sf.coat_tint;
+    sf.emission = up * sf.emission;
+    sf.sheen = up * sf.sheen;
+}
+inline float3 wl_c(bool on, Wl w, float3 c) { return on ? w.up * c : c; }   // RGB → 3 つの波長の値
+inline float3 wl_o(bool on, Wl w, float3 v) { return on ? w.dn * v : v; }   // 3 つの波長の値 → RGB
+inline Wl wl_none() {
+    Wl s;
+    s.up = float3x3(1.0f);
+    s.dn = float3x3(1.0f);
+    s.lam = 0.0f;
+    s.ws = 1.0f;
+    return s;
 }
 
 // コーシーの式 n(λ) = A + B/λ²。d 線（587.6 nm）で ior、分散 = 1/アッベ数 = (n_F − n_C)/(n_d − 1)
@@ -2828,6 +2998,14 @@ inline float3 clamp_contrib(float3 c, float limit) {
     return s > limit ? c * (limit / s) : c;
 }
 
+// スペクトルのとき: Cycles と同じく「1 サンプルが足す RGB の和」で抑える（3 つの波長の値の和では比べない）
+inline float3 clamp_wl(float3 c, float limit, bool on, Wl w) {
+    if (!on) return clamp_contrib(c, limit);
+    if (limit <= 0.0f) return c;
+    float s = abs(dot(c, w.ws));
+    return s > limit ? c * (limit / s) : c;
+}
+
 inline float filter_offset(constant Scene& s, float u) {
     float x = u * 255.0f;
     uint i = min(uint(x), 254u);
@@ -3771,7 +3949,8 @@ inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device c
 // （noinline にして本体のカーネルの外に出すと 1 割遅かった）
 template <typename Accel, typename Isect, bool Inst>
 inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCell C, float cu, float cv,
-                     float3 yw, float yd, float2 ue2, float2 ul2, uint bounce, uint nd, uint ng, uint ntr, uint nt) {
+                     float3 yw, float yd, float2 ue2, float2 ul2, uint bounce, uint nd, uint ng, uint ntr, uint nt,
+                     bool wl_on, Wl wl) {
     uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
     // y の面（障子）: 当たったときと同じように面を作り、x へ向かう向きを wo にする
     device const GInstance& YI = S.insts[yi];
@@ -3787,8 +3966,9 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     float uly = FC_MIX && S.mats[hy.mat].mix.y > 0u ? ul2.x : 0.5f;
     NoTrace ntr_y;
     Surf sy = eval_surface<Inst>(S, U, hy, -yw, piy, uly, ntr_y);
+    if (wl_on) wl_surf(sy, wl.up);
     apply_normal_map(S, hy);
-    BsdfCtx by = bsdf_setup(sy, hy.ns, hy.nsm, hy.ng, -yw, S.bsdf_tab);
+    BsdfCtx by = bsdf_setup(sy, hy.ns, hy.nsm, hy.ng, -yw, S.bsdf_tab, wl.lam);
     float2 ty = float2(S.objects[obj_of(S, yi, yt)].pass.w, S.objects[obj_of(S, yi, yt)].gsub.w);
     by.term_f = ty.y;
     float pe2 = 0.0f;
@@ -3805,7 +3985,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
         float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
-        if (max3(vis2) > 0.0f) ly += fy * env_eval(S, U, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+        if (max3(vis2) > 0.0f) ly += fy * wl_c(wl_on, wl, env_eval(S, U, wi2)) * vis2 * (power_heuristic(pe2, pb2) / pe2);
     }
     // サン（Sun ランプ）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた pdf と BSDF の pdf）で、
     // すべてのサンを数える
@@ -3819,6 +3999,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         LightSample ls;
         float2 ul = float2(fract(ue2.x + 0.6180340f * float(k + 1u)), fract(ue2.y + 0.7548777f * float(k + 1u)));
         if (!sample_light(Lt, hy.p, float3(0.0f), ul, ls)) continue;
+        ls.Li = wl_c(wl_on, wl, ls.Li);
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
         if (max3(f) <= 0.0f) continue;
@@ -3860,6 +4041,10 @@ inline void render_impl(
     sp.pixel_seed = hash_u(fpix * 0x9e3779b1u + 0x85ebca6bu);
     sp.index = U.dims.z;
     sp.dim = 0;
+    // スペクトル（段階 32）: このパスの 3 つの波長（RGB で描くときは乱数を使わない）
+    bool wl_on = FC_SPEC && U.tl.y != 0u;
+    Wl wl = wl_none();
+    if (wl_on) wl = wl_make(sp.next().x);
 
     // ピクセルフィルタ（Blackman-Harris を重点サンプリング）
     float2 uf = sp.next();
@@ -3883,7 +4068,7 @@ inline void render_impl(
         float r = length(pf);
         uint b = min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u);
         float4 bx = U.lens_pupil[b];
-        if (U.lens_info2.y > 0.0f) lam_cam = 380.0f + 340.0f * sp.next().x;
+        if (U.lens_info2.y > 0.0f) lam_cam = wl_on ? wl.lam.x : 380.0f + 340.0f * sp.next().x;
         if (!(bx.z > bx.x)) {
             blocked = true;
             ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
@@ -3905,7 +4090,8 @@ inline void render_impl(
                 float3 R = normalize(U.cam_right.xyz), Up = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
                 ro = U.cam_pos.xyz + R * o.x + Up * o.y - F * (o.z - U.lens_info2.x);
                 rd = normalize(R * d.x + Up * d.y - F * d.z);
-                lens_w = w * (lam_cam > 0.0f ? spectral_weight(lam_cam) : float3(1.0f));
+                // スペクトルで描くときは 1 本目の波長だけを残す（残りの 2 本の分を 3 倍で埋める。PBRT と同じ）
+                lens_w = w * (lam_cam > 0.0f ? (wl_on ? float3(3.0f, 0.0f, 0.0f) : spectral_weight(lam_cam)) : float3(1.0f));
             }
         }
     } else {
@@ -4083,7 +4269,7 @@ inline void render_impl(
             VolMarch vm = vol_march(S, U, vsg, ro, rd, t0, dt, n, uj.x, vpi, scat ? max(thr, 0.0f) : float3(0.0f),
                                     uj.y, a_ch, a_target);
             float3 T_end = exp(-vm.tau);
-            if (any(vm.E != 0.0f)) L += clamp_contrib(thr * vm.E, limit_hit);
+            if (any(vm.E != 0.0f)) L += clamp_wl(thr * vm.E, limit_hit, wl_on, wl);
             // (2) 区間の中の 1 点で散乱して届く直接光（点は thr·透過率の減り に比例して選んである）
             if (vm.f_ok && max3(vm.f.c.s) > 0.0f) {
                 PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
@@ -4091,7 +4277,7 @@ inline void render_impl(
                 lgm.scale = thr * vm.f.c.s * vm.f.T / vm.f_pdf;
                 lgm.limit = limit;
                 float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm);
-                L += clamp_contrib(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit);
+                L += clamp_wl(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit, wl_on, wl);
             }
             if (analog) {
                 if (vm.a_ok) {
@@ -4158,7 +4344,7 @@ inline void render_impl(
                 lgm.scale = thr * (1.0f - T) * U.fog_color.xyz;
                 lgm.limit = limit;
                 float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi, U.fog.z, vs, lgm);
-                L += clamp_contrib(thr * (1.0f - T) * U.fog_color.xyz * ins, limit);
+                L += clamp_wl(thr * (1.0f - T) * U.fog_color.xyz * ins, limit, wl_on, wl);
                 if (uf2.y < 1.0f - T) {
                     // 区間の中で散乱した（切り詰めた指数分布の点）
                     float tb = span.x - log(1.0f - uf2.y) / U.fog.x;
@@ -4192,9 +4378,9 @@ inline void render_impl(
 
         if (best < t_surf) {
             float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);
-            float3 cb = clamp_contrib(thr * le_best * w, limit_hit);
+            float3 cb = clamp_wl(thr * wl_c(wl_on, wl, le_best) * w, limit_hit, wl_on, wl);
             L += cb;
-            if (lg_on) lgo.add(S.lights[best_i].ext.y, cb);
+            if (lg_on) lgo.add(S.lights[best_i].ext.y, wl_o(wl_on, wl, cb));
             if (!aov_done) { aov_albedo = 1.0f; aov_normal = -rd; aov_done = true; }
             term = 8;
             break;
@@ -4211,8 +4397,8 @@ inline void render_impl(
             float3 le = env_eval(S, U, rd);
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
-            float3 c = thr * le * w;
-            if (lg_on) lgo.add(U.pass.w, clamp_contrib(c, limit_hit));
+            float3 c = thr * wl_c(wl_on, wl, le) * w;
+            if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
                 GLight Lt = S.lights[i];
@@ -4221,11 +4407,12 @@ inline void render_impl(
                 float3 ls; float pl;
                 if (hit_sun(Lt, rd, ls, pl) && !ph_drop) {
                     float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
+                    ls = wl_c(wl_on, wl, ls);
                     c += thr * ls * ws;
-                    if (lg_on) lgo.add(Lt.ext.y, clamp_contrib(thr * ls * ws, limit_hit));
+                    if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, clamp_wl(thr * ls * ws, limit_hit, wl_on, wl)));
                 }
             }
-            L += clamp_contrib(c, limit_hit);
+            L += clamp_wl(c, limit_hit, wl_on, wl);
             if (!aov_done) { aov_albedo = clamp(aov_thr * le, 0.0f, 1.0f); aov_normal = 0.0f; aov_done = true; }
             term = 7;
             break;
@@ -4252,6 +4439,12 @@ inline void render_impl(
         float u_leaf = FC_MIX && S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
         NodeTrace<Accel, Isect, Inst> ndt = make_node_trace<Accel, Isect, Inst>(accel, sp, min_pdf);
         Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf, ndt);
+        // スペクトル: デノイズ用のアルベドは RGB の色で求めておき、面の色を 3 つの波長の値にする
+        float3 alb_rgb = 0.0f;
+        if (wl_on) {
+            if (!aov_done) alb_rgb = surf_albedo(sf);
+            wl_surf(sf, wl.up);
+        }
         GMaterial gm = S.mats[h.mat];
         device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
         bool has_alpha = FC_ALPHA && (gm.tex1.w & 1) != 0;
@@ -4344,9 +4537,9 @@ inline void render_impl(
                 float pl = sel > 0.0f ? sel * tri_light_pdf(q0, q1, q2, prev_p, rd, length(h.p - prev_p)) : 0.0f;
                 w = power_heuristic(prev_pdf, pl);
             }
-            float3 ce = clamp_contrib(thr * sf.emission * w, limit_hit);
+            float3 ce = clamp_wl(thr * sf.emission * w, limit_hit, wl_on, wl);
             L += ce;
-            if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, ce);
+            if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, wl_o(wl_on, wl, ce));
         }
 
         if (term_after || term_next) { term = 9; break; }
@@ -4365,9 +4558,15 @@ inline void render_impl(
         float disp = FC_DISP ? max(lm.emission.w, 0.0f) + U.fog.w : 0.0f;
         if (disp > 0.0f && sf.trans > 0.0f) {
             if (lambda == 0.0f) {
-                float2 ulam = sp.next();
-                lambda = 380.0f + 340.0f * ulam.x;
-                thr *= spectral_weight(lambda);
+                if (wl_on) {
+                    // スペクトルで描くときは 1 本目の波長だけを残す（残りの 2 本の分を 3 倍で埋める）
+                    lambda = wl.lam.x;
+                    thr *= float3(3.0f, 0.0f, 0.0f);
+                } else {
+                    float2 ulam = sp.next();
+                    lambda = 380.0f + 340.0f * ulam.x;
+                    thr *= spectral_weight(lambda);
+                }
             }
             sf.ior = dispersive_ior(sf.ior, disp, lambda);
         }
@@ -4386,7 +4585,7 @@ inline void render_impl(
         // Christensen-Burley は拡散反射を経たパスでは拡散面として扱う（Cycles と同じ）
         if (nd > 0u && uint(lm.sss2.w) == 3u) sf.sss_w = 0.0f;
         float3 wo = -rd;
-        BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
+        BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab, wl.lam);
 
         // Shadow Terminator（x Geometry Offset, y Shading Offset の倍率）
         float2 term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
@@ -4410,9 +4609,7 @@ inline void render_impl(
         }
 
         if (!aov_done && (!smooth_only || bounce >= 4u)) {
-            // 導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
-            float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
-            float3 alb = (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
+            float3 alb = wl_on ? alb_rgb : surf_albedo(sf);
             aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
             aov_done = true;
@@ -4450,6 +4647,7 @@ inline void render_impl(
                     float2 ulg = sp.next();
                     if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
                     if (!sample_light(Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
+                    ls.Li = wl_c(wl_on, wl, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
@@ -4465,9 +4663,9 @@ inline void render_impl(
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                         c = f * ls.Li * vis * mw / pl;
                     }
-                    float3 cc = clamp_contrib(thr * c * (Lt.pos.w == 1.0f && sss_pass == 0u ? tl_wa : 1.0f), limit);
+                    float3 cc = clamp_wl(thr * c * (Lt.pos.w == 1.0f && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl);
                     L += cc;
-                    if (lg_on) lgo.add(Lt.ext.y, cc);
+                    if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, cc));
                 }
                 // --- 環境光 ---
                 if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
@@ -4483,10 +4681,10 @@ inline void render_impl(
                             float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
-                                float3 le = env_eval(S, U, wi);
-                                float3 ce = clamp_contrib(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit);
+                                float3 le = wl_c(wl_on, wl, env_eval(S, U, wi));
+                                float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl);
                                 L += ce;
-                                if (lg_on) lgo.add(U.pass.w, ce);
+                                if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));
                             }
                         }
                     }
@@ -4505,12 +4703,12 @@ inline void render_impl(
                             float3 o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
-                                float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
+                                float3 le = wl_c(wl_on, wl, ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le);
                                 float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
                                 float3 c = f * le * vis * mw / ep.pdf;
-                                float3 cc = clamp_contrib(thr * c, limit);
+                                float3 cc = clamp_wl(thr * c, limit, wl_on, wl);
                                 L += cc;
-                                if (lg_on) lgo.add(ep.lg, cc);
+                                if (lg_on) lgo.add(ep.lg, wl_o(wl_on, wl, cc));
                             }
                         }
                     }
@@ -4533,11 +4731,11 @@ inline void render_impl(
                             float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
-                                float3 le = emit_tri_le<Inst>(S, U, ts, pi);
+                                float3 le = wl_c(wl_on, wl, emit_tri_le<Inst>(S, U, ts, pi));
                                 float mw = all(em_mask.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
-                                float3 cc = clamp_contrib(thr * f * le * vis * mw / pl, limit);
+                                float3 cc = clamp_wl(thr * f * le * vis * mw / pl, limit, wl_on, wl);
                                 L += cc;
-                                if (lg_on) lgo.add(S.objects[eo].link.z, cc);
+                                if (lg_on) lgo.add(S.objects[eo].link.z, wl_o(wl_on, wl, cc));
                             }
                         }
                     }
@@ -4548,7 +4746,9 @@ inline void render_impl(
             // 飛ばす。部屋の中の点から太陽への影の光線は必ず障子に遮られるので、BSDF でたまたま障子に当たって、そこで
             // 環境光を光源サンプリングするのを待つしかなかった分を、こちらからも数える（その分と MIS で分ける）。
             // 次の面で光源サンプリングができる（バウンスの上限に達していない）ときだけ
-            tl_here = FC_TL && !FC_VOL && !FC_FOG && !FC_ALPHA && !links && !ph_on && U.tl.x > 0u &&
+            // （ボリューム・霧・アルファはシーンにあるかで決める。関数定数で決めると、汎用のパイプラインと絵が変わる）
+            tl_here = FC_TL && !(FC_VOL && (U.vol.y != 0u || U.vol_wa.w > 0.0f)) && !(FC_FOG && U.fog.x > 0.0f) &&
+                      !(FC_ALPHA && (U.misc.w & 1u) != 0u) && !links && !ph_on && U.tl.x > 0u &&
                       !smooth_only && bc.p[L_SSS] == 0.0f &&
                       bounce < U.bounces.x && nd < U.bounces.y && ng < U.bounces.z && nt < U.bounces.w;
             if (tl_here) {
@@ -4570,11 +4770,11 @@ inline void render_impl(
                         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, yw, yd, dot(yw, bc.ng) > 0.0f ? vs : vs_in,
                                                                 uint2(0xffffffffu), uint2(yi, yt));
                         if (max3(vis) > 0.0f) {
-                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt);
+                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl);
                             if (max3(ly) > 0.0f) {
-                                float3 cc = clamp_contrib(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y);
+                                float3 cc = clamp_wl(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y, wl_on, wl);
                                 L += cc;
-                                if (lg_on) lgo.add(U.pass.w, cc);
+                                if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, cc));
                             }
                         }
                     }
@@ -4601,7 +4801,7 @@ inline void render_impl(
             if (method == 3u) {
                 // Christensen-Burley: 円盤サンプリング（入口の屈折はしない）
                 if (!sss_disk<Accel, Isect, Inst>(S, accel, sp, obj_of(S, h.inst, h.tri), h.p, bc.ng,
-                                                  dot(wo, h.ng) < 0.0f, lm.sss.xyz, thr, xid, xb, xd)) { dead = true; break; }
+                                                  dot(wo, h.ng) < 0.0f, wl_c(wl_on, wl, lm.sss.xyz), thr, xid, xb, xd)) { dead = true; break; }
             } else {
             // 入口: 粗い誘電体の屈折で中へ進む向きを選ぶ（肌は半分の確率で拡散）
             float2 ue = sp.next();
@@ -4624,7 +4824,7 @@ inline void render_impl(
             }
             if (dot(bc.ng, D) >= 0.0f) { dead = true; break; }
             if (!sss_walk<Accel, Isect, Inst>(S, accel, sp, obj_of(S, h.inst, h.tri), h.p, p_in, bc.n, D, alb,
-                                              lm.sss.xyz, s_g, s_ior, method, thr, xid, xb, xd)) { dead = true; break; }
+                                              wl_c(wl_on, wl, lm.sss.xyz), s_g, s_ior, method, thr, xid, xb, xd)) { dead = true; break; }
             }
             // 出口: 白い拡散面（法線マップ・ノードの法線は使う）。発光は足さない（Cycles と同じ）
             Hit hx = make_hit<Inst>(S, xid.x, xid.y, xb);
@@ -4660,7 +4860,7 @@ inline void render_impl(
         }
         float3 wgt = f / pdf;
         thr *= wgt;
-        if (!aov_done) aov_thr *= clamp(wgt, 0.0f, 1.0f);
+        if (!aov_done && !wl_on) aov_thr *= clamp(wgt, 0.0f, 1.0f);
         if (!all(isfinite(thr))) { term = 2; break; }
 
         // 上限を超えたら、この光線は次に当たった先の発光だけを数えて終える（Cycles と同じく、上限 N なら
@@ -4684,6 +4884,7 @@ inline void render_impl(
         rd = wi;
     }
 
+    if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
     if (!all(isfinite(L))) L = 0.0f;
     acc_color[pix] += float4(L, 1.0f);
     acc_aux[pix] += float4(alpha_out, mist_acc, 0.0f, 0.0f);

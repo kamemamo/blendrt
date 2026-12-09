@@ -423,6 +423,7 @@ def set_settings(sc, scene, width, height, samples):
             caustic_photons=b.caustic_photons if b.use_caustics else 0,
             caustic_radius=b.caustic_radius,
             caustic_roughness=b.caustic_roughness,
+            spectral=b.use_spectral,
         )
 
 
