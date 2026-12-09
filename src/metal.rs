@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -150,6 +150,9 @@ struct GMaterial {
     reg2: [u32; 4],
     /// 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）
     mix: [u32; 4],
+    /// 和紙（段階 33。BSDF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ（von Mises-Fisher）, z 繊維のむらの強さ,
+    /// w 繊維の長さ（m）
+    washi: [f32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -3142,6 +3145,13 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
     if dtrans {
         bsdf_flags |= BSDF_DTRANS;
     }
+    // 和紙（段階 33）: 拡散透過（Translucent だけの BSDF も）があるときだけ
+    let mut washi = [0.0f32; 4];
+    if let Some(w) = m.washi.filter(|_| dtrans || bsdf_flags & BSDF_TRANSLUCENT != 0) {
+        bsdf_flags |= BSDF_WASHI;
+        // 広がり σ（標準偏差）の von Mises-Fisher 分布の κ = 1 / σ²（小さな角度では 2 次元の正規分布と同じ）
+        washi = [w.direct, 1.0 / (w.spread * w.spread), w.fiber, w.fiber_size];
+    }
     let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
     let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
     if bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR && !conductor {
@@ -3183,6 +3193,7 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
             reg(&m.aniso_rotation),
             OPD_NONE,
         ],
+        washi,
         ..Default::default()
     }
 }

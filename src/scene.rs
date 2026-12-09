@@ -168,6 +168,27 @@ pub struct Material {
     pub emission_sampling: u8,
     /// Cycles の Bump Map Correction（既定 true）。切ると曲げた法線の反射を直さず、拡散の遮蔽の項もかけない
     pub bump_correction: bool,
+    /// 和紙（blendrt 独自、段階 33）: 拡散透過のうちまっすぐ抜ける成分と繊維のむら。拡散透過のある BSDF だけに効く
+    pub washi: Option<Washi>,
+}
+
+/// 和紙の設定（段階 33。マテリアルのアドオンの設定 "blendrt" から読む）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Washi {
+    /// 面に垂直に当たった光の透過のうち、散乱せずにまっすぐ抜ける割合（斜めの光は紙の中の道のりの分だけ減る）
+    pub direct: f32,
+    /// まっすぐ抜ける光の広がり（ラジアン。進む向きのまわりの標準偏差）
+    pub spread: f32,
+    /// 繊維のむらの強さ（紙の厚さの変わり方。0 = なし）
+    pub fiber: f32,
+    /// 繊維の長さ（m。オブジェクトの座標で）
+    pub fiber_size: f32,
+}
+
+impl Default for Washi {
+    fn default() -> Self {
+        Washi { direct: 0.05, spread: 5f32.to_radians(), fiber: 0.5, fiber_size: 0.01 }
+    }
 }
 
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
@@ -211,6 +232,8 @@ pub const BSDF_REFR_ONLY: u32 = 1 << 6;
 pub const BSDF_TRANSLUCENT: u32 = 1 << 8;
 /// 拡散透過（段階 31。拡散と Translucent をまとめたもの）。色は GPU ではスペキュラーティントの場所に入れる
 pub const BSDF_DTRANS: u32 = 1 << 9;
+/// 和紙（段階 33）: 拡散透過にまっすぐ抜ける成分と繊維のむらを足す。値は GPU のマテリアルの washi に入れる
+pub const BSDF_WASHI: u32 = 1 << 10;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -294,6 +317,7 @@ impl Default for Material {
             leaves: Vec::new(),
             emission_sampling: EMISSION_SAMPLING_AUTO,
             bump_correction: true,
+            washi: None,
         }
     }
 }
@@ -427,6 +451,7 @@ impl Material {
             leaves: Vec::new(),
             emission_sampling: EMISSION_SAMPLING_AUTO,
             bump_correction: true,
+            washi: None,
         }
     }
 }
@@ -3021,7 +3046,38 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             l.m.bump_correction = m.bump_correction;
         }
     }
+    // 和紙（段階 33。アドオンの設定。足し合わせる BSDF の葉にも同じ値を入れ、拡散透過のある葉だけに効く）
+    if let Some(w) = read_washi(ma) {
+        m.washi = Some(w);
+        for l in &mut m.leaves {
+            l.m.washi = Some(w);
+        }
+    }
     m
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から和紙を読む（段階 33）。use_washi が入っていなければ None
+fn read_washi(ma: &View) -> Option<Washi> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Washi::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        match p.string("name").as_deref() {
+            Some("use_washi") => on = v != 0.0,
+            Some("washi_direct") => w.direct = v as f32,
+            Some("washi_spread") => w.spread = v as f32,
+            Some("washi_fiber") => w.fiber = v as f32,
+            Some("washi_fiber_size") => w.fiber_size = v as f32,
+            _ => {}
+        }
+    }
+    w.direct = w.direct.clamp(0.0, 1.0);
+    // 広がりはアドオンの角度の値（ラジアン）。小さすぎると float の精度が足りないので 0.05° で止める
+    w.spread = w.spread.clamp(0.05f32.to_radians(), 60f32.to_radians());
+    w.fiber = w.fiber.max(0.0);
+    w.fiber_size = w.fiber_size.max(1e-4);
+    on.then_some(w)
 }
 
 fn read_material_nodes<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {

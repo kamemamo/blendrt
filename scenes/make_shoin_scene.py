@@ -2,11 +2,17 @@
 # 寸法は京間（1 畳 = 1.91 × 0.955 m）の 12 畳で、実物の間取り・寸法を写したものではない。
 # 東の障子の外に広縁と軒があり、低い朝の太陽（Sky Texture の Multiple Scattering）が軒の下から障子の下の方に当たる。
 # 部屋の中には太陽の光が直接は入らず、障子の和紙を透かした光と、その照り返しだけで明るくなる。
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py
-import bpy, os, math
+# 段階 33: 障子紙の反射と透過を市販の障子紙の測定値（可視光で反射 57%・透過 42% ほど）に合わせ、blendrt の「和紙」
+# （まっすぐ抜ける成分と繊維のむら）を入れる。
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi]]
+#   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
+import bpy, os, math, sys
 from mathutils import Vector
 
 here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+out_path = args[0] if args else os.path.join(here, "shoin.blend")
+use_washi = "nowashi" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
@@ -42,20 +48,25 @@ def principled(name, color, rough, **kw):
 
 
 def washi(name):
-    """障子紙: 拡散の反射と Translucent（裏へ通す拡散）を半々に混ぜる。吸収は少ない"""
+    """障子紙: 拡散の反射と Translucent（裏へ通す拡散）の Mix。反射 0.57・透過 0.41 ほど（市販の障子紙の可視光の
+    測定値。島津のアプリケーションニュース A507）で、吸収は少ない。わずかに黄みがかった白"""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
     nt.nodes.remove(nt.nodes["Principled BSDF"])
     d = nt.nodes.new("ShaderNodeBsdfDiffuse")
-    d.inputs["Color"].default_value = (0.88, 0.87, 0.83, 1)
+    d.inputs["Color"].default_value = (0.99, 0.98, 0.95, 1)
     t = nt.nodes.new("ShaderNodeBsdfTranslucent")
-    t.inputs["Color"].default_value = (0.88, 0.86, 0.80, 1)
+    t.inputs["Color"].default_value = (1.0, 0.98, 0.92, 1)
     mx = nt.nodes.new("ShaderNodeMixShader")
-    mx.inputs["Fac"].default_value = 0.5
+    mx.inputs["Fac"].default_value = 0.42
     nt.links.new(d.outputs[0], mx.inputs[1])
     nt.links.new(t.outputs[0], mx.inputs[2])
     nt.links.new(mx.outputs[0], nt.nodes["Material Output"].inputs["Surface"])
+    if use_washi:
+        # blendrt の和紙（段階 33）: 透過の 5% がまっすぐ抜け（広がり 5°）、楮の繊維（長さ 1 cm）のむら
+        m["blendrt"] = {"use_washi": 1, "washi_direct": 0.05, "washi_spread": math.radians(5.0),
+                        "washi_fiber": 0.5, "washi_fiber_size": 0.01}
     return m
 
 
@@ -226,4 +237,4 @@ co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
 sc.view_settings.exposure = -2.5
 
-bpy.ops.wm.save_as_mainfile(filepath=os.path.join(here, "shoin.blend"))
+bpy.ops.wm.save_as_mainfile(filepath=out_path)

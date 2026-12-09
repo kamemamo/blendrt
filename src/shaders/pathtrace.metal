@@ -117,6 +117,7 @@ struct GMaterial {
     float4 sheen;       // rgb シーン（重み × ティント）
     uint4  reg2;        // ノードプログラムの値: 接線, 異方性, 回転, 葉の重み
     uint4  mix;         // 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。葉の重みは film.w か reg2.w
+    float4 washi;       // 和紙（段階 33、SF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ, z 繊維のむらの強さ, w 繊維の長さ（m）
 };
 
 struct GTexture {
@@ -599,6 +600,7 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 #define SF_NO_BUMP_CORR 128u // Surf.flags: マテリアルの Bump Map Correction が切ってある
 #define SF_TRANSLUCENT 256u  // Surf.flags: Translucent ノード（ベースカラーを裏へ通す色にする。段階 30）
 #define SF_DTRANS 512u       // Surf.flags: 拡散透過（段階 31）。裏へ通す色はスペキュラーティントの場所にある
+#define SF_WASHI 1024u       // Surf.flags: 和紙（段階 33）。まっすぐ抜ける割合を film_t、広がりの κ を film_ior の場所に入れる
 struct Surf {
     float3 base;
     float  metallic;
@@ -673,6 +675,8 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
         o.sheen = max(s.mats[mi].sheen.xyz, 0.0f);
         // Translucent だけの BSDF: ベースカラーを裏へ通す色（スペキュラーティントの場所）にする
         if ((o.flags & SF_TRANSLUCENT) != 0u) { o.spec_tint = o.base; o.base = 0.0f; o.flags |= SF_DTRANS; }
+        // 和紙（段階 33）: 拡散だけの BSDF なので薄膜の場所が空いている（面の値は増やさない）
+        if ((o.flags & SF_WASHI) != 0u) { o.film_t = m.washi.x; o.film_ior = m.washi.y; }
     } else {
         o.aniso = 0.0f; o.aniso_rot = 0.0f; o.flags = 0u; o.diff_r = 0.0f;
         o.film_t = 0.0f; o.film_ior = 1.33f; o.sheen_r = 0.5f; o.sheen = 0.0f;
@@ -1037,6 +1041,8 @@ struct BsdfCtx {
     float  term_f;
     // 拡散のローブのうち裏へ通す（拡散透過）側を選ぶ確率（0 = ふつうの拡散。段階 31）
     float  dt_p;
+    // 和紙（段階 33）: 拡散透過のうち、wo から入ってまっすぐ抜ける割合（0 = なし）と、その広がりの κ
+    float  wd, wk;
 };
 
 // Cycles の shift_cos_in（Appleseed の影の境目の回避）: 光の向きの余弦 cos_in を周波数 f 倍にずらした値と元の比。
@@ -1173,6 +1179,24 @@ inline void glass_coeff(thread const BsdfCtx& c, Surf sf, float cosi, thread flo
     if ((sf.flags & SF_GLASS_TINT) != 0u) Rc *= sf.base;
 }
 
+// 和紙のまっすぐ抜ける成分（段階 33）: 進む向き mu のまわりの von Mises-Fisher 分布（立体角あたりの密度）。
+// 1 − cosθ は |w − mu|² / 2 で求める（κ が大きく角度が小さいときに、1 − cosθ を引き算で求めると桁が落ちる）
+inline float vmf_pdf(float k, float3 w, float3 mu) {
+    float3 d = w - mu;
+    // 1 − e^{−2κ}（κ が小さいときは級数。Metal に expm1 がない）
+    float z = 2.0f * k;
+    float den = z < 1e-3f ? z * (1.0f - 0.5f * z) : 1.0f - exp(-z);
+    return k * (0.5f * INV_PI) * exp(-k * 0.5f * dot(d, d)) / den;
+}
+inline float3 vmf_sample(float3 mu, float k, float2 u) {
+    // 1 − cosθ を逆関数法で（Jakob 2012 の式を 1 − cosθ について書いたもの）
+    float t = min(-log(u.x + (1.0f - u.x) * exp(-2.0f * k)) / k, 2.0f);
+    float st = sqrt(max(t * (2.0f - t), 0.0f)), ph = 2.0f * PI * u.y;
+    float3 a, b;
+    make_frame(mu, a, b);
+    return normalize(a * (st * cos(ph)) + b * (st * sin(ph)) + mu * (1.0f - t));
+}
+
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
@@ -1245,6 +1269,15 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     c.film_t = sf.film_t;
     c.lam = lam;
     c.film_ior = sf.film_t > THINFILM_THICKNESS_CUTOFF ? max(sf.film_ior, 1e-5f) : 0.0f;
+    // 和紙（段階 33）: 薄膜の場所に入れた値を取り出す。まっすぐ抜ける割合は、紙の中の道のりが 1 / cosθ 倍になる分だけ
+    // 減らす（ランベルト・ベールの形。減った分は拡散の透過になり、透過の和は変わらない）
+    c.wd = 0.0f; c.wk = 0.0f;
+    if ((sf.flags & SF_WASHI) != 0u) {
+        c.film_t = 0.0f; c.film_ior = 0.0f;
+        float co = max(abs(dot(wo, c.ng)), 0.05f);
+        c.wd = sf.film_t > 0.0f ? pow(saturate(sf.film_t), 1.0f / co) : 0.0f;
+        c.wk = sf.film_ior;
+    }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -1431,8 +1464,15 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             }
             pdf += c.p[L_DIFFUSE] * (1.0f - c.dt_p) * nl * INV_PI;
         } else if (nl < 0.0f && c.dt_p > 0.0f) {
-            f += gd * (-nl) * c.w[L_DIFFUSE] * surf_dtrans(sf) * INV_PI;
-            pdf += c.p[L_DIFFUSE] * c.dt_p * (-nl) * INV_PI;
+            if (c.wd > 0.0f) {
+                // 和紙（段階 33）: 拡散の透過（1 − wd）と、wo からまっすぐ抜ける向きのまわりの狭いローブ（wd）
+                float pv = vmf_pdf(c.wk, wi_w, -wo_w);
+                f += gd * c.w[L_DIFFUSE] * surf_dtrans(sf) * ((1.0f - c.wd) * (-nl) * INV_PI + c.wd * pv);
+                pdf += c.p[L_DIFFUSE] * c.dt_p * ((1.0f - c.wd) * (-nl) * INV_PI + c.wd * pv);
+            } else {
+                f += gd * (-nl) * c.w[L_DIFFUSE] * surf_dtrans(sf) * INV_PI;
+                pdf += c.p[L_DIFFUSE] * c.dt_p * (-nl) * INV_PI;
+            }
         }
     }
 
@@ -1558,11 +1598,18 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
     } else if (lobe == L_DIFFUSE) {
         // 拡散は nd のまわりの余弦分布。拡散透過は確率 dt_p で −nd のまわり（ローブを選んだ乱数の残りで選ぶ）
         float3 nd = c.nd;
-        if (c.dt_p > 0.0f && ul / max(c.p[L_DIFFUSE], 1e-8f) < c.dt_p) nd = -nd;
-        float2 d = sample_disk(u);
-        float3 dt, db;
-        make_frame(nd, dt, db);
-        wi_w = normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), dt, db, nd));
+        float ur = ul / max(c.p[L_DIFFUSE], 1e-8f);
+        bool back = c.dt_p > 0.0f && ur < c.dt_p;
+        if (back) nd = -nd;
+        if (back && c.wd > 0.0f && ur < c.dt_p * c.wd) {
+            // 和紙のまっすぐ抜ける成分（段階 33）
+            wi_w = vmf_sample(-wo_w, c.wk, u);
+        } else {
+            float2 d = sample_disk(u);
+            float3 dt, db;
+            make_frame(nd, dt, db);
+            wi_w = normalize(to_world(float3(d, sqrt(max(0.0f, 1.0f - dot(d, d)))), dt, db, nd));
+        }
         if (dot(wi_w, nd) <= 0.0f) return false;
     } else {
         float3 wo = to_local(wo_w, c.t, c.b, c.n);
@@ -1768,8 +1815,8 @@ inline float leaf_weight(constant Scene& s, uint li, thread const float4* R, dev
 // 1 つ選び、重みの和を bsdf_w として掛ける。期待値は同じ）
 // tr: ノードの中でレイを飛ばす道具（NodeTrace）か、飛ばさない（NoTrace）
 template <bool Inst, typename TR>
-inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf,
-                         thread TR& tr) {
+inline Surf eval_surface_base(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf,
+                              thread TR& tr) {
     Surf sf = eval_material(s, h.mat, h.uv);
     device const GMaterial& m = s.mats[h.mat];
     uint nl = FC_MIX ? m.mix.y : 0u;
@@ -1819,6 +1866,67 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
     ls.opacity = sf.opacity;
     ls.bsdf_w = wsum / ((m.tex1.w & 1) != 0 ? max(sf.opacity, 1e-6f) : 1.0f);
     return ls;
+}
+
+// 和紙の繊維のむら（段階 33）: 紙の厚さの倍率（平均 1）。p は紙の面の 2 次元の座標を繊維の長さで割ったもの。
+// 地合い（繊維の集まりのむら）を繊維の長さの 2 倍ほどの雲のノイズで、繊維を升（1 辺 = 繊維の長さ）ごとに 3 本の
+// 線分（幅は長さの 1/50、断面はガウス）で作り、繊維の平均（3 × 幅 × √π / 升の面積）を引いて平均を 1 に保つ
+inline float washi_thickness(float2 p, float amp) {
+    float cloud = 0.65f * perlin_2d(p.x * 0.5f, p.y * 0.5f) + 0.35f * perlin_2d(p.x * 1.1f + 17.3f, p.y * 1.1f - 5.1f);
+    const float W = 0.02f;
+    float F = 0.0f;
+    int2 c0 = int2(floor(p));
+    float2 fp = p - float2(c0);
+    const float R = 0.5f + 3.0f * W;   // 繊維が届く距離（中心から）
+    for (int dy = -1; dy <= 1; dy++) {
+        // 隣の升は、その升までの距離が R より近いときだけ見る
+        if ((dy < 0 && fp.y > R) || (dy > 0 && fp.y < 1.0f - R)) continue;
+        for (int dx = -1; dx <= 1; dx++) {
+            if ((dx < 0 && fp.x > R) || (dx > 0 && fp.x < 1.0f - R)) continue;
+            int2 c = c0 + int2(dx, dy);
+            uint hc = hash_u(uint(c.x) * 0x8da6b343u ^ uint(c.y) * 0xd8163841u);
+            for (uint k = 0; k < 3u; k++) {
+                // 中心は 1 つのハッシュの上下 16 ビットから。中心から半分の長さ（と幅の 3 倍）より遠い繊維は触れない
+                uint h0 = hash_u(hc + k * 0x9e3779b9u);
+                float2 q = p - (float2(c) + float2(float(h0 & 0xffffu), float(h0 >> 16)) * (1.0f / 65536.0f));
+                if (dot(q, q) > R * R) continue;
+                float ang = PI * float(hash_u(h0) >> 8) * (1.0f / 16777216.0f);
+                float2 t = float2(cos(ang), sin(ang));
+                if (abs(dot(q, t)) < 0.5f) {
+                    float d = (q.x * t.y - q.y * t.x) / W;
+                    F += exp(-d * d);
+                }
+            }
+        }
+    }
+    return 1.0f + amp * (0.6f * cloud + 0.5f * (F - 3.0f * W * 1.7724539f));
+}
+
+// 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
+// 反射が増え、反射と透過の和は変えない）。まっすぐ抜ける割合も厚さの分だけ減らす（d^m）
+template <bool Inst, typename TR>
+inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h, float3 wo, thread const PathInfo& pi, float u_leaf,
+                         thread TR& tr) {
+    Surf sf = eval_surface_base<Inst>(s, U, h, wo, pi, u_leaf, tr);
+    if (FC_TL && (sf.flags & SF_WASHI) != 0u) {
+        float4 wp = s.mats[h.leaf].washi;
+        if (wp.z > 0.0f && wp.w > 0.0f) {
+            // 紙の面の座標: オブジェクトの座標から、幾何法線に一番近い軸を落とす
+            device const GInstance& I = s.insts[h.inst];
+            device const GMesh& M = s.meshes[I.info.x];
+            device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+            float3 q = obj_point(O, h.p) / wp.w;
+            float3 an = abs(obj_inv_dir(O, h.ng));
+            float2 p2 = an.x >= an.y && an.x >= an.z ? q.yz : an.y >= an.z ? q.xz : q.xy;
+            float m = max(washi_thickness(p2, wp.z), 0.0f);
+            float3 T = max(sf.spec_tint, 0.0f), R = max(sf.base, 0.0f);
+            float3 Tm = T * m;
+            sf.base = max(R + T - Tm, 0.0f);
+            sf.spec_tint = Tm;
+            sf.film_t = pow(saturate(sf.film_t), m);
+        }
+    }
+    return sf;
 }
 
 // 止まっているオブジェクトを合わせた形状に当たったときは、元のインスタンスと三角形に戻す

@@ -15,6 +15,7 @@ Rust で書いた blendrt を Python モジュール（blendrt_core）として 
   形状やマテリアルは変わったものだけ載せ直す。視点やシーンを操作している間は解像度を下げる。
 """
 
+import math
 import os
 import shutil
 import tempfile
@@ -239,6 +240,38 @@ def render_window(scene, w, h):
 # ---------------------------------------------------------------------------
 # レンダーエンジン
 # ---------------------------------------------------------------------------
+
+
+class BlendrtMaterialSettings(bpy.types.PropertyGroup):
+    """マテリアルの blendrt の設定（段階 33: 和紙）。名前は CLI の scene.rs の read_washi と同じ"""
+
+    use_washi: BoolProperty(
+        name="和紙",
+        description="拡散透過（Translucent BSDF、Diffuse と Translucent の Mix）に、まっすぐ抜ける光と繊維のむらを足す"
+        "（Cycles にはない。平均の透過と反射は変えない）",
+        default=False,
+    )
+    washi_direct: FloatProperty(
+        name="まっすぐ抜ける割合",
+        description="面に垂直に当たった光の透過のうち、散乱せずにまっすぐ抜ける割合。斜めの光は紙の中の道のりの分だけ減る。"
+        "日に透かすと太陽や外の物がぼんやり見える",
+        default=0.05, min=0.0, max=1.0, soft_max=0.3,
+    )
+    washi_spread: FloatProperty(
+        name="広がり",
+        description="まっすぐ抜ける光の広がり（進む向きのまわりの角度の標準偏差）",
+        subtype="ANGLE", default=math.radians(5.0), min=math.radians(0.05), max=math.radians(60.0),
+    )
+    washi_fiber: FloatProperty(
+        name="繊維のむら",
+        description="紙の厚さのむら（地合いと繊維）の強さ。厚い所ほど透過が減って反射が増える。0 でなし",
+        default=0.5, min=0.0, soft_max=1.5,
+    )
+    washi_fiber_size: FloatProperty(
+        name="繊維の長さ",
+        description="繊維の長さ（オブジェクトの座標で）。楮の繊維はおよそ 5〜15 mm",
+        subtype="DISTANCE", default=0.01, min=0.0001, soft_max=0.05,
+    )
 
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
@@ -822,6 +855,31 @@ class MATERIAL_PT_blendrt_settings(BlendrtPanel, bpy.types.Panel):
         layout.prop(context.material.cycles, "emission_sampling")
 
 
+class MATERIAL_PT_blendrt_washi(BlendrtPanel, bpy.types.Panel):
+    bl_label = "和紙（blendrt）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_washi", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_washi
+        layout.prop(b, "washi_direct")
+        layout.prop(b, "washi_spread")
+        layout.prop(b, "washi_fiber")
+        layout.prop(b, "washi_fiber_size")
+        layout.label(text="拡散透過（Translucent）のある BSDF だけに効きます", icon="INFO")
+
+
 class WORLD_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
     bl_label = "ボリューム"
     bl_context = "world"
@@ -1170,6 +1228,7 @@ def remove_compat():
 classes = (
     BlendrtPreferences,
     BlendrtSceneSettings,
+    BlendrtMaterialSettings,
     BlendrtCameraSettings,
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
@@ -1189,6 +1248,7 @@ classes = (
     MATERIAL_PT_blendrt_surface,
     MATERIAL_PT_blendrt_volume,
     MATERIAL_PT_blendrt_settings,
+    MATERIAL_PT_blendrt_washi,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
@@ -1202,6 +1262,7 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.blendrt = PointerProperty(type=BlendrtSceneSettings)
     bpy.types.Camera.blendrt = PointerProperty(type=BlendrtCameraSettings)
+    bpy.types.Material.blendrt = PointerProperty(type=BlendrtMaterialSettings)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -1215,5 +1276,6 @@ def unregister():
     remove_compat()
     del bpy.types.Scene.blendrt
     del bpy.types.Camera.blendrt
+    del bpy.types.Material.blendrt
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
