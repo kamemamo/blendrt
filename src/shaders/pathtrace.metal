@@ -41,6 +41,7 @@ FEATURE(FC_SKY, 14)    // Sky Texture（ワールド・マテリアル）
 FEATURE(FC_GABOR, 15)  // Gabor Texture
 FEATURE(FC_LENS, 16)   // レンズの設計データで描くカメラ
 FEATURE(FC_PHOTON, 17) // コースティクスの光子を集める
+FEATURE(FC_TL, 18)     // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -85,6 +86,7 @@ struct Uniforms {
     float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
+    uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）
 };
 
 struct GMaterial {
@@ -201,7 +203,13 @@ struct GInstance {
     float4 n0, n1, n2;   // 法線の変換（逆転置 × 行列式の符号。行）
     uint4  info;         // x 形状番号, y スロット表の先頭, z スロット数, w フラグ(bit0 鏡像, bit1 合わせた形状)
                          // 合わせた形状では y = メンバーの先頭のインスタンス番号
-    uint4  emit;         // x 発光三角形の pdf 表の先頭（0xffffffff = 発光なし）
+    uint4  emit;         // x 発光三角形の pdf 表の先頭（0xffffffff = 発光なし）, z 障子越しの光の三角形の表の先頭（同じ）
+};
+
+// 障子越しの光（段階 31）のセル: Translucent の三角形を n² 個に分けた小さな三角形（ワールド）。
+// v0.w = インスタンス番号, v1.w = 三角形番号（どちらもビットのまま）, v2.w = 選ぶ確率
+struct GTlCell {
+    float4 v0, v1, v2;
 };
 
 struct Scene {
@@ -227,6 +235,9 @@ struct Scene {
     device const GLtNode*       lt_nodes;
     device const GLtEmitter*    lt_emit;
     device const uint*          emit_node;  // 発光三角形 → ライトツリーの光源番号（emit_pdf と同じ並び）
+    device const GTlCell*       tl_cells;   // 障子越しの光（段階 31）: Translucent の面のセル
+    device const float*         tl_cdf;     // セルを選ぶ確率の累積
+    device const uint2*         tl_tri;     // 三角形 → (最初のセル, 1 辺の分け方の数)。GInstance.emit.z から
 };
 
 // ---------------------------------------------------------------------------
@@ -585,6 +596,8 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 // マテリアル
 // ---------------------------------------------------------------------------
 #define SF_NO_BUMP_CORR 128u // Surf.flags: マテリアルの Bump Map Correction が切ってある
+#define SF_TRANSLUCENT 256u  // Surf.flags: Translucent ノード（ベースカラーを裏へ通す色にする。段階 30）
+#define SF_DTRANS 512u       // Surf.flags: 拡散透過（段階 31）。裏へ通す色はスペキュラーティントの場所にある
 struct Surf {
     float3 base;
     float  metallic;
@@ -612,6 +625,9 @@ struct Surf {
     float  blur;        // Filter Glossy のぼかし（α の下限）
     float  bsdf_w;      // BSDF 全体に掛ける重み（足し合わせる BSDF から 1 つ選んだときの 重みの和 / 不透明度）
 };
+// 拡散透過の色（段階 31）。面の値を増やさないよう、拡散だけの BSDF では使わないスペキュラーティントの場所に入れてある
+// （面の値を 1 つ増やすだけで、関係のないアルファの通り抜けが崩れる Metal のコンパイルの問題があった）
+inline float3 surf_dtrans(Surf sf) { return (sf.flags & SF_DTRANS) != 0u ? max(sf.spec_tint, 0.0f) : float3(0.0f); }
 
 inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
     GMaterial m = s.mats[mi];
@@ -654,6 +670,8 @@ inline Surf eval_material(constant Scene& s, uint mi, float2 uv) {
         o.film_ior = fl.y;
         o.sheen_r = fl.z;
         o.sheen = max(s.mats[mi].sheen.xyz, 0.0f);
+        // Translucent だけの BSDF: ベースカラーを裏へ通す色（スペキュラーティントの場所）にする
+        if ((o.flags & SF_TRANSLUCENT) != 0u) { o.spec_tint = o.base; o.base = 0.0f; o.flags |= SF_DTRANS; }
     } else {
         o.aniso = 0.0f; o.aniso_rot = 0.0f; o.flags = 0u; o.diff_r = 0.0f;
         o.film_t = 0.0f; o.film_ior = 1.33f; o.sheen_r = 0.5f; o.sheen = 0.0f;
@@ -959,8 +977,7 @@ enum Lobe { L_DIFFUSE = 0, L_SPEC = 1, L_METAL = 2, L_GLASS = 3, L_COAT = 4, L_S
 #define SF_GLASS_TINT 4u     // ガラスは反射・屈折とも色を掛ける（Glass ノード。Principled は屈折に √色）
 #define SF_METAL_SHIFT 4u    // bit4-5: 金属のフレネル（0 F82 ティント, 1 一定の色, 2 導体の n, k）
 #define SF_REFR_ONLY 64u     // 屈折だけでフレネルなし（Refraction ノード。透過は 1、全反射なら 0）
-#define SF_TRANSLUCENT 256u  // 拡散を裏側へ通す（Translucent ノード。段階 30）
-// SF_NO_BUMP_CORR（128）は eval_material で使うので Surf の前で定義する
+// SF_NO_BUMP_CORR（128）・SF_TRANSLUCENT（256）・SF_DTRANS（512）は eval_material で使うので Surf の前で定義する
 
 struct BsdfCtx {
     device const float* tab;
@@ -1001,8 +1018,8 @@ struct BsdfCtx {
     float  sheen_a, sheen_b;
     // Shadow Terminator の Shading Offset の周波数の倍率（1 以下なら何もしない。段階 29）
     float  term_f;
-    // 拡散の向き: 1 = 表（ふつうの拡散）、−1 = 裏（Translucent。段階 30）
-    float  dsign;
+    // 拡散のローブのうち裏へ通す（拡散透過）側を選ぶ確率（0 = ふつうの拡散。段階 31）
+    float  dt_p;
 };
 
 // Cycles の shift_cos_in（Appleseed の影の境目の回避）: 光の向きの余弦 cos_in を周波数 f 倍にずらした値と元の比。
@@ -1144,7 +1161,8 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     BsdfCtx c;
     c.tab = tab;
     c.term_f = 1.0f;
-    c.dsign = (sf.flags & SF_TRANSLUCENT) != 0u ? -1.0f : 1.0f;
+    float lum_dt = luminance(surf_dtrans(sf));
+    c.dt_p = lum_dt > 0.0f ? lum_dt / (max(luminance(max(sf.base, 0.0f)), 0.0f) + lum_dt) : 0.0f;
     bool front = dot(wo, ng_front) >= 0.0f;
     c.ng = front ? ng_front : -ng_front;
     bool corr = (sf.flags & SF_NO_BUMP_CORR) == 0u;
@@ -1327,7 +1345,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     c.w[L_SSS] = wdt * sf.sss_w * sheen_rem;
     c.w[L_SHEEN] = max3(c.sheen_w) > 0.0f ? 1.0f : 0.0f;
 
-    float pd = c.w[L_DIFFUSE] * max(luminance(sf.base), 0.05f);
+    float pd = c.w[L_DIFFUSE] * max(luminance(sf.base) + lum_dt, 0.05f);
     float ps = c.w[L_SPEC] * max(fs, 0.02f);
     float pm = c.w[L_METAL] * max(luminance(metal_alb * metal_ms), 0.1f);
     float pg = c.w[L_GLASS];
@@ -1378,9 +1396,11 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     }
 
     // 拡散（法線 nd。Cycles の拡散は見る向きを問わず、光の向きが nd の表にあれば評価する）。
-    // Translucent（dsign = −1）は光の向きが nd の裏にあれば評価する（Cycles の bsdf_translucent_eval）
+    // 拡散透過（段階 31）は光の向きが nd の裏にあれば、その色で評価する（Cycles の bsdf_translucent_eval と同じ式）。
+    // Cycles は拡散と Translucent を別のクロージャにして両方を足すが、ここでは 1 つのローブの表と裏にして、
+    // 当たるたびにどちらかを選び捨てない（障子の和紙で、選ばなかった側の光を落とす分のノイズがなくなる）
     if (c.p[L_DIFFUSE] > 0.0f && on_d) {
-        float nl = dot(c.nd, wi_w) * c.dsign, nv = dot(c.nd, wo_w);
+        float nl = dot(c.nd, wi_w), nv = dot(c.nd, wo_w);
         if (nl > 0.0f && (c.on_b <= 0.0f || nv > 0.0f)) {
             if (c.on_b > 0.0f) {
                 // Oren-Nayar（Fujii）と多重散乱の項
@@ -1391,7 +1411,10 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             } else {
                 f += gd * nl * c.w[L_DIFFUSE] * sf.base * INV_PI;
             }
-            pdf += c.p[L_DIFFUSE] * nl * INV_PI;
+            pdf += c.p[L_DIFFUSE] * (1.0f - c.dt_p) * nl * INV_PI;
+        } else if (nl < 0.0f && c.dt_p > 0.0f) {
+            f += gd * (-nl) * c.w[L_DIFFUSE] * surf_dtrans(sf) * INV_PI;
+            pdf += c.p[L_DIFFUSE] * c.dt_p * (-nl) * INV_PI;
         }
     }
 
@@ -1515,8 +1538,9 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         wi_w = normalize(to_world(lo, st, sb, c.nd));
         if (dot(wi_w, c.nd) <= 0.0f) return false;
     } else if (lobe == L_DIFFUSE) {
-        // 拡散は nd のまわりの余弦分布（Translucent は −nd のまわり）
-        float3 nd = c.nd * c.dsign;
+        // 拡散は nd のまわりの余弦分布。拡散透過は確率 dt_p で −nd のまわり（ローブを選んだ乱数の残りで選ぶ）
+        float3 nd = c.nd;
+        if (c.dt_p > 0.0f && ul / max(c.p[L_DIFFUSE], 1e-8f) < c.dt_p) nd = -nd;
         float2 d = sample_disk(u);
         float3 dt, db;
         make_frame(nd, dt, db);
@@ -1533,7 +1557,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         wi_w = normalize(to_world(wi, c.t, c.b, c.n));
     }
     // 幾何法線との整合（Cycles の各 BSDF の sample と同じ）: 屈折なら幾何の面の裏、反射なら表に出る向きだけ
-    bool refract = (lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f) || (lobe == L_DIFFUSE && c.dsign < 0.0f);
+    bool refract = (lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f) || (lobe == L_DIFFUSE && dot(wi_w, c.nd) < 0.0f);
     if ((dot(wi_w, c.ng) < 0.0f) != refract) return false;
     f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
     return pdf > 0.0f && max3(f) > 0.0f;
@@ -1693,7 +1717,10 @@ inline ShadeCtx make_ctx(constant Scene& s, thread const Hit& h, float3 wo, thre
 // マテリアルを評価する。ノードプログラムがあれば実行して、その値で上書きする（法線は h.ns に入れる）
 // ノードプログラムの値で BSDF の値を書き換える（マテリアル自身と葉で共通）
 inline void apply_bsdf_regs(thread Surf& sf, thread Hit& h, device const GMaterial& m, thread const float4* R, device const float4* K) {
-    if (m.reg0.x != OPD_NONE) sf.base = nd_fetch(R, K, m.reg0.x).xyz;
+    if (m.reg0.x != OPD_NONE) {
+        sf.base = nd_fetch(R, K, m.reg0.x).xyz;
+        if ((sf.flags & SF_TRANSLUCENT) != 0u) { sf.spec_tint = sf.base; sf.base = 0.0f; }
+    }
     if (m.reg0.y != OPD_NONE) sf.metallic = saturate(nd_fetch(R, K, m.reg0.y).x);
     if (m.reg0.z != OPD_NONE) {
         float r = saturate(nd_fetch(R, K, m.reg0.z).x);
@@ -2849,39 +2876,10 @@ inline float tri_light_pdf(float3 q0, float3 q1, float3 q2, float3 x, float3 wi,
     return cl > 0.0f ? t * t / (cl * 0.5f * ln) : 0.0f;
 }
 
-// 発光三角形 k（emit_list の番号）の上の点を選ぶ
-struct TriSample {
-    float3 wi;
-    float  dist;
-    float  pdf;     // 立体角の pdf（三角形を選ぶ確率は含まない）
-    float  area;    // 三角形の面積（ワールド）
-    uint   inst, tri;
-    float2 b;       // 重心座標（make_hit の形）
-    float2 uvl;
-};
-template <bool Inst>
-inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, thread TriSample& ts) {
-    uint2 et = S.emit_list[k];
-    uint t = et.y;
-    device const GInstance& EI = S.insts[et.x];
-    device const GMesh& EM = S.meshes[EI.info.x];
-    float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
-    float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
-    float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
-    float3 N = cross(q1 - q0, q2 - q0);
-    float ln = length(N);
-    ts.area = 0.5f * ln;
-    ts.inst = et.x;
-    ts.tri = t;
-    if (!(ln > 0.0f)) return false;
-    // Emission Sampling が片面だけなら、x がサンプルしない面の側にあるときは光源として選ばない（Cycles と同じ。
-    // その面に BSDF の光線で当たったときは MIS をかけずに数える）
-    uint sides = (uint(S.mats[tri_material(S, EI, EM, t)].tex1.w) >> 3) & 3u;
-    if (sides != 3u) {
-        float3 Nf = (Inst && (EI.info.w & 1u) != 0u) ? -N : N;   // 鏡像のインスタンスは向きを戻す
-        if ((sides & (dot(Nf, q0 - x) > 0.0f ? 2u : 1u)) == 0u) return false;
-    }
-    float bu, bv;   // q1・q2 の重み
+// 三角形 q0 q1 q2 の上の点を x から選ぶ（近くて大きいなら Arvo の立体角、そうでなければ面積で一様に）。
+// N = 正規化していない法線、ln = その長さ。bu・bv は q1・q2 の重み、pdf は立体角の pdf
+inline bool tri_sample_point(float3 q0, float3 q1, float3 q2, float3 N, float ln, float area, float3 x, float2 ub,
+                             thread float& bu, thread float& bv, thread float3& wi, thread float& dist, thread float& pdf) {
     if (tri_use_solid_angle(q0, q1, q2, x)) {
         // Arvo, "Stratified Sampling of Spherical Triangles"（Cycles と同じ手順）
         float3 A = safe_normalize3(q0 - x), B = safe_normalize3(q1 - x), C = safe_normalize3(q2 - x);
@@ -2916,9 +2914,9 @@ inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, threa
         if (!(tt > 0.0f) || !isfinite(tt)) return false;
         bu = clamp(bu, 0.0f, 1.0f);
         bv = clamp(bv, 0.0f, 1.0f - bu);
-        ts.wi = D;
-        ts.dist = tt;
-        ts.pdf = 1.0f / sa;
+        wi = D;
+        dist = tt;
+        pdf = 1.0f / sa;
     } else {
         float su = sqrt(ub.x);
         bu = ub.y * su;
@@ -2927,17 +2925,84 @@ inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, threa
         float3 d = y - x;
         float d2 = dot(d, d);
         if (!(d2 > 0.0f)) return false;
-        ts.dist = sqrt(d2);
-        ts.wi = d / ts.dist;
-        float cl = abs(dot(N, ts.wi)) / ln;
+        dist = sqrt(d2);
+        wi = d / dist;
+        float cl = abs(dot(N, wi)) / ln;
         if (!(cl > 1e-6f)) return false;
-        ts.pdf = d2 / (cl * ts.area);
+        pdf = d2 / (cl * area);
     }
+    return true;
+}
+
+// 発光三角形 k（emit_list の番号）の上の点を選ぶ
+struct TriSample {
+    float3 wi;
+    float  dist;
+    float  pdf;     // 立体角の pdf（三角形を選ぶ確率は含まない）
+    float  area;    // 三角形の面積（ワールド）
+    uint   inst, tri;
+    float2 b;       // 重心座標（make_hit の形）
+    float2 uvl;
+};
+template <bool Inst>
+inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, thread TriSample& ts) {
+    uint2 et = S.emit_list[k];
+    uint t = et.y;
+    device const GInstance& EI = S.insts[et.x];
+    device const GMesh& EM = S.meshes[EI.info.x];
+    float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
+    float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
+    float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
+    float3 N = cross(q1 - q0, q2 - q0);
+    float ln = length(N);
+    ts.area = 0.5f * ln;
+    ts.inst = et.x;
+    ts.tri = t;
+    if (!(ln > 0.0f)) return false;
+    // Emission Sampling が片面だけなら、x がサンプルしない面の側にあるときは光源として選ばない（Cycles と同じ。
+    // その面に BSDF の光線で当たったときは MIS をかけずに数える）
+    uint sides = (uint(S.mats[tri_material(S, EI, EM, t)].tex1.w) >> 3) & 3u;
+    if (sides != 3u) {
+        float3 Nf = (Inst && (EI.info.w & 1u) != 0u) ? -N : N;   // 鏡像のインスタンスは向きを戻す
+        if ((sides & (dot(Nf, q0 - x) > 0.0f ? 2u : 1u)) == 0u) return false;
+    }
+    float bu, bv;   // q1・q2 の重み
+    if (!tri_sample_point(q0, q1, q2, N, ln, ts.area, x, ub, bu, bv, ts.wi, ts.dist, ts.pdf)) return false;
     float b0 = 1.0f - bu - bv;
     ts.uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * bu + EM.uv[3 * t + 2] * bv;
     ts.b = float2(bu, bv);
     return ts.pdf > 0.0f && isfinite(ts.pdf);
 }
+// 障子越しの光（段階 31）: x から rd の向きに距離 t で、インスタンス inst・三角形 tri の重心座標 b の点に当たったとき、
+// その点を「Translucent の面のセルの上の点」として選んだ立体角の pdf（セルを選ぶ確率込み。Translucent でなければ 0）
+inline float tl_pdf_at(constant Scene& S, uint inst, uint tri, float2 b, float3 x, float3 rd, float t) {
+    device const GInstance& I = S.insts[inst];
+    if (I.emit.z == 0xffffffffu) return 0.0f;
+    uint2 tt = S.tl_tri[I.emit.z + tri];
+    if (tt.y == 0u) return 0.0f;
+    // セルの番号（translucent_cells と同じ並び）: i は q1 の向き、j は q2 の向き
+    int n = int(tt.y);
+    float su = b.x * float(n), sv = b.y * float(n);
+    int i = clamp(int(floor(su)), 0, n - 1), j = clamp(int(floor(sv)), 0, n - 1);
+    if (i + j > n - 1) j = n - 1 - i;
+    float fs = su - float(i), ft = sv - float(j);
+    uint down = (fs + ft > 1.0f && i + j < n - 1) ? 1u : 0u;
+    device const GTlCell& C = S.tl_cells[tt.x + uint(i * n + j) * 2u + down];
+    return C.v2.w > 0.0f ? C.v2.w * tri_light_pdf(C.v0.xyz, C.v1.xyz, C.v2.xyz, x, rd, t) : 0.0f;
+}
+
+// 点 p の、三角形 q0 q1 q2 の中の重心座標（q1・q2 の重み）
+inline float2 tri_bary(float3 q0, float3 q1, float3 q2, float3 p) {
+    float3 e1 = q1 - q0, e2 = q2 - q0, d = p - q0;
+    float a = dot(e1, e1), b = dot(e1, e2), c = dot(e2, e2), d1 = dot(d, e1), d2 = dot(d, e2);
+    float den = a * c - b * b;
+    if (!(den != 0.0f)) return float2(1.0f / 3.0f);
+    float u = (c * d1 - b * d2) / den, v = (a * d2 - b * d1) / den;
+    u = clamp(u, 0.0f, 1.0f);
+    v = clamp(v, 0.0f, 1.0f - u);
+    return float2(u, v);
+}
+
 template <bool Inst>
 inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const TriSample& ts, PathInfo pi) {
     device const GInstance& EI = S.insts[ts.inst];
@@ -3701,6 +3766,70 @@ inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device c
     return sum * U.ph.z;
 }
 
+// 障子越しの光（段階 31）: セル C の上の点 y（セルの中の重心座標 cu・cv、x から向き yw・距離 yd）から x の向きへ出る、
+// 空・太陽の光の光源サンプリング 1 回ぶんの見積もり（y の面の BSDF の重み・MIS 込み）。
+// （noinline にして本体のカーネルの外に出すと 1 割遅かった）
+template <typename Accel, typename Isect, bool Inst>
+inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCell C, float cu, float cv,
+                     float3 yw, float yd, float2 ue2, float2 ul2, uint bounce, uint nd, uint ng, uint ntr, uint nt) {
+    uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
+    // y の面（障子）: 当たったときと同じように面を作り、x へ向かう向きを wo にする
+    device const GInstance& YI = S.insts[yi];
+    device const GMesh& YM = S.meshes[YI.info.x];
+    float3 y0 = xf_point<Inst>(YI, float3(YM.pos[3 * yt]));
+    float3 y1 = xf_point<Inst>(YI, float3(YM.pos[3 * yt + 1]));
+    float3 y2 = xf_point<Inst>(YI, float3(YM.pos[3 * yt + 2]));
+    float3 ypos = C.v0.xyz * (1.0f - cu - cv) + C.v1.xyz * cu + C.v2.xyz * cv;
+    Hit hy = make_hit<Inst>(S, yi, yt, tri_bary(y0, y1, y2, ypos));
+    PathInfo piy = pi_fog(4u | 32u, bounce + 1u, nd + 1u, ng, ntr, nt);
+    piy.path = 4u | 32u;
+    piy.ray_length = yd;
+    float uly = FC_MIX && S.mats[hy.mat].mix.y > 0u ? ul2.x : 0.5f;
+    NoTrace ntr_y;
+    Surf sy = eval_surface<Inst>(S, U, hy, -yw, piy, uly, ntr_y);
+    apply_normal_map(S, hy);
+    BsdfCtx by = bsdf_setup(sy, hy.ns, hy.nsm, hy.ng, -yw, S.bsdf_tab);
+    float2 ty = float2(S.objects[obj_of(S, yi, yt)].pass.w, S.objects[obj_of(S, yi, yt)].gsub.w);
+    by.term_f = ty.y;
+    float pe2 = 0.0f;
+    float3 wi2 = float3(0.0f, 0.0f, 1.0f);
+    if (env_light_on(U)) wi2 = env_sample(S, U, ue2, pe2);
+    float pb2;
+    float3 fy = bsdf_eval(by, sy, -yw, wi2, pb2);
+    if (!(sy.bsdf_w > 0.0f)) return 0.0f;
+    float3 po = offset_ray(hy.p, by.ng), pi_ = offset_ray(hy.p, -by.ng);
+    VolStack vs;
+    vs.n = 0u;
+    vs.thit = U.misc.x;
+    float3 ly = 0.0f;
+    if (pe2 > 0.0f && max3(fy) > 0.0f) {
+        float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
+        float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
+        if (max3(vis2) > 0.0f) ly += fy * env_eval(S, U, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+    }
+    // サン（Sun ランプ）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた pdf と BSDF の pdf）で、
+    // すべてのサンを数える
+    uint nlights = U.dims.w;
+    bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
+    float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
+    uint count = lt_l ? U.lt.z : nlights;
+    for (uint k = 0; k < count; k++) {
+        GLight Lt = S.lights[k];
+        if (Lt.pos.w != 1.0f) continue;
+        LightSample ls;
+        float2 ul = float2(fract(ue2.x + 0.6180340f * float(k + 1u)), fract(ue2.y + 0.7548777f * float(k + 1u)));
+        if (!sample_light(Lt, hy.p, float3(0.0f), ul, ls)) continue;
+        float pb;
+        float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
+        if (max3(f) <= 0.0f) continue;
+        float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, ls.wi, po, pi_);
+        float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, ls.wi, ls.dist * 0.9999f, vs);
+        if (max3(vis2) <= 0.0f) continue;
+        ly += ls.pdf == 0.0f ? f * ls.Li * vis2 : f * ls.Li * vis2 * power_heuristic(ls.pdf * n_light_inv, pb) / ls.pdf;
+    }
+    return sy.bsdf_w * ly;
+}
+
 template <typename Accel, typename Isect, bool Inst>
 inline void render_impl(
     uint2 gid,
@@ -3841,6 +3970,7 @@ inline void render_impl(
     float prev_pdf = 0.0f;      // 直前の BSDF pdf（0 = カメラレイ）
     float3 prev_n = 0.0f;       // 直前に反射した面の法線（透過のある面・ボリュームでは 0）
     float3 prev_p = 0.0f;       // 直前に反射した点（ライトツリーの MIS 用）
+    bool prev_tl = false;       // 直前の点で障子越しの光を選んだ（段階 31。ここで当たった障子の環境光の MIS の相手）
     uint prev_recv = 64u;       // 直前に反射した面の受け手のライトセット（ライトリンク。64 = 絞らない）
     float min_pdf = 1e30f;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
     uint bounce = 0, nd = 0, ng = 0, nt = 0, ntr = 0;
@@ -4262,7 +4392,7 @@ inline void render_impl(
         float2 term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
         bc.term_f = term.y;
         // 光が両側から来うる面（透過・Translucent）。光源の選び方で面の裏を捨てない
-        bool two_sided = sf.trans > 0.0f || bc.dsign < 0.0f;
+        bool two_sided = sf.trans > 0.0f || bc.dt_p > 0.0f;
         float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
         float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
         // 光沢がほぼ鏡面だけなら光源サンプリングは無駄なので省く
@@ -4282,7 +4412,7 @@ inline void render_impl(
         if (!aov_done && (!smooth_only || bounce >= 4u)) {
             // 導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
             float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
-            float3 alb = sf.base * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
+            float3 alb = (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
             aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
             aov_done = true;
@@ -4296,6 +4426,14 @@ inline void render_impl(
         float pdf;
         int lobe;
         bool dead = false;
+        // 障子越しの光（段階 31）: 直前の点が障子のセルを選べたなら、ここ（障子）からの環境光の光源サンプリングは
+        // 直前の点の「障子の点を選ぶ」方と MIS で分ける（tl_wa はこちらの重み）
+        float tl_wa = 1.0f;
+        bool tl_here = false;
+        if (FC_TL && prev_tl) {
+            float pt = tl_pdf_at(S, h.inst, h.tri, h.bary, prev_p, rd, length(h.p - prev_p));
+            if (pt > 0.0f) tl_wa = power_heuristic(prev_pdf, pt);
+        }
         // サブサーフェスを選んだら、ランダムウォークで出た点を白い拡散面として、光源サンプリングと反射をもう一度する
         for (uint sss_pass = 0; sss_pass < 2u; sss_pass++) {
             if (!smooth_only) {
@@ -4327,7 +4465,7 @@ inline void render_impl(
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                         c = f * ls.Li * vis * mw / pl;
                     }
-                    float3 cc = clamp_contrib(thr * c, limit);
+                    float3 cc = clamp_contrib(thr * c * (Lt.pos.w == 1.0f && sss_pass == 0u ? tl_wa : 1.0f), limit);
                     L += cc;
                     if (lg_on) lgo.add(Lt.ext.y, cc);
                 }
@@ -4346,7 +4484,7 @@ inline void render_impl(
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 le = env_eval(S, U, wi);
-                                float3 ce = clamp_contrib(thr * f * le * vis * power_heuristic(pe, pb) / pe, limit);
+                                float3 ce = clamp_contrib(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit);
                                 L += ce;
                                 if (lg_on) lgo.add(U.pass.w, ce);
                             }
@@ -4400,6 +4538,43 @@ inline void render_impl(
                                 float3 cc = clamp_contrib(thr * f * le * vis * mw / pl, limit);
                                 L += cc;
                                 if (lg_on) lgo.add(S.objects[eo].link.z, cc);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- 障子越しの光（段階 31）: Translucent の面のセルの上の点 y を選び、y から空・太陽へもう 1 本影の光線を
+            // 飛ばす。部屋の中の点から太陽への影の光線は必ず障子に遮られるので、BSDF でたまたま障子に当たって、そこで
+            // 環境光を光源サンプリングするのを待つしかなかった分を、こちらからも数える（その分と MIS で分ける）。
+            // 次の面で光源サンプリングができる（バウンスの上限に達していない）ときだけ
+            tl_here = FC_TL && !FC_VOL && !FC_FOG && !FC_ALPHA && !links && !ph_on && U.tl.x > 0u &&
+                      !smooth_only && bc.p[L_SSS] == 0.0f &&
+                      bounce < U.bounces.x && nd < U.bounces.y && ng < U.bounces.z && nt < U.bounces.w;
+            if (tl_here) {
+                float2 uc = sp.next(), up = sp.next(), ue2 = sp.next(), ul2 = sp.next();
+                uint c = upper_bound(S.tl_cdf, U.tl.x, uc.x);
+                GTlCell C = S.tl_cells[c];
+                uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
+                float3 cn = cross(C.v1.xyz - C.v0.xyz, C.v2.xyz - C.v0.xyz);
+                float cln = length(cn);
+                float cu, cv, yd, yp_sa;
+                float3 yw;
+                if (C.v2.w > 0.0f && cln > 0.0f && !(yi == h.inst && yt == h.tri) &&
+                    tri_sample_point(C.v0.xyz, C.v1.xyz, C.v2.xyz, cn, cln, 0.5f * cln, h.p, up, cu, cv, yw, yd, yp_sa)) {
+                    float pB = C.v2.w * yp_sa;
+                    float pa;
+                    float3 fx = bsdf_eval(bc, sf, wo, yw, pa);
+                    if (max3(fx) > 0.0f && pB > 0.0f && isfinite(pB)) {
+                        float3 o = shadow_org<Inst>(S, h, bc, term.x, yw, p_out, p_in);
+                        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, yw, yd, dot(yw, bc.ng) > 0.0f ? vs : vs_in,
+                                                                uint2(0xffffffffu), uint2(yi, yt));
+                        if (max3(vis) > 0.0f) {
+                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt);
+                            if (max3(ly) > 0.0f) {
+                                float3 cc = clamp_contrib(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y);
+                                L += cc;
+                                if (lg_on) lgo.add(U.pass.w, cc);
                             }
                         }
                     }
@@ -4502,6 +4677,7 @@ inline void render_impl(
         prev_pdf = pdf;
         prev_n = two_sided ? float3(0.0f) : bc.n;
         prev_p = h.p;
+        prev_tl = tl_here;
         prev_recv = recv;
         min_pdf = min(min_pdf, pdf);
         ro = transmit ? p_in : p_out;
@@ -4848,6 +5024,55 @@ kernel void photon_merged(uint id [[thread_position_in_grid]], constant Uniforms
                           device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
                           device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
     photon_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, map, heads, tg, src);
+}
+
+// ---------------------------------------------------------------------------
+// 障子越しの光の下見（段階 31）: セルごとに、太陽・空から届く照度（両面の和、輝度）を見積もる。
+// ホストはこれに比例した確率でセルを選び直す（日の当たったセルを多く選ぶ。0 のセルも少しは選ぶので偏りはない）
+// ---------------------------------------------------------------------------
+inline float probe_u(uint x) { return float(hash_u(x) >> 8) * (1.0f / 16777216.0f); }
+
+template <typename Accel, typename Isect, bool Inst>
+inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant Scene& S, device float* out) {
+    if (id >= U.tl.x) return;
+    GTlCell C = S.tl_cells[id];
+    float3 N = cross(C.v1.xyz - C.v0.xyz, C.v2.xyz - C.v0.xyz);
+    float ln = length(N);
+    if (!(C.v2.w > 0.0f) || !(ln > 0.0f)) { out[id] = 0.0f; return; }
+    N /= ln;
+    VolStack vs;
+    vs.n = 0u;
+    vs.thit = U.misc.x;
+    const uint K = 32u;
+    float sum = 0.0f;
+    for (uint k = 0; k < K; k++) {
+        uint h = hash_combine(hash_u(id + 0x2545f491u), k);
+        float su = sqrt(probe_u(h)), bu = probe_u(h ^ 0x68e31da4u) * su, bv = su - bu;
+        float3 p = C.v0.xyz * (1.0f - bu - bv) + C.v1.xyz * bu + C.v2.xyz * bv;
+        float pe = 0.0f;
+        float3 wi = env_sample(S, U, float2(probe_u(h ^ 0xb5297a4du), probe_u(h ^ 0x1b56c4e9u)), pe);
+        if (!(pe > 0.0f)) continue;
+        float c = dot(N, wi);
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, offset_ray(p, c > 0.0f ? N : -N), wi, INFINITY, vs);
+        if (max3(vis) > 0.0f) sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
+    }
+    out[id] = isfinite(sum) ? sum / float(K) : 0.0f;
+}
+
+kernel void tl_probe_prim(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                          primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                          device float* out [[buffer(9)]]) {
+    tl_probe_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, out);
+}
+kernel void tl_probe_inst(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                          instance_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                          device float* out [[buffer(9)]]) {
+    tl_probe_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, out);
+}
+kernel void tl_probe_merged(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                            primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                            device float* out [[buffer(9)]]) {
+    tl_probe_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, out);
 }
 
 // 光子の表を空にする: heads[0] は置いた光子の数、heads[1..] はハッシュの升ごとの先頭

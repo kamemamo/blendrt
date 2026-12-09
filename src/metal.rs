@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
+    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -97,6 +97,8 @@ struct Uniforms {
     gh_i: [u32; 4],
     /// x センサーの反射率（段階 24）
     gh2: [f32; 4],
+    /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）
+    tl: [u32; 4],
 }
 
 impl Default for Uniforms {
@@ -285,7 +287,7 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 22],
+    ptrs: [u64; 25],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -359,7 +361,8 @@ const FC_SKY: u32 = 1 << 14; // Sky Texture（ワールド・マテリアル）
 const FC_GABOR: u32 = 1 << 15; // Gabor Texture
 const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
 const FC_PHOTON: u32 = 1 << 17; // コースティクスの光子を集める
-const FC_COUNT: usize = 18;
+const FC_TL: u32 = 1 << 18; // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
+const FC_COUNT: usize = 19;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -370,7 +373,8 @@ fn make_pipeline(
     mode: usize,
     feats: Option<u32>,
 ) -> Result<Pipeline> {
-    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）、9 は形を動かす変位（段階 25）
+    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）、9 は形を動かす変位（段階 25）、
+    // 10〜12 は障子越しの光の下見（段階 31）
     let name = NSString::from_str(
         [
             "render_prim",
@@ -383,6 +387,9 @@ fn make_pipeline(
             "ghost_inst",
             "ghost_merged",
             "displace",
+            "tl_probe_prim",
+            "tl_probe_inst",
+            "tl_probe_merged",
         ][mode],
     );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
@@ -722,6 +729,9 @@ pub struct Renderer {
     ph_dummy: Buf,
     /// 光子の表を空にするパイプライン
     ph_clear: Option<Pipeline>,
+    /// 障子越しの光（段階 31）: セルの面積と、下見で選ぶ確率を直したか
+    tl_areas: Vec<f64>,
+    tl_probed: bool,
     /// 形を動かす変位のパイプライン（段階 25。使うときに作る）
     disp_pipe: Option<Pipeline>,
     /// レンズのゴースト（段階 23。描かなければ None）
@@ -918,6 +928,8 @@ impl Renderer {
             ph_dummy,
             ghost: None,
             ph_clear: None,
+            tl_areas: Vec::new(),
+            tl_probed: true,
             disp_pipe: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
@@ -974,6 +986,9 @@ impl Renderer {
         }
         if u.ph_i[0] > 0 {
             f |= FC_PHOTON;
+        }
+        if u.tl[0] > 0 {
+            f |= FC_TL;
         }
         f
     }
@@ -1582,6 +1597,9 @@ impl Renderer {
             emit_pdf.push(0.0);
         }
 
+        // --- 障子越しの光（段階 31）: Translucent の面のセル ---
+        let tl = translucent_cells(&mut ginsts, gpu, slots, &f.gmats);
+
         // --- ライトツリー（段階 9） ---
         let lt_req = self.uniforms.lt[3];
         let mut glights = f.glights.clone();
@@ -1694,6 +1712,9 @@ impl Renderer {
             new_buffer(device, &gnodes)?,
             new_buffer(device, &gemit)?,
             new_buffer(device, &emit_node)?,
+            new_buffer(device, &tl.cells)?,
+            new_buffer(device, &tl.cdf)?,
+            new_buffer(device, &tl.tri)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -1705,6 +1726,9 @@ impl Renderer {
         self.scene_bufs = bufs;
         self.table = table;
         self.uniforms.misc[2] = n_emit;
+        self.uniforms.tl[0] = tl.n;
+        self.tl_probed = tl.n == 0;
+        self.tl_areas = tl.areas;
         self.uniforms.lt[0] = n_nodes;
         self.uniforms.lt[1] = lt_flags;
         self.merged_in_use = in_use;
@@ -1943,6 +1967,70 @@ impl Renderer {
         Ok(p)
     }
 
+    /// 障子越しの光の下見（段階 31）: セルごとの照度を GPU で見積もり、セルを選ぶ確率を「面積 ×（照度 + 平均の 5%）」に
+    /// 作り直す。照度が 0 のセルも少しは選ぶので偏りは出ない（シェーダーは選んだ確率で割る）
+    fn tl_prepare(&mut self) -> Result<()> {
+        if self.tl_probed {
+            return Ok(());
+        }
+        self.tl_probed = true;
+        let n = self.uniforms.tl[0] as usize;
+        if n == 0 || self.tl_areas.len() != n || self.scene_bufs.len() < 25 {
+            return Ok(());
+        }
+        let mode = self.mode + 10;
+        let feats = self.features();
+        let pipe = match self.spec.iter().find(|(m, f, _)| *m == mode && *f == feats) {
+            Some((_, _, p)) => p.clone(),
+            None => {
+                let p = make_pipeline(&self.device, &self.library, mode, Some(feats))?;
+                self.spec.push((mode, feats, p.clone()));
+                p
+            }
+        };
+        let out = new_buffer(&self.device, &vec![0f32; n])?;
+        let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
+        let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
+        enc.setComputePipelineState(&pipe);
+        unsafe {
+            enc.setBytes_length_atIndex(NonNull::from(&self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
+            enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
+            enc.setBuffer_offset_atIndex(Some(&out), 0, 9);
+        }
+        self.use_scene_resources(&enc);
+        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        check_cb(&cb)?;
+        let e = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, n) };
+        let area: f64 = self.tl_areas.iter().sum();
+        let mean = self.tl_areas.iter().zip(e).map(|(&a, &v)| a * v.max(0.0) as f64).sum::<f64>() / area.max(1e-30);
+        if !mean.is_finite() || mean <= 0.0 {
+            return Ok(()); // 光が届いていない: 面積で選ぶまま
+        }
+        let w: Vec<f64> = self.tl_areas.iter().zip(e).map(|(&a, &v)| a * (v.max(0.0) as f64 + 0.05 * mean)).collect();
+        let total: f64 = w.iter().sum();
+        // セル（v2.w が選ぶ確率）と累積をその場で書き換える（描く前なので GPU はまだ読んでいない）
+        let cells = unsafe { std::slice::from_raw_parts_mut(self.scene_bufs[22].contents().as_ptr() as *mut [[f32; 4]; 3], n) };
+        let cdf = unsafe { std::slice::from_raw_parts_mut(self.scene_bufs[23].contents().as_ptr() as *mut f32, n + 1) };
+        let mut acc = 0f64;
+        cdf[0] = 0.0;
+        for i in 0..n {
+            let p = w[i] / total;
+            acc += p;
+            cells[i][2][3] = p as f32;
+            cdf[i + 1] = acc as f32;
+        }
+        cdf[n] = 1.0;
+        if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+            let lit = e.iter().filter(|&&v| v as f64 > mean).count();
+            eprintln!("障子越しの光: セル {n} 個、平均の照度 {mean:.3}、平均より明るいセル {lit} 個");
+        }
+        Ok(())
+    }
+
     /// 光子の表を空にするパイプライン
     fn photon_clear_pipeline(&mut self) -> Result<Pipeline> {
         if let Some(p) = &self.ph_clear {
@@ -2065,6 +2153,7 @@ impl Renderer {
             kz_extend(&mut ph.shrink, (self.samples_done + n) as usize);
         }
         let ph_map = self.photon.as_ref().and_then(|p| p.map.clone());
+        self.tl_prepare()?;
         // レンズのゴースト（段階 23）: サンプルごとに光源から光線を飛ばしてフィルムに足す
         let gh_pipe = if self.ghost.is_some() { Some(self.ghost_pipeline()?) } else { None };
         let npx = self.width * self.height;
@@ -2516,9 +2605,9 @@ impl DispKit<'_> {
         // シェーダーの Scene の順（変位が読まないものは空のバッファ）
         let d = self.dummy;
         let tex = self.tex;
-        let order: [&Buf; 22] = [
+        let order: [&Buf; 25] = [
             &meshes, &insts, d, d, &tex.texs, &tex.ldr, &tex.hdr, d, d, d, d, &tex.marg, &tex.cond, &tex.env_pdf, self.filter, &code, &consts, &objs,
-            self.bsdf_tab, d, d, d,
+            self.bsdf_tab, d, d, d, d, d, d,
         ];
         let mut st = SceneTable::default();
         for (i, b) in order.iter().enumerate() {
@@ -2901,6 +2990,122 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
     (gmats, emit, any_alpha, code, consts)
 }
 
+/// 障子越しの光（段階 31）のセルの表
+struct TlCells {
+    /// セル（ワールドの頂点）。v0.w = インスタンス番号, v1.w = 三角形番号（どちらもビットのまま）, v2.w = 選ぶ確率
+    cells: Vec<[[f32; 4]; 3]>,
+    /// 選ぶ確率の累積（セルの数 + 1）
+    cdf: Vec<f32>,
+    /// インスタンスごとの三角形の表（GInstance.emit[2] から）: x 最初のセル, y 1 辺の分け方の数（0 = Translucent でない）
+    tri: Vec<[u32; 2]>,
+    /// セルの数（0 = 使わない）
+    n: u32,
+    /// セルの面積（下見の後に選ぶ確率を作り直すとき使う）
+    areas: Vec<f64>,
+}
+
+/// セルの大きさの目安（m）と、セルの数の上限
+const TL_CELL: f32 = 0.12;
+const TL_MAX_CELLS: usize = 1 << 16;
+
+/// Translucent BSDF を持つマテリアル（葉も見る）の三角形を、1 辺を n 等分した n² 個の小さな三角形（セル）に分け、
+/// 面積に比例した確率で選ぶ表を作る。シェーダーは、部屋の中の点からこのセルの上の点を選び、そこから空・太陽へ
+/// もう 1 本影の光線を飛ばす（障子越しの光を、BSDF でたまたま障子に当たるのを待たずに数える）
+fn translucent_cells(ginsts: &mut [GInstance], gpu: &[GpuMesh], slots: &[u32], gmats: &[GMaterial]) -> TlCells {
+    let is_tl = |g: &GMaterial| g.tex1[3] & 4 != 0 && (g.aniso[2] as u32) & (BSDF_TRANSLUCENT | BSDF_DTRANS) != 0;
+    let mat_tl: Vec<bool> = gmats
+        .iter()
+        .map(|m| is_tl(m) || (0..m.mix[1]).any(|i| gmats.get((m.mix[0] + i) as usize).is_some_and(is_tl)))
+        .collect();
+    let mut cells: Vec<[[f32; 4]; 3]> = Vec::new();
+    let mut tri: Vec<[u32; 2]> = Vec::new();
+    let mut areas: Vec<f64> = Vec::new();
+    let mut over = false;
+    for (ii, gi) in ginsts.iter_mut().enumerate() {
+        gi.emit[2] = u32::MAX;
+        if gi.info[3] & 2 != 0 || over {
+            continue; // 合わせた形状（メンバーのほうで数える）
+        }
+        let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
+        if !ms.iter().any(|&k| mat_tl.get(k as usize).copied().unwrap_or(false)) {
+            continue;
+        }
+        let g = &gpu[gi.info[0] as usize];
+        let base = tri.len();
+        gi.emit[2] = base as u32;
+        tri.resize(base + g.ntri, [0, 0]);
+        let xf = |p: [f32; 3]| -> V3 { std::array::from_fn(|r| gi.m[r][0] * p[0] + gi.m[r][1] * p[1] + gi.m[r][2] * p[2] + gi.m[r][3]) };
+        let pos = g.positions();
+        let tri_slot = g.slots();
+        for t in 0..g.ntri {
+            let k = ms[(tri_slot[t] as usize).min(ms.len() - 1)];
+            if !mat_tl.get(k as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let (p0, p1, p2) = (xf(pos[3 * t]), xf(pos[3 * t + 1]), xf(pos[3 * t + 2]));
+            let area = 0.5 * length(cross(sub(p1, p0), sub(p2, p0)));
+            if area.is_nan() || area <= 0.0 {
+                continue;
+            }
+            let n = ((area.sqrt() / TL_CELL).ceil() as usize).clamp(1, 16);
+            if cells.len() + 2 * n * n > TL_MAX_CELLS {
+                over = true;
+                break;
+            }
+            tri[base + t] = [cells.len() as u32, n as u32];
+            let (e1, e2) = (sub(p1, p0), sub(p2, p0));
+            let at = |i: usize, j: usize| -> V3 { add(p0, add(mul(e1, i as f32 / n as f32), mul(e2, j as f32 / n as f32))) };
+            // セルの番号 = 最初のセル + (i·n + j)·2 + 下向き。i は p1 の向き、j は p2 の向き
+            for i in 0..n {
+                for j in 0..n {
+                    for down in 0..2 {
+                        let v = if down == 0 && i + j < n {
+                            [at(i, j), at(i + 1, j), at(i, j + 1)]
+                        } else if down == 1 && i + j + 1 < n {
+                            [at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]
+                        } else {
+                            [p0; 3] // 使わない番号（選ばれない）
+                        };
+                        let a = 0.5 * length(cross(sub(v[1], v[0]), sub(v[2], v[0]))) as f64;
+                        cells.push([
+                            [v[0][0], v[0][1], v[0][2], f32::from_bits(ii as u32)],
+                            [v[1][0], v[1][1], v[1][2], f32::from_bits(t as u32)],
+                            [v[2][0], v[2][1], v[2][2], 0.0],
+                        ]);
+                        areas.push(if a.is_finite() { a } else { 0.0 });
+                    }
+                }
+            }
+        }
+    }
+    let total: f64 = areas.iter().sum();
+    let mut cdf = vec![0f32];
+    let mut n = 0;
+    if !over && total > 0.0 {
+        let mut acc = 0f64;
+        for (c, &a) in cells.iter_mut().zip(&areas) {
+            let p = a / total;
+            acc += p;
+            cdf.push(acc as f32);
+            c[2][3] = p as f32;
+        }
+        *cdf.last_mut().unwrap() = 1.0;
+        n = cells.len() as u32;
+    } else {
+        for gi in ginsts.iter_mut() {
+            gi.emit[2] = u32::MAX;
+        }
+    }
+    if cells.is_empty() {
+        cells.push([[0.0; 4]; 3]);
+        cdf.push(1.0);
+    }
+    if tri.is_empty() {
+        tri.push([0, 0]);
+    }
+    TlCells { cells, cdf, tri, n, areas }
+}
+
 /// BSDF の値を GMaterial に詰める（マテリアル自身と葉で共通。発光・アルファのフラグは flags で渡す）
 fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
     let tex = |i: &Input| i.tex();
@@ -2914,6 +3119,7 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         || m.diffuse_roughness != 0.0
         || m.thin_film_thickness > 0.0
         || m.sheen_weight > 1e-5
+        || m.diffuse_transmission.iter().any(|&v| v > 0.0)
     {
         flags |= 4;
     }
@@ -2925,13 +3131,25 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
     // 導体（Physical Conductor）は n をベースカラー、k をスペキュラーティントの場所に入れて送る
     // （Mix Shader でほかと混ざってメタリックが 1 でないときは、拡散がベースカラーを使うので F82 に戻す）
     let mut bsdf_flags = m.bsdf_flags;
+    // 拡散透過（段階 31）: 色はスペキュラーティントの場所に入れる（merge_lambert で作る、スペキュラーのない拡散だけの
+    // BSDF なので空いている。GPU の面の値を増やさないため）
+    let dtrans = m.diffuse_transmission.iter().any(|&v| v > 0.0);
+    if dtrans {
+        bsdf_flags |= BSDF_DTRANS;
+    }
     let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
     let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
     if bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR && !conductor {
         bsdf_flags &= !BSDF_METAL_MASK;
     }
     let bc = if conductor { m.conductor_n } else { m.base_color.color() };
-    let st = if conductor { m.conductor_k } else { m.specular_tint };
+    let st = if conductor {
+        m.conductor_k
+    } else if dtrans {
+        m.diffuse_transmission
+    } else {
+        m.specular_tint
+    };
     GMaterial {
         base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
         p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],

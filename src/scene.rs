@@ -156,6 +156,8 @@ pub struct Material {
     pub sheen_roughness: f32,
     /// 拡散の粗さ（Oren-Nayar）
     pub diffuse_roughness: f32,
+    /// 拡散透過の色（裏へ通す拡散。段階 31）。拡散と Translucent を Mix Shader で混ぜたとき、1 つの BSDF にまとめる
+    pub diffuse_transmission: V3,
     /// Metallic BSDF の Physical Conductor の n, k
     pub conductor_n: V3,
     pub conductor_k: V3,
@@ -207,6 +209,8 @@ pub const BSDF_METAL_MASK: u32 = 3 << 4;
 pub const BSDF_REFR_ONLY: u32 = 1 << 6;
 /// 拡散を裏側へ通す（Translucent BSDF。段階 30）: 拡散のローブが、光が来た側と反対の面の側へ出る
 pub const BSDF_TRANSLUCENT: u32 = 1 << 8;
+/// 拡散透過（段階 31。拡散と Translucent をまとめたもの）。色は GPU ではスペキュラーティントの場所に入れる
+pub const BSDF_DTRANS: u32 = 1 << 9;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -284,6 +288,7 @@ impl Default for Material {
             thin_film_ior: 1.33,
             sheen_roughness: 0.5,
             diffuse_roughness: 0.0,
+            diffuse_transmission: [0.0; 3],
             conductor_n: [0.0; 3],
             conductor_k: [0.0; 3],
             leaves: Vec::new(),
@@ -416,6 +421,7 @@ impl Material {
                 l(a.sheen_roughness, b.sheen_roughness)
             },
             diffuse_roughness: l(a.diffuse_roughness, b.diffuse_roughness),
+            diffuse_transmission: lv(a.diffuse_transmission, b.diffuse_transmission),
             conductor_n: lv(a.conductor_n, b.conductor_n),
             conductor_k: lv(a.conductor_k, b.conductor_k),
             leaves: Vec::new(),
@@ -2633,6 +2639,11 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             if fac >= 1.0 {
                 return b;
             }
+            // 拡散と拡散透過（Translucent）どうしは、1 つの BSDF の表と裏にまとめる（段階 31。足し合わせと同じ値で、
+            // 当たるたびに片方を選んで捨てる分のノイズがない）
+            if let Some(r) = merge_lambert(&a, &b, fac) {
+                return r;
+            }
             // BSDF を足し合わせる（Cycles と同じ）。数が多すぎるときだけパラメータを混ぜて近似する
             if let Some(r) = mix_leaves(cx, &a, &b, Fac::C(fac)) {
                 return r;
@@ -2697,6 +2708,49 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
         }
     }
     m
+}
+
+/// 拡散（Lambert）だけの BSDF なら、表で反射する色と裏へ通す色（どちらも定数）
+fn lambert_colors(m: &Material) -> Option<(V3, V3)> {
+    let Input::Const(c) = m.base_color else { return None };
+    let zero = |i: &Input| matches!(i, Input::Const(v) if v[0] == 0.0);
+    let plain = m.leaves.is_empty()
+        && m.prog.is_none()
+        && m.normal.is_none()
+        && m.normal_map < 0
+        && zero(&m.metallic)
+        && zero(&m.transmission)
+        && matches!(m.alpha, Input::Const(v) if v[0] >= 1.0)
+        && m.specular_level == 0.0
+        && m.coat_weight == 0.0
+        && m.sheen_weight <= 1e-5
+        && m.sss.weight == 0.0
+        && m.emission_strength == 0.0
+        && m.diffuse_roughness == 0.0
+        && m.thin_film_thickness <= 0.0
+        && m.bsdf_flags & !BSDF_TRANSLUCENT == 0
+        && m.volume.is_none()
+        && m.disp.is_none();
+    if !plain {
+        return None;
+    }
+    let c = [c[0], c[1], c[2]];
+    Some(if m.bsdf_flags & BSDF_TRANSLUCENT != 0 { ([0.0; 3], c) } else { (c, m.diffuse_transmission) })
+}
+
+/// Mix Shader の拡散と拡散透過（Translucent）を 1 つの BSDF にまとめる（段階 31）。どちらにも拡散透過がなければ None
+fn merge_lambert(a: &Material, b: &Material, fac: f32) -> Option<Material> {
+    let (ra, ta) = lambert_colors(a)?;
+    let (rb, tb) = lambert_colors(b)?;
+    if ta == [0.0; 3] && tb == [0.0; 3] {
+        return None;
+    }
+    let l = |x: V3, y: V3| -> V3 { std::array::from_fn(|i| x[i] * (1.0 - fac) + y[i] * fac) };
+    let mut r = a.clone();
+    r.base_color = Input::rgb(l(ra, rb));
+    r.diffuse_transmission = l(ta, tb);
+    r.bsdf_flags = 0;
+    Some(r)
 }
 
 /// 入力に定数を掛ける
