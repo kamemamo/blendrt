@@ -40,6 +40,7 @@ FEATURE(FC_RT, 13)     // ノードの中でレイを飛ばす（Ambient Occlusi
 FEATURE(FC_SKY, 14)    // Sky Texture（ワールド・マテリアル）
 FEATURE(FC_GABOR, 15)  // Gabor Texture
 FEATURE(FC_LENS, 16)   // レンズの設計データで描くカメラ
+FEATURE(FC_PHOTON, 17) // コースティクスの光子を集める
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -77,6 +78,10 @@ struct Uniforms {
     float4 lens_surf[24];  // 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
     float4 lens_iv[6];     // 面ごとの 1/アッベ数（4 つずつ）
     float4 lens_pupil[64]; // フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
+    float4 ph;           // コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
+    uint4  ph_i;         // x 1 パスの光子の数（0 = 使わない）, y ハッシュの表の大きさ − 1, z 1 = 表に入れる, w 光子の表の容量
+    uint4  ph_n;         // x 的の数, y 光子を出す光源の数
+    float4 ph_b;         // シーンを囲む球: xyz 中心, w 半径
 };
 
 struct GMaterial {
@@ -3540,6 +3545,68 @@ __attribute__((noinline)) bool sss_disk(constant Scene& S, Accel accel, thread S
 }
 
 // 本体。Accel / Isect は BLAS を直接たどる版とインスタンス AS 版の 2 通り
+
+// ---------------------------------------------------------------------------
+// コースティクスの光子（段階 22）
+// 光源から鏡・ガラス（マテリアルの reg1.w = 1）だけを通って最初の拡散面（それ以外の面）に届いた光子を
+// ハッシュの格子に入れ、カメラのパスが最初の拡散面で半径 r の中の光子を集める（Knaus-Zwicker の
+// 漸進的な光子マップ。サンプルごとに光子を飛ばし直して半径を縮める）。
+// 二重に数えないよう、集めた後のパスが鏡・ガラスだけを通って光源・環境に届いた光は足さない
+// ---------------------------------------------------------------------------
+struct Photon {
+    packed_float3 p;
+    uint next;          // 同じ升の次の光子（0xffffffff = 終わり）
+    packed_float3 flux; // 光束（W。1 パスの光子の数で割ってある）
+    uint wi;            // 光の来た向き（八面体 16+16 bit）
+    uint n;             // 届いた側の幾何法線
+};
+
+inline uint oct_encode(float3 v) {
+    v /= abs(v.x) + abs(v.y) + abs(v.z);
+    float2 e = v.z >= 0.0f ? v.xy : (1.0f - abs(v.yx)) * select(float2(-1.0f), float2(1.0f), v.xy >= 0.0f);
+    uint2 q = uint2(clamp(e * 0.5f + 0.5f, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    return q.x | (q.y << 16);
+}
+inline float3 oct_decode(uint u) {
+    float2 e = float2(float(u & 0xffffu), float(u >> 16)) * (2.0f / 65535.0f) - 1.0f;
+    float3 v = float3(e, 1.0f - abs(e.x) - abs(e.y));
+    if (v.z < 0.0f) v.xy = (1.0f - abs(v.yx)) * select(float2(-1.0f), float2(1.0f), v.xy >= 0.0f);
+    return normalize(v);
+}
+inline int3 ph_cell(constant Uniforms& U, float3 p) { return int3(floor(p * U.ph.y)); }
+inline uint ph_hash(constant Uniforms& U, int3 c) {
+    return hash_u(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u) & U.ph_i.y;
+}
+
+// 最初の拡散面で光子を集める: Σ f(wo, wi_p)·Φ_p / (πr²)。bsdf_eval は f·cos（シェーディング法線）を返すので、
+// 光束を測った面（幾何法線）の cos で割る
+inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device const uint* heads, float3 p,
+                        thread const BsdfCtx& bc, Surf sf, float3 wo) {
+    float r2 = U.ph.x * U.ph.x;
+    int3 c0 = int3(floor(p * U.ph.y - 0.5f));   // 半径 r の球が触れる 2×2×2 の升（升の大きさは 2r）
+    float3 sum = 0.0f;
+    uint budget = 1u << 16;
+    for (int k = 0; k < 8; k++) {
+        int3 c = c0 + int3(k & 1, (k >> 1) & 1, k >> 2);
+        uint i = heads[1u + ph_hash(U, c)];
+        while (i != 0xffffffffu && budget > 0u) {
+            budget--;
+            Photon P = map[i];
+            i = P.next;
+            float3 q = float3(P.p);
+            if (any(ph_cell(U, q) != c)) continue;   // ハッシュが同じ別の升（2 度数えない）
+            float3 dv = q - p;
+            if (dot(dv, dv) > r2) continue;
+            if (abs(dot(oct_decode(P.n), bc.ng)) < 0.7f) continue;   // 向きの違う面（角の向こう）の光子
+            float3 wi = oct_decode(P.wi);
+            float pb;
+            float3 fc = bsdf_eval(bc, sf, wo, wi, pb);
+            sum += fc * float3(P.flux) / max(abs(dot(wi, bc.ng)), 1e-2f);
+        }
+    }
+    return sum * U.ph.z;
+}
+
 template <typename Accel, typename Isect, bool Inst>
 inline void render_impl(
     uint2 gid,
@@ -3551,7 +3618,9 @@ inline void render_impl(
     device float4* acc_normal,
     device float4* acc_aux,
     device float4* acc_data,
-    device float4* acc_lg)
+    device float4* acc_lg,
+    device const Photon* ph_map,
+    device const uint* ph_heads)
 {
     // dims は描く窓の大きさ。カメラと乱数は全体（win.zw）の画素で決める（ボーダー描画でも同じ絵になる）
     uint WW = U.dims.x, WH = U.dims.y;
@@ -3711,6 +3780,11 @@ inline void render_impl(
     bool data_done = false;
     float4 d_normal = 0.0f, d_uv = 0.0f, d_pos = 0.0f, d_ids = 0.0f;
     if (data_on) d_pos.w = 1e10f;   // 背景の深度
+    // コースティクスの光子: ph_cs 0 = 最初の拡散面の前, 1 = そこで集めた後（鏡・ガラスだけを通っている間）, 2 = それより後。
+    // ph_drop: 直前の面が集めた後の鏡・ガラス（そこからの光源・環境の光は光子で数えたので足さない）
+    bool ph_on = FC_PHOTON && U.ph_i.x > 0u;
+    uint ph_cs = 0u;
+    bool ph_drop = false;
 
     for (uint guard = 0; guard < 256u; guard++) {
         ray r(ro, rd, tmin, INFINITY);
@@ -3893,7 +3967,7 @@ inline void render_impl(
         }
 
         if (best < t_surf) {
-            float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w;
+            float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);
             float3 cb = clamp_contrib(thr * le_best * w, limit_hit);
             L += cb;
             if (lg_on) lgo.add(S.lights[best_i].ext.y, cb);
@@ -3911,7 +3985,7 @@ inline void render_impl(
                 break;
             }
             float3 le = env_eval(S, U, rd);
-            float w = direct_w;
+            float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * le * w;
             if (lg_on) lgo.add(U.pass.w, clamp_contrib(c, limit_hit));
@@ -3921,7 +3995,7 @@ inline void render_impl(
                 if (int(Lt.pos.w) != 1) continue;
                 if (FC_LINKS && prev_pdf > 0.0f && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
                 float3 ls; float pl;
-                if (hit_sun(Lt, rd, ls, pl)) {
+                if (hit_sun(Lt, rd, ls, pl) && !ph_drop) {
                     float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
                     c += thr * ls * ws;
                     if (lg_on) lgo.add(Lt.ext.y, clamp_contrib(thr * ls * ws, limit_hit));
@@ -4095,6 +4169,17 @@ inline void render_impl(
         // 光沢がほぼ鏡面だけなら光源サンプリングは無駄なので省く
         bool smooth_only = (bc.p[L_DIFFUSE] == 0.0f) && (bc.p[L_SSS] == 0.0f) && (bc.p[L_SHEEN] == 0.0f) && bc.ax * bc.ay < 0.002f * 0.002f && (bc.p[L_COAT] == 0.0f || sf.coat_alpha < 0.002f);
 
+        // コースティクスの光子: 最初の拡散面で集める。その後の鏡・ガラスでは、光源・環境の光を足さない
+        if (ph_on) {
+            if (lm.reg1.w == 1u) {
+                ph_drop = ph_cs == 1u && (U.ph_n.z & 2u) == 0u;
+            } else {
+                if (ph_cs == 0u && (U.ph_n.z & 1u) == 0u) L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
+                ph_cs = ph_cs == 0u ? 1u : 2u;
+                ph_drop = false;
+            }
+        }
+
         if (!aov_done && (!smooth_only || bounce >= 4u)) {
             // 導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
             float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
@@ -4126,7 +4211,7 @@ inline void render_impl(
                     GLight Lt = S.lights[first + k];
                     LightSample ls;
                     float2 ulg = sp.next();
-                    if (!mask_has(Lt.link.xy, recv)) continue;
+                    if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
                     if (!sample_light(Lt, h.p, sf.trans > 0.0f ? float3(0.0f) : bc.n, ulg, ls)) continue;
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
@@ -4154,7 +4239,7 @@ inline void render_impl(
                     float pe = 0.0f;
                     float3 wi = float3(0.0f, 0.0f, 1.0f);
                     if (env_light_on(U)) wi = env_sample(S, U, ue, pe);
-                    if (pe > 0.0f) {
+                    if (pe > 0.0f && !ph_drop) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         if (max3(f) > 0.0f) {
@@ -4176,7 +4261,7 @@ inline void render_impl(
                     bool tr = sf.trans > 0.0f;
                     EmitPick ep;
                     if (lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep) &&
-                        !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri)) {
+                        !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) && (ep.tri || !ph_drop)) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
                         if (max3(f) > 0.0f) {
@@ -4356,9 +4441,11 @@ kernel void render_prim(
     device float4* acc_normal [[buffer(5)]],
     device float4* acc_aux [[buffer(6)]],
     device float4* acc_data [[buffer(7)]],
-    device float4* acc_lg [[buffer(8)]])
+    device float4* acc_lg [[buffer(8)]],
+    device const Photon* ph_map [[buffer(9)]],
+    device const uint* ph_heads [[buffer(10)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
 }
 
 // インスタンス AS をたどる
@@ -4372,9 +4459,11 @@ kernel void render_inst(
     device float4* acc_normal [[buffer(5)]],
     device float4* acc_aux [[buffer(6)]],
     device float4* acc_data [[buffer(7)]],
-    device float4* acc_lg [[buffer(8)]])
+    device float4* acc_lg [[buffer(8)]],
+    device const Photon* ph_map [[buffer(9)]],
+    device const uint* ph_heads [[buffer(10)]])
 {
-    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg);
+    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
 }
 
 // 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
@@ -4389,7 +4478,279 @@ kernel void render_merged(
     device float4* acc_normal [[buffer(5)]],
     device float4* acc_aux [[buffer(6)]],
     device float4* acc_data [[buffer(7)]],
-    device float4* acc_lg [[buffer(8)]])
+    device float4* acc_lg [[buffer(8)]],
+    device const Photon* ph_map [[buffer(9)]],
+    device const uint* ph_heads [[buffer(10)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
+}
+
+// ---------------------------------------------------------------------------
+// コースティクスの光子を飛ばす（段階 22）
+// ---------------------------------------------------------------------------
+
+// 点 x から的 t（鏡・ガラスを囲む球。半径を grow だけ広げる）へ向かう円錐の 1 − cos(半角)（中にいれば 2 = 全方向）
+inline float ph_cone(float3 x, float4 t, float grow, thread float3& axis) {
+    float3 d = t.xyz - x;
+    float d2 = dot(d, d);
+    float R = t.w + grow;
+    if (d2 <= R * R) { axis = float3(0.0f, 0.0f, 1.0f); return 2.0f; }
+    axis = d * rsqrt(d2);
+    float s2 = R * R / d2;
+    return s2 / (1.0f + sqrt(1.0f - s2));
+}
+
+// x から出る向きを、的への円錐を立体角に比例して選んで合わせた分布から選ぶ。
+// pdf = （向きを含む円錐の数）/ 立体角の和。どの的にも向かわない向きは鏡・ガラスに当たらないので選ばなくてよい
+inline bool ph_sample_dir(constant Uniforms& U, device const float4* tg, float3 x, float grow, float2 u,
+                          thread float3& w, thread float& pdf) {
+    uint n = U.ph_n.x;
+    float tot = 0.0f;
+    float3 ax;
+    for (uint j = 0; j < n; j++) tot += ph_cone(x, tg[j], grow, ax);
+    if (!(tot > 0.0f)) return false;
+    float target = u.x * tot, acc = 0.0f, om = 0.0f;
+    float3 axis = float3(0.0f, 0.0f, 1.0f);
+    for (uint j = 0; j < n; j++) {
+        float o = ph_cone(x, tg[j], grow, ax);
+        if (target < acc + o || j + 1u == n) { om = o; axis = ax; u.x = clamp((target - acc) / o, 0.0f, 0.99999994f); break; }
+        acc += o;
+    }
+    float cos_t = 1.0f - u.x * om;
+    float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
+    float phi = 2.0f * PI * u.y;
+    float3 t, b;
+    make_frame(axis, t, b);
+    w = normalize(t * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + axis * cos_t);
+    uint cnt = 0;
+    for (uint j = 0; j < n; j++) {
+        float o = ph_cone(x, tg[j], grow, ax);
+        float3 dd = w - ax;
+        if (o >= 2.0f || 0.5f * dot(dd, dd) <= o * 1.0001f) cnt++;
+    }
+    pdf = float(max(cnt, 1u)) / (2.0f * PI * tot);
+    return true;
+}
+
+// 平行な光（サン・環境）: 向き w に垂直な的の円盤から点を選び（円盤は半径の 2 乗に比例して選ぶ）、
+// シーンを囲む球の外まで下げた点を出発点にする。pdf_a = （点を含む円盤の数）/ Σ πR²
+inline bool ph_sample_disk(constant Uniforms& U, device const float4* tg, float3 w, float2 u, float ut,
+                           thread float3& o, thread float& pdf_a) {
+    uint n = U.ph_n.x;
+    float tot = 0.0f;
+    for (uint j = 0; j < n; j++) tot += tg[j].w * tg[j].w;
+    if (!(tot > 0.0f)) return false;
+    float target = ut * tot, acc = 0.0f;
+    uint jj = n - 1u;
+    for (uint j = 0; j < n; j++) {
+        acc += tg[j].w * tg[j].w;
+        if (target < acc) { jj = j; break; }
+    }
+    float3 t, b;
+    make_frame(w, t, b);
+    float2 q = sample_disk(u) * tg[jj].w;
+    float3 p = tg[jj].xyz + t * q.x + b * q.y;
+    uint cnt = 0;
+    for (uint j = 0; j < n; j++) {
+        float3 v = tg[j].xyz - p;
+        float a = dot(v, w);
+        if (dot(v, v) - a * a <= tg[j].w * tg[j].w * 1.0001f) cnt++;
+    }
+    pdf_a = float(max(cnt, 1u)) / (PI * tot);
+    o = p + w * (dot(U.ph_b.xyz - p, w) - U.ph_b.w * 1.01f);
+    return true;
+}
+
+template <typename Accel, typename Isect, bool Inst>
+inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Scene& S, device Photon* map,
+                        device atomic_uint* heads, device const float4* tg, device const float4* src) {
+    if (id >= U.ph_i.x) return;
+    Sampler sp;
+    sp.pixel_seed = hash_u(id * 0x9e3779b1u + 0x2545f491u);
+    sp.index = U.dims.z;
+    sp.dim = 0;
+
+    // 光源を選ぶ（src: x 種類（0 ライト, 1 環境）, y ライトの番号, z 選ぶ確率, w 累積）
+    float2 us = sp.next();
+    uint lo = 0, hi = U.ph_n.y - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (us.x < src[mid].w) hi = mid; else lo = mid + 1u;
+    }
+    float4 sk = src[lo];
+    float2 u1 = sp.next(), u2 = sp.next();
+    float3 o, d, flux;
+    if (sk.x == 1.0f) {
+        // 環境
+        float3 ws;
+        float pe;
+        if (env_light_on(U)) {
+            ws = env_sample(S, U, u1, pe);
+        } else {
+            float z = 1.0f - 2.0f * u1.x, rr = sqrt(max(0.0f, 1.0f - z * z)), ph = 2.0f * PI * u1.y;
+            ws = float3(rr * cos(ph), rr * sin(ph), z);
+            pe = 1.0f / (4.0f * PI);
+        }
+        if (!(pe > 0.0f)) return;
+        d = -ws;
+        float pa;
+        if (!ph_sample_disk(U, tg, d, u2, us.y, o, pa)) return;
+        flux = env_eval(S, U, ws) / (pe * pa);
+    } else {
+        GLight L = S.lights[uint(sk.y)];
+        int type = int(L.pos.w);
+        if (type == 1) {
+            // サン: 放射照度 E（円盤なら放射輝度 × 立体角）
+            float cmax = L.spot.z;
+            float3 ws = -L.dir.xyz;
+            float3 E = L.strength.xyz;
+            if (cmax < 0.9999999f) {
+                ws = sample_cone(u1, cmax, ws);
+                E *= 2.0f * PI * (1.0f - cmax);
+            }
+            d = -ws;
+            float pa;
+            if (!ph_sample_disk(U, tg, d, u2, us.y, o, pa)) return;
+            flux = E / pa;
+        } else if (type == 3) {
+            // エリア（片面）: 放射輝度 × cos × 面積 / 向きの pdf
+            float2 q = u1 - 0.5f;
+            if (L.u.w > 0.5f) q = 0.5f * sample_disk(u1);
+            float3 y = L.pos.xyz + L.u.xyz * q.x + L.v.xyz * q.y;
+            float pd;
+            if (!ph_sample_dir(U, tg, y, 0.0f, u2, d, pd)) return;
+            float c = dot(d, L.dir.xyz);
+            if (c <= 0.0f) return;
+            flux = L.strength.xyz * (c * L.v.w / pd);
+            o = offset_ray(y, L.dir.xyz);
+        } else {
+            // 点・スポット: 放射強度（半径ありは放射輝度 × πr²）/ 向きの pdf。半径ありは向きに垂直な円盤から出す
+            float r = max(L.dir.w, 0.0f);
+            float pd;
+            if (!ph_sample_dir(U, tg, L.pos.xyz, r, u1, d, pd)) return;
+            float att = type == 2 ? spot_atten(L, d) : 1.0f;
+            if (att <= 0.0f) return;
+            flux = L.strength.xyz * (att * (r > 0.0f ? PI * r * r : 1.0f) / pd);
+            o = L.pos.xyz;
+            if (r > 0.0f) {
+                float3 t, b;
+                make_frame(d, t, b);
+                float2 q = sample_disk(u2) * r;
+                o += t * q.x + b * q.y;
+            }
+        }
+    }
+    flux /= sk.z * float(U.ph_i.x);
+    if (!all(isfinite(flux)) || max3(flux) <= 0.0f) return;
+
+    Isect isect;
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    isect.accept_any_intersection(false);
+    float3 beta = 1.0f;
+    bool spec = false;
+    float lambda = 0.0f;
+    uint nb = 0, ntr = 0, ngp = 0, ntp = 0;
+    uint pflags = 0u;
+    for (uint guard = 0; guard < 128u; guard++) {
+        ray r(o, d, 0.0f, INFINITY);
+        auto res = isect.intersect(r, accel);
+        if (res.type == intersection_type::none) return;
+        uint2 hid = hit_id<Inst>(S, res);
+        Hit h = make_hit<Inst>(S, hid.x, hid.y, res.triangle_barycentric_coord);
+        PathInfo pi;
+        pi.path = pflags;
+        pi.ray_length = res.distance;
+        pi.depth = uint4(nb, 0u, nb, ntr);
+        pi.trans_depth = nb;
+        pi.foot = 0.0f;
+        float u_leaf = FC_MIX && S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
+        NoTrace ntrace;
+        Surf sf = eval_surface<Inst>(S, U, h, -d, pi, u_leaf, ntrace);
+        // アルファ: 確率的に通り抜ける（反射の回数には数えない）
+        if (FC_ALPHA && (S.mats[h.mat].tex1.w & 1) != 0 && sp.next().x >= sf.opacity) {
+            if (++ntr > U.misc.x) return;
+            o = offset_ray(h.p, dot(d, h.ng) > 0.0f ? h.ng : -h.ng);
+            continue;
+        }
+        device const GMaterial& lm = S.mats[h.leaf];
+        if (lm.reg1.w != 1u) {
+            // 拡散面: 鏡・ガラスを通ってきた光子だけ置く
+            if (!spec) return;
+            uint idx = atomic_fetch_add_explicit(&heads[0], 1u, memory_order_relaxed);
+            if (idx >= U.ph_i.w) return;
+            Photon P;
+            P.p = h.p;
+            P.flux = flux * beta;
+            P.wi = oct_encode(-d);
+            P.n = oct_encode(dot(h.ng, d) < 0.0f ? h.ng : -h.ng);
+            P.next = 0xffffffffu;
+            if (U.ph_i.z != 0u) P.next = atomic_exchange_explicit(&heads[1u + ph_hash(U, ph_cell(U, h.p))], idx, memory_order_relaxed);
+            map[idx] = P;
+            return;
+        }
+        // 鏡・ガラス: BSDF で次の向きを選ぶ（光の進む向きを wo の逆にして選ぶ。鏡・ガラスは向きを入れ替えても同じ）
+        // 反射の上限: カメラから見た同じ経路（拡散面 → 鏡・ガラス k 回 → 光源）は、Cycles と同じく上限 N の
+        // N + 1 回めの散乱の後の光線まで光源を拾うので、全体は拡散面の 1 回と合わせて k ≤ N、
+        // 光沢・透過はそれぞれ上限 + 1 回まで（カメラから拡散面までの反射の数は数えない）
+        if (++nb > U.bounces.x) return;
+        if (sf.bsdf_w != 1.0f) {
+            if (!(sf.bsdf_w > 0.0f)) return;
+            beta *= sf.bsdf_w;
+        }
+        float disp = FC_DISP ? max(lm.emission.w, 0.0f) + U.fog.w : 0.0f;
+        if (disp > 0.0f && sf.trans > 0.0f) {
+            if (lambda == 0.0f) {
+                lambda = 380.0f + 340.0f * sp.next().x;
+                beta *= spectral_weight(lambda);
+            }
+            sf.ior = dispersive_ior(sf.ior, disp, lambda);
+        }
+        apply_normal_map(S, h);
+        float3 wo = -d;
+        BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
+        float2 ub = sp.next(), ulb = sp.next();
+        float3 wi, f;
+        float pdf;
+        int lobe;
+        if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) return;
+        beta *= f / pdf;
+        if (!all(isfinite(beta)) || max3(beta) <= 0.0f) return;
+        if (nb > 3u) {
+            float q = min(max3(beta), 1.0f);
+            if (sp.next().x >= q) return;
+            beta /= q;
+        }
+        spec = true;
+        bool transmit = dot(wi, bc.ng) < 0.0f;
+        if (transmit ? ++ntp > U.bounces.w + 1u : ++ngp > U.bounces.z + 1u) return;
+        pflags = transmit ? (64u | 16u) : (8u | 32u | 16u);
+        o = offset_ray(h.p, transmit ? -bc.ng : bc.ng);
+        d = wi;
+    }
+}
+
+kernel void photon_prim(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                        primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                        device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
+                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
+    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, map, heads, tg, src);
+}
+kernel void photon_inst(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                        instance_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                        device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
+                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
+    photon_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, map, heads, tg, src);
+}
+kernel void photon_merged(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                          primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                          device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
+                          device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
+    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, map, heads, tg, src);
+}
+
+// 光子の表を空にする: heads[0] は置いた光子の数、heads[1..] はハッシュの升ごとの先頭
+kernel void photon_clear(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                         device uint* heads [[buffer(10)]]) {
+    if (id < U.ph_i.y + 2u) heads[id] = id == 0u ? 0u : 0xffffffffu;
 }

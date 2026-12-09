@@ -132,6 +132,21 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         "マテリアルの Dispersion にも対応",
         default=0.0, min=0.0, soft_max=0.2, precision=3, step=0.1)
 
+    # ---- コースティクスの光子（段階 22） ----
+    use_caustics: BoolProperty(
+        name="コースティクス", description="ガラスや鏡で集まった光（コースティクス）を光子で描く。"
+        "パストレーシングではノイズのまま残る小さな光源のコースティクスも収束する",
+        default=False)
+    caustic_photons: IntProperty(
+        name="光子の数", description="1 サンプルごとに光源から飛ばす光子の数。多いほど細かく、遅くなる",
+        default=262144, min=1024, soft_max=2097152, max=16777216, step=65536)
+    caustic_radius: FloatProperty(
+        name="半径の倍率", description="光子を集める半径（自動で決める）に掛ける倍率。小さいほどくっきり、ノイズが多い",
+        default=1.0, min=0.05, soft_max=4.0, max=20.0)
+    caustic_roughness: FloatProperty(
+        name="粗さの上限", description="これ以下の粗さで拡散のないマテリアル（ガラス・金属）を、光子が通り抜ける鏡・ガラスとみなす",
+        default=0.1, min=0.0, max=0.5, subtype="FACTOR")
+
 
 def post_settings(scene):
     """描いた後にかける効果（Renderer.set_post の引数）"""
@@ -874,6 +889,17 @@ class RENDER_PT_blendrt_lens(BlendrtFxSubPanel, bpy.types.Panel):
         col.prop(b, "dispersion")
 
 
+class RENDER_PT_blendrt_caustics(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "コースティクス（光子）"
+    toggle = "use_caustics"
+
+    def draw_props(self, col, b):
+        col.prop(b, "caustic_photons")
+        col.prop(b, "caustic_radius")
+        col.prop(b, "caustic_roughness")
+        col.label(text="ボリューム・霧・ライトリンクのある場面では使えません", icon="INFO")
+
+
 class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
     bl_label = "パス"
     bl_context = "view_layer"
@@ -1081,6 +1107,7 @@ classes = (
     RENDER_PT_blendrt_bloom,
     RENDER_PT_blendrt_glare,
     RENDER_PT_blendrt_lens,
+    RENDER_PT_blendrt_caustics,
     VIEWLAYER_PT_blendrt_passes,
     VIEWLAYER_PT_blendrt_lightgroups,
     WORLD_PT_blendrt_lightgroup,

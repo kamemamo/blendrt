@@ -170,6 +170,21 @@ pub struct Leaf {
     pub m: Material,
 }
 
+impl Material {
+    /// コースティクスの光子（段階 22）で「鏡・ガラス」（光子が反射・屈折して進む面）とみなすか。
+    /// 拡散がなく（メタリック 1 か透過 1）、粗さ・コートの粗さが tau 以下の定数で、SSS・シーンがないもの。
+    /// ノードやテクスチャで決まる値があれば、場所で変わるので鏡・ガラスとはみなさない（光子はそこで止まる）。
+    /// 足し合わせる BSDF は葉ごとに決める（このマテリアル自身は鏡・ガラスでない）
+    pub fn caustic_specular(&self, tau: f32) -> bool {
+        let konst = |i: &Input| matches!(i, Input::Const(_));
+        let rough_ok = konst(&self.roughness) && self.roughness.scalar() <= tau;
+        let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
+        let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
+        let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
+        rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+    }
+}
+
 /// 1 つのマテリアルで足し合わせる BSDF の数の上限（シェーダーの選び方の都合）
 pub const MAX_LEAVES: usize = 8;
 
@@ -851,7 +866,18 @@ pub struct LightFx {
     pub cat_eye: f32,
     /// すべてのガラス・透過に足す分散（アッベ数の逆数。マテリアルの Dispersion に足す）
     pub dispersion: f32,
+    /// コースティクスの光子（段階 22）: 1 サンプルごとに飛ばす光子の数（0 = 使わない）
+    pub caustic_photons: u32,
+    /// 光子を集める半径の倍率（自動で決めた半径に掛ける。0 は 1 と同じ）
+    pub caustic_radius: f32,
+    /// 鏡・ガラスとみなす粗さの上限（Blender の Roughness）
+    pub caustic_roughness: f32,
 }
+
+/// 光子の数の既定（1 サンプルごと）
+pub const CAUSTIC_PHOTONS_DEFAULT: u32 = 1 << 18;
+/// 鏡・ガラスとみなす粗さの既定
+pub const CAUSTIC_ROUGHNESS_DEFAULT: f32 = 0.1;
 
 pub struct Settings {
     /// blendrt 独自の光の表現
@@ -931,6 +957,42 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// 描く前の用意（レンズ・コースティクスの光子）。カメラ・解像度・設定が決まった後に呼ぶ
+    pub fn prepare(&mut self) {
+        self.prepare_lens();
+        self.prepare_caustics();
+    }
+
+    /// コースティクスの光子（段階 22）を使えるか確かめる。使えなければ警告して切る
+    pub fn prepare_caustics(&mut self) {
+        let fx = &mut self.settings.light_fx;
+        if fx.caustic_photons == 0 {
+            return;
+        }
+        let full = crate::scene::links::ObjLink::default();
+        let links = self.lights.iter().any(|l| l.link.light_mask != u64::MAX || l.link.shadow_mask != u64::MAX)
+            || self.objects.iter().map(|o| &o.link).chain(self.instances.iter().map(|i| &i.link)).any(|k| {
+                k.receiver_set != full.receiver_set
+                    || k.blocker_set != full.blocker_set
+                    || k.light_mask != full.light_mask
+                    || k.shadow_mask != full.shadow_mask
+            });
+        let volumes = self.world.volume.is_some() || self.materials.iter().any(|m| m.volume.is_some()) || (fx.fog_density > 0.0 && fx.fog_radius > 0.0);
+        let tau = fx.caustic_roughness;
+        let any_spec = self.materials.iter().any(|m| m.caustic_specular(tau) || m.leaves.iter().any(|l| l.m.caustic_specular(tau)));
+        let msg = if volumes {
+            "ボリューム・霧のあるシーンではコースティクスの光子を使えないので、使わずに描きます"
+        } else if links {
+            "ライトリンク・シャドウリンクのあるシーンではコースティクスの光子を使えないので、使わずに描きます"
+        } else if !any_spec {
+            "鏡・ガラス（粗さが小さく拡散のないマテリアル）がないので、コースティクスの光子は使いません"
+        } else {
+            return;
+        };
+        fx.caustic_photons = 0;
+        self.warnings.push(msg.to_string());
+    }
+
     /// カメラのレンズ（段階 21）を、解像度とピント・絞りにあわせて用意する。カメラと解像度が決まった後に呼ぶ。
     /// 用意できなければ警告して、Cycles と同じ薄いレンズで描く
     pub fn prepare_lens(&mut self) {
@@ -1046,8 +1108,29 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_i = |k: &str, d: i32| cy.get(k).map(|v| *v as i32).unwrap_or(d);
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
+    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子だけ（段階 22）
+    let mut light_fx = LightFx::default();
+    if let Some(g) = idprop_group(&sc, "blendrt") {
+        let mut on = false;
+        let (mut n, mut r, mut rough) = (CAUSTIC_PHOTONS_DEFAULT as f64, 1.0, CAUSTIC_ROUGHNESS_DEFAULT as f64);
+        for p in idprop_children(&g) {
+            let v = idprop_number(&p);
+            match (p.string("name").as_deref(), v) {
+                (Some("use_caustics"), Some(v)) => on = v != 0.0,
+                (Some("caustic_photons"), Some(v)) => n = v,
+                (Some("caustic_radius"), Some(v)) => r = v,
+                (Some("caustic_roughness"), Some(v)) => rough = v,
+                _ => {}
+            }
+        }
+        if on {
+            light_fx.caustic_photons = n.max(1.0) as u32;
+            light_fx.caustic_radius = r as f32;
+            light_fx.caustic_roughness = rough as f32;
+        }
+    }
     let settings = Settings {
-        light_fx: LightFx::default(),
+        light_fx,
         width,
         height,
         samples: prop_i("samples", 4096).max(1) as u32,

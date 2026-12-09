@@ -82,6 +82,14 @@ struct Uniforms {
     lens_iv: [[f32; 4]; crate::lens::LENS_MAX / 4],
     /// フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
     lens_pupil: [[f32; 4]; crate::lens::PUPIL_N],
+    /// コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
+    ph: [f32; 4],
+    /// x 1 パスの光子の数（0 = 使わない）, y ハッシュの表の大きさ − 1, z 1 = 表に入れる, w 光子の表の容量
+    ph_i: [u32; 4],
+    /// x 的の数, y 光子を出す光源の数
+    ph_n: [u32; 4],
+    /// シーンを囲む球: xyz 中心, w 半径
+    ph_b: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -328,7 +336,8 @@ const FC_RT: u32 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Oc
 const FC_SKY: u32 = 1 << 14; // Sky Texture（ワールド・マテリアル）
 const FC_GABOR: u32 = 1 << 15; // Gabor Texture
 const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
-const FC_COUNT: usize = 17;
+const FC_PHOTON: u32 = 1 << 17; // コースティクスの光子を集める
+const FC_COUNT: usize = 18;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -339,7 +348,8 @@ fn make_pipeline(
     mode: usize,
     feats: Option<u32>,
 ) -> Result<Pipeline> {
-    let name = NSString::from_str(["render_prim", "render_inst", "render_merged"][mode]);
+    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）
+    let name = NSString::from_str(["render_prim", "render_inst", "render_merged", "photon_prim", "photon_inst", "photon_merged"][mode]);
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
     let values = MTLFunctionConstantValues::new();
     if let Some(f) = feats {
@@ -667,6 +677,34 @@ pub struct Renderer {
     last_job: Option<Vec<Vec<u8>>>,
     /// 最後にシーンが変わった時刻
     changed_at: Instant,
+    /// コースティクスの光子（段階 22。使わなければ None）
+    photon: Option<PhotonState>,
+    /// 光子を使わないときにつなぐ小さなバッファ
+    ph_dummy: Buf,
+    /// 光子の表を空にするパイプライン
+    ph_clear: Option<Pipeline>,
+}
+
+/// コースティクスの光子（段階 22）の用意
+struct PhotonState {
+    /// 1 サンプル（パス）ごとに飛ばす光子の数
+    n: u32,
+    /// 自動で決めた半径に掛ける倍率
+    radius_scale: f32,
+    /// 的（鏡・ガラスを囲む球）
+    targets: Buf,
+    n_targets: u32,
+    /// 光子を出す光源（種類, 番号, 選ぶ確率, 累積）
+    sources: Buf,
+    n_sources: u32,
+    /// シーンを囲む球
+    bound: [f32; 4],
+    /// 光子の表とハッシュの表（先頭は置いた数）。描き始めるときに作る
+    map: Option<(Buf, Buf, u32)>,
+    /// 最初の半径の 2 乗（0 = まだ決めていない）
+    r0_2: f32,
+    /// サンプルごとの r² / r0²（Knaus-Zwicker の縮め方。使う所まで伸ばす）
+    shrink: Vec<f32>,
 }
 
 /// カメラを GPU の値（位置・右・上・前・シフト・焦点）にする
@@ -774,6 +812,7 @@ impl Renderer {
         // --- ピクセルフィルタ表（Blackman-Harris） ---
         let filter = new_buffer(&device, &filter_table())?;
         let bsdf_tab = new_buffer(&device, &crate::bsdf_tables::all())?;
+        let ph_dummy = new_buffer(&device, &[0u32; 16])?;
 
         let st = &sc.settings;
         let acc = new_acc(&device, (st.width * st.height) as usize, false, 0)?;
@@ -809,6 +848,9 @@ impl Renderer {
             job: None,
             last_job: None,
             changed_at: Instant::now(),
+            photon: None,
+            ph_dummy,
+            ph_clear: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.set_scene(sc)?;
@@ -861,6 +903,9 @@ impl Renderer {
         }
         if u.lens_info[0] > 0.0 {
             f |= FC_LENS;
+        }
+        if u.ph_i[0] > 0 {
+            f |= FC_PHOTON;
         }
         f
     }
@@ -1185,6 +1230,19 @@ impl Renderer {
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
+        // コースティクスの光子（段階 22）: 的と光子を出す光源
+        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex) } else { None };
+        u.ph = [0.0, 0.0, 0.0, if fx.caustic_radius > 0.0 { fx.caustic_radius } else { 1.0 }];
+        u.ph_i = [0; 4];
+        u.ph_n = [0; 4];
+        u.ph_b = [0.0; 4];
+        if let Some(p) = &ph_setup {
+            u.ph_i[0] = fx.caustic_photons;
+            // BLENDRT_PH_DEBUG: bit0 集めない, bit1 光源の光を落とさない（確かめる用）
+            let dbg = std::env::var("BLENDRT_PH_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, 0];
+            u.ph_b = p.bound;
+        }
 
         // --- 前回と同じなら何もしない ---
         let mut inst_keys: Vec<Vec<u8>> = ginsts
@@ -1245,6 +1303,21 @@ impl Renderer {
             direct,
             mat_feats,
         });
+        self.photon = match ph_setup {
+            Some(p) => Some(PhotonState {
+                n: u.ph_i[0],
+                radius_scale: u.ph[3],
+                targets: new_buffer(&self.device, &p.targets)?,
+                n_targets: p.targets.len() as u32,
+                sources: new_buffer(&self.device, &p.sources)?,
+                n_sources: p.sources.len() as u32,
+                bound: p.bound,
+                map: None,
+                r0_2: 0.0,
+                shrink: Vec::new(),
+            }),
+            None => None,
+        };
         self.meshes = gpu;
         self.tex = Some(tex);
         let groups_changed = u.pass[2] != self.uniforms.pass[2];
@@ -1717,10 +1790,140 @@ impl Renderer {
     }
 
     /// 今の累積に n サンプル足す。progress には累計のサンプル数が渡る
+    /// 光子を飛ばすパイプライン（今の版と機能。できるまで待つ）
+    fn photon_pipeline(&mut self) -> Result<Pipeline> {
+        let mode = self.mode + 3;
+        let feats = self.features();
+        if let Some((_, _, p)) = self.spec.iter().find(|(m, f, _)| *m == mode && *f == feats) {
+            return Ok(p.clone());
+        }
+        let p = make_pipeline(&self.device, &self.library, mode, Some(feats))?;
+        self.spec.push((mode, feats, p.clone()));
+        Ok(p)
+    }
+
+    /// 光子の表を空にするパイプライン
+    fn photon_clear_pipeline(&mut self) -> Result<Pipeline> {
+        if let Some(p) = &self.ph_clear {
+            return Ok(p.clone());
+        }
+        let f = self.library.newFunctionWithName(&NSString::from_str("photon_clear")).context("photon_clear 関数がありません")?;
+        let p = self
+            .device
+            .newComputePipelineStateWithFunction_error(&f)
+            .map_err(|e| anyhow!("パイプライン作成に失敗: {}", e.localizedDescription()))?;
+        self.ph_clear = Some(p.clone());
+        Ok(p)
+    }
+
+    /// 光子の表を作り、最初の半径がまだなら 1 回光子を飛ばして置いた広がりから決める
+    fn photon_prepare(&mut self, photon: &Pipeline, clear: &Pipeline) -> Result<()> {
+        let Some(ph) = self.photon.as_mut() else { return Ok(()) };
+        if ph.map.is_none() {
+            let cap = ph.n as usize;
+            let h = (2 * cap).next_power_of_two().clamp(1 << 16, 1 << 24);
+            let opts = MTLResourceOptions::StorageModeShared;
+            let map = self.device.newBufferWithLength_options(cap.max(1) * PHOTON_BYTES, opts).context("光子の表を作れません")?;
+            let heads = self.device.newBufferWithLength_options((h + 1) * 4, opts).context("光子のハッシュの表を作れません")?;
+            ph.map = Some((map, heads, h as u32 - 1));
+        }
+        if ph.r0_2 > 0.0 {
+            return Ok(());
+        }
+        let (map, heads, _) = ph.map.clone().unwrap();
+        let n = ph.n;
+        let mut u = self.uniforms;
+        u.dims[2] = 0x4000_0000;
+        u.ph_i = [n, 0, 0, n];
+        let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
+        let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
+        self.bind_photon(&enc, &u, Some((&map, &heads)));
+        enc.setComputePipelineState(clear);
+        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 2, height: 1, depth: 1 }, MTLSize { width: 2, height: 1, depth: 1 });
+        enc.setComputePipelineState(photon);
+        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: n as usize, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        check_cb(&cb)?;
+        let count = unsafe { *(heads.contents().as_ptr() as *const u32) }.min(n) as usize;
+        let pos: Vec<[f32; 3]> = (0..count)
+            .map(|i| unsafe { *((map.contents().as_ptr() as *const u8).add(i * PHOTON_BYTES) as *const [f32; 3]) })
+            .collect();
+        let ph = self.photon.as_mut().unwrap();
+        ph.r0_2 = photon_r0_2(&pos, ph.bound, ph.radius_scale);
+        if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+            eprintln!(
+                "光子: 1 パス {} 個のうち {} 個が拡散面に届いた・的 {} 個・光源 {} 個・最初の半径 {:.4} m",
+                ph.n,
+                count,
+                ph.n_targets,
+                ph.n_sources,
+                ph.r0_2.sqrt()
+            );
+        }
+        Ok(())
+    }
+
+    /// エンコーダに光子のバッファ（9 光子の表, 10 ハッシュの表, 11 的, 12 光源）と定数をつなぐ
+    fn bind_photon(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms, map: Option<(&Buf, &Buf)>) {
+        unsafe {
+            enc.setBytes_length_atIndex(NonNull::from(u).cast(), std::mem::size_of::<Uniforms>(), 0);
+            enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
+            enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
+            let (m, h) = map.unwrap_or((&self.ph_dummy, &self.ph_dummy));
+            enc.setBuffer_offset_atIndex(Some(m), 0, 9);
+            enc.setBuffer_offset_atIndex(Some(h), 0, 10);
+            match &self.photon {
+                Some(p) => {
+                    enc.setBuffer_offset_atIndex(Some(&p.targets), 0, 11);
+                    enc.setBuffer_offset_atIndex(Some(&p.sources), 0, 12);
+                }
+                None => {
+                    enc.setBuffer_offset_atIndex(Some(&self.ph_dummy), 0, 11);
+                    enc.setBuffer_offset_atIndex(Some(&self.ph_dummy), 0, 12);
+                }
+            }
+        }
+        self.use_scene_resources(enc);
+    }
+
+    /// シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS を使うと宣言する
+    fn use_scene_resources(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
+        for b in &self.scene_bufs {
+            res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
+        }
+        for m in &self.meshes {
+            res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
+            res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
+        }
+        if let Some(m) = self.merged.as_ref().filter(|_| self.merged_in_use) {
+            res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
+            res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
+        }
+        unsafe {
+            enc.useResources_count_usage(NonNull::new(res.as_mut_ptr()).unwrap(), res.len(), MTLResourceUsage::Read);
+        }
+    }
+
     pub fn render_more(&mut self, n: u32, mut progress: impl FnMut(u32)) -> Result<()> {
         const CHUNK: u32 = 8;
         self.poll_merge()?;
         let pipeline = self.current_pipeline()?;
+        // コースティクスの光子（段階 22）: サンプルごとに表を空にして光子を飛ばしてから描く
+        let ph_pipes = if self.photon.is_some() {
+            let p = self.photon_pipeline()?;
+            let c = self.photon_clear_pipeline()?;
+            self.photon_prepare(&p, &c)?;
+            Some((p, c))
+        } else {
+            None
+        };
+        if let Some(ph) = self.photon.as_mut() {
+            kz_extend(&mut ph.shrink, (self.samples_done + n) as usize);
+        }
+        let ph_map = self.photon.as_ref().and_then(|p| p.map.clone());
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
@@ -1732,39 +1935,40 @@ impl Renderer {
             let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
             let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
             enc.setComputePipelineState(&pipeline);
+            self.bind_photon(&enc, &self.uniforms, ph_map.as_ref().map(|(m, h, _)| (m, h)));
             unsafe {
-                enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
-                enc.setBytes_length_atIndex(
-                    NonNull::from(&self.table).cast(),
-                    std::mem::size_of::<SceneTable>(),
-                    2,
-                );
                 for (i, b) in self.acc.iter().enumerate() {
                     enc.setBuffer_offset_atIndex(Some(b), 0, 3 + i);
                 }
             }
-            // シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS
-            let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> =
-                Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
-            for b in &self.scene_bufs {
-                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
-            }
-            for m in &self.meshes {
-                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
-                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
-            }
-            if let Some(m) = self.merged.as_ref().filter(|_| self.merged_in_use) {
-                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
-                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
-            }
-            unsafe {
-                enc.useResources_count_usage(NonNull::new(res.as_mut_ptr()).unwrap(), res.len(), MTLResourceUsage::Read);
-            }
             for k in 0..n {
                 let mut u = self.uniforms;
                 u.dims[2] = base + s + k;
-                unsafe {
-                    enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
+                if let (Some((pp, cp)), Some(ph), Some((_, _, mask))) = (&ph_pipes, &self.photon, &ph_map) {
+                    let r2 = ph.r0_2 * ph.shrink[u.dims[2] as usize];
+                    let r = r2.sqrt();
+                    u.ph[0] = r;
+                    u.ph[1] = 0.5 / r;
+                    u.ph[2] = 1.0 / (std::f32::consts::PI * r2);
+                    u.ph_i = [ph.n, *mask, 1, ph.n];
+                    unsafe {
+                        enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
+                    }
+                    enc.setComputePipelineState(cp);
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize { width: *mask as usize + 2, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                    enc.setComputePipelineState(pp);
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize { width: ph.n as usize, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                    enc.setComputePipelineState(&pipeline);
+                } else {
+                    unsafe {
+                        enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
+                    }
                 }
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             }
@@ -2160,6 +2364,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
     let mut code = Vec::new();
     let mut consts = Vec::new();
     let mut leaf_jobs = Vec::new();
+    let tau = sc.settings.light_fx.caustic_roughness;
     for m in &sc.materials {
         let has_alpha = matches!(m.alpha, Input::Tex(_) | Input::Reg(_)) || m.alpha.scalar() < 0.999;
         any_alpha |= has_alpha;
@@ -2203,6 +2408,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             _ => [0; 4],
         };
         let mut g = pack_bsdf(m, prog, flags);
+        g.reg1[3] = m.caustic_specular(tau) as u32;
         g.emission = [emission[0], emission[1], emission[2], m.dispersion.max(0.0)];
         g.tex1[0] = emit_tex;
         if prog[1] > 0 {
@@ -2270,6 +2476,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         gmats[parent].mix = [gmats.len() as u32, leaves.len() as u32, 0, 0];
         for l in &leaves {
             let mut g = pack_bsdf(&l.m, prog, 0);
+            g.reg1[3] = l.m.caustic_specular(tau) as u32;
             g.emission = [0.0, 0.0, 0.0, l.m.dispersion.max(0.0)];
             g.tex1[0] = -1;
             g.vreg = [OPD_NONE; 4];
@@ -2577,4 +2784,285 @@ fn filter_table() -> Vec<f32> {
         tab.push((-0.5 + (j as f64 + fr) / N as f64) as f32);
     }
     tab
+}
+
+// ---------------------------------------------------------------------------
+// コースティクスの光子（段階 22）
+// ---------------------------------------------------------------------------
+
+/// 的（鏡・ガラスを囲む球）の数の上限。光子を出すたびに全部の円錐を見るので多くしない
+const PH_TARGETS_MAX: usize = 64;
+/// シェーダーの Photon の大きさ（位置 12, 次 4, 光束 12, 向き 4, 法線 4）
+const PHOTON_BYTES: usize = 36;
+
+/// 的と光子を出す光源とシーンを囲む球。鏡・ガラスか光源がなければ None
+struct PhotonSetup {
+    targets: Vec<[f32; 4]>,
+    sources: Vec<[f32; 4]>,
+    bound: [f32; 4],
+}
+
+/// 点 x から中心 c・半径 r の球が占める立体角
+fn solid_angle(x: V3, c: V3, r: f32) -> f32 {
+    use std::f32::consts::PI;
+    let d = sub(c, x);
+    let d2 = dot(d, d);
+    if d2 <= r * r {
+        return 4.0 * PI;
+    }
+    let s2 = r * r / d2;
+    2.0 * PI * s2 / (1.0 + (1.0 - s2).sqrt())
+}
+
+/// 箱（最小, 最大）を囲む球
+fn bbox_sphere(lo: V3, hi: V3) -> [f32; 4] {
+    let c = mul(add(lo, hi), 0.5);
+    [c[0], c[1], c[2], length(sub(hi, lo)) * 0.5]
+}
+
+/// 球を空間で分けて PH_TARGETS_MAX 個以下にまとめる（中心の広がりが一番大きい軸の中央値で割っていく）
+fn cluster_spheres(spheres: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    if spheres.len() <= PH_TARGETS_MAX {
+        return spheres;
+    }
+    let mut groups = vec![spheres];
+    while groups.len() < PH_TARGETS_MAX {
+        // 一番大きいグループを割る
+        let (gi, _) = groups.iter().enumerate().max_by_key(|(_, g)| g.len()).unwrap();
+        if groups[gi].len() < 2 {
+            break;
+        }
+        let mut g = groups.swap_remove(gi);
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for s in &g {
+            for k in 0..3 {
+                lo[k] = lo[k].min(s[k]);
+                hi[k] = hi[k].max(s[k]);
+            }
+        }
+        let ax = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b]))).unwrap();
+        let mid = g.len() / 2;
+        g.select_nth_unstable_by(mid, |a, b| a[ax].total_cmp(&b[ax]));
+        let right = g.split_off(mid);
+        groups.push(g);
+        groups.push(right);
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for s in &g {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(s[k] - s[3]);
+                    hi[k] = hi[k].max(s[k] + s[3]);
+                }
+            }
+            let c = mul(add(lo, hi), 0.5);
+            let r = g.iter().map(|s| length(sub([s[0], s[1], s[2]], c)) + s[3]).fold(0.0f32, f32::max);
+            [c[0], c[1], c[2], r]
+        })
+        .collect()
+}
+
+/// 的・光源・シーンを囲む球を作る
+fn photon_setup(
+    gpu: &[GpuMesh],
+    ginsts: &[GInstance],
+    slots: &[u32],
+    gmats: &[GMaterial],
+    glights: &[GLight],
+    sc: &Scene,
+    tex: &TexState,
+) -> Option<PhotonSetup> {
+    use std::f32::consts::PI;
+    // 鏡・ガラスのマテリアル（足し合わせる BSDF は葉のどれかが鏡・ガラスなら的に入れる）
+    let is_spec: Vec<bool> = gmats
+        .iter()
+        .map(|g| g.reg1[3] == 1 || (g.mix[1] > 0 && (g.mix[0]..g.mix[0] + g.mix[1]).any(|l| gmats.get(l as usize).is_some_and(|m| m.reg1[3] == 1))))
+        .collect();
+    let xf = |m: &[[f32; 4]; 3], p: [f32; 3]| -> V3 {
+        let r = |k: usize| m[k][0] * p[0] + m[k][1] * p[1] + m[k][2] * p[2] + m[k][3];
+        [r(0), r(1), r(2)]
+    };
+    let mut mesh_box: Vec<Option<(V3, V3)>> = vec![None; gpu.len()];
+    let mut scene_lo = [f32::INFINITY; 3];
+    let mut scene_hi = [f32::NEG_INFINITY; 3];
+    let mut spheres = Vec::new();
+    for gi in ginsts {
+        let g = &gpu[gi.info[0] as usize];
+        let pos = g.positions();
+        // シーンの箱: 形状の箱の角を変換する
+        let (blo, bhi) = *mesh_box[gi.info[0] as usize].get_or_insert_with(|| {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for p in pos {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            (lo, hi)
+        });
+        if blo[0] > bhi[0] {
+            continue;
+        }
+        for c in 0..8 {
+            let p = [if c & 1 == 0 { blo[0] } else { bhi[0] }, if c & 2 == 0 { blo[1] } else { bhi[1] }, if c & 4 == 0 { blo[2] } else { bhi[2] }];
+            let w = xf(&gi.m, p);
+            for k in 0..3 {
+                scene_lo[k] = scene_lo[k].min(w[k]);
+                scene_hi[k] = scene_hi[k].max(w[k]);
+            }
+        }
+        // 的: このインスタンスの鏡・ガラスの三角形を囲む箱
+        let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
+        if !ms.iter().any(|&k| is_spec[k as usize]) {
+            continue;
+        }
+        let tsl = g.slots();
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for t in 0..g.ntri {
+            let sl = (tsl[t] as usize).min(ms.len() - 1);
+            if !is_spec[ms[sl] as usize] {
+                continue;
+            }
+            for p in &pos[3 * t..3 * t + 3] {
+                let w = xf(&gi.m, *p);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(w[k]);
+                    hi[k] = hi[k].max(w[k]);
+                }
+            }
+        }
+        if lo[0] <= hi[0] {
+            let mut s = bbox_sphere(lo, hi);
+            s[3] = s[3].max(1e-4);
+            spheres.push(s);
+        }
+    }
+    if spheres.is_empty() || scene_lo[0] > scene_hi[0] {
+        return None;
+    }
+    let targets = cluster_spheres(spheres);
+    let bound = bbox_sphere(scene_lo, scene_hi);
+    let sum_r2: f32 = targets.iter().map(|t| t[3] * t[3]).sum();
+    let lum = |c: &[f32]| (c[0] + c[1] + c[2]) / 3.0;
+
+    // 光源ごとに、的へ向かう光の強さを見積もって選ぶ確率にする（見積もりは粗くてよいが、届く光源は 0 にしない）
+    let mut srcs: Vec<(f32, f32, f32)> = Vec::new(); // (種類, 番号, 見積もり)
+    for (i, l) in glights.iter().enumerate() {
+        let avg = lum(&l.strength);
+        if avg <= 0.0 {
+            continue;
+        }
+        let pos = [l.pos[0], l.pos[1], l.pos[2]];
+        let dir = [l.dir[0], l.dir[1], l.dir[2]];
+        let p = match l.pos[3] as i32 {
+            1 => {
+                let cmax = l.spot[2];
+                let e = if cmax >= 0.9999999 { avg } else { avg * 2.0 * PI * (1.0 - cmax) };
+                e * PI * sum_r2
+            }
+            3 => {
+                let om: f32 = targets
+                    .iter()
+                    .filter(|t| dot(sub([t[0], t[1], t[2]], pos), dir) > -t[3] - length(l.u[..3].try_into().unwrap()) - length(l.v[..3].try_into().unwrap()))
+                    .map(|t| solid_angle(pos, [t[0], t[1], t[2]], t[3]))
+                    .sum();
+                avg * l.v[3] * om * 0.5
+            }
+            ty => {
+                let r = l.dir[3].max(0.0);
+                let i_ = if r > 0.0 { avg * PI * r * r } else { avg };
+                let half = l.spot[0].clamp(-1.0, 1.0).acos();
+                let om: f32 = targets
+                    .iter()
+                    .filter(|t| {
+                        if ty != 2 {
+                            return true;
+                        }
+                        // スポットの円錐と的が重なるか
+                        let d = sub([t[0], t[1], t[2]], pos);
+                        let dl = length(d);
+                        if dl <= t[3] + r {
+                            return true;
+                        }
+                        let ang = (dot(d, dir) / dl).clamp(-1.0, 1.0).acos();
+                        ang - ((t[3] + r) / dl).min(1.0).asin() < half
+                    })
+                    .map(|t| solid_angle(pos, [t[0], t[1], t[2]], t[3] + r))
+                    .sum();
+                i_ * om
+            }
+        };
+        if p > 0.0 && p.is_finite() {
+            srcs.push((0.0, i as f32, p));
+        }
+    }
+    // 環境: 平均の放射輝度 × 4π × Σ πR²
+    let w = &sc.world;
+    let world = lum(&[w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength]);
+    let env_l = if w.sky.is_some() {
+        if w.sky_tex >= 0 { tex.avg.get(w.sky_tex as usize).map_or(world, |a| lum(a) * world) } else { world }
+    } else if w.env_tex >= 0 {
+        tex.avg.get(w.env_tex as usize).map_or(world, |a| lum(a) * world)
+    } else {
+        world
+    };
+    if env_l > 0.0 {
+        srcs.push((1.0, 0.0, env_l * 4.0 * PI * PI * sum_r2));
+    }
+    let total: f32 = srcs.iter().map(|s| s.2).sum();
+    if srcs.is_empty() || total.is_nan() || total <= 0.0 {
+        return None;
+    }
+    let mut acc = 0.0;
+    let n = srcs.len();
+    let sources = srcs
+        .iter()
+        .enumerate()
+        .map(|(k, &(kind, idx, p))| {
+            let q = p / total;
+            acc += q;
+            [kind, idx, q, if k + 1 == n { 1.0 } else { acc }]
+        })
+        .collect();
+    Some(PhotonSetup { targets, sources, bound })
+}
+
+/// Knaus-Zwicker の半径の縮め方（α = 2/3）: r²_{i+1} = r²_i (i + α) / (i + 1)。
+/// サンプル 0..n の r² / r0² を表 t に伸ばす
+fn kz_extend(t: &mut Vec<f32>, n: usize) {
+    const ALPHA: f64 = 2.0 / 3.0;
+    while t.len() < n {
+        let i = t.len();
+        let v = if i == 0 { 1.0 } else { t[i - 1] as f64 * (i as f64 + ALPHA) / (i as f64 + 1.0) };
+        t.push(v as f32);
+    }
+}
+
+/// 最初の半径の 2 乗: 置いた光子の広がり（各軸の 2〜98% の範囲の、大きい 2 辺の積）を面積とし、
+/// 半径の円に平均で PH_K 個入る大きさ
+fn photon_r0_2(pos: &[[f32; 3]], bound: [f32; 4], scale: f32) -> f32 {
+    const PH_K: f32 = 20.0;
+    let fallback = (bound[3] * 0.01).powi(2);
+    if pos.len() < 16 {
+        return fallback * scale * scale;
+    }
+    let mut ext = [0.0f32; 3];
+    for (k, e) in ext.iter_mut().enumerate() {
+        let mut v: Vec<f32> = pos.iter().map(|p| p[k]).collect();
+        let n = v.len();
+        let a = *v.select_nth_unstable_by(n / 50, f32::total_cmp).1;
+        let b = *v.select_nth_unstable_by(n - 1 - n / 50, f32::total_cmp).1;
+        *e = (b - a).max(0.0);
+    }
+    ext.sort_by(|a, b| b.total_cmp(a));
+    let area = (ext[0] * ext[1]).max(ext[0] * ext[0] * 1e-4).max(1e-12);
+    let r2 = PH_K * area / (std::f32::consts::PI * pos.len() as f32);
+    let r2 = if r2.is_finite() && r2 > 0.0 { r2 } else { fallback };
+    r2 * scale * scale
 }

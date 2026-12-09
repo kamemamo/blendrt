@@ -221,8 +221,11 @@ impl PyScene {
         })
     }
 
-    /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散
-    #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0))]
+    /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
+    /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）
+    #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
+                        caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1))]
+    #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
         fog_density: f32,
@@ -231,9 +234,22 @@ impl PyScene {
         fog_radius: f32,
         cat_eye: f32,
         dispersion: f32,
+        caustic_photons: u32,
+        caustic_radius: f32,
+        caustic_roughness: f32,
     ) -> PyResult<()> {
         self.with(|h| {
-            h.settings_mut().light_fx = blendrt::scene::LightFx { fog_density, fog_color, fog_anisotropy, fog_radius, cat_eye, dispersion };
+            h.settings_mut().light_fx = blendrt::scene::LightFx {
+                fog_density,
+                fog_color,
+                fog_anisotropy,
+                fog_radius,
+                cat_eye,
+                dispersion,
+                caustic_photons,
+                caustic_radius,
+                caustic_roughness,
+            };
             Ok(())
         })
     }
@@ -371,7 +387,7 @@ impl PyRenderer {
         let (state, info) = py
             .detach(|| -> anyhow::Result<_> {
                 let (mut sc, lib) = host.into_scene()?;
-                sc.prepare_lens();
+                sc.prepare();
                 if flatten {
                     sc.flatten();
                 }
@@ -398,7 +414,8 @@ impl PyRenderer {
                         host.reuse_materials(lib_without_textures(l));
                     }
                 }
-                let (sc, lib) = host.into_scene()?;
+                let (mut sc, lib) = host.into_scene()?;
+                sc.prepare();
                 let changed = g.r.set_scene(&sc)?;
                 if let Some(l) = lib {
                     g.lib = Some(l);

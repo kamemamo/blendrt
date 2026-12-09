@@ -307,6 +307,9 @@ def set_settings(sc, scene, width, height, samples):
             fog_radius=b.fog_radius,
             cat_eye=b.cat_eye,
             dispersion=b.dispersion,
+            caustic_photons=b.caustic_photons if b.use_caustics else 0,
+            caustic_radius=b.caustic_radius,
+            caustic_roughness=b.caustic_roughness,
         )
 
 
