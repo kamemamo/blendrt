@@ -236,7 +236,7 @@ impl HostScene {
     }
 
     /// カメラのレンズ（段階 21）: kind 1〜4 は組み込み、5 は text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ
-    pub fn set_lens(&mut self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32) {
+    pub fn set_lens(&mut self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32, ghost: crate::lens::Ghost) {
         let design = match kind {
             0 => return,
             5 => match crate::lens::parse(text) {
@@ -255,7 +255,7 @@ impl HostScene {
             },
         };
         if let Some(cam) = &mut self.camera {
-            cam.lens = Some(crate::lens::LensSpec { design, dispersion, focal_mm });
+            cam.lens = Some(crate::lens::LensSpec { design, dispersion, focal_mm, ghost });
         }
     }
 

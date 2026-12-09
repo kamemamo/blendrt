@@ -251,6 +251,30 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
         default=True,
         description="アッベ数のあるガラスで波長ごとに曲げる（色のにじみが出る。小さな光源ではノイズが増える）",
     )
+    # ---- ゴースト（段階 23） ----
+    lens_ghosts: BoolProperty(
+        name="ゴースト",
+        default=False,
+        description="レンズの面で 2 回反射した光（太陽や照明の前に並ぶ絞りの形の光の玉）を、光源から光線をたどって描く",
+    )
+    lens_ghost_rays: IntProperty(
+        name="光線の数", default=16384, min=256, max=1048576,
+        description="1 サンプルごとに光源から飛ばす光線の数。多いほどゴーストのノイズが減り、遅くなる",
+    )
+    # 番号は .blend に残る値（scene.rs の read_lens と同じ）
+    lens_coating: EnumProperty(
+        name="コーティング",
+        description="レンズの面（空気との境）の反射防止膜",
+        items=(
+            ("NONE", "なし", "ガラスのまま（1 面で約 4% 反射する。明るいゴースト）", 0),
+            ("SINGLE", "単層（MgF2）", "550 nm の 1/4 波長の MgF2 の膜（緑の反射が減り、紫がかったゴーストになる）", 1),
+        ),
+        default="SINGLE",
+    )
+    lens_ghost_gain: FloatProperty(
+        name="強さ", default=1.0, min=0.0, soft_max=100.0,
+        description="ゴーストの明るさの倍率（1 が物理的な明るさ）",
+    )
 
 
 class BlendrtRenderEngine(bpy.types.RenderEngine):
@@ -1001,6 +1025,12 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
             col.prop(st, "lens_file")
         if st.lens_type != "NONE":
             col.prop(st, "lens_dispersion")
+            col.prop(st, "lens_ghosts")
+            sub = col.column()
+            sub.active = st.lens_ghosts
+            sub.prop(st, "lens_ghost_rays")
+            sub.prop(st, "lens_coating")
+            sub.prop(st, "lens_ghost_gain")
             if cam.type != "PERSP":
                 col.label(text="透視投影のカメラだけで使えます", icon="ERROR")
             else:

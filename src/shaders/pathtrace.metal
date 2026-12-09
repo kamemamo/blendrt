@@ -82,6 +82,8 @@ struct Uniforms {
     uint4  ph_i;         // x 1 パスの光子の数（0 = 使わない）, y ハッシュの表の大きさ − 1, z 1 = 表に入れる, w 光子の表の容量
     uint4  ph_n;         // x 的の数, y 光子を出す光源の数
     float4 ph_b;         // シーンを囲む球: xyz 中心, w 半径
+    float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
+    uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
 };
 
 struct GMaterial {
@@ -4753,4 +4755,253 @@ kernel void photon_merged(uint id [[thread_position_in_grid]], constant Uniforms
 kernel void photon_clear(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
                          device uint* heads [[buffer(10)]]) {
     if (id < U.ph_i.y + 2u) heads[id] = id == 0u ? 0u : 0xffffffffu;
+}
+
+// ---------------------------------------------------------------------------
+// レンズのゴースト（段階 23）: レンズの面で 2 回反射してフィルムに届く光。光源から光線を出し、最初の面の前の円盤を
+// 通ってレンズに入れ、面 a で反射、それより前の面 b でもう一度反射させてフィルムまでたどり、着いた画素に足す
+// （レンズ座標は lens_trace と同じ。光はシーン側からフィルム側へ +z に進む）
+// ---------------------------------------------------------------------------
+
+// 面 i のフィルム側の媒質の屈折率（i < 0 はレンズの前の空気）
+inline float lens_n(constant Uniforms& U, int i, float lam) {
+    return i < 0 ? 1.0f : lens_ior(U, i, lam);
+}
+
+// 境界面の反射率（s と p の平均）。n0 は光が来る側、n2 は反対側、c0 は入射角の cos。coat なら MgF2（1.38）を
+// 550 nm の 1/4 波長つけた単層の反射防止膜があり、膜の中の干渉を含めて波長 lam ごとに求める（lens.rs の
+// fresnel_coated と同じ式）。全反射なら 1
+inline float lens_airy(float a, float b, float cp) {
+    return (a * a + b * b + 2.0f * a * b * cp) / (1.0f + a * a * b * b + 2.0f * a * b * cp);
+}
+inline float lens_fresnel(float n0, float n2, float c0, float lam, bool coat) {
+    float s0 = sqrt(max(0.0f, 1.0f - c0 * c0));
+    float s2 = n0 * s0 / n2;
+    if (s2 >= 1.0f) return 1.0f;
+    float c2 = sqrt(1.0f - s2 * s2);
+    const float n1 = 1.38f;
+    float s1 = n0 * s0 / n1;
+    if (!coat || s1 >= 1.0f) {
+        float rs = (n0 * c0 - n2 * c2) / (n0 * c0 + n2 * c2);
+        float rp = (n2 * c0 - n0 * c2) / (n2 * c0 + n0 * c2);
+        return 0.5f * (rs * rs + rp * rp);
+    }
+    float c1 = sqrt(1.0f - s1 * s1);
+    float r01s = (n0 * c0 - n1 * c1) / (n0 * c0 + n1 * c1), r12s = (n1 * c1 - n2 * c2) / (n1 * c1 + n2 * c2);
+    float r01p = (n1 * c0 - n0 * c1) / (n1 * c0 + n0 * c1), r12p = (n2 * c1 - n1 * c2) / (n2 * c1 + n1 * c2);
+    float cp = cos(PI * 550.0f / lam * c1);   // 膜を往復する位相 4π n1 d cos θ1 / λ（d = 550 / (4 n1) nm）
+    return 0.5f * (lens_airy(r01s, r12s, cp) + lens_airy(r01p, r12p, cp));
+}
+
+// 面 i（片側が空気なら反射防止膜つき）の反射率
+inline float lens_surf_fresnel(constant Uniforms& U, float n1, float n2, float c, float lam) {
+    bool coat = U.gh.y > 0.5f && ((n1 == 1.0f) != (n2 == 1.0f));
+    return lens_fresnel(n1, n2, c, lam, coat);
+}
+
+// 光線（o, d）を面 i に当て、refl なら反射、そうでなければ屈折させる。w に反射率か透過率を掛ける。
+// 有効径・絞りの外、当たらない、屈折のはずが全反射なら false。絞りは曲げずに形の中だけを通す（反射はしない）
+inline bool lens_step(constant Uniforms& U, int i, thread float3& o, thread float3& d, float lam, bool refl, thread float& w) {
+    float4 sf = U.lens_surf[i];
+    float R = sf.y, ap = sf.z;
+    float3 p, nrm;
+    if (R == 0.0f) {
+        if (d.z == 0.0f) return false;
+        float t = (sf.x - o.z) / d.z;
+        if (!(t > 0.0f)) return false;
+        p = o + t * d;
+        if (sf.w == 0.0f) {
+            if (refl || !lens_in_stop(U, p.xy / U.lens_info.y)) return false;
+            o = p;
+            return true;
+        }
+        if (dot(p.xy, p.xy) > ap * ap) return false;
+        nrm = float3(0.0f, 0.0f, d.z < 0.0f ? 1.0f : -1.0f);
+    } else {
+        float3 c = float3(0.0f, 0.0f, sf.x + R);
+        float3 oc = o - c;
+        float b = dot(oc, d);
+        float cc = dot(oc, oc) - R * R;
+        float disc = b * b - cc;
+        if (disc < 0.0f) return false;
+        float q = -b - copysign(sqrt(disc), b);
+        float ta = q, tb = q != 0.0f ? cc / q : 0.0f;
+        // 頂点に近い方の交点（lens.rs の refract_at と同じ決め方）
+        bool closer = (d.z > 0.0f) == (R > 0.0f);
+        float t = closer ? min(ta, tb) : max(ta, tb);
+        if (!(t > 0.0f)) return false;
+        p = o + t * d;
+        if (dot(p.xy, p.xy) > ap * ap) return false;
+        nrm = normalize(p - c);
+        if (dot(nrm, d) > 0.0f) nrm = -nrm;
+    }
+    float na = lens_n(U, i - 1, lam), nb = lens_n(U, i, lam);
+    float n1 = d.z > 0.0f ? na : nb, n2 = d.z > 0.0f ? nb : na;
+    float cosi = -dot(d, nrm);
+    float Rf = lens_surf_fresnel(U, n1, n2, cosi, lam);
+    o = p;
+    if (refl) {
+        w *= Rf;
+        d = d + 2.0f * cosi * nrm;
+        return true;
+    }
+    float eta = n1 / n2;
+    float sin2t = eta * eta * max(0.0f, 1.0f - cosi * cosi);
+    if (sin2t >= 1.0f) return false;
+    w *= 1.0f - Rf;
+    d = normalize(eta * d + (eta * cosi - sqrt(1.0f - sin2t)) * nrm);
+    return true;
+}
+
+template <typename Accel, typename Isect, bool Inst>
+inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scene& S, device atomic_float* acc,
+                       device const float4* src) {
+    if (id >= U.gh_i.x) return;
+    Sampler sp;
+    sp.pixel_seed = hash_u(id * 0x9e3779b1u + 0x68e31da4u);
+    sp.index = U.dims.z;
+    sp.dim = 0;
+
+    // 光源を選ぶ（src: x ライトの番号, y 選ぶ確率, z 累積）
+    float2 us = sp.next();
+    uint lo = 0, hi = U.gh_i.y - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (us.x < src[mid].z) hi = mid; else lo = mid + 1u;
+    }
+    float4 sk = src[lo];
+    GLight L = S.lights[uint(sk.x)];
+    int type = sk.w == 1.0f ? -1 : int(L.pos.w);   // -1 = ワールド
+    float2 u1 = sp.next(), u2 = sp.next(), u3 = sp.next();
+    float lam = 380.0f + 340.0f * u3.x;
+
+    // レンズの前の円盤の点（レンズ座標とワールド座標）
+    float2 q = sample_disk(u2) * U.gh.w;
+    float3 pl = float3(q, U.gh.z);
+    float3 Rv = normalize(U.cam_right.xyz), Uv = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
+    float3 pw = U.cam_pos.xyz + Rv * pl.x + Uv * pl.y - F * (pl.z - U.lens_info2.x);
+
+    // 光の進む向き wd（ワールド）と、向きに垂直な面での放射照度 En
+    float3 wd, En;
+    float dist = INFINITY;
+    if (type == -1) {
+        // ワールド: 重点マップ（なければ球の上で一様）で向きを選ぶ
+        float3 ws;
+        float pe;
+        if (env_light_on(U)) {
+            ws = env_sample(S, U, u1, pe);
+        } else {
+            float z = 1.0f - 2.0f * u1.x, rr = sqrt(max(0.0f, 1.0f - z * z)), ph = 2.0f * PI * u1.y;
+            ws = float3(rr * cos(ph), rr * sin(ph), z);
+            pe = 1.0f / (4.0f * PI);
+        }
+        if (!(pe > 0.0f)) return;
+        En = env_eval(S, U, ws) / pe;
+        wd = -ws;
+    } else if (type == 1) {
+        float cmax = L.spot.z;
+        float3 ws = -L.dir.xyz;
+        En = L.strength.xyz;
+        if (cmax < 0.9999999f) {
+            ws = sample_cone(u1, cmax, ws);
+            En *= 2.0f * PI * (1.0f - cmax);
+        }
+        wd = -ws;
+    } else if (type == 3) {
+        float2 a = u1 - 0.5f;
+        if (L.u.w > 0.5f) a = 0.5f * sample_disk(u1);
+        float3 y = L.pos.xyz + L.u.xyz * a.x + L.v.xyz * a.y;
+        float3 dv = pw - y;
+        dist = length(dv);
+        wd = dv / dist;
+        float c = dot(wd, L.dir.xyz);
+        if (c <= 0.0f) return;
+        En = L.strength.xyz * (c * L.v.w / (dist * dist));
+    } else {
+        float3 dv = pw - L.pos.xyz;
+        dist = length(dv);
+        wd = dv / dist;
+        float att = type == 2 ? spot_atten(L, wd) : 1.0f;
+        if (att <= 0.0f) return;
+        float r = max(L.dir.w, 0.0f);
+        En = L.strength.xyz * (att * (r > 0.0f ? PI * r * r : 1.0f) / (dist * dist));
+    }
+    float3 d0 = float3(dot(wd, Rv), dot(wd, Uv), -dot(wd, F));
+    if (d0.z <= 0.0f) return;
+    // 円盤の上で一様に選んだので、この光線が運ぶ光の量 = En × cos × 円盤の面積 / (選ぶ確率 × 光線の数)
+    float3 flux = En * (d0.z * PI * U.gh.w * U.gh.w / (sk.y * float(U.gh_i.x)));
+    if (!all(isfinite(flux)) || max3(flux) <= 0.0f) return;
+
+    // 光源からレンズの前まで遮るものがないか（不透明な面として調べる）
+    {
+        Isect isect;
+        isect.assume_geometry_type(geometry_type::triangle);
+        isect.force_opacity(forced_opacity::opaque);
+        isect.accept_any_intersection(true);
+        ray r(pw, -wd, 0.0f, isfinite(dist) ? dist * 0.9999f : INFINITY);
+        auto res = isect.intersect(r, accel);
+        if (res.type != intersection_type::none) return;
+    }
+
+    // ふだんの像の透過率（垂直に通るとき）で割って、レンズを通る光の損失はゴーストの分だけにする
+    int n = int(U.lens_info.x);
+    float t0 = 1.0f;
+    for (int i = 0; i < n; i++) {
+        if (U.lens_surf[i].w == 0.0f) continue;
+        float n1 = lens_n(U, i - 1, lam), n2 = lens_n(U, i, lam);
+        if (n1 != n2) t0 *= 1.0f - lens_surf_fresnel(U, n1, n2, 1.0f, lam);
+    }
+    float3 col = flux * spectral_weight(lam) * (U.gh.x / t0);
+    // 画素の面積（フィルムの上）と、明るさの正規化（ふだんの像と同じ: 中心の画素で一様な空が 1）
+    uint W = U.win.z, H = U.win.w;
+    float apix = (2.0f * U.lens_film.x / float(W)) * (2.0f * U.lens_film.y / float(H));
+    col *= U.lens_info.w / apix;
+
+    for (int a = 1; a < n; a++) {
+        if (U.lens_surf[a].w == 0.0f) continue;
+        for (int b = 0; b < a; b++) {
+            if (U.lens_surf[b].w == 0.0f) continue;
+            if (U.gh_i.w != 0u && U.gh_i.w != uint(a * 64 + b + 1)) continue;   // 確かめる用: 1 組だけ描く
+            float3 o = pl, d = d0;
+            float w = 1.0f;
+            bool ok = true;
+            for (int i = 0; i < a && ok; i++) ok = lens_step(U, i, o, d, lam, false, w);
+            ok = ok && lens_step(U, a, o, d, lam, true, w);
+            for (int i = a - 1; i > b && ok; i--) ok = lens_step(U, i, o, d, lam, false, w);
+            ok = ok && lens_step(U, b, o, d, lam, true, w);
+            for (int i = b + 1; i < n && ok; i++) ok = lens_step(U, i, o, d, lam, false, w);
+            if (!ok || d.z <= 0.0f || !(w > 0.0f)) continue;
+            float t = (U.lens_film.w - o.z) / d.z;
+            if (!(t > 0.0f)) continue;
+            float2 pf = o.xy + t * d.xy;
+            // フィルムの点 → 画素（カメラの光線の pf = −(sx, sy) × 半幅 の逆）
+            float sx = -pf.x / U.lens_film.x, sy = -pf.y / U.lens_film.y;
+            float px = (sx - U.cam_shift.x + 1.0f) * 0.5f * float(W);
+            float py = (1.0f - (sy - U.cam_shift.y)) * 0.5f * float(H);
+            if (!(px >= 0.0f && py >= 0.0f)) continue;
+            int ix = int(px) - int(U.win.x), iy = int(py) - int(U.win.y);
+            if (ix < 0 || iy < 0 || ix >= int(U.dims.x) || iy >= int(U.dims.y)) continue;
+            uint k = (uint(iy) * U.dims.x + uint(ix)) * 4u;
+            float3 v = col * w;
+            atomic_fetch_add_explicit(&acc[k], v.x, memory_order_relaxed);
+            atomic_fetch_add_explicit(&acc[k + 1u], v.y, memory_order_relaxed);
+            atomic_fetch_add_explicit(&acc[k + 2u], v.z, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void ghost_prim(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                       primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                       device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]]) {
+    ghost_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, acc, src);
+}
+kernel void ghost_inst(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                       instance_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                       device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]]) {
+    ghost_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, acc, src);
+}
+kernel void ghost_merged(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                         primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                         device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]]) {
+    ghost_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, acc, src);
 }

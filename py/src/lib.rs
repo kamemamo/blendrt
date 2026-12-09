@@ -212,11 +212,24 @@ impl PyScene {
         })
     }
 
-    /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ
-    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0))]
-    fn set_lens(&self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32) -> PyResult<()> {
+    /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ。
+    /// ghost_rays はゴースト（段階 23）の 1 サンプルごとの光線の数（0 = 描かない）、ghost_coating 0 なし / 1 単層
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0, ghost_rays=0, ghost_coating=1, ghost_gain=1.0))]
+    fn set_lens(
+        &self,
+        kind: u32,
+        text: &str,
+        name: &str,
+        dispersion: bool,
+        focal_mm: f32,
+        ghost_rays: u32,
+        ghost_coating: u32,
+        ghost_gain: f32,
+    ) -> PyResult<()> {
         self.with(|h| {
-            h.set_lens(kind, text, name, dispersion, focal_mm);
+            let ghost = blendrt::lens::Ghost { rays: ghost_rays, coating: ghost_coating, gain: ghost_gain };
+            h.set_lens(kind, text, name, dispersion, focal_mm, ghost);
             Ok(())
         })
     }

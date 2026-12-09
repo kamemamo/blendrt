@@ -420,6 +420,59 @@ pub struct LensSpec {
     pub dispersion: bool,
     /// Blender のカメラの焦点距離（mm）。設計をこの焦点距離に拡大・縮小する
     pub focal_mm: f32,
+    /// ゴースト（段階 23）
+    pub ghost: Ghost,
+}
+
+/// レンズのゴースト（面で 2 回反射した光）の設定（段階 23）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ghost {
+    /// 1 サンプルごとに光源から飛ばす光線の数（0 = 描かない）
+    pub rays: u32,
+    /// 0 = コーティングなし（ガラスのまま）, 1 = 単層の反射防止膜（MgF2 を 550 nm の 1/4 波長）
+    pub coating: u32,
+    /// 明るさの倍率（物理的には 1）
+    pub gain: f32,
+}
+
+pub const GHOST_RAYS_DEFAULT: u32 = 1 << 14;
+
+impl Default for Ghost {
+    fn default() -> Self {
+        Ghost { rays: 0, coating: 1, gain: 1.0 }
+    }
+}
+
+/// 反射防止膜の屈折率（MgF2）と、1/4 波長にする波長（nm）
+pub const COAT_N: f64 = 1.38;
+pub const COAT_LAMBDA: f64 = 550.0;
+
+/// 境界面の反射率（s 偏光と p 偏光の平均）。n0 は光が来る側、n2 は反対側、c0 は入射角の cos。
+/// coat なら境界に単層の反射防止膜（屈折率 COAT_N、厚さ COAT_LAMBDA / (4 COAT_N)）があり、膜の中の多重反射の
+/// 干渉（Airy の式）を含めて波長 lam（nm）ごとに求める。全反射なら 1。pathtrace.metal の lens_fresnel と同じ式
+pub fn fresnel_coated(n0: f64, n2: f64, c0: f64, lam: f64, coat: bool) -> f64 {
+    let s0 = (1.0 - c0 * c0).max(0.0).sqrt();
+    let s2 = n0 * s0 / n2;
+    if s2 >= 1.0 {
+        return 1.0;
+    }
+    let c2 = (1.0 - s2 * s2).sqrt();
+    let n1 = COAT_N;
+    let s1 = n0 * s0 / n1;
+    if !coat || s1 >= 1.0 {
+        let rs = (n0 * c0 - n2 * c2) / (n0 * c0 + n2 * c2);
+        let rp = (n2 * c0 - n0 * c2) / (n2 * c0 + n0 * c2);
+        return 0.5 * (rs * rs + rp * rp);
+    }
+    let c1 = (1.0 - s1 * s1).sqrt();
+    let r01s = (n0 * c0 - n1 * c1) / (n0 * c0 + n1 * c1);
+    let r12s = (n1 * c1 - n2 * c2) / (n1 * c1 + n2 * c2);
+    let r01p = (n1 * c0 - n0 * c1) / (n1 * c0 + n0 * c1);
+    let r12p = (n2 * c1 - n1 * c2) / (n2 * c1 + n1 * c2);
+    // 膜を往復する位相 2δ = 4π n1 d cos θ1 / λ = π (λ0 / λ) cos θ1
+    let cp = (std::f64::consts::PI * COAT_LAMBDA / lam * c1).cos();
+    let airy = |a: f64, b: f64| (a * a + b * b + 2.0 * a * b * cp) / (1.0 + a * a * b * b + 2.0 * a * b * cp);
+    0.5 * (airy(r01s, r12s) + airy(r01p, r12p))
 }
 
 /// GPU に送る値（Uniforms の lens_*）
@@ -463,15 +516,18 @@ static CACHE: Mutex<Option<(LensParams, LensGpu)>> = Mutex::new(None);
 
 /// レンズを用意する: 倍率を合わせ、絞り・ピント・射出瞳の範囲・明るさの正規化を求める
 pub fn prepare(p: &LensParams) -> Result<LensGpu> {
+    // ゴーストの設定は用意する値に関係しないので、比べる前に除く
+    let mut key = p.clone();
+    key.spec.ghost = Ghost::default();
     if let Ok(c) = CACHE.lock()
         && let Some((k, v)) = c.as_ref()
-        && k == p
+        && *k == key
     {
         return Ok(v.clone());
     }
     let g = prepare_uncached(p)?;
     if let Ok(mut c) = CACHE.lock() {
-        *c = Some((p.clone(), g.clone()));
+        *c = Some((key, g.clone()));
     }
     Ok(g)
 }
@@ -632,6 +688,161 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
     })
 }
 
+impl Lens {
+    /// 面 i に当てて屈折（refl なら反射）させ、透過率か反射率を返す（pathtrace.metal の lens_step と同じ）
+    fn ghost_step(&self, i: usize, o: V3, d: V3, lam: f64, refl: bool, coat: bool) -> Option<(V3, V3, f64)> {
+        let s = &self.surf[i];
+        let zi = self.z[i];
+        let (p, nrm) = if s.radius == 0.0 {
+            if d[2] == 0.0 {
+                return None;
+            }
+            let t = (zi - o[2]) / d[2];
+            if t <= 0.0 {
+                return None;
+            }
+            let p = add(o, scale(d, t));
+            if s.is_stop() {
+                if refl || !self.shape.inside(p[0] / self.stop_r, p[1] / self.stop_r) {
+                    return None;
+                }
+                return Some((p, d, 1.0));
+            }
+            if p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
+                return None;
+            }
+            (p, [0.0, 0.0, if d[2] < 0.0 { 1.0 } else { -1.0 }])
+        } else {
+            let c = [0.0, 0.0, zi + s.radius];
+            let oc = add(o, scale(c, -1.0));
+            let b = dot(oc, d);
+            let cc = dot(oc, oc) - s.radius * s.radius;
+            let disc = b * b - cc;
+            if disc < 0.0 {
+                return None;
+            }
+            let sq = disc.sqrt();
+            let closer = (d[2] > 0.0) == (s.radius > 0.0);
+            let t = if closer { -b - sq } else { -b + sq };
+            if t <= 0.0 {
+                return None;
+            }
+            let p = add(o, scale(d, t));
+            if p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
+                return None;
+            }
+            let mut nrm = norm(add(p, scale(c, -1.0)));
+            if dot(nrm, d) > 0.0 {
+                nrm = scale(nrm, -1.0);
+            }
+            (p, nrm)
+        };
+        let (n1, n2) = if d[2] > 0.0 { (self.n_before(i, lam), self.n_after(i, lam)) } else { (self.n_after(i, lam), self.n_before(i, lam)) };
+        let cosi = -dot(d, nrm);
+        let r = fresnel_coated(n1, n2, cosi, lam, coat && ((n1 == 1.0) != (n2 == 1.0)));
+        if refl {
+            return Some((p, add(d, scale(nrm, 2.0 * cosi)), r));
+        }
+        refract(d, nrm, n1 / n2).map(|d2| (p, d2, 1.0 - r))
+    }
+}
+
+/// 確かめる用（段階 23）: 角度のある太陽（レンズ座標で太陽の向き to_sun、円盤の cos の下限 cos_max、放射輝度 1）を見たときの、
+/// フィルムの点ごとのゴーストの明るさ（画素の値。ふだんの像と同じ正規化）。GPU は光源から光線を出してフィルムに足すが、
+/// こちらはフィルムの点から後ろの面の頂点の平面を n×n の格子で狙い、2 回反射する道を逆にたどって太陽に当たる光を足す。
+/// 波長は d 線だけ（分散なしで比べる）
+pub fn ghost_reference(g: &LensGpu, shape: StopShape, coating: u32, to_sun: [f64; 3], cos_max: f64, film_pts: &[[f64; 2]], n: usize) -> Vec<f64> {
+    use rayon::prelude::*;
+    let m = g.surf.len();
+    let surf: Vec<Surface> = (0..m)
+        .map(|i| {
+            let [z, r, ap, ior] = g.surf[i].map(|v| v as f64);
+            let next = if i + 1 < m { g.surf[i + 1][0] as f64 } else { z };
+            Surface { radius: r, thick: next - z, n: ior, inv_v: 0.0, ap }
+        })
+        .collect();
+    let mut lens = Lens::new(surf);
+    lens.stop_r = g.info[1] as f64;
+    lens.shape = shape;
+    let coat = coating > 0;
+    let lam = 587.6;
+    let z_film = g.film[3] as f64;
+    let rear = m - 1;
+    let z_rear = lens.z[rear];
+    let ap_r = lens.surf[rear].ap;
+    let dz = z_film - z_rear;
+    let cell = (2.0 * ap_r / n as f64).powi(2);
+    // ふだんの像の透過率（垂直に通るとき）
+    let mut t0 = 1.0;
+    for i in 0..m {
+        let (n1, n2) = (lens.n_before(i, lam), lens.n_after(i, lam));
+        if !lens.surf[i].is_stop() && n1 != n2 {
+            t0 *= 1.0 - fresnel_coated(n1, n2, 1.0, lam, coat && ((n1 == 1.0) != (n2 == 1.0)));
+        }
+    }
+    let pairs: Vec<(usize, usize)> = (1..m)
+        .flat_map(|a| (0..a).map(move |b| (a, b)))
+        .filter(|&(a, b)| !lens.surf[a].is_stop() && !lens.surf[b].is_stop())
+        .collect();
+    film_pts
+        .par_iter()
+        .map(|fp| {
+            let o0 = [fp[0], fp[1], z_film];
+            let mut sum = 0.0;
+            for iy in 0..n {
+                for ix in 0..n {
+                    let x = -ap_r + 2.0 * ap_r * (ix as f64 + 0.5) / n as f64;
+                    let y = -ap_r + 2.0 * ap_r * (iy as f64 + 0.5) / n as f64;
+                    if x * x + y * y > ap_r * ap_r {
+                        continue;
+                    }
+                    let d0 = norm([x - fp[0], y - fp[1], -dz]);
+                    let geo = d0[2].powi(4) / (dz * dz) * cell;
+                    'pair: for &(a, b) in &pairs {
+                        let (mut o, mut d, mut w) = (o0, d0, 1.0);
+                        let go = |i: usize, refl: bool, o: &mut V3, d: &mut V3, w: &mut f64| -> bool {
+                            match lens.ghost_step(i, *o, *d, lam, refl, coat) {
+                                Some((p, d2, f)) => {
+                                    *o = p;
+                                    *d = d2;
+                                    *w *= f;
+                                    true
+                                }
+                                None => false,
+                            }
+                        };
+                        for i in (b + 1..m).rev() {
+                            if !go(i, false, &mut o, &mut d, &mut w) {
+                                continue 'pair;
+                            }
+                        }
+                        if !go(b, true, &mut o, &mut d, &mut w) {
+                            continue;
+                        }
+                        for i in b + 1..a {
+                            if !go(i, false, &mut o, &mut d, &mut w) {
+                                continue 'pair;
+                            }
+                        }
+                        if !go(a, true, &mut o, &mut d, &mut w) {
+                            continue;
+                        }
+                        for i in (0..a).rev() {
+                            if !go(i, false, &mut o, &mut d, &mut w) {
+                                continue 'pair;
+                            }
+                        }
+                        if d[2] < 0.0 && dot(d, to_sun) >= cos_max {
+                            sum += geo * w;
+                        }
+                    }
+                }
+            }
+            sum / t0 * g.info[3] as f64
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,6 +855,28 @@ mod tests {
             let (efl, _) = l.paraxial_focal().unwrap();
             assert!(efl > 0.005 && efl < 0.3, "{} {efl}", d.name);
         }
+    }
+
+    #[test]
+    fn coating_reflectance() {
+        // 膜なし: 垂直入射で ((n−1)/(n+1))²、両側から同じ
+        let r = fresnel_coated(1.0, 1.5, 1.0, 550.0, false);
+        assert!((r - 0.04).abs() < 1e-9, "{r}");
+        assert!((fresnel_coated(1.5, 1.0, 1.0, 550.0, false) - r).abs() < 1e-12);
+        // 1/4 波長の膜: λ0 で ((n0 n2 − n1²)/(n0 n2 + n1²))² まで下がり、波長がずれると上がる
+        let want = ((1.5 - COAT_N * COAT_N) / (1.5 + COAT_N * COAT_N)).powi(2);
+        let rc = fresnel_coated(1.0, 1.5, 1.0, COAT_LAMBDA, true);
+        assert!((rc - want).abs() < 1e-9, "{rc} {want}");
+        assert!(fresnel_coated(1.0, 1.5, 1.0, 420.0, true) > rc && fresnel_coated(1.0, 1.5, 1.0, 700.0, true) > rc);
+        // 膜の側から入っても同じ（吸収がないので往復で反射率が同じ）
+        let rb = fresnel_coated(1.5, 1.0, 1.0, 480.0, true);
+        let rf = fresnel_coated(1.0, 1.5, 1.0, 480.0, true);
+        assert!((rb - rf).abs() < 1e-9, "{rb} {rf}");
+        // 膜の厚さが 1/2 波長（λ = λ0/2）では膜が無いのと同じ
+        let rh = fresnel_coated(1.0, 1.5, 1.0, COAT_LAMBDA / 2.0, true);
+        assert!((rh - r).abs() < 1e-9, "{rh} {r}");
+        // 全反射
+        assert_eq!(fresnel_coated(1.5, 1.0, 0.5, 550.0, true), 1.0);
     }
 
     #[test]

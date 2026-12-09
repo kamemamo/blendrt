@@ -23,6 +23,7 @@ struct Args {
     raw: Option<PathBuf>,
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
+    ghosts: Option<u32>,
 }
 
 /// --view で渡すビューポートの視点
@@ -68,6 +69,8 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --size <w> <h>     出力のピクセル数を直接指定
       --caustics <n>     コースティクスを光子で描く。1 サンプルごとの光子の数（0 = 使わない。既定: .blend の設定）
       --caustic-radius <x>  光子を集める半径の倍率（既定 1）
+      --ghosts <n>       レンズの設計で描くとき、ゴーストを描く。1 サンプルごとに光源から飛ばす光線の数
+                         （0 = 描かない。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
@@ -92,6 +95,7 @@ fn parse_args() -> Result<Args> {
         raw: None,
         caustics: None,
         caustic_radius: None,
+        ghosts: None,
     };
     let mut have_input = false;
     while let Some(s) = it.next() {
@@ -114,6 +118,7 @@ fn parse_args() -> Result<Args> {
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--caustic-radius" => a.caustic_radius = Some(it.next().context("--caustic-radius の後に倍率")?.parse()?),
+            "--ghosts" => a.ghosts = Some(it.next().context("--ghosts の後に光線の数")?.parse()?),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -176,6 +181,9 @@ fn run() -> Result<()> {
     }
     if let Some(r) = args.caustic_radius {
         sc.settings.light_fx.caustic_radius = r;
+    }
+    if let (Some(n), Some(l)) = (args.ghosts, sc.camera.lens.as_mut()) {
+        l.ghost.rays = n;
     }
     sc.prepare();
     print_summary(&sc, t_load.as_secs_f64());

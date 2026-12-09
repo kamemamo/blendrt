@@ -273,7 +273,10 @@ def set_camera_lens(sc, cd):
         except OSError as e:
             sc.add_warning(f"レンズのファイル {path} を読めないので、薄いレンズで描きます（{e}）")
             return
-    sc.set_lens(kind, text, name, st.lens_dispersion, cd.lens)
+    coating = st.bl_rna.properties["lens_coating"].enum_items[st.lens_coating].value
+    sc.set_lens(kind, text, name, st.lens_dispersion, cd.lens,
+                ghost_rays=st.lens_ghost_rays if st.lens_ghosts else 0,
+                ghost_coating=coating, ghost_gain=st.lens_ghost_gain)
 
 
 def set_settings(sc, scene, width, height, samples):

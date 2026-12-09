@@ -90,6 +90,11 @@ struct Uniforms {
     ph_n: [u32; 4],
     /// シーンを囲む球: xyz 中心, w 半径
     ph_b: [f32; 4],
+    /// レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング（0 なし, 1 単層）, z 光線を出す平面の z（レンズ座標）,
+    /// w その円盤の半径
+    gh: [f32; 4],
+    /// x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
+    gh_i: [u32; 4],
 }
 
 impl Default for Uniforms {
@@ -348,8 +353,20 @@ fn make_pipeline(
     mode: usize,
     feats: Option<u32>,
 ) -> Result<Pipeline> {
-    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）
-    let name = NSString::from_str(["render_prim", "render_inst", "render_merged", "photon_prim", "photon_inst", "photon_merged"][mode]);
+    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）
+    let name = NSString::from_str(
+        [
+            "render_prim",
+            "render_inst",
+            "render_merged",
+            "photon_prim",
+            "photon_inst",
+            "photon_merged",
+            "ghost_prim",
+            "ghost_inst",
+            "ghost_merged",
+        ][mode],
+    );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
     let values = MTLFunctionConstantValues::new();
     if let Some(f) = feats {
@@ -683,6 +700,16 @@ pub struct Renderer {
     ph_dummy: Buf,
     /// 光子の表を空にするパイプライン
     ph_clear: Option<Pipeline>,
+    /// レンズのゴースト（段階 23。描かなければ None）
+    ghost: Option<GhostState>,
+}
+
+/// レンズのゴースト（段階 23）
+struct GhostState {
+    /// 光線を出す光源 (ライトの番号, 選ぶ確率, 累積, 0)
+    sources: Buf,
+    /// フィルムに足した光（画素ごとに rgb と使わない 1 つ。サンプルの数で割る前）。描き始めるときに作る
+    acc: Option<Buf>,
 }
 
 /// コースティクスの光子（段階 22）の用意
@@ -741,6 +768,19 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         for (i, b) in g.pupil.iter().enumerate() {
             u.lens_pupil[i] = *b;
         }
+    }
+    // ゴースト（段階 23）: 最初の面の前に、面を覆う円盤を置いてそこから光線を入れる
+    u.gh = [0.0; 4];
+    u.gh_i = [0; 4];
+    if let (Some(g), Some(l)) = (cam.lens_gpu.as_deref().filter(|_| !cam.ortho), cam.lens.as_ref())
+        && l.ghost.rays > 0
+    {
+        let [z0, r, ap, _] = g.surf[0];
+        let sag = if r != 0.0 { r - r.signum() * (r * r - ap * ap).max(0.0).sqrt() } else { 0.0 };
+        let z_e = (z0 + sag.min(0.0)) - 1e-3 * ap;
+        let dz = (z0 + sag.max(0.0)) - z_e;
+        u.gh = [l.ghost.gain.max(0.0), l.ghost.coating as f32, z_e, ap + 2.0 * dz];
+        u.gh_i[2] = l.ghost.rays;
     }
     u.dims[0] = width;
     u.dims[1] = height;
@@ -850,6 +890,7 @@ impl Renderer {
             changed_at: Instant::now(),
             photon: None,
             ph_dummy,
+            ghost: None,
             ph_clear: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
@@ -1236,6 +1277,15 @@ impl Renderer {
         u.ph_i = [0; 4];
         u.ph_n = [0; 4];
         u.ph_b = [0.0; 4];
+        // レンズのゴースト（段階 23）: 光線を出す光源
+        let gh_src = if u.gh_i[2] > 0 && u.lens_info[0] > 0.0 { ghost_sources(&glights[..nlights as usize], &u, env_average(sc, tex)) } else { Vec::new() };
+        u.gh_i[0] = if gh_src.is_empty() { 0 } else { u.gh_i[2] };
+        u.gh_i[1] = gh_src.len() as u32;
+        // BLENDRT_GH_PAIR=a,b: 面 a と b で反射するゴーストだけを描く（確かめる用）
+        u.gh_i[3] = std::env::var("BLENDRT_GH_PAIR")
+            .ok()
+            .and_then(|v| v.split_once(',').and_then(|(a, b)| Some(a.trim().parse::<u32>().ok()? * 64 + b.trim().parse::<u32>().ok()? + 1)))
+            .unwrap_or(0);
         if let Some(p) = &ph_setup {
             u.ph_i[0] = fx.caustic_photons;
             // BLENDRT_PH_DEBUG: bit0 集めない, bit1 光源の光を落とさない（確かめる用）
@@ -1318,6 +1368,7 @@ impl Renderer {
             }),
             None => None,
         };
+        self.ghost = if gh_src.is_empty() { None } else { Some(GhostState { sources: new_buffer(&self.device, &gh_src)?, acc: None }) };
         self.meshes = gpu;
         self.tex = Some(tex);
         let groups_changed = u.pass[2] != self.uniforms.pass[2];
@@ -1771,6 +1822,10 @@ impl Renderer {
         for b in &self.acc {
             unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, b.length()) };
         }
+        // ゴーストの累積は描き始めるときに大きさを合わせて作り直す
+        if let Some(g) = self.ghost.as_mut() {
+            g.acc = None;
+        }
         self.samples_done = 0;
     }
 
@@ -1793,6 +1848,18 @@ impl Renderer {
     /// 光子を飛ばすパイプライン（今の版と機能。できるまで待つ）
     fn photon_pipeline(&mut self) -> Result<Pipeline> {
         let mode = self.mode + 3;
+        let feats = self.features();
+        if let Some((_, _, p)) = self.spec.iter().find(|(m, f, _)| *m == mode && *f == feats) {
+            return Ok(p.clone());
+        }
+        let p = make_pipeline(&self.device, &self.library, mode, Some(feats))?;
+        self.spec.push((mode, feats, p.clone()));
+        Ok(p)
+    }
+
+    /// レンズのゴーストを描くパイプライン（今の版と機能。できるまで待つ）
+    fn ghost_pipeline(&mut self) -> Result<Pipeline> {
+        let mode = self.mode + 6;
         let feats = self.features();
         if let Some((_, _, p)) = self.spec.iter().find(|(m, f, _)| *m == mode && *f == feats) {
             return Ok(p.clone());
@@ -1924,6 +1991,18 @@ impl Renderer {
             kz_extend(&mut ph.shrink, (self.samples_done + n) as usize);
         }
         let ph_map = self.photon.as_ref().and_then(|p| p.map.clone());
+        // レンズのゴースト（段階 23）: サンプルごとに光源から光線を飛ばしてフィルムに足す
+        let gh_pipe = if self.ghost.is_some() { Some(self.ghost_pipeline()?) } else { None };
+        let npx = self.width * self.height;
+        let gh_bufs = match self.ghost.as_mut() {
+            Some(g) => {
+                if g.acc.as_ref().is_none_or(|b| b.length() < npx * 16) {
+                    g.acc = Some(new_buffer(&self.device, &vec![[0f32; 4]; npx.max(1)])?);
+                }
+                Some((g.acc.clone().unwrap(), g.sources.clone()))
+            }
+            None => None,
+        };
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
@@ -1939,6 +2018,10 @@ impl Renderer {
             unsafe {
                 for (i, b) in self.acc.iter().enumerate() {
                     enc.setBuffer_offset_atIndex(Some(b), 0, 3 + i);
+                }
+                if let Some((a, src)) = &gh_bufs {
+                    enc.setBuffer_offset_atIndex(Some(a), 0, 13);
+                    enc.setBuffer_offset_atIndex(Some(src), 0, 14);
                 }
             }
             for k in 0..n {
@@ -1971,6 +2054,14 @@ impl Renderer {
                     }
                 }
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
+                if let Some(gp) = &gh_pipe {
+                    enc.setComputePipelineState(gp);
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        MTLSize { width: u.gh_i[0] as usize, height: 1, depth: 1 },
+                        MTLSize { width: 64, height: 1, depth: 1 },
+                    );
+                    enc.setComputePipelineState(&pipeline);
+                }
             }
             enc.endEncoding();
             cb.commit();
@@ -2003,7 +2094,19 @@ impl Renderer {
                 })
                 .collect()
         };
-        Output { color: read(&self.acc[0]), albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
+        let mut color = read(&self.acc[0]);
+        // レンズのゴースト（段階 23）は別に足してあるので、同じサンプルの数で割って足す
+        if let Some(g) = self.ghost.as_ref().and_then(|g| g.acc.as_ref()) {
+            let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
+            let gh = unsafe { std::slice::from_raw_parts(g.contents().as_ptr() as *const [f32; 4], npx) };
+            for ((c, v), n) in color.iter_mut().zip(gh).zip(cnt) {
+                let inv = 1.0 / n[3].max(1.0);
+                for k in 0..3 {
+                    c[k] += v[k] * inv;
+                }
+            }
+        }
+        Output { color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
     }
 
     /// 今の累積から F12 用のパスを読む
@@ -3003,15 +3106,7 @@ fn photon_setup(
         }
     }
     // 環境: 平均の放射輝度 × 4π × Σ πR²
-    let w = &sc.world;
-    let world = lum(&[w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength]);
-    let env_l = if w.sky.is_some() {
-        if w.sky_tex >= 0 { tex.avg.get(w.sky_tex as usize).map_or(world, |a| lum(a) * world) } else { world }
-    } else if w.env_tex >= 0 {
-        tex.avg.get(w.env_tex as usize).map_or(world, |a| lum(a) * world)
-    } else {
-        world
-    };
+    let env_l = env_average(sc, tex);
     if env_l > 0.0 {
         srcs.push((1.0, 0.0, env_l * 4.0 * PI * PI * sum_r2));
     }
@@ -3042,6 +3137,82 @@ fn kz_extend(t: &mut Vec<f32>, n: usize) {
         let v = if i == 0 { 1.0 } else { t[i - 1] as f64 * (i as f64 + ALPHA) / (i as f64 + 1.0) };
         t.push(v as f32);
     }
+}
+
+/// ワールドの平均の放射輝度（RGB の平均）
+fn env_average(sc: &Scene, tex: &TexState) -> f32 {
+    let lum = |c: &[f32]| (c[0] + c[1] + c[2]) / 3.0;
+    let w = &sc.world;
+    let world = lum(&[w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength]);
+    if w.sky.is_some() {
+        if w.sky_tex >= 0 { tex.avg.get(w.sky_tex as usize).map_or(world, |a| lum(a) * world) } else { world }
+    } else if w.env_tex >= 0 {
+        tex.avg.get(w.env_tex as usize).map_or(world, |a| lum(a) * world)
+    } else {
+        world
+    }
+}
+
+/// レンズのゴースト（段階 23）の光線を出す光源 (ライトの番号, 選ぶ確率, 累積, 1 = ワールド)。カメラの位置での放射照度の
+/// 見積もり（ワールドは π × 平均の放射輝度）に比例して選ぶ（多ければ明るい方から 64 個）。カメラの後ろ（前の向きから
+/// 110° より外）の光源は入れない
+fn ghost_sources(lights: &[GLight], u: &Uniforms, env_l: f32) -> Vec<[f32; 4]> {
+    const MAX: usize = 64;
+    let cam = [u.cam_pos[0], u.cam_pos[1], u.cam_pos[2]];
+    let fwd = [u.cam_fwd[0], u.cam_fwd[1], u.cam_fwd[2]];
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let front = |to_light: [f32; 3]| {
+        let c = dot3(to_light, fwd);
+        if c < -0.35 { 0.0 } else { c.max(0.05) }
+    };
+    let mut w: Vec<(usize, f32)> = Vec::new();
+    for (i, l) in lights.iter().enumerate() {
+        let lum = (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
+        if lum.is_nan() || lum <= 0.0 {
+            continue;
+        }
+        let dir = [l.dir[0], l.dir[1], l.dir[2]];
+        let e = match l.pos[3] as i32 {
+            1 => {
+                let cmax = l.spot[2];
+                let e = if cmax >= 0.999_999_9 { lum } else { lum * 2.0 * std::f32::consts::PI * (1.0 - cmax) };
+                e * front([-dir[0], -dir[1], -dir[2]])
+            }
+            ty => {
+                let d = [cam[0] - l.pos[0], cam[1] - l.pos[1], cam[2] - l.pos[2]];
+                let d2 = dot3(d, d).max(1e-8);
+                let dn = d.map(|x| x / d2.sqrt());
+                let f = front(dn.map(|x| -x));
+                if ty == 3 {
+                    let c = dot3(dn, dir);
+                    if c <= 0.0 { 0.0 } else { lum * l.v[3] * c / d2 * f }
+                } else {
+                    let r = l.dir[3].max(0.0);
+                    let i0 = lum * if r > 0.0 { std::f32::consts::PI * r * r } else { 1.0 };
+                    let att = if ty == 2 && dot3(dn, dir) <= l.spot[0] { 0.0 } else { 1.0 };
+                    i0 * att / d2 * f
+                }
+            }
+        };
+        if e > 0.0 && e.is_finite() {
+            w.push((i, e));
+        }
+    }
+    w.sort_by(|a, b| b.1.total_cmp(&a.1));
+    w.truncate(MAX);
+    // ワールドは番号 usize::MAX で入れる
+    if env_l > 0.0 && env_l.is_finite() {
+        w.push((usize::MAX, std::f32::consts::PI * env_l));
+    }
+    let total: f32 = w.iter().map(|x| x.1).sum();
+    let mut acc = 0.0;
+    w.iter()
+        .map(|&(i, e)| {
+            let p = e / total;
+            acc += p;
+            if i == usize::MAX { [0.0, p, acc, 1.0] } else { [i as f32, p, acc, 0.0] }
+        })
+        .collect()
 }
 
 /// 最初の半径の 2 乗: 置いた光子の広がり（各軸の 2〜98% の範囲の、大きい 2 辺の積）を面積とし、

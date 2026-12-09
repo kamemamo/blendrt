@@ -1539,10 +1539,18 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
     let mut kind = 0;
     let mut file = String::new();
     let mut dispersion = true;
+    // ゴースト（段階 23）: use_ghosts が入っていなければ描かない
+    let mut ghost = crate::lens::Ghost::default();
+    let mut ghost_on = false;
+    let mut ghost_rays = crate::lens::GHOST_RAYS_DEFAULT;
     for p in idprop_children(&g) {
         match p.string("name").as_deref() {
             Some("lens_type") => kind = idprop_number(&p).unwrap_or(0.0) as u32,
             Some("lens_dispersion") => dispersion = idprop_number(&p).unwrap_or(1.0) != 0.0,
+            Some("lens_ghosts") => ghost_on = idprop_number(&p).unwrap_or(0.0) != 0.0,
+            Some("lens_ghost_rays") => ghost_rays = idprop_number(&p).unwrap_or(ghost_rays as f64).max(0.0) as u32,
+            Some("lens_coating") => ghost.coating = idprop_number(&p).unwrap_or(1.0) as u32,
+            Some("lens_ghost_gain") => ghost.gain = idprop_number(&p).unwrap_or(1.0) as f32,
             Some("lens_file") if p.i32_or("type", -1) == 0 => {
                 file = p.sub("data").and_then(|d| d.deref_cstr("pointer")).unwrap_or_default();
             }
@@ -1577,7 +1585,8 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
         }
         k => crate::lens::preset(k)?,
     };
-    Some(crate::lens::LensSpec { design, dispersion, focal_mm })
+    ghost.rays = if ghost_on { ghost_rays } else { 0 };
+    Some(crate::lens::LensSpec { design, dispersion, focal_mm, ghost })
 }
 
 fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
