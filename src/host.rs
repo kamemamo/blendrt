@@ -64,6 +64,8 @@ struct Instance {
     color: [f32; 4],
     /// ライトグループ（0 = なし、1 から）
     lightgroup: u32,
+    /// Shadow Terminator の（Geometry Offset, Shading Offset）
+    terminator: [f32; 2],
 }
 
 /// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
@@ -244,11 +246,12 @@ impl HostScene {
         name: Option<String>,
         lightgroup: u32,
         color: [f32; 4],
+        terminator: [f32; 2],
     ) -> Result<()> {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup, color });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup, color, terminator });
         Ok(())
     }
 
@@ -459,7 +462,7 @@ impl HostScene {
                 }
                 let mut link = inst.name.as_deref().and_then(|n| link_table.get(n)).copied().unwrap_or_default();
                 link.lightgroup = inst.lightgroup;
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link, color: inst.color }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link, color: inst.color, terminator: inst.terminator }
             })
             .collect();
         for l in &mut self.lights {

@@ -607,6 +607,7 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             pass_index=ob.pass_index,
             lightgroup=lightgroup_of(ob, groups),
             color=tuple(ob.color),
+            terminator=(ob.shadow_terminator_geometry_offset, ob.shadow_terminator_shading_offset),
         )
         add_light_link(sc, ob, linked)
 

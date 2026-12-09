@@ -228,8 +228,9 @@ impl PyScene {
     /// random_id は複製のインスタンスの乱数（DepsgraphObjectInstance.random_id）。無ければ name から Cycles と同じく作る
     /// pass_index はオブジェクトのパスインデックス（Object Index パス用）。
     /// name はライトリンクでも使う。lightgroup はライトグループの番号（0 = なし、1 から）。
-    /// color はオブジェクトの色（Object Info の Color / Alpha）
-    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0, lightgroup=0, color=[1.0, 1.0, 1.0, 1.0]))]
+    /// color はオブジェクトの色（Object Info の Color / Alpha）。
+    /// terminator は Shadow Terminator の（Geometry Offset, Shading Offset）
+    #[pyo3(signature = (mesh, matrix, slots, random_id=None, name=None, pass_index=0, lightgroup=0, color=[1.0, 1.0, 1.0, 1.0], terminator=(0.1, 0.0)))]
     #[allow(clippy::too_many_arguments)]
     fn add_instance(
         &self,
@@ -241,10 +242,11 @@ impl PyScene {
         pass_index: u32,
         lightgroup: u32,
         color: [f32; 4],
+        terminator: (f32, f32),
     ) -> PyResult<()> {
         let m = mat16(matrix, "matrix")?;
         let random = random_id.unwrap_or_else(|| name.as_deref().map(blendrt::scene::object_random_id).unwrap_or(0));
-        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index, name, lightgroup, color).map_err(err))
+        self.with(|h| h.add_instance(mesh, &m, slots, random, pass_index, name, lightgroup, color, [terminator.0, terminator.1]).map_err(err))
     }
 
     /// ライトリンク・シャドウリンク。emitter はライトか発光するオブジェクトの名前、

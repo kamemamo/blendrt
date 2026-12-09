@@ -173,7 +173,18 @@ struct GObject {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: bool, step_rate: f32, link: &ObjLink, color: [f32; 4]) -> GObject {
+fn make_object(
+    m: &M4,
+    loc: V3,
+    size: V3,
+    random: u32,
+    pass_index: u32,
+    has_uv: bool,
+    step_rate: f32,
+    link: &ObjLink,
+    color: [f32; 4],
+    terminator: [f32; 2],
+) -> GObject {
     let inv = invert_affine(m);
     let mut o = GObject::default();
     for r in 0..3 {
@@ -182,11 +193,13 @@ fn make_object(m: &M4, loc: V3, size: V3, random: u32, pass_index: u32, has_uv: 
     }
     let mul: V3 = std::array::from_fn(|k| 0.5 / size[k]);
     o.gmul = [mul[0], mul[1], mul[2], random as f32 * (1.0 / u32::MAX as f32)];
-    o.gsub = [loc[0] * mul[0] - 0.5, loc[1] * mul[1] - 0.5, loc[2] * mul[2] - 0.5, 0.0];
+    // w は Shadow Terminator の Shading Offset の周波数の倍率（Cycles の object.cpp と同じ 1 / (1 - 0.5 s)）
+    o.gsub = [loc[0] * mul[0] - 0.5, loc[1] * mul[1] - 0.5, loc[2] * mul[2] - 0.5, 1.0 / (1.0 - 0.5 * terminator[1])];
     // 場所で変わるボリュームを進む歩幅: ワールドでの大きさの平均の 1/40（Cycles の偏りのある方式は 1/10）
     let world_size: f32 = (0..3).map(|k| 2.0 * size[k].abs() * (m[k][0] * m[k][0] + m[k][1] * m[k][1] + m[k][2] * m[k][2]).sqrt()).sum::<f32>() / 3.0;
     let step = (world_size * 0.025 * step_rate).max(1e-5);
-    o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, step, 0.0];
+    // w は Shadow Terminator の Geometry Offset（段階 29）
+    o.pass = [pass_index as f32, if has_uv { 1.0 } else { 0.0 }, step, terminator[0]];
     o.link = [link.receiver_set, link.blocker_set, link.lightgroup, 0];
     o.mask = mask_words(link);
     o.color = color;
@@ -1190,7 +1203,7 @@ impl Renderer {
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
-        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link, o.color)).collect();
+        let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link, o.color, o.terminator)).collect();
         for inst in &sc.instances {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
@@ -1219,7 +1232,7 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
-            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link, inst.color));
+            gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link, inst.color, inst.terminator));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -2483,10 +2496,10 @@ impl DispKit<'_> {
         };
         let step = sc.settings.volume_step_rate;
         let gobjs: Vec<GObject> = if world {
-            sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, step, &o.link, o.color)).collect()
+            sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, step, &o.link, o.color, o.terminator)).collect()
         } else {
             let (tl, tsz) = g.texspace();
-            vec![make_object(&inst.matrix, tl, tsz, inst.random, inst.pass_index, g.has_uv, step, &inst.link, inst.color)]
+            vec![make_object(&inst.matrix, tl, tsz, inst.random, inst.pass_index, g.has_uv, step, &inst.link, inst.color, inst.terminator)]
         };
         let device = self.device;
         let (mbuf, table) = upload_mesh(device, g, None)?;

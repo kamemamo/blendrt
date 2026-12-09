@@ -714,7 +714,12 @@ pub struct ObjectInfo {
     pub link: ObjLink,
     /// オブジェクトの色（Object Info の Color / Alpha）
     pub color: [f32; 4],
+    /// Shadow Terminator の（Geometry Offset, Shading Offset）。段階 29
+    pub terminator: [f32; 2],
 }
+
+/// Shadow Terminator の既定値（Blender の DNA と同じ。Geometry Offset 0.1、Shading Offset 0）
+pub const TERMINATOR_DEFAULT: [f32; 2] = [0.1, 0.0];
 
 /// 形状の範囲から Blender の自動テクスチャ空間（中心・半径）を求める（BKE_mesh_texspace_calc）
 pub fn texspace_of(points: impl Iterator<Item = V3>) -> (V3, V3) {
@@ -828,6 +833,7 @@ impl Scene {
                 has_uv: src.has_uv,
                 link: inst.link,
                 color: inst.color,
+                terminator: inst.terminator,
             });
             let m = &inst.matrix;
             // 法線は逆転置行列（余因子行列 × 行列式の符号）で変換し、鏡像なら三角形の向きを戻す
@@ -888,7 +894,7 @@ impl Scene {
         }
         let nmat = self.materials.len().max(1) as u32;
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4] }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
         self.objects = objects;
         true
     }
@@ -987,6 +993,8 @@ pub struct SceneInstance {
     pub link: ObjLink,
     /// オブジェクトの色（Object Info の Color / Alpha）
     pub color: [f32; 4],
+    /// Shadow Terminator の（Geometry Offset, Shading Offset）
+    pub terminator: [f32; 2],
 }
 
 pub struct Scene {
@@ -1331,6 +1339,10 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                         has_uv,
                         link: ObjLink::default(),
                         color: ob.f32s::<4>("col").or_else(|| ob.f32s::<4>("color")).unwrap_or([1.0; 4]),
+                        terminator: [
+                            ob.f32_or("shadow_terminator_geometry_offset", TERMINATOR_DEFAULT[0]),
+                            ob.f32_or("shadow_terminator_shading_offset", TERMINATOR_DEFAULT[1]),
+                        ],
                     });
                     obj_names.push(ob.id_name());
                 }
@@ -1391,7 +1403,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     Ok(Scene {
         meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4] }],
+        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }],
         objects,
         keep_textures: false,
         materials: ld.materials,

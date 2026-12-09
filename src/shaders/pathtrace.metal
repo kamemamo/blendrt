@@ -998,7 +998,19 @@ struct BsdfCtx {
     // シーン（LTC）
     float3 sheen_w;
     float  sheen_a, sheen_b;
+    // Shadow Terminator の Shading Offset の周波数の倍率（1 以下なら何もしない。段階 29）
+    float  term_f;
 };
+
+// Cycles の shift_cos_in（Appleseed の影の境目の回避）: 光の向きの余弦 cos_in を周波数 f 倍にずらした値と元の比。
+// 評価では cos_in が負なら掛けない（Cycles の bsdf_eval と同じ）。cos_in = 0 は Cycles では 0/0 になる所なので 0
+inline float shift_cos_in(float cos_in, float f) {
+    if (cos_in < 0.0f) return 1.0f;
+    if (cos_in <= 0.0f) return 0.0f;
+    cos_in = min(cos_in, 1.0f);
+    float angle = acos(cos_in);
+    return max(cos(angle * f), 0.0f) / cos_in;
+}
 
 inline float3 to_local(float3 v, float3 t, float3 b, float3 n) { return float3(dot(v, t), dot(v, b), dot(v, n)); }
 inline float3 to_world(float3 v, float3 t, float3 b, float3 n) { return t * v.x + b * v.y + n * v.z; }
@@ -1128,11 +1140,14 @@ inline void glass_coeff(thread const BsdfCtx& c, Surf sf, float cosi, thread flo
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab) {
     BsdfCtx c;
     c.tab = tab;
+    c.term_f = 1.0f;
     bool front = dot(wo, ng_front) >= 0.0f;
     c.ng = front ? ng_front : -ng_front;
     bool corr = (sf.flags & SF_NO_BUMP_CORR) == 0u;
-    // シェーディング法線を wo 側へ。wo より裏を向いていたら幾何法線に戻す
-    float3 n = dot(ns, c.ng) < 0.0f ? -ns : ns;
+    // シェーディング法線は Cycles の sd->N と同じく、裏から当たったときだけ裏返す（幾何法線と逆向きでも直さない。
+    // 平らでない n 角形の折り返した三角形などで、なめらかな法線の側から光が当たる。段階 29）。
+    // 光沢・ガラスなどは下で反射が面の下に潜らないよう曲げる
+    float3 n = front ? ns : -ns;
     float3 n_bsdf = n;
     c.nd = n;
     // 反射が面の下に潜らないよう曲げる（Cycles の maybe_ensure_valid_specular_reflection。Bump Map Correction を
@@ -1330,7 +1345,9 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
 inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf, int slobe = -1) {
     float3 f = 0.0f;
     pdf = 0.0f;
-    bool refl_geo = dot(wi_w, c.ng) > 0.0f;   // 幾何的に同じ側か
+    // Cycles と同じく、評価では幾何法線を見ない（なめらかな法線の側だけで決め、幾何の面の裏へ光が漏れるのを許す。
+    // 影の境目の近くの光は、影の光線と Shadow Terminator の Geometry Offset で決まる）。幾何法線との整合は
+    // サンプリングの側でだけ確かめる（bsdf_microfacet.h の注釈と同じ。段階 29）
     // Cycles の bump_shadowing_term: なめらかな法線から見て wi と BSDF の法線が逆の側なら捨てる。評価ではすべての
     // ローブ、サンプリングでは選んだローブが拡散のときだけ（選んだ光沢・ガラスはそのまま）
     bool on_d = true, on_s = true, on_m = true, on_c = true, on_g = true;
@@ -1348,9 +1365,16 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             else if (ci < 1.0f) gd = 1.0f / (1.0f + 0.5f * (sqrt(1.0f + c.bump_a2 * (1.0f / (ci * ci) - 1.0f)) - 1.0f));
         }
     }
+    // Shadow Terminator の Shading Offset（Cycles はクロージャごとに、その法線と光の向きの余弦で掛ける）
+    float sh_n = 1.0f, sh_g = 1.0f;
+    if (c.term_f > 1.0f) {
+        gd *= shift_cos_in(dot(c.nd, wi_w), c.term_f);
+        sh_n = shift_cos_in(dot(c.n, wi_w), c.term_f);
+        sh_g = shift_cos_in(dot(c.n_out, wi_w), c.term_f);
+    }
 
     // 拡散（法線 nd。Cycles の拡散は見る向きを問わず、光の向きが nd の表にあれば評価する）
-    if (refl_geo && c.p[L_DIFFUSE] > 0.0f && on_d) {
+    if (c.p[L_DIFFUSE] > 0.0f && on_d) {
         float nl = dot(c.nd, wi_w), nv = dot(c.nd, wo_w);
         if (nl > 0.0f && (c.on_b <= 0.0f || nv > 0.0f)) {
             if (c.on_b > 0.0f) {
@@ -1369,7 +1393,7 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     // 不透明ローブ
     float3 wo = to_local(wo_w, c.t, c.b, c.n);
     float3 wi = to_local(wi_w, c.t, c.b, c.n);
-    if (refl_geo && wi.z > 0.0f && wo.z > 0.0f) {
+    if (wi.z > 0.0f && wo.z > 0.0f) {
         float3 h = normalize(wo + wi);
         float hov = max(dot(h, wo), 0.0f);
         bool use_s = c.p[L_SPEC] > 0.0f && on_s, use_m = c.p[L_METAL] > 0.0f && on_m;
@@ -1377,21 +1401,21 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             float D = ggx_D(h, c.ax, c.ay), G = ggx_G(wo, wi, c.ax, c.ay);
             float spec_pdf = ggx_Dv(wo, h, c.ax, c.ay) / (4.0f * max(hov, 1e-6f));
             float base_term = D * G / (4.0f * wo.z);
-            if (use_s) { f += c.spec_w * spec_fresnel(c, hov) * base_term; pdf += c.p[L_SPEC] * spec_pdf; }
-            if (use_m) { f += c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
+            if (use_s) { f += sh_n * c.spec_w * spec_fresnel(c, hov) * base_term; pdf += c.p[L_SPEC] * spec_pdf; }
+            if (use_m) { f += sh_n * c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
         }
         if (c.p[L_COAT] > 0.0f && on_c) {
             float a = sf.coat_alpha;
             float D = ggx_D(h, a, a), G = ggx_G(wo, wi, a, a);
             float F = fresnel_dielectric(hov, sf.coat_ior);
-            f += sf.coat_w * F * D * G / (4.0f * wo.z);
+            f += sh_n * sf.coat_w * F * D * G / (4.0f * wo.z);
             pdf += c.p[L_COAT] * ggx_Dv(wo, h, a, a) / (4.0f * max(hov, 1e-6f));
         }
     }
     // コートの下の色付け
     f *= mix(float3(1.0f), sf.coat_tint, sf.coat_w);
     // シーン（LTC。法線は拡散と同じ nd）
-    if (refl_geo && c.p[L_SHEEN] > 0.0f && on_d) {
+    if (c.p[L_SHEEN] > 0.0f && on_d) {
         float3 st, sb;
         sheen_frame(c.nd, wo_w, st, sb);
         float3 lo = to_local(wi_w, st, sb, c.nd);
@@ -1419,23 +1443,20 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             // bsdf_microfacet_eval と同じく捨てずに評価する。サンプリングでは出ないので、光源サンプリングの
             // 分だけ明るくなる（浅い角度から見た粗いガラスで効く）。フレネルの η の向きも Cycles と同じく
             // wo の側で決める
-            bool ok = true;
-            // 幾何法線との整合
-            if (reflect != refl_geo) ok = false;
-            if (ok && all(isfinite(wm))) {
+            if (all(isfinite(wm))) {
                 float cos_hm = abs(dot(go, wm));
                 float3 Rc, Tc;
                 glass_coeff(c, sf, co > 0.0f ? cos_hm : -cos_hm, Rc, Tc);
                 float pr = (Rc.x + Rc.y + Rc.z) / max(Rc.x + Rc.y + Rc.z + Tc.x + Tc.y + Tc.z, 1e-12f);
                 if (reflect) {
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) / abs(4.0f * ci * co);
-                    f += c.glass_w * Rc * val * abs(dot(wi_w, c.n));
+                    f += sh_g * c.glass_w * Rc * val * abs(dot(wi_w, c.n));
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) / (4.0f * abs(dot(go, wm))) * pr;
                 } else {
                     float denom = sqr(dot(gi, wm) + dot(go, wm) / etap) * ci * co;
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) * abs(dot(gi, wm) * dot(go, wm) / denom);
                     // Cycles と同じく η² で割らない（入って出るパスでは打ち消し合うので平均は同じ。1 サンプルの値の分布が Cycles とそろい、クランプのかかり方も同じになる）
-                    f += c.glass_w * Tc * val * abs(dot(wi_w, c.n));
+                    f += sh_g * c.glass_w * Tc * val * abs(dot(wi_w, c.n));
                     float dwm = abs(dot(gi, wm)) / sqr(dot(gi, wm) + dot(go, wm) / etap);
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) * dwm * (1.0f - pr);
                 }
@@ -1505,6 +1526,9 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         if (wi.z <= 0.0f) return false;
         wi_w = normalize(to_world(wi, c.t, c.b, c.n));
     }
+    // 幾何法線との整合（Cycles の各 BSDF の sample と同じ）: 屈折なら幾何の面の裏、反射なら表に出る向きだけ
+    bool refract = lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f;
+    if ((dot(wi_w, c.ng) < 0.0f) != refract) return false;
     f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
     return pdf > 0.0f && max3(f) > 0.0f;
 }
@@ -1950,6 +1974,66 @@ inline uint obj_of(constant Scene& S, uint inst, uint tri) {
 }
 
 inline uint vol_flags(constant Scene& S, uint mi) { return uint(S.mats[mi].vol_a.w); }
+
+// Shadow Terminator の Geometry Offset（段階 29。Cycles の shadow_ray_offset・shadow_ray_smooth_surface_offset）。
+// なめらかな面で、影の光線の出どころを三角形の角の法線が作る曲面の側へ持ち上げ、低いポリゴンの影の境目の
+// ガタガタを消す。持ち上げる量 n·h（ng は Cycles の Ng: 光が来る側の幾何法線）
+template <bool Inst>
+inline float3 term_offset(constant Scene& S, thread const Hit& h, float3 ng) {
+    device const GInstance& I = S.insts[h.inst];
+    device const GMesh& M = S.meshes[I.info.x];
+    uint t = h.tri;
+    float3 N0 = float3(M.nrm[3 * t]), N1 = float3(M.nrm[3 * t + 1]), N2 = float3(M.nrm[3 * t + 2]);
+    // フラットな面（3 つの角の法線が同じ）は Cycles の SHADER_SMOOTH_NORMAL でない三角形なので、ずらさない
+    if (all(N0 == N1) && all(N1 == N2)) return 0.0f;
+    float3 V0 = float3(M.pos[3 * t]), V1 = float3(M.pos[3 * t + 1]), V2 = float3(M.pos[3 * t + 2]);
+    float u = 1.0f - h.bary.x - h.bary.y, v = h.bary.x, w = h.bary.y;
+    float3 P = V0 * u + V1 * v + V2 * w;   // 形状の座標
+    // 法線は正規化しない。形状の座標から方向として変換する（Cycles の object_dir_transform: 法線 × 拡大率）
+    float3 n = xf_dir<Inst>(I, N0 * u + N1 * v + N2 * w);
+    // 放物線の近似
+    float a = dot(N2 - N0, V0 - V2);
+    float b = dot(N2 - N1, V1 - V2);
+    float c = dot(N1 - N0, V1 - V0);
+    float hh = a * u * (u - 1.0f) + (a + b + c) * u * v + b * v * (v - 1.0f);
+    if (dot(n, ng) > 0.0f) {
+        // 局所的な線形の包絡
+        float h0 = max(max(dot(V1 - V0, N0), dot(V2 - V0, N0)), 0.0f);
+        float h1 = max(max(dot(V0 - V1, N1), dot(V2 - V1, N1)), 0.0f);
+        float h2 = max(max(dot(V0 - V2, N2), dot(V1 - V2, N2)), 0.0f);
+        h0 = max(dot(V0 - P, N0) + h0, 0.0f);
+        h1 = max(dot(V1 - P, N1) + h1, 0.0f);
+        h2 = max(dot(V2 - P, N2) + h2, 0.0f);
+        hh = max(min(min(h0, h1), h2), hh * 0.5f);
+    } else {
+        float h0 = max(max(dot(V0 - V1, N0), dot(V0 - V2, N0)), 0.0f);
+        float h1 = max(max(dot(V1 - V0, N1), dot(V1 - V2, N1)), 0.0f);
+        float h2 = max(max(dot(V2 - V0, N2), dot(V2 - V1, N2)), 0.0f);
+        h0 = max(dot(P - V0, N0) + h0, 0.0f);
+        h1 = max(dot(P - V1, N1) + h1, 0.0f);
+        h2 = max(dot(P - V2, N2) + h2, 0.0f);
+        hh = min(-min(min(h0, h1), h2), hh * 0.5f);
+    }
+    return n * hh;
+}
+
+// 影の光線の出どころ。cut はオブジェクトの Geometry Offset。ずらさないときは今までどおり幾何法線の側へ少し離した点
+template <bool Inst>
+inline float3 shadow_org(constant Scene& S, thread const Hit& h, thread const BsdfCtx& bc, float cut, float3 L, float3 p_out, float3 p_in) {
+    float3 def = dot(L, bc.ng) > 0.0f ? p_out : p_in;
+    if (!(cut > 0.0f)) return def;
+    float NL = dot(bc.nsm, L);
+    bool tr = NL < 0.0f;
+    NL = abs(NL);
+    float3 Ng = tr ? -bc.ng : bc.ng;
+    float NgL = dot(Ng, L);
+    // 境目に近い光線だけ（Geometry Offset 0.1 で 1〜2 割）を、しきい値の近くでなめらかに変えてずらす
+    float amt = NL < cut ? saturate(2.0f - (NgL + NL) / cut) : saturate(1.0f - NgL / cut);
+    if (amt <= 0.0f) return def;
+    float3 po = h.p + term_offset<Inst>(S, h, Ng) * amt;
+    // 光が幾何法線の表から来るときだけ自分の三角形を飛ばす（Cycles の skip_self）。裏から来るなら自分に当たってよい
+    return NgL > 0.0f ? offset_ray(po, Ng) : po;
+}
 
 // 面を越えたときにボリュームに出入りする（Cycles の volume_stack_enter_exit と同じ規則）
 inline void vol_cross(thread VolStack& vs, uint obj, uint mi, bool entering) {
@@ -4168,6 +4252,9 @@ inline void render_impl(
         float3 wo = -rd;
         BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
 
+        // Shadow Terminator（x Geometry Offset, y Shading Offset の倍率）
+        float2 term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
+        bc.term_f = term.y;
         float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
         float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
         // 光沢がほぼ鏡面だけなら光源サンプリングは無駄なので省く
@@ -4220,7 +4307,7 @@ inline void render_impl(
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
-                    float3 o = dot(ls.wi, bc.ng) > 0.0f ? p_out : p_in;
+                    float3 o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
                     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ls.wi, ls.dist * 0.9999f, dot(ls.wi, bc.ng) > 0.0f ? vs : vs_in, Lt.link.zw);
                     if (max3(vis) <= 0.0f) continue;
                     float3 c;
@@ -4247,7 +4334,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         if (max3(f) > 0.0f) {
-                            float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
+                            float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 le = env_eval(S, U, wi);
@@ -4269,7 +4356,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
                         if (max3(f) > 0.0f) {
-                            float3 o = dot(ep.wi, bc.ng) > 0.0f ? p_out : p_in;
+                            float3 o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
                                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
@@ -4297,7 +4384,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         if (pl > 0.0f && max3(f) > 0.0f) {
-                            float3 o = dot(wi, bc.ng) > 0.0f ? p_out : p_in;
+                            float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
                                 float3 le = emit_tri_le<Inst>(S, U, ts, pi);
@@ -4371,6 +4458,8 @@ inline void render_impl(
             for (int i = 0; i < NLOBE; i++) { bc.w[i] = 0.0f; bc.p[i] = 0.0f; }
             bc.w[L_DIFFUSE] = 1.0f;
             bc.p[L_DIFFUSE] = 1.0f;
+            term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
+            bc.term_f = term.y;
             p_out = offset_ray(h.p, bc.ng);
             p_in = offset_ray(h.p, -bc.ng);
             smooth_only = false;
