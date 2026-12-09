@@ -95,6 +95,8 @@ struct Uniforms {
     gh: [f32; 4],
     /// x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     gh_i: [u32; 4],
+    /// x センサーの反射率（段階 24）
+    gh2: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -772,6 +774,7 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     // ゴースト（段階 23）: 最初の面の前に、面を覆う円盤を置いてそこから光線を入れる
     u.gh = [0.0; 4];
     u.gh_i = [0; 4];
+    u.gh2 = [0.0; 4];
     if let (Some(g), Some(l)) = (cam.lens_gpu.as_deref().filter(|_| !cam.ortho), cam.lens.as_ref())
         && l.ghost.rays > 0
     {
@@ -781,6 +784,7 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         let dz = (z0 + sag.max(0.0)) - z_e;
         u.gh = [l.ghost.gain.max(0.0), l.ghost.coating as f32, z_e, ap + 2.0 * dz];
         u.gh_i[2] = l.ghost.rays;
+        u.gh2[0] = l.ghost.sensor.clamp(0.0, 1.0);
     }
     u.dims[0] = width;
     u.dims[1] = height;

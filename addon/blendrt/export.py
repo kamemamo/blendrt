@@ -244,8 +244,9 @@ def set_scene_camera(sc, depsgraph, width, height):
             fwd = -view_to_world.col[2].xyz.normalized()
             focus = max((fpos - cpos).dot(fwd), 1e-3)
     sc.set_camera(flat(view_to_world), flat(proj), cd.clip_start, aperture, focus)
-    if dof.use_dof:
-        sc.set_aperture_shape(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio)
+    # 絞りの形はいつも渡す（CLI と同じ。被写界深度を切っていれば薄いレンズでは使わない）。F 値と焦点距離は絞りの回折用
+    sc.set_aperture_shape(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio,
+                          fstop=dof.aperture_fstop, focal_mm=cd.lens)
     set_camera_lens(sc, cd)
     return True
 
@@ -276,7 +277,7 @@ def set_camera_lens(sc, cd):
     coating = st.bl_rna.properties["lens_coating"].enum_items[st.lens_coating].value
     sc.set_lens(kind, text, name, st.lens_dispersion, cd.lens,
                 ghost_rays=st.lens_ghost_rays if st.lens_ghosts else 0,
-                ghost_coating=coating, ghost_gain=st.lens_ghost_gain)
+                ghost_coating=coating, ghost_gain=st.lens_ghost_gain, ghost_sensor=st.lens_sensor_reflect)
 
 
 def set_settings(sc, scene, width, height, samples):

@@ -24,6 +24,7 @@ struct Args {
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     ghosts: Option<u32>,
+    diffraction: Option<f32>,
 }
 
 /// --view で渡すビューポートの視点
@@ -71,6 +72,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --caustic-radius <x>  光子を集める半径の倍率（既定 1）
       --ghosts <n>       レンズの設計で描くとき、ゴーストを描く。1 サンプルごとに光源から飛ばす光線の数
                          （0 = 描かない。既定: .blend の設定）
+      --diffraction <x>  絞りの回折（光芒）をかける。x は強さ（1 = 物理的な量）。絞りはカメラの F 値と羽根
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
@@ -96,6 +98,7 @@ fn parse_args() -> Result<Args> {
         caustics: None,
         caustic_radius: None,
         ghosts: None,
+        diffraction: None,
     };
     let mut have_input = false;
     while let Some(s) = it.next() {
@@ -119,6 +122,7 @@ fn parse_args() -> Result<Args> {
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--caustic-radius" => a.caustic_radius = Some(it.next().context("--caustic-radius の後に倍率")?.parse()?),
             "--ghosts" => a.ghosts = Some(it.next().context("--ghosts の後に光線の数")?.parse()?),
+            "--diffraction" => a.diffraction = Some(it.next().context("--diffraction の後に強さ")?.parse()?),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -293,6 +297,17 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let used = denoise::run(&args.denoise, w, h, &mut color, &out.albedo, &out.normal)?;
     if let Some(u) = used {
         println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
+    }
+    if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
+        let t = Instant::now();
+        match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {
+            Some(ap) => {
+                blendrt::diffraction::apply(w, h, &mut color, &ap, g);
+                let shape = if ap.blades >= 3 { format!("羽根 {} 枚", ap.blades) } else { "円".into() };
+                println!("絞りの回折: F{} {shape}、画素 {:.1} µm（{:.2} 秒）", ap.fstop, ap.pixel_mm * 1e3, t.elapsed().as_secs_f64());
+            }
+            None => eprintln!("警告: 平行投影のカメラには絞りの回折をかけません"),
+        }
     }
     if let Some(p) = &args.exr {
         post::save_exr(p, w, h, &color)?;

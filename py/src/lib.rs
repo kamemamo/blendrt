@@ -203,19 +203,21 @@ impl PyScene {
         })
     }
 
-    /// カメラの絞りの形（羽根の数・回転（ラジアン）・縦横比）。set_camera の後に呼ぶ
-    #[pyo3(signature = (blades=0, rotation=0.0, ratio=1.0))]
-    fn set_aperture_shape(&self, blades: u32, rotation: f32, ratio: f32) -> PyResult<()> {
+    /// カメラの絞りの形（羽根の数・回転（ラジアン）・縦横比）と、絞りの回折に使う F 値・焦点距離（mm）。
+    /// set_camera の後に呼ぶ
+    #[pyo3(signature = (blades=0, rotation=0.0, ratio=1.0, fstop=0.0, focal_mm=0.0))]
+    fn set_aperture_shape(&self, blades: u32, rotation: f32, ratio: f32, fstop: f32, focal_mm: f32) -> PyResult<()> {
         self.with(|h| {
-            h.set_aperture_shape(blades, rotation, ratio);
+            h.set_aperture_shape(blades, rotation, ratio, fstop, focal_mm);
             Ok(())
         })
     }
 
     /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ。
-    /// ghost_rays はゴースト（段階 23）の 1 サンプルごとの光線の数（0 = 描かない）、ghost_coating 0 なし / 1 単層
+    /// ghost_rays はゴースト（段階 23）の 1 サンプルごとの光線の数（0 = 描かない）、ghost_coating 0 なし / 1 単層 / 2 3 層、
+    /// ghost_sensor はセンサーの反射率（段階 24）
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0, ghost_rays=0, ghost_coating=1, ghost_gain=1.0))]
+    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0, ghost_rays=0, ghost_coating=1, ghost_gain=1.0, ghost_sensor=0.0))]
     fn set_lens(
         &self,
         kind: u32,
@@ -226,9 +228,10 @@ impl PyScene {
         ghost_rays: u32,
         ghost_coating: u32,
         ghost_gain: f32,
+        ghost_sensor: f32,
     ) -> PyResult<()> {
         self.with(|h| {
-            let ghost = blendrt::lens::Ghost { rays: ghost_rays, coating: ghost_coating, gain: ghost_gain };
+            let ghost = blendrt::lens::Ghost { rays: ghost_rays, coating: ghost_coating, gain: ghost_gain, sensor: ghost_sensor };
             h.set_lens(kind, text, name, dispersion, focal_mm, ghost);
             Ok(())
         })
@@ -356,12 +359,21 @@ impl PyScene {
 /// Metal のオブジェクトはスレッドをまたいで使える。同時に使わないよう Mutex で守る
 struct State {
     r: blendrt::metal::Renderer,
-    /// 読むときにかける効果（ブルーム・光芒・色収差・周辺減光）
+    /// 読むときにかける効果（ブルーム・光芒・色収差・周辺減光・絞りの回折）
     post: blendrt::effects::PostFx,
+    /// 絞りの回折に使う絞り（F12 のときだけ。カメラから）
+    aperture: Option<blendrt::diffraction::Aperture>,
     /// 前回読んだマテリアル（テクスチャは GPU にある）。マテリアルを読まない更新で使い回す
     lib: Option<MaterialLib>,
 }
 unsafe impl Send for State {}
+
+impl State {
+    /// 読むときの効果（回折の絞りはカメラから）
+    fn post_fx(&self) -> blendrt::effects::PostFx {
+        blendrt::effects::PostFx { aperture: self.aperture, ..self.post }
+    }
+}
 
 struct Info {
     warnings: Vec<String>,
@@ -407,7 +419,12 @@ impl PyRenderer {
                 // F12 は使わない機能を消したパイプラインができるのを待ち、ビューポートは待たずに描き始める
                 let r = blendrt::metal::Renderer::new_with(&sc, flatten)?;
                 let info = Info { warnings: sc.warnings.clone(), triangles: r.triangle_count() };
-                Ok((State { r, lib, post: Default::default() }, info))
+                let aperture = if flatten {
+                    blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height)
+                } else {
+                    None
+                };
+                Ok((State { r, lib, post: Default::default(), aperture }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -524,7 +541,7 @@ impl PyRenderer {
                 let (mut p, w, h, post) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
-                    (g.r.read_passes(), w, h, g.post)
+                    (g.r.read_passes(), w, h, g.post_fx())
                 };
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
@@ -565,7 +582,7 @@ impl PyRenderer {
     }
 
     /// 読むときにかける効果（デノイズの後）。強さ 0 の効果はかけない。角度はラジアン
-    #[pyo3(signature = (bloom=0.0, threshold=1.0, bloom_radius=0.7, glare=0.0, glare_streaks=6, glare_length=0.25, glare_rotation=0.0, chromatic=0.0, vignette=0.0))]
+    #[pyo3(signature = (bloom=0.0, threshold=1.0, bloom_radius=0.7, glare=0.0, glare_streaks=6, glare_length=0.25, glare_rotation=0.0, chromatic=0.0, vignette=0.0, diffraction=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_post(
         &self,
@@ -578,6 +595,7 @@ impl PyRenderer {
         glare_rotation: f32,
         chromatic: f32,
         vignette: f32,
+        diffraction: f32,
     ) {
         lock(&self.inner).post = blendrt::effects::PostFx {
             bloom,
@@ -589,6 +607,8 @@ impl PyRenderer {
             glare_rotation,
             chromatic,
             vignette,
+            diffraction,
+            aperture: None,
         };
     }
 
@@ -611,7 +631,7 @@ impl PyRenderer {
         let (out, w, h, post) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
-            (g.r.read(), w, h, g.post)
+            (g.r.read(), w, h, g.post_fx())
         };
         let mut color = out.color;
         if mode != "off" {

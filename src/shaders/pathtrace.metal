@@ -84,6 +84,7 @@ struct Uniforms {
     float4 ph_b;         // シーンを囲む球: xyz 中心, w 半径
     float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
+    float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
 };
 
 struct GMaterial {
@@ -4768,20 +4769,48 @@ inline float lens_n(constant Uniforms& U, int i, float lam) {
     return i < 0 ? 1.0f : lens_ior(U, i, lam);
 }
 
-// 境界面の反射率（s と p の平均）。n0 は光が来る側、n2 は反対側、c0 は入射角の cos。coat なら MgF2（1.38）を
-// 550 nm の 1/4 波長つけた単層の反射防止膜があり、膜の中の干渉を含めて波長 lam ごとに求める（lens.rs の
-// fresnel_coated と同じ式）。全反射なら 1
+// 境界面の反射率（s と p の平均）。n0 は光が来る側、n2 は反対側、c0 は入射角の cos。coat 1 なら MgF2（1.38）を
+// 550 nm の 1/4 波長つけた単層の反射防止膜、2 なら 3 層の膜があり、膜の中の干渉を含めて波長 lam ごとに求める
+// （lens.rs の fresnel_coated と同じ式）。全反射なら 1
 inline float lens_airy(float a, float b, float cp) {
     return (a * a + b * b + 2.0f * a * b * cp) / (1.0f + a * a * b * b + 2.0f * a * b * cp);
 }
-inline float lens_fresnel(float n0, float n2, float c0, float lam, bool coat) {
+// 3 層の膜（空気の側から MgF2 1/4 波長・ZrO2 1/2 波長・1.70 の 1/4 波長。lens.rs の COAT_MULTI）を特性行列で。
+// 光は屈折率 na（空気）の側から cos ca で入り、屈折率 ns の基板へ
+inline float lens_multilayer(float na, float ns, float ca, float lam) {
+    const float LN[3] = {1.38f, 2.05f, 1.70f};
+    const float LQ[3] = {0.25f, 0.5f, 0.25f};
+    float sa2 = max(0.0f, 1.0f - ca * ca) * na * na;
+    float cs = sqrt(max(0.0f, 1.0f - sa2 / (ns * ns)));
+    float r = 0.0f;
+    for (int p = 0; p < 2; p++) {
+        // 行列 [[a, i b], [i c, d]] の積
+        float a = 1.0f, b = 0.0f, c = 0.0f, d = 1.0f;
+        for (int j = 0; j < 3; j++) {
+            float cj = sqrt(max(0.0f, 1.0f - sa2 / (LN[j] * LN[j])));
+            float e = p == 1 ? LN[j] / cj : LN[j] * cj;
+            float del = 2.0f * PI * LQ[j] * 550.0f / lam * cj;
+            float cd = cos(del), sd = sin(del);
+            float a2 = a * cd - b * e * sd, b2 = a * sd / e + b * cd;
+            float c2 = c * cd + d * e * sd, d2 = -c * sd / e + d * cd;
+            a = a2; b = b2; c = c2; d = d2;
+        }
+        float e0 = p == 1 ? na / ca : na * ca, es = p == 1 ? ns / cs : ns * cs;
+        float num = (e0 * a - d * es) * (e0 * a - d * es) + (e0 * b * es - c) * (e0 * b * es - c);
+        float den = (e0 * a + d * es) * (e0 * a + d * es) + (e0 * b * es + c) * (e0 * b * es + c);
+        r += 0.5f * num / den;
+    }
+    return r;
+}
+inline float lens_fresnel(float n0, float n2, float c0, float lam, int coat) {
     float s0 = sqrt(max(0.0f, 1.0f - c0 * c0));
     float s2 = n0 * s0 / n2;
     if (s2 >= 1.0f) return 1.0f;
     float c2 = sqrt(1.0f - s2 * s2);
+    if (coat == 2) return n0 <= n2 ? lens_multilayer(n0, n2, c0, lam) : lens_multilayer(n2, n0, c2, lam);
     const float n1 = 1.38f;
     float s1 = n0 * s0 / n1;
-    if (!coat || s1 >= 1.0f) {
+    if (coat == 0 || s1 >= 1.0f) {
         float rs = (n0 * c0 - n2 * c2) / (n0 * c0 + n2 * c2);
         float rp = (n2 * c0 - n0 * c2) / (n2 * c0 + n0 * c2);
         return 0.5f * (rs * rs + rp * rp);
@@ -4795,7 +4824,7 @@ inline float lens_fresnel(float n0, float n2, float c0, float lam, bool coat) {
 
 // 面 i（片側が空気なら反射防止膜つき）の反射率
 inline float lens_surf_fresnel(constant Uniforms& U, float n1, float n2, float c, float lam) {
-    bool coat = U.gh.y > 0.5f && ((n1 == 1.0f) != (n2 == 1.0f));
+    int coat = (n1 == 1.0f) != (n2 == 1.0f) ? int(U.gh.y + 0.5f) : 0;
     return lens_fresnel(n1, n2, c, lam, coat);
 }
 
@@ -4957,8 +4986,10 @@ inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scen
     float apix = (2.0f * U.lens_film.x / float(W)) * (2.0f * U.lens_film.y / float(H));
     col *= U.lens_info.w / apix;
 
-    for (int a = 1; a < n; a++) {
-        if (U.lens_surf[a].w == 0.0f) continue;
+    // a = n はセンサー（フィルムの平面）での反射（段階 24）
+    int amax = U.gh2.x > 0.0f ? n : n - 1;
+    for (int a = 1; a <= amax; a++) {
+        if (a < n && U.lens_surf[a].w == 0.0f) continue;
         for (int b = 0; b < a; b++) {
             if (U.lens_surf[b].w == 0.0f) continue;
             if (U.gh_i.w != 0u && U.gh_i.w != uint(a * 64 + b + 1)) continue;   // 確かめる用: 1 組だけ描く
@@ -4966,7 +4997,18 @@ inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scen
             float w = 1.0f;
             bool ok = true;
             for (int i = 0; i < a && ok; i++) ok = lens_step(U, i, o, d, lam, false, w);
-            ok = ok && lens_step(U, a, o, d, lam, true, w);
+            if (a == n) {
+                // センサーで反射する（フィルムの範囲の中だけ。外は鏡筒に当たるとする）
+                if (!ok || d.z <= 0.0f) continue;
+                float t = (U.lens_film.w - o.z) / d.z;
+                o = o + t * d;
+                float sx = -o.x / U.lens_film.x - U.cam_shift.x, sy = -o.y / U.lens_film.y - U.cam_shift.y;
+                if (abs(sx) > 1.0f || abs(sy) > 1.0f) continue;
+                d.z = -d.z;
+                w *= U.gh2.x;
+            } else {
+                ok = ok && lens_step(U, a, o, d, lam, true, w);
+            }
             for (int i = a - 1; i > b && ok; i--) ok = lens_step(U, i, o, d, lam, false, w);
             ok = ok && lens_step(U, b, o, d, lam, true, w);
             for (int i = b + 1; i < n && ok; i++) ok = lens_step(U, i, o, d, lam, false, w);

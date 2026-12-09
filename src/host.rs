@@ -226,12 +226,19 @@ impl HostScene {
         self.camera = Some(cam);
     }
 
-    /// カメラの絞りの形（羽根の数・回転・縦横比）。set_camera の後に呼ぶ
-    pub fn set_aperture_shape(&mut self, blades: u32, rotation: f32, ratio: f32) {
+    /// カメラの絞りの形（羽根の数・回転・縦横比）と、絞りの回折に使う F 値・焦点距離（mm。0 なら変えない）。
+    /// set_camera の後に呼ぶ
+    pub fn set_aperture_shape(&mut self, blades: u32, rotation: f32, ratio: f32, fstop: f32, focal_mm: f32) {
         if let Some(cam) = &mut self.camera {
             cam.blades = blades;
             cam.blade_rotation = rotation;
             cam.aperture_ratio = ratio.max(1e-3);
+            if fstop > 0.0 {
+                cam.fstop = fstop;
+            }
+            if focal_mm > 0.0 {
+                cam.focal_mm = focal_mm;
+            }
         }
     }
 

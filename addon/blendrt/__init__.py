@@ -119,6 +119,12 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
     glare_streaks: IntProperty(name="本数", default=6, min=1, max=16)
     glare_length: FloatProperty(name="長さ", description="画面の短い辺に対する割合", default=0.25, min=0.01, max=1.0, subtype="FACTOR")
     glare_rotation: FloatProperty(name="回転", default=0.0, subtype="ANGLE")
+    use_diffraction: BoolProperty(
+        name="絞りの回折",
+        description="カメラの絞り（F 値・羽根の数・回転・縦横比）の形から、回折による光の筋とにじみを物理的に求めてかける（F12 だけ）",
+        default=False)
+    diffraction_intensity: FloatProperty(
+        name="強さ", description="1 で物理的な量。大きくすると光の筋が長く見える", default=1.0, min=0.0, soft_max=10.0, max=1000.0)
 
     chromatic_aberration: FloatProperty(
         name="色収差", description="画面の端で色が虹色にずれる量（波長ごとに像の大きさを変える）",
@@ -161,6 +167,7 @@ def post_settings(scene):
         glare_rotation=b.glare_rotation,
         chromatic=b.chromatic_aberration,
         vignette=b.vignette,
+        diffraction=b.diffraction_intensity if b.use_diffraction else 0.0,
     )
 
 
@@ -268,12 +275,17 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
         items=(
             ("NONE", "なし", "ガラスのまま（1 面で約 4% 反射する。明るいゴースト）", 0),
             ("SINGLE", "単層（MgF2）", "550 nm の 1/4 波長の MgF2 の膜（緑の反射が減り、紫がかったゴーストになる）", 1),
+            ("MULTI", "3 層", "MgF2・ZrO2・中くらいの屈折率の 3 層の膜（可視の広い範囲で反射が 0.5% ほど。ゴーストは暗く青紫に）", 2),
         ),
         default="SINGLE",
     )
     lens_ghost_gain: FloatProperty(
         name="強さ", default=1.0, min=0.0, soft_max=100.0,
         description="ゴーストの明るさの倍率（1 が物理的な明るさ）",
+    )
+    lens_sensor_reflect: FloatProperty(
+        name="センサーの反射率", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="センサーで反射してレンズの面でもう一度反射し、センサーに戻る光のゴースト（0 = 描かない。実際のセンサーは数 %）",
     )
 
 
@@ -890,6 +902,20 @@ class RENDER_PT_blendrt_bloom(BlendrtFxSubPanel, bpy.types.Panel):
         col.prop(b, "bloom_radius")
 
 
+class RENDER_PT_blendrt_diffraction(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "絞りの回折"
+    toggle = "use_diffraction"
+
+    def draw_props(self, col, b):
+        col.prop(b, "diffraction_intensity")
+        cam = bpy.context.scene.camera
+        if cam is not None and cam.type == "CAMERA":
+            d = cam.data.dof
+            blades = f"羽根 {d.aperture_blades} 枚" if d.aperture_blades >= 3 else "円"
+            col.label(text=f"F{d.aperture_fstop:.1f}、{blades}（カメラの被写界深度の設定）")
+        col.label(text="F12 のときだけかかります")
+
+
 class RENDER_PT_blendrt_glare(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "光芒"
     toggle = "use_glare"
@@ -1031,6 +1057,7 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
             sub.prop(st, "lens_ghost_rays")
             sub.prop(st, "lens_coating")
             sub.prop(st, "lens_ghost_gain")
+            sub.prop(st, "lens_sensor_reflect")
             if cam.type != "PERSP":
                 col.label(text="透視投影のカメラだけで使えます", icon="ERROR")
             else:
@@ -1136,6 +1163,7 @@ classes = (
     RENDER_PT_blendrt_fog,
     RENDER_PT_blendrt_bloom,
     RENDER_PT_blendrt_glare,
+    RENDER_PT_blendrt_diffraction,
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_caustics,
     VIEWLAYER_PT_blendrt_passes,

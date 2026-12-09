@@ -480,6 +480,10 @@ pub struct Camera {
     pub ortho_scale: f32,
     pub clip_start: f32,
     pub aperture_radius: f32,
+    /// 絞りの F 値（被写界深度を切っていても入れる。絞りの回折に使う。0 = 分からない）
+    pub fstop: f32,
+    /// 本当の焦点距離（mm。set_viewport は lens_mm を 1 にするので、回折の画素の大きさはこれで求める）
+    pub focal_mm: f32,
     pub focus_distance: f32,
     /// 絞りの羽根の数（3 未満は円）
     pub blades: u32,
@@ -507,6 +511,8 @@ impl Camera {
             ortho_scale: 6.0,
             clip_start: 0.1,
             aperture_radius: 0.0,
+            fstop: 0.0,
+            focal_mm: 50.0,
             focus_distance: 10.0,
             blades: 0,
             blade_rotation: 0.0,
@@ -1493,14 +1499,15 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
     }
     let lens = ca.f32_or("lens", 50.0);
     let mut aperture_radius = 0.0;
+    let mut fstop = 0.0;
     let mut focus_distance = 10.0;
     let (mut blades, mut blade_rotation, mut aperture_ratio) = (0, 0.0, 1.0);
     if let Some(dof) = ca.sub("dof") {
         blades = dof.i32_or("aperture_blades", 0).max(0) as u32;
         blade_rotation = dof.f32_or("aperture_rotation", 0.0);
         aperture_ratio = dof.f32_or("aperture_ratio", 1.0).max(1e-3);
+        fstop = dof.f32_or("aperture_fstop", 2.8).max(1e-3);
         if dof.i32_or("flag", 0) & 1 != 0 {
-            let fstop = dof.f32_or("aperture_fstop", 2.8).max(1e-3);
             // Blender: 絞り半径 = 焦点距離 / (2 * F値)（mm → m）
             aperture_radius = lens * 1e-3 / (2.0 * fstop);
             focus_distance = dof.f32_or("focus_distance", 10.0);
@@ -1524,6 +1531,8 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
         ortho_scale: ca.f32_or("ortho_scale", 6.0),
         clip_start: ca.f32_or("clipsta", 0.1),
         aperture_radius,
+        fstop,
+        focal_mm: lens,
         focus_distance,
         blades,
         blade_rotation,
@@ -1551,6 +1560,7 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
             Some("lens_ghost_rays") => ghost_rays = idprop_number(&p).unwrap_or(ghost_rays as f64).max(0.0) as u32,
             Some("lens_coating") => ghost.coating = idprop_number(&p).unwrap_or(1.0) as u32,
             Some("lens_ghost_gain") => ghost.gain = idprop_number(&p).unwrap_or(1.0) as f32,
+            Some("lens_sensor_reflect") => ghost.sensor = idprop_number(&p).unwrap_or(0.0) as f32,
             Some("lens_file") if p.i32_or("type", -1) == 0 => {
                 file = p.sub("data").and_then(|d| d.deref_cstr("pointer")).unwrap_or_default();
             }

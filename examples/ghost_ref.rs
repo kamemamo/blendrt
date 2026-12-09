@@ -1,6 +1,8 @@
 //! 開発用（段階 23）: レンズのゴーストを CPU でフィルムの側から逆にたどって求め、GPU の絵と比べる。
 //! cargo run --release --example ghost_ref -- <scene.blend> <格子の数> <x,y> [<x,y> ...]
 //! シーンのサン（最初の 1 つ。無ければ一様な空）だけを光源とし、画素 (x, y)（画素の中心）のゴーストの値（gray）を 1 行ずつ出す
+//! GHOST_REF_SPECTRAL=<波長の数> なら波長ごとに求めて GPU と同じ色の重みで平均し、G の値を出す（コーティングを比べる。段階 24）。
+//! カメラの設定にセンサーの反射率があれば、センサーで反射するゴーストも足す
 use blendrt::blend::BlendFile;
 use blendrt::scene::{self, LightKind};
 
@@ -54,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         rotation: cam.blade_rotation,
         inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3),
     };
-    let v = blendrt::lens::ghost_reference(&g, shape, spec.ghost.coating, to_sun, cos_max, &pts, n);
+    let v = blendrt::lens::ghost_reference(&g, shape, spec.ghost.coating, spec.ghost.sensor as f64, std::env::var("GHOST_REF_SPECTRAL").ok().and_then(|s| s.parse().ok()).unwrap_or(0), to_sun, cos_max, &pts, n);
     for ((x, y), v) in pix.iter().zip(v) {
         println!("{x} {y} {}", v * radiance);
     }

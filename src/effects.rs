@@ -4,6 +4,7 @@
 //! - 周辺減光: 画面の端ほど暗くする（cos⁴ 則に近い形）
 //! - ブルーム: 明るい所を縮小の段（ミップの山）でぼかして足す
 //! - 光芒: 明るい所を何本かの向きに伸ばして星形の光の筋を足す
+//! - 絞りの回折（段階 24）: 絞りの形から求めた点像で絵全体をたたみ込む（diffraction.rs）。ほかの効果より先にかける
 //!
 //! どれもデノイズの後、色管理（表示変換）の前のリニアの値にかける。アルファは変えない。
 
@@ -30,6 +31,10 @@ pub struct PostFx {
     pub chromatic: f32,
     /// 周辺減光（0..1）
     pub vignette: f32,
+    /// 絞りの回折の強さ（0 = なし、1 = 物理的な量）
+    pub diffraction: f32,
+    /// 回折に使う絞り（無ければ回折はかけない）
+    pub aperture: Option<crate::diffraction::Aperture>,
 }
 
 impl Default for PostFx {
@@ -44,13 +49,19 @@ impl Default for PostFx {
             glare_rotation: 0.0,
             chromatic: 0.0,
             vignette: 0.0,
+            diffraction: 0.0,
+            aperture: None,
         }
     }
 }
 
 impl PostFx {
     pub fn is_off(&self) -> bool {
-        self.bloom <= 0.0 && self.glare <= 0.0 && self.chromatic <= 0.0 && self.vignette <= 0.0
+        self.bloom <= 0.0 && self.glare <= 0.0 && self.chromatic <= 0.0 && self.vignette <= 0.0 && !self.diffracts()
+    }
+
+    fn diffracts(&self) -> bool {
+        self.diffraction > 0.0 && self.aperture.is_some()
     }
 }
 
@@ -142,7 +153,7 @@ fn bright_pass(c: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 /// 波長（nm）→ RGB の重み（シェーダーの spectral_weight と同じ。平均で白）
-fn spectral_weight(lam: f32) -> [f32; 3] {
+pub(crate) fn spectral_weight(lam: f32) -> [f32; 3] {
     let lobe = |x: f32, m: f32, s1: f32, s2: f32| {
         let t = (x - m) / if x < m { s1 } else { s2 };
         (-0.5 * t * t).exp()
@@ -246,6 +257,12 @@ fn streaks(bright: &Img, fx: &PostFx) -> Img {
 pub fn apply(w: usize, h: usize, rgba: &mut [[f32; 4]], fx: &PostFx) {
     if fx.is_off() || w == 0 || h == 0 || rgba.len() < w * h {
         return;
+    }
+    if let (true, Some(ap)) = (fx.diffracts(), &fx.aperture) {
+        crate::diffraction::apply(w, h, rgba, ap, fx.diffraction);
+        if fx.bloom <= 0.0 && fx.glare <= 0.0 && fx.chromatic <= 0.0 && fx.vignette <= 0.0 {
+            return;
+        }
     }
     let mut img = Img { w, h, px: rgba.iter().map(|p| [p[0], p[1], p[2]]).collect() };
     for p in &mut img.px {
