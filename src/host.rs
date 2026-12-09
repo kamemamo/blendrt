@@ -32,6 +32,8 @@ pub struct MeshData {
     pub attrs: Vec<(String, bool, Vec<[f32; 4]>)>,
     /// 適応的な細分化（段階 26）で、置くときに三角形に分けるメッシュ。あれば三角形・法線は使わない
     pub adaptive: Option<AdaptiveData>,
+    /// テクスチャ空間（中心・半径。Blender の評価後のメッシュのもの）。無ければ頂点の範囲
+    pub texspace: Option<(V3, V3)>,
 }
 
 /// 適応的な細分化のメッシュ（多角形のまま）と、サブディビジョンモディファイアの設定
@@ -394,7 +396,8 @@ impl HostScene {
             .into_iter()
             .enumerate()
             .map(|(mi, hm)| {
-                let geo = hm.data.map(|m| match &m.adaptive {
+                let geo = hm.data.map(|m| {
+                    let mut g = match &m.adaptive {
                     Some(a) => {
                         let mat = self.instances.iter().find(|i| i.mesh == mi).map(|i| i.matrix).unwrap_or_else(identity);
                         let inp = AdaptiveMeshIn {
@@ -412,6 +415,11 @@ impl HostScene {
                         adaptive_geometry(&inp, &a.spec, &dicing, &mat)
                     }
                     None => mesh_geometry(&m),
+                    };
+                    if m.texspace.is_some() {
+                        g.texspace = m.texspace;
+                    }
+                    g
                 });
                 SceneMesh { key: hm.key, geo }
             })

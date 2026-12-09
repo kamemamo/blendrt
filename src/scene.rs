@@ -2058,7 +2058,16 @@ fn evaluated_mesh<'a>(ld: &mut Loader<'a>, ob: &View<'a>, wanted: &[String], dep
         return None;
     }
     let mut pm = mesh::read_poly_mesh(ld, &me, wanted)?;
+    // テクスチャ空間はモディファイアをかける前のメッシュのもの（Blender の BKE_mesh_eval_geometry が
+    // メッシュのデータで計算し、モディファイアの結果はそれを引き継ぐ）。自動でなければ設定した値
+    let auto = me.i32("texspace_flag").or_else(|| me.i32("texflag")).map(|f| f & 1 != 0).unwrap_or(true);
+    let fixed = (me.f32s::<3>("texspace_location").or_else(|| me.f32s::<3>("loc")), me.f32s::<3>("texspace_size").or_else(|| me.f32s::<3>("size")));
+    let texspace = match (auto, fixed) {
+        (false, (Some(l), Some(s))) => (l, s),
+        _ => texspace_of(pm.pos.iter().copied()),
+    };
     modifiers::apply(ld, ob, &mut pm, wanted, depth);
+    pm.texspace = Some(texspace);
     let pm = std::rc::Rc::new(pm);
     ld.evaluated.insert(key, pm.clone());
     Some(pm)
@@ -2098,7 +2107,7 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
         None => &pm,
     };
     pm.emit(geo, m, pm.slots.as_deref().unwrap_or(&slots), obj);
-    // 自動のテクスチャ空間（モディファイアをかけた後の頂点の範囲。Blender の評価後のメッシュと同じ）
+    // テクスチャ空間（モディファイアをかける前のメッシュのもの。Blender の評価後のメッシュと同じ）
     let (loc, size) = pm.texspace.unwrap_or_else(|| texspace_of(pm.pos.iter().copied()));
     Some((loc, size, pm.uv.is_some()))
 }

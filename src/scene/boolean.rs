@@ -1,4 +1,4 @@
-//! ブーリアン（オペランドが凸な閉じた物体のときだけ。箱や角柱で穴をあける使い方を想定）。
+//! ブーリアン。オペランドが凸な閉じた物体なら下の方法、凸でない閉じた物体なら boolean_general.rs の方法（段階 27）。
 //!
 //! Blender の Exact ソルバーと同じ形（交わる線のところだけ面が分かれる）になるように:
 //! - 対象（A）の面は、オペランド（B）の面の平面で順に切り、B の外の部分と中の部分に分ける。
@@ -7,10 +7,13 @@
 //! - 同じ平面で重なる面は、向きが同じなら片方（A）だけ、逆なら（差のときは A を残して）消す
 //! - 新しい頂点の UV・属性は元の面の中で平均値座標（mean value coordinates）で補間する
 //!
-//! 凸でないオペランドは扱わない（呼び出し側が警告を出し、このモディファイアは適用しない）。
+//! 閉じていないオペランドは扱わない（呼び出し側が警告を出し、このモディファイアは適用しない）。
 
 use super::mesh::{ekey, PolyMesh};
 use super::*;
+
+#[path = "boolean_general.rs"]
+mod general;
 
 const OP_INTERSECT: i32 = 0;
 const OP_UNION: i32 = 1;
@@ -105,13 +108,17 @@ pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut Pol
         for m in b.face_mat.iter_mut() {
             *m = remap[(*m as usize).min(remap.len() - 1)];
         }
-        if b.nf() > 0 && convex_planes(&b).is_none() {
+        if b.nf() > 0 && convex_planes(&b).is_none() && !general::closed(&b) {
             return false;
         }
         bs.push(b);
     }
     for b in &bs {
-        boolean_convex(pm, b, op);
+        if b.nf() == 0 || convex_planes(b).is_some() {
+            boolean_convex(pm, b, op);
+        } else {
+            general::boolean_general(pm, b, op);
+        }
     }
     if transfer {
         pm.slots = Some(dest_slots);
@@ -428,12 +435,14 @@ struct Work<'m> {
     eps: f32,
     /// 作った面: (元の面, 頂点, 向きを変えるか)
     faces: Vec<(usize, Vec<u32>, bool)>,
+    /// 穴もくびれも無い輪は凸でなくても 1 つの面にする（一般の場合。Blender の merge_tris_for_face と同じ）
+    ngon: bool,
 }
 
 impl<'m> Work<'m> {
     fn new(c: &'m PolyMesh, eps: f32) -> Self {
         let np = c.attrs.iter().filter(|a| a.domain == 0).count();
-        Work { c, pos: c.pos.clone(), pattr_new: vec![Vec::new(); np], on_edge: Vec::new(), cache: HashMap::new(), eps, faces: Vec::new() }
+        Work { c, pos: c.pos.clone(), pattr_new: vec![Vec::new(); np], on_edge: Vec::new(), cache: HashMap::new(), eps, faces: Vec::new(), ngon: false }
     }
     fn nv0(&self) -> usize {
         self.c.nv()
@@ -489,6 +498,28 @@ impl<'m> Work<'m> {
         let e = self.common_edge(f, lo, hi);
         self.on_edge.push(e);
         self.cache.insert((lo, hi, pid), v);
+        v
+    }
+    /// 新しい頂点を足す。点の属性は wts（元の頂点・新しい頂点と重み）で補間する
+    fn add_point(&mut self, p: V3, wts: &[(u32, f32)], on_edge: Option<(u32, u32)>) -> u32 {
+        let v = self.pos.len() as u32;
+        self.pos.push(p);
+        for k in 0..self.pattr_new.len() {
+            let mut s = [0.0f32; 4];
+            let mut missing = false;
+            for &(u, wt) in wts {
+                let x = self.point_attr(k, u);
+                if x[3].to_bits() == ATTR_MISSING[3].to_bits() {
+                    missing = true;
+                    break;
+                }
+                for j in 0..4 {
+                    s[j] += x[j] * wt;
+                }
+            }
+            self.pattr_new[k].push(if missing { ATTR_MISSING } else { s });
+        }
+        self.on_edge.push(on_edge);
         v
     }
     /// 多角形を平面で前（> eps）と後ろに分ける。全部が平面の上なら None
@@ -582,7 +613,8 @@ impl<'m> Work<'m> {
             }
         }
         let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
-        let keys: Vec<(u32, u32)> = cnt.keys().copied().collect();
+        let mut keys: Vec<(u32, u32)> = cnt.keys().copied().collect();
+        keys.sort_unstable();
         for (a, b) in keys {
             let c_ab = cnt[&(a, b)];
             let c_ba = cnt.get(&(b, a)).copied().unwrap_or(0);
@@ -594,6 +626,7 @@ impl<'m> Work<'m> {
         let mut loops: Vec<Vec<u32>> = Vec::new();
         let mut starts: Vec<u32> = next.keys().copied().collect();
         starts.sort_unstable();
+        let plt = Plane2::new(n, self.pos[starts.first().copied().unwrap_or(0) as usize]);
         for s in starts {
             while next.get(&s).map(|v| !v.is_empty()).unwrap_or(false) {
                 let mut lp = vec![s];
@@ -601,7 +634,25 @@ impl<'m> Work<'m> {
                 let mut guard = 0;
                 loop {
                     let Some(list) = next.get_mut(&cur) else { break };
-                    let Some(nx) = list.pop() else { break };
+                    if list.is_empty() {
+                        break;
+                    }
+                    // 1 点でくびれた所（出ていく辺が 2 本以上）では、来た辺から時計回りに一番近い辺に進む
+                    // （面を左に見て一番小さく回る。穴が外周に触れても 1 つの輪になる）
+                    let k = if list.len() > 1 && lp.len() >= 2 {
+                        let (pc, pp) = (plt.p(self.pos[cur as usize]), plt.p(self.pos[lp[lp.len() - 2] as usize]));
+                        let base = (pp[1] - pc[1]).atan2(pp[0] - pc[0]);
+                        let cw = |v: u32| {
+                            let q = plt.p(self.pos[v as usize]);
+                            let a = base - (q[1] - pc[1]).atan2(q[0] - pc[0]);
+                            let a = a.rem_euclid(std::f64::consts::TAU);
+                            if a <= 0.0 { std::f64::consts::TAU } else { a }
+                        };
+                        (0..list.len()).min_by(|&i, &j| cw(list[i]).total_cmp(&cw(list[j]))).unwrap()
+                    } else {
+                        list.len() - 1
+                    };
+                    let nx = list.swap_remove(k);
                     if nx == s {
                         break;
                     }
@@ -623,6 +674,21 @@ impl<'m> Work<'m> {
         }
         // 1 つの凸な輪なら、そのまま 1 つの面に
         let pl = Plane2::new(n, self.pos[loops[0][0] as usize]);
+        if self.ngon {
+            // 全部の輪が外周（面積が正）で、同じ頂点を 2 度通らなければ、輪ごとに 1 つの面
+            let simple = loops.iter().all(|lp| {
+                let mut s = lp.clone();
+                s.sort_unstable();
+                s.dedup();
+                s.len() == lp.len() && area2(&lp.iter().map(|&v| pl.p(self.pos[v as usize])).collect::<Vec<_>>()) > 0.0
+            });
+            if simple {
+                for lp in loops {
+                    self.faces.push((f, lp, flip));
+                }
+                return;
+            }
+        }
         if loops.len() == 1 {
             let p2: Vec<[f64; 2]> = loops[0].iter().map(|&v| pl.p(self.pos[v as usize])).collect();
             let m = p2.len();
@@ -766,6 +832,42 @@ impl Inside {
             }
         }
         cnt % 2 == 1
+    }
+    /// 点の巻き数（+z 方向の光線が上で交わる三角形の、外向きの法線の z の符号の和）。閉じたメッシュの中なら 1 以上
+    fn winding(&self, p: V3) -> i32 {
+        let fx = (p[0] - self.lo[0]) / self.cell;
+        let fy = (p[1] - self.lo[1]) / self.cell;
+        if fx < 0.0 || fy < 0.0 || fx >= self.nx as f32 + 1e-3 || fy >= self.ny as f32 + 1e-3 {
+            return 0;
+        }
+        let (cx, cy) = ((fx as usize).min(self.nx - 1), (fy as usize).min(self.ny - 1));
+        let q = [p[0] as f64, p[1] as f64];
+        let mut wn = 0;
+        for &ti in &self.grid[cy * self.nx + cx] {
+            let t = &self.tris[ti as usize];
+            let (a, b, c) = ([t[0][0] as f64, t[0][1] as f64], [t[1][0] as f64, t[1][1] as f64], [t[2][0] as f64, t[2][1] as f64]);
+            let s = orient(a, b, c);
+            if s == 0.0 {
+                continue;
+            }
+            let edge_in = |a: [f64; 2], b: [f64; 2]| {
+                let o = orient(a, b, q) * s.signum();
+                o > 0.0 || (o == 0.0 && (b[1] > a[1] || (b[1] == a[1] && b[0] < a[0])) == (s > 0.0))
+            };
+            if !(edge_in(a, b) && edge_in(b, c) && edge_in(c, a)) {
+                continue;
+            }
+            let (pa, pb, pc) = (t[0], t[1], t[2]);
+            let n = cross(sub(pb, pa), sub(pc, pa));
+            if n[2] == 0.0 {
+                continue;
+            }
+            let z = pa[2] - (n[0] * (p[0] - pa[0]) + n[1] * (p[1] - pa[1])) / n[2];
+            if z > p[2] {
+                wn += if s > 0.0 { 1 } else { -1 };
+            }
+        }
+        wn
     }
 }
 
@@ -1061,9 +1163,18 @@ fn boolean_convex(a: &mut PolyMesh, b: &PolyMesh, op: i32) {
         w.emit_region(g, &kept, nq, flip_b, &real);
     }
 
-    // --- 結果のメッシュを作る ---
+    let mut out = build_output(&c, &w, a.slots.clone());
+    super::modifiers::remove_unused_verts(&mut out);
+    // 別々に作った交線の頂点（A の側と B の側）を、近ければまとめる
+    weld_close(&mut out, eps * 2.0);
+    *a = out;
+}
+
+/// 作った面（w.faces）から結果のメッシュを作る。新しい角の UV・属性は元の面の中で平均値座標で補間する
+fn build_output(c: &PolyMesh, w: &Work, slots: Option<Vec<u32>>) -> PolyMesh {
+    let face_n: Vec<V3> = (0..c.nf()).map(|f| newell(c.face(f).map(|k| c.pos[c.corner_vert[k] as usize]))).collect();
     let nv0 = c.nv();
-    let mut out = PolyMesh { pos: w.pos.clone(), slots: a.slots.clone(), ..Default::default() };
+    let mut out = PolyMesh { pos: w.pos.clone(), slots, ..Default::default() };
     out.face_off.push(0);
     out.uv = c.uv.as_ref().map(|_| Vec::new());
     let mut pk = 0;
@@ -1091,7 +1202,7 @@ fn boolean_convex(a: &mut PolyMesh, b: &PolyMesh, op: i32) {
     for (f, verts, flip) in &w.faces {
         let f = *f;
         let r = c.face(f);
-        let src_pts = face_pts(f);
+        let src_pts = c.face(f).map(|k| c.pos[c.corner_vert[k] as usize]).collect::<Vec<V3>>();
         let mut verts = verts.clone();
         // 元の面と同じ頂点なら、元のコーナーをそのまま使う
         let same = verts.len() == r.len() && verts.iter().zip(r.clone()).all(|(&v, k)| v == c.corner_vert[k]);
@@ -1167,10 +1278,7 @@ fn boolean_convex(a: &mut PolyMesh, b: &PolyMesh, op: i32) {
             }
         }
     }
-    super::modifiers::remove_unused_verts(&mut out);
-    // 別々に作った交線の頂点（A の側と B の側）を、近ければまとめる
-    weld_close(&mut out, eps * 2.0);
-    *a = out;
+    out
 }
 
 /// 距離 dist 以内の頂点を、番号の小さい方にまとめる

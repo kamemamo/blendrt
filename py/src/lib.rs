@@ -83,7 +83,8 @@ impl PyScene {
     /// attrs は Attribute / Color Attribute ノードが読む属性の（名前, float2, float32 (コーナー数×4)）の並び。
     /// 値は [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)、色はリニア）。
     /// tri_flat: int32 (三角形数) か None。0 以外の三角形はフラットな面で、Cycles と同じく三角形の幾何法線で陰影をつける
-    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0, attrs=None, tri_flat=None))]
+    /// texspace: Blender の評価後のメッシュのテクスチャ空間 ((中心), (半径)) か None（頂点の範囲から作る）
+    #[pyo3(signature = (positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, key=0, attrs=None, tri_flat=None, texspace=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_mesh(
         &self,
@@ -97,6 +98,7 @@ impl PyScene {
         key: u64,
         attrs: Option<Vec<(String, bool, Bound<'_, PyAny>)>>,
         tri_flat: Option<&Bound<'_, PyAny>>,
+        texspace: Option<([f32; 3], [f32; 3])>,
     ) -> PyResult<usize> {
         let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
         let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
@@ -117,7 +119,7 @@ impl PyScene {
             Some(t) => to_vec::<i32>(py, t, "tri_flat")?.into_iter().map(|v| v != 0).collect(),
             None => Vec::new(),
         };
-        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av, adaptive: None };
+        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av, adaptive: None, texspace };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }
 
@@ -126,7 +128,7 @@ impl PyScene {
     /// face_sizes: int32 (面の数、面ごとの角の数), face_slot: int32 (面の数), face_smooth: int32 (面の数),
     /// edges: int32 (辺の数×2), edge_crease: float32 (辺の数) か None, vert_crease: float32 (頂点の数) か None。
     /// subdiv は (catmull, uv_smooth, boundary_smooth, use_creases, pixel, size)（uv_smooth・boundary_smooth は DNA の数）
-    #[pyo3(signature = (positions, corner_vert, face_sizes, face_slot, face_smooth, uvs, edges, edge_crease, vert_crease, subdiv, key=0, attrs=None))]
+    #[pyo3(signature = (positions, corner_vert, face_sizes, face_slot, face_smooth, uvs, edges, edge_crease, vert_crease, subdiv, key=0, attrs=None, texspace=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_mesh_adaptive(
         &self,
@@ -143,6 +145,7 @@ impl PyScene {
         subdiv: (bool, i32, i32, bool, bool, f32),
         key: u64,
         attrs: Option<Vec<(String, bool, Bound<'_, PyAny>)>>,
+        texspace: Option<([f32; 3], [f32; 3])>,
     ) -> PyResult<usize> {
         let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
         let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
@@ -192,6 +195,7 @@ impl PyScene {
             tri_flat: Vec::new(),
             attrs: av,
             adaptive: Some(adaptive),
+            texspace,
         };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }

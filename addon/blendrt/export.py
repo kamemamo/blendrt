@@ -168,7 +168,16 @@ def mesh_arrays(me, attr_names=frozenset(), warnings=None):
         uvs = np.empty(nl * 2, np.float32)
         layer.data.foreach_get("uv", uvs)
     attrs = mesh_attrs(me, attr_names, corner_vert, warnings if warnings is not None else [])
-    return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs, tri_flat
+    return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs, tri_flat, texspace_of(me)
+
+
+def texspace_of(me):
+    """メッシュのテクスチャ空間（中心, 半径）。評価後のメッシュは、モディファイアをかける前のメッシュのものを
+    引き継いでいる（Cycles の Generated と同じ）"""
+    try:
+        return (tuple(me.texspace_location), tuple(me.texspace_size))
+    except AttributeError:
+        return None
 
 
 # サブディビジョンの UV Smooth（DNA の数）
@@ -248,7 +257,7 @@ def adaptive_arrays(ob, md, attr_names, warnings):
     args = (pos, corner_vert, face_sizes, face_slot, face_smooth, uvs, edges,
             crease("crease_edge", "EDGE", ne), crease("crease_vert", "POINT", nv), subdiv)
     del geo
-    return ("adaptive", args, attrs)
+    return ("adaptive", args, attrs, texspace_of(ob.data))
 
 
 def object_slots(ob):
@@ -577,9 +586,9 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             elif uid and uid in cache.gpu_keys:
                 mid = sc.add_mesh_ref(uid)
             elif arrays[0] == "adaptive":
-                mid = sc.add_mesh_adaptive(*arrays[1], key=uid, attrs=arrays[2] or None)
+                mid = sc.add_mesh_adaptive(*arrays[1], key=uid, attrs=arrays[2] or None, texspace=arrays[3])
             else:
-                mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None, tri_flat=arrays[2])
+                mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None, tri_flat=arrays[2], texspace=arrays[3])
             if uid:
                 gpu_keys.add(uid)
                 uid_mids[uid] = mid

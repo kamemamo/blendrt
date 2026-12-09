@@ -1119,7 +1119,7 @@ pub fn tessellate(pm: &PolyMesh, patches: &Patches, p: &DiceParams) -> PolyMesh 
         attrs,
         slots: pm.slots.clone(),
         vert_normals: Some(out.nrm),
-        texspace: Some(texspace_of(pm.pos.iter().copied())),
+        texspace: Some(pm.texspace.unwrap_or_else(|| texspace_of(pm.pos.iter().copied()))),
         ..Default::default()
     }
 }
