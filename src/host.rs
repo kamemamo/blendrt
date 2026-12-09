@@ -6,8 +6,9 @@
 use crate::blend::BlendFile;
 use crate::math::*;
 use crate::scene::{
-    compute_tangents, load_material_lib, make_light, resolve_links, Camera, GeoAttr, Geometry, Light, LightKind, LightShape,
-    LinkDef, MaterialLib, ObjLink, Scene, SceneInstance, SceneMesh, Settings, World,
+    adaptive_geometry, compute_tangents, dice::DiceCamera, load_material_lib, make_light, resolve_links, AdaptiveMeshIn, AdaptiveSpec,
+    Camera, Dicing, GeoAttr, Geometry, Light, LightKind, LightShape, LinkDef, MaterialLib, ObjLink, Scene, SceneInstance, SceneMesh,
+    Settings, World,
 };
 use anyhow::{bail, Result};
 use std::path::Path;
@@ -29,6 +30,20 @@ pub struct MeshData {
     pub tri_flat: Vec<bool>,
     /// 属性（名前, float2, コーナーごとの [x, y, z, アルファ]）
     pub attrs: Vec<(String, bool, Vec<[f32; 4]>)>,
+    /// 適応的な細分化（段階 26）で、置くときに三角形に分けるメッシュ。あれば三角形・法線は使わない
+    pub adaptive: Option<AdaptiveData>,
+}
+
+/// 適応的な細分化のメッシュ（多角形のまま）と、サブディビジョンモディファイアの設定
+pub struct AdaptiveData {
+    /// 面の最初のコーナー（面の数 + 1 個）
+    pub face_off: Vec<u32>,
+    pub face_slot: Vec<u32>,
+    pub face_smooth: Vec<bool>,
+    pub edges: Vec<[u32; 2]>,
+    pub edge_crease: Vec<f32>,
+    pub vert_crease: Vec<f32>,
+    pub spec: AdaptiveSpec,
 }
 
 struct Instance {
@@ -67,6 +82,10 @@ pub struct HostScene {
     /// lib は前回レンダラーに渡したものと同じ（テクスチャを載せ直さない）
     keep_textures: bool,
     warnings: Vec<String>,
+    /// 適応的な細分化の Dicing Rate・Max Subdivisions・Offscreen Scale
+    dicing: (f32, i32, f32),
+    /// 適応的な細分化の細かさを決める視点と画素数（ビューポート。無ければシーンのカメラと出力の画素数）
+    dicing_view: Option<(Camera, u32, u32)>,
 }
 
 /// 行優先の 16 個（mathutils.Matrix の並び）を列ごとの M4 にする
@@ -123,6 +142,8 @@ impl HostScene {
             lib: None,
             keep_textures: false,
             warnings: Vec::new(),
+            dicing: (1.0, 12, 4.0),
+            dicing_view: None,
         }
     }
 
@@ -138,8 +159,43 @@ impl HostScene {
 
     /// メッシュを足して番号を返す。添字が範囲外ならエラー。
     /// key（0 以外）を付けると、レンダラーは次からその形状を add_mesh_ref で使い回せる
+    /// 適応的な細分化のシーンの設定（Cycles の Dicing Rate（ビューポートでは Viewport の値）・Max Subdivisions・
+    /// Offscreen Scale）
+    pub fn set_dicing(&mut self, rate: f32, max_level: i32, offscreen_scale: f32) {
+        self.dicing = (rate, max_level, offscreen_scale);
+    }
+
+    /// 適応的な細分化の細かさを決める視点（ビューポートの視点→ワールド行列・投影行列）と画素数
+    pub fn set_dicing_view(&mut self, view_to_world: &[f32; 16], proj: &[f32; 16], clip_start: f32, width: u32, height: u32) {
+        let mut cam = Camera::default_view();
+        let to_rows = |a: &[f32; 16]| std::array::from_fn(|r| std::array::from_fn(|c| a[r * 4 + c]));
+        cam.set_viewport(&to_rows(view_to_world), &to_rows(proj), clip_start);
+        self.dicing_view = Some((cam, width.max(1), height.max(1)));
+    }
+
     pub fn add_mesh(&mut self, m: MeshData, key: u64) -> Result<usize> {
         let (nv, nc) = (m.positions.len() as u32, m.corner_vert.len() as u32);
+        if let Some(a) = &m.adaptive {
+            let nf = a.face_off.len().saturating_sub(1);
+            if a.face_off.first() != Some(&0) || a.face_off.last() != Some(&nc) || a.face_off.windows(2).any(|w| w[0] > w[1]) {
+                bail!("面のコーナーの並びが合いません");
+            }
+            if a.face_slot.len() != nf || a.face_smooth.len() != nf {
+                bail!("面のマテリアル番号・スムーズの数が面の数と違います");
+            }
+            if (!a.edge_crease.is_empty() && a.edge_crease.len() != a.edges.len()) || (!a.vert_crease.is_empty() && a.vert_crease.len() != nv as usize)
+            {
+                bail!("折り目の数が辺・頂点の数と違います");
+            }
+            if m.corner_vert.iter().any(|&v| v >= nv) || a.edges.iter().flatten().any(|&v| v >= nv) {
+                bail!("メッシュの添字が範囲外です");
+            }
+            if m.uvs.as_ref().is_some_and(|u| u.len() != nc as usize) || m.attrs.iter().any(|a| a.2.len() != nc as usize) {
+                bail!("UV・属性の数がコーナー数と違います");
+            }
+            self.meshes.push(HostMesh { key, data: Some(m) });
+            return Ok(self.meshes.len() - 1);
+        }
         if m.corner_normals.len() != m.corner_vert.len() {
             bail!("コーナー法線の数がコーナー数と違います");
         }
@@ -324,10 +380,41 @@ impl HostScene {
         let lib = self.lib.as_ref().unwrap_or(&empty);
         let mut warnings = self.warnings.clone();
 
-        // 形状: コーナーごとに展開する（ローカル座標）。tri_material はスロット番号
+        // 形状: コーナーごとに展開する（ローカル座標）。tri_material はスロット番号。
+        // 適応的な細分化のメッシュは、置く最初のインスタンスの行列とカメラで三角形に分ける
+        let (dcam, dw, dh) = self.dicing_view.clone().unwrap_or_else(|| {
+            (self.camera.clone().unwrap_or_else(Camera::default_view), self.settings.width, self.settings.height)
+        });
+        let dicing = Dicing {
+            camera: DiceCamera::new(&dcam, dw, dh, self.dicing.2),
+            rate: self.dicing.0,
+            max_level: self.dicing.1,
+        };
         let meshes = std::mem::take(&mut self.meshes)
             .into_iter()
-            .map(|hm| SceneMesh { key: hm.key, geo: hm.data.map(|m| mesh_geometry(&m)) })
+            .enumerate()
+            .map(|(mi, hm)| {
+                let geo = hm.data.map(|m| match &m.adaptive {
+                    Some(a) => {
+                        let mat = self.instances.iter().find(|i| i.mesh == mi).map(|i| i.matrix).unwrap_or_else(identity);
+                        let inp = AdaptiveMeshIn {
+                            positions: &m.positions,
+                            face_off: &a.face_off,
+                            corner_vert: &m.corner_vert,
+                            face_slot: &a.face_slot,
+                            face_smooth: &a.face_smooth,
+                            uvs: m.uvs.as_deref(),
+                            attrs: &m.attrs,
+                            edges: &a.edges,
+                            edge_crease: &a.edge_crease,
+                            vert_crease: &a.vert_crease,
+                        };
+                        adaptive_geometry(&inp, &a.spec, &dicing, &mat)
+                    }
+                    None => mesh_geometry(&m),
+                });
+                SceneMesh { key: hm.key, geo }
+            })
             .collect();
 
         // ライトリンク: 名前 → セットとマスク

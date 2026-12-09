@@ -25,7 +25,9 @@ const MODE_RENDER: i32 = 1 << 1;
 pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, pm: &mut PolyMesh, wanted: &[String], depth: u32) {
     let name = ob.id_name();
     let mut skipped: Vec<String> = Vec::new();
-    for md in ob.listbase("modifiers") {
+    let mods = ob.listbase("modifiers");
+    let nmods = mods.len();
+    for (mi, md) in mods.into_iter().enumerate() {
         let hdr = md.sub("modifier").unwrap_or(md);
         let ty = hdr.i32_or("type", 0);
         let mode = hdr.i32_or("mode", 0);
@@ -41,7 +43,8 @@ pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, pm: &mut PolyMesh, wanted: 
             MOD_TRIANGULATE => true, // 描くときに三角形に分けるので、そのまま（分け方の違いだけ）
             MOD_MESHCACHE => mesh_cache(ld, &md, pm, &name),
             MOD_SOLIDIFY => solidify(ob, &md, pm),
-            MOD_SUBSURF => subdiv::apply(ld, &md, pm, &name),
+            // 一番最後のモディファイアなら適応的な細分化にできる（Cycles の object_subdivision_modifier と同じ）
+            MOD_SUBSURF => subdiv::apply(ld, &md, pm, &name, mi + 1 == nmods && depth == 0),
             MOD_BOOLEAN => boolean::apply(ld, ob, &md, pm, wanted, depth, &name),
             MOD_NODES => nodes_modifier(&md, pm),
             _ => false,

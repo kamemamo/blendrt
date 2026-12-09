@@ -14,7 +14,8 @@
 //!   sc2.add_mesh_ref(12)               # 次のシーンでは配列を渡さずに使い回す
 //!   r.update(sc2)                      # 変わったところだけ載せ直す（マテリアルを読まなければ前回のまま）
 
-use blendrt::host::{HostScene, MeshData};
+use blendrt::host::{AdaptiveData, HostScene, MeshData};
+use blendrt::scene::AdaptiveSpec;
 use blendrt::scene::{LightKind, LightShape, MaterialLib};
 use blendrt::{denoise, post};
 use pyo3::buffer::{Element, PyBuffer};
@@ -116,8 +117,102 @@ impl PyScene {
             Some(t) => to_vec::<i32>(py, t, "tri_flat")?.into_iter().map(|v| v != 0).collect(),
             None => Vec::new(),
         };
-        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av };
+        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av, adaptive: None };
         self.with(|h| h.add_mesh(m, key).map_err(err))
+    }
+
+    /// 適応的な細分化（段階 26）のメッシュを足して番号を返す。細分化する前のメッシュ（Blender の
+    /// evaluated_geometry().mesh_base）を多角形のまま渡し、置くときにカメラ・オブジェクトの行列で三角形に分ける。
+    /// face_sizes: int32 (面の数、面ごとの角の数), face_slot: int32 (面の数), face_smooth: int32 (面の数),
+    /// edges: int32 (辺の数×2), edge_crease: float32 (辺の数) か None, vert_crease: float32 (頂点の数) か None。
+    /// subdiv は (catmull, uv_smooth, boundary_smooth, use_creases, pixel, size)（uv_smooth・boundary_smooth は DNA の数）
+    #[pyo3(signature = (positions, corner_vert, face_sizes, face_slot, face_smooth, uvs, edges, edge_crease, vert_crease, subdiv, key=0, attrs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_mesh_adaptive(
+        &self,
+        py: Python<'_>,
+        positions: &Bound<'_, PyAny>,
+        corner_vert: &Bound<'_, PyAny>,
+        face_sizes: &Bound<'_, PyAny>,
+        face_slot: &Bound<'_, PyAny>,
+        face_smooth: &Bound<'_, PyAny>,
+        uvs: Option<&Bound<'_, PyAny>>,
+        edges: &Bound<'_, PyAny>,
+        edge_crease: Option<&Bound<'_, PyAny>>,
+        vert_crease: Option<&Bound<'_, PyAny>>,
+        subdiv: (bool, i32, i32, bool, bool, f32),
+        key: u64,
+        attrs: Option<Vec<(String, bool, Bound<'_, PyAny>)>>,
+    ) -> PyResult<usize> {
+        let positions = chunks::<3, f32>(to_vec(py, positions, "positions")?, "positions")?;
+        let corner_vert: Vec<u32> = to_vec::<i32>(py, corner_vert, "corner_vert")?.into_iter().map(|v| v.max(0) as u32).collect();
+        let mut face_off = vec![0u32];
+        for n in to_vec::<i32>(py, face_sizes, "face_sizes")? {
+            let last = *face_off.last().unwrap();
+            face_off.push(last + n.max(0) as u32);
+        }
+        let face_slot: Vec<u32> = to_vec::<i32>(py, face_slot, "face_slot")?.into_iter().map(|v| v.max(0) as u32).collect();
+        let face_smooth: Vec<bool> = to_vec::<i32>(py, face_smooth, "face_smooth")?.into_iter().map(|v| v != 0).collect();
+        let uvs = match uvs {
+            Some(u) => Some(chunks::<2, f32>(to_vec(py, u, "uvs")?, "uvs")?),
+            None => None,
+        };
+        let e: Vec<u32> = to_vec::<i32>(py, edges, "edges")?.into_iter().map(|v| v.max(0) as u32).collect();
+        let edges = chunks::<2, u32>(e, "edges")?;
+        let edge_crease = match edge_crease {
+            Some(c) => to_vec::<f32>(py, c, "edge_crease")?,
+            None => Vec::new(),
+        };
+        let vert_crease = match vert_crease {
+            Some(c) => to_vec::<f32>(py, c, "vert_crease")?,
+            None => Vec::new(),
+        };
+        let mut av = Vec::new();
+        for (name, float2, data) in attrs.unwrap_or_default() {
+            let d = chunks::<4, f32>(to_vec(py, &data, "attrs")?, "attrs")?;
+            av.push((name, float2, d));
+        }
+        let (catmull, uv_smooth, boundary_smooth, use_creases, pixel, size) = subdiv;
+        let adaptive = AdaptiveData {
+            face_off,
+            face_slot,
+            face_smooth,
+            edges,
+            edge_crease,
+            vert_crease,
+            spec: AdaptiveSpec { catmull, uv_smooth, boundary_smooth, use_creases, pixel, size },
+        };
+        let m = MeshData {
+            positions,
+            corner_vert,
+            tri_corners: Vec::new(),
+            corner_normals: Vec::new(),
+            uvs,
+            tri_slot: Vec::new(),
+            tri_flat: Vec::new(),
+            attrs: av,
+            adaptive: Some(adaptive),
+        };
+        self.with(|h| h.add_mesh(m, key).map_err(err))
+    }
+
+    /// 適応的な細分化の細かさを決める視点（ビューポート）: 視点→ワールド行列・投影行列（行優先の 16 個）、
+    /// ニアクリップ、画素数
+    fn set_dicing_view(&self, view_to_world: Vec<f32>, proj: Vec<f32>, clip_start: f32, width: u32, height: u32) -> PyResult<()> {
+        let v = mat16(view_to_world, "view_to_world")?;
+        let p = mat16(proj, "proj")?;
+        self.with(|h| {
+            h.set_dicing_view(&v, &p, clip_start, width, height);
+            Ok(())
+        })
+    }
+
+    /// 適応的な細分化のシーンの設定: Dicing Rate（ビューポートでは Viewport の値）・Max Subdivisions・Offscreen Scale
+    fn set_dicing(&self, rate: f32, max_subdivisions: i32, offscreen_scale: f32) -> PyResult<()> {
+        self.with(|h| {
+            h.set_dicing(rate, max_subdivisions, offscreen_scale);
+            Ok(())
+        })
     }
 
     /// レンダラーの GPU に載っている形状（前に key を付けて渡したもの）を使う。番号を返す

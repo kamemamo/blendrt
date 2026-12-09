@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, texspace_of, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
+    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_METAL_CONDUCTOR, BSDF_METAL_MASK, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -2442,7 +2442,7 @@ struct DispKit<'a> {
 impl DispKit<'_> {
     /// 形状を載せる。pipe があれば、インスタンス inst のスロットのマテリアルで形を動かしてから載せる
     fn upload(&self, pipe: Option<&Pipeline>, sc: &Scene, inst: Option<usize>, g: &crate::scene::Geometry, key: u64, sig: u64) -> Result<NewMesh> {
-        let texspace = texspace_of(g.positions.iter().copied());
+        let texspace = g.texspace();
         let displaced = match (pipe, inst) {
             (Some(p), Some(ii)) => {
                 let t0 = Instant::now();
@@ -2485,7 +2485,7 @@ impl DispKit<'_> {
         let gobjs: Vec<GObject> = if world {
             sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, step, &o.link, o.color)).collect()
         } else {
-            let (tl, tsz) = texspace_of(g.positions.iter().copied());
+            let (tl, tsz) = g.texspace();
             vec![make_object(&inst.matrix, tl, tsz, inst.random, inst.pass_index, g.has_uv, step, &inst.link, inst.color)]
         };
         let device = self.device;

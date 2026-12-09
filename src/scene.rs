@@ -11,10 +11,12 @@ use std::collections::{HashMap, HashSet};
 
 mod boolean;
 mod curves;
+pub mod dice;
 mod links;
 mod mesh;
 mod modifiers;
 mod nodes;
+mod patch;
 pub(crate) use nodes::XYZ_TO_REC709;
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
@@ -636,6 +638,11 @@ pub struct Geometry {
     pub nverts: u32,
     /// 三角形ごとのフラットな面か（空ならすべてスムーズ）
     pub flat: Vec<bool>,
+    /// 適応的な細分化のメッシュのコーナーの、細分化で求めた頂点の法線（段階 26）。形を動かす変位はフラットな面でも
+    /// この向きに動かす（Cycles は細分化したメッシュに頂点の法線だけを持たせる）。NaN か範囲外のコーナーは使わない
+    pub disp_normals: Vec<[f32; 3]>,
+    /// 自動のテクスチャ空間（中心・半径）。None なら頂点の範囲から求める（適応的な細分化では細分化する前の範囲）
+    pub texspace: Option<(V3, V3)>,
 }
 
 /// 形状の属性 1 つ。コーナーごとに [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)）。
@@ -773,6 +780,10 @@ impl Geometry {
     pub fn tri_count(&self) -> usize {
         self.tri_material.len()
     }
+    /// 自動のテクスチャ空間（中心・半径）
+    pub fn texspace(&self) -> (V3, V3) {
+        self.texspace.unwrap_or_else(|| texspace_of(self.positions.iter().copied()))
+    }
 }
 
 impl Scene {
@@ -805,7 +816,7 @@ impl Scene {
         let mut texspaces: HashMap<usize, (V3, V3)> = HashMap::new();
         for inst in &self.instances {
             let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
-            let (tex_loc, tex_size) = *texspaces.entry(inst.mesh).or_insert_with(|| texspace_of(src.positions.iter().copied()));
+            let (tex_loc, tex_size) = *texspaces.entry(inst.mesh).or_insert_with(|| src.texspace());
             let oi = objects.len() as u32;
             objects.push(ObjectInfo {
                 matrix: inst.matrix,
@@ -851,6 +862,13 @@ impl Scene {
                 geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
                 geo.tri_object.push(oi);
                 geo.flat.push(src.flat.get(t).copied().unwrap_or(false));
+                if src.disp_normals.len() > 3 * t {
+                    geo.disp_normals.resize(start + 3 * t, [f32::NAN; 3]);
+                    for k in order {
+                        let n = src.disp_normals[3 * t + k];
+                        geo.disp_normals.push(if n[0].is_nan() { n } else { xn(n) });
+                    }
+                }
             }
             geo.nverts = vbase + if has_verts { src.nverts } else { 0 };
             if !src.attrs.is_empty() || !geo.attrs.is_empty() {
@@ -1093,6 +1111,81 @@ struct Loader<'a> {
     /// 今のフレーム（サブフレーム込み）と 1 秒あたりのフレーム数（Mesh Cache 用）
     frame: f32,
     fps: f32,
+    /// 適応的な細分化の細かさを決めるカメラと設定（段階 26）
+    dicing: Option<Dicing>,
+}
+
+/// 適応的な細分化のモディファイアの設定（サブディビジョンモディファイアの値。列挙は DNA の数）
+#[derive(Clone, Debug)]
+pub struct AdaptiveSpec {
+    /// Catmull-Clark（false ならシンプル）
+    pub catmull: bool,
+    /// UV Smooth（0 None 〜 5 All）
+    pub uv_smooth: i32,
+    /// Boundary Smooth（0 All, 1 Keep Corners）
+    pub boundary_smooth: i32,
+    pub use_creases: bool,
+    /// 画素で測る（false なら物体の長さで測る）
+    pub pixel: bool,
+    /// Pixel Size または Object Edge Length
+    pub size: f32,
+}
+
+/// アドオンから受け取る、細分化する前のメッシュ（ローカル座標。属性はコーナーごと）
+pub struct AdaptiveMeshIn<'a> {
+    pub positions: &'a [V3],
+    /// 面の最初のコーナー（面の数 + 1 個）
+    pub face_off: &'a [u32],
+    pub corner_vert: &'a [u32],
+    pub face_slot: &'a [u32],
+    pub face_smooth: &'a [bool],
+    pub uvs: Option<&'a [[f32; 2]]>,
+    pub attrs: &'a [(String, bool, Vec<[f32; 4]>)],
+    pub edges: &'a [[u32; 2]],
+    /// 辺の折り目（edges と同じ並び。空なら無し）
+    pub edge_crease: &'a [f32],
+    /// 頂点の折り目（空なら無し）
+    pub vert_crease: &'a [f32],
+}
+
+/// アドオンの適応的な細分化: 細分化する前のメッシュを、matrix（ローカル → ワールド）で置いたときの細かさで
+/// 三角形に分け、ローカル座標の形状にする（tri_material はスロット番号）
+pub fn adaptive_geometry(inp: &AdaptiveMeshIn, spec: &AdaptiveSpec, dicing: &Dicing, matrix: &M4) -> Geometry {
+    let mut edge_crease = HashMap::new();
+    for (e, &c) in inp.edges.iter().zip(inp.edge_crease) {
+        if c > 0.0 {
+            edge_crease.insert(mesh::ekey(e[0], e[1]), c);
+        }
+    }
+    let pm = mesh::PolyMesh {
+        pos: inp.positions.to_vec(),
+        face_off: inp.face_off.to_vec(),
+        corner_vert: inp.corner_vert.to_vec(),
+        face_mat: inp.face_slot.to_vec(),
+        face_smooth: inp.face_smooth.to_vec(),
+        uv: inp.uvs.map(|u| u.to_vec()),
+        attrs: inp.attrs.iter().map(|(name, float2, data)| mesh::PAttr { name: name.clone(), float2: *float2, domain: 3, data: data.clone() }).collect(),
+        edge_crease,
+        vert_crease: inp.vert_crease.to_vec(),
+        ..Default::default()
+    };
+    let tess = subdiv::tessellate_adaptive(&pm, &subdiv::Adaptive::new(spec), dicing, matrix);
+    let nslot = inp.face_slot.iter().copied().max().unwrap_or(0) + 1;
+    let slots: Vec<u32> = (0..nslot).collect();
+    let mut geo = Geometry::default();
+    tess.emit(&mut geo, &identity(), &slots, 0);
+    geo.tri_object.clear();
+    geo.has_uv = inp.uvs.is_some();
+    geo.texspace = tess.texspace;
+    geo
+}
+
+/// 適応的な細分化のシーンの設定（Cycles の Dicing Rate・Max Subdivisions と、細かさを決めるカメラ）
+#[derive(Clone)]
+pub struct Dicing {
+    pub camera: dice::DiceCamera,
+    pub rate: f32,
+    pub max_level: i32,
 }
 
 impl<'a> Loader<'a> {
@@ -1120,6 +1213,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         evaluated: HashMap::new(),
         frame: 1.0,
         fps: 24.0,
+        dicing: None,
     };
     if f.version < 405 {
         ld.warn(format!(
@@ -1208,6 +1302,11 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         Some(cam_ob) => (read_camera(&mut ld, &cam_ob)?, true),
         None => (Camera::default_view(), false),
     };
+    ld.dicing = Some(Dicing {
+        camera: dice::DiceCamera::new(&camera, width, height, prop_f("offscreen_dicing_scale", 4.0)),
+        rate: prop_f("dicing_rate", 1.0),
+        max_level: prop_i("max_subdivisions", 12),
+    });
 
     // --- メッシュ・ライト ---
     let mut geo = Geometry::default();
@@ -1330,6 +1429,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
         evaluated: HashMap::new(),
         frame: 1.0,
         fps: 24.0,
+        dicing: None,
     };
     let mut by_name = HashMap::new();
     for ma in f.ids("MA") {
@@ -1985,9 +2085,21 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     if pm.nf() == 0 {
         return None;
     }
+    // 適応的な細分化（段階 26）: 細かさはオブジェクトの行列とカメラで決まるので、ここで三角形に分ける
+    let tess;
+    let pm: &mesh::PolyMesh = match &pm.adaptive {
+        Some(a) => match &ld.dicing {
+            Some(d) => {
+                tess = subdiv::tessellate_adaptive(&pm, a, d, m);
+                &tess
+            }
+            None => &pm,
+        },
+        None => &pm,
+    };
     pm.emit(geo, m, pm.slots.as_deref().unwrap_or(&slots), obj);
     // 自動のテクスチャ空間（モディファイアをかけた後の頂点の範囲。Blender の評価後のメッシュと同じ）
-    let (loc, size) = texspace_of(pm.pos.iter().copied());
+    let (loc, size) = pm.texspace.unwrap_or_else(|| texspace_of(pm.pos.iter().copied()));
     Some((loc, size, pm.uv.is_some()))
 }
 

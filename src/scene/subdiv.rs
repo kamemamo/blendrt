@@ -11,10 +11,50 @@ use super::mesh::{ekey, PAttr, PolyMesh};
 use super::*;
 
 /// OpenSubdiv の「無限に鋭い」
-const INF: f32 = 10.0;
+pub(super) const INF: f32 = 10.0;
 
 const FLAG_USE_CREASE: i32 = 1 << 4;
 const FLAG_RECURSIVE: i32 = 1 << 6; // 立っていれば極限曲面を使わない
+const FLAG_ADAPTIVE: i32 = 1 << 7; // 適応的な細分化（Cycles。一番最後のモディファイアのときだけ）
+
+impl Adaptive {
+    pub fn new(s: &super::AdaptiveSpec) -> Adaptive {
+        let fvar = match s.uv_smooth {
+            0 => FvarMode::All,
+            1 => FvarMode::CornersOnly,
+            2 | 3 => FvarMode::CornersPlus1,
+            4 => FvarMode::Boundaries,
+            _ => FvarMode::None,
+        };
+        Adaptive {
+            catmull: s.catmull,
+            opts: Opts {
+                simple: false,
+                bilinear: false,
+                corners: s.boundary_smooth == 1,
+                fvar,
+                limit: true,
+                creases: s.use_creases,
+                quality: 3,
+                linear_crease: true,
+            },
+            pixel: s.pixel,
+            size: s.size,
+        }
+    }
+}
+
+/// 適応的な細分化（段階 26）の設定
+#[derive(Clone)]
+pub struct Adaptive {
+    /// Catmull-Clark（false ならシンプル = 双一次）
+    pub catmull: bool,
+    pub opts: Opts,
+    /// 画素で測る（false なら物体の長さで測る）
+    pub pixel: bool,
+    /// 画素の大きさ（Pixel Size）または辺の長さ（Object Edge Length）
+    pub size: f32,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Rule {
@@ -24,7 +64,7 @@ enum Rule {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum FvarMode {
+pub(super) enum FvarMode {
     /// すべて線形（UV Smooth = None）
     All,
     CornersOnly,
@@ -34,12 +74,25 @@ enum FvarMode {
     None,
 }
 
-pub fn apply<'a>(_ld: &mut Loader<'a>, md: &View<'a>, pm: &mut PolyMesh, _name: &str) -> bool {
+pub fn apply<'a>(_ld: &mut Loader<'a>, md: &View<'a>, pm: &mut PolyMesh, _name: &str, last: bool) -> bool {
+    let flags = md.i32_or("flags", FLAG_USE_CREASE);
+    if last && flags & FLAG_ADAPTIVE != 0 && pm.nf() > 0 {
+        // Cycles は細分化する前のメッシュを受け取り、自分で三角形に分ける（blender/util.h・mesh.cpp）
+        let pixel = md.i32_or("adaptive_space", 0) == 0;
+        pm.adaptive = Some(Adaptive::new(&super::AdaptiveSpec {
+            catmull: md.i32_or("subdivType", 0) == 0,
+            uv_smooth: md.i32_or("uv_smooth", 4),
+            boundary_smooth: md.i32_or("boundary_smooth", 0),
+            use_creases: flags & FLAG_USE_CREASE != 0,
+            pixel,
+            size: if pixel { md.f32_or("adaptive_pixel_size", 1.0) } else { md.f32_or("adaptive_object_edge_length", 0.01) },
+        }));
+        return true;
+    }
     let levels = md.i32_or("renderLevels", 2).max(0);
     if levels == 0 || pm.nf() == 0 {
         return true;
     }
-    let flags = md.i32_or("flags", FLAG_USE_CREASE);
     // Simple: Blender は元の辺と頂点をすべて無限に鋭くした Catmull-Clark で代用する
     // （BUGGY_SIMPLE_SCHEME_WORKAROUND）。細分化でできた面の内側の辺はなめらかなので、
     // 極限曲面を使うと面の内側がわずかにふくらむ。極限曲面を使わないときは段 1 の一様な細分化を
@@ -61,65 +114,70 @@ pub fn apply<'a>(_ld: &mut Loader<'a>, md: &View<'a>, pm: &mut PolyMesh, _name: 
         limit,
         creases: flags & FLAG_USE_CREASE != 0,
         quality: if simple { 1 } else { md.i32_or("quality", 3).clamp(1, 10) as u32 },
+        linear_crease: false,
     };
     // Blender のレンダーの段数の上限は 11
     subdivide(pm, levels.min(11) as u32, &opts);
     true
 }
 
+#[derive(Clone)]
 pub struct Opts {
     pub simple: bool,
     /// 細分化でできた辺と頂点も無限に鋭くする（すべて線形）
     pub bilinear: bool,
     /// 境界の 1 面だけの頂点を角にする（Keep Corners）
     pub corners: bool,
-    fvar: FvarMode,
+    pub(super) fvar: FvarMode,
     pub limit: bool,
     pub creases: bool,
     /// OpenSubdiv で適応的に細分化する段（Blender の「Quality」）
     pub quality: u32,
+    /// 折り目の鋭さを Cycles の適応的な細分化と同じく 10 × crease にする（Blender の細分化は 10 × crease²）
+    pub linear_crease: bool,
 }
 
 /// 細分化の 1 段ぶんのメッシュ
-struct Level {
-    pos: Vec<V3>,
-    face_off: Vec<u32>,
+#[derive(Default)]
+pub(super) struct Level {
+    pub pos: Vec<V3>,
+    pub face_off: Vec<u32>,
     /// コーナー → 頂点
-    cv: Vec<u32>,
+    pub cv: Vec<u32>,
     /// コーナー → そのコーナーから次のコーナーへの辺
-    ce: Vec<u32>,
-    edges: Vec<[u32; 2]>,
-    esharp: Vec<f32>,
-    vsharp: Vec<f32>,
+    pub ce: Vec<u32>,
+    pub edges: Vec<[u32; 2]>,
+    pub esharp: Vec<f32>,
+    pub vsharp: Vec<f32>,
     /// コーナー → UV の値の番号、値
-    fv: Vec<u32>,
-    fval: Vec<V3>,
+    pub fv: Vec<u32>,
+    pub fval: Vec<V3>,
     /// 線形に補間する属性（点・コーナー）
-    pattrs: Vec<Vec<[f32; 4]>>,
-    cattrs: Vec<Vec<[f32; 4]>>,
+    pub pattrs: Vec<Vec<[f32; 4]>>,
+    pub cattrs: Vec<Vec<[f32; 4]>>,
     /// 面 → 元の面
-    face_src: Vec<u32>,
+    pub face_src: Vec<u32>,
     /// シャープ辺（法線用）
-    esharp_flag: Vec<bool>,
+    pub esharp_flag: Vec<bool>,
 }
 
 /// 段ごとの隣接関係
-struct Adj {
-    corner_face: Vec<u32>,
-    edge_nf: Vec<u32>,
+pub(super) struct Adj {
+    pub corner_face: Vec<u32>,
+    pub edge_nf: Vec<u32>,
     /// 頂点 → 辺（CSR）
-    ve_off: Vec<u32>,
-    ve: Vec<u32>,
+    pub ve_off: Vec<u32>,
+    pub ve: Vec<u32>,
     /// 頂点 → コーナー（CSR）
-    vc_off: Vec<u32>,
-    vc: Vec<u32>,
+    pub vc_off: Vec<u32>,
+    pub vc: Vec<u32>,
 }
 
 impl Level {
-    fn nf(&self) -> usize {
+    pub fn nf(&self) -> usize {
         self.face_off.len() - 1
     }
-    fn face(&self, f: usize) -> std::ops::Range<usize> {
+    pub fn face(&self, f: usize) -> std::ops::Range<usize> {
         self.face_off[f] as usize..self.face_off[f + 1] as usize
     }
     fn next(&self, f: usize, c: usize) -> usize {
@@ -129,7 +187,7 @@ impl Level {
         if c == self.face_off[f] as usize { self.face_off[f + 1] as usize - 1 } else { c - 1 }
     }
 
-    fn adj(&self) -> Adj {
+    pub fn adj(&self) -> Adj {
         let nv = self.pos.len();
         let nc = self.cv.len();
         let mut corner_face = vec![0u32; nc];
@@ -189,6 +247,60 @@ fn classify(n_sharp: usize, vsharp: bool) -> Rule {
 }
 
 pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
+    let mut lv = base_level(pm, o);
+    for _ in 0..levels {
+        lv = refine(&lv, o);
+    }
+    if o.limit {
+        let corners = smooth_corners(&lv, o);
+        let pre = lv.pos.clone();
+        limit(&mut lv, o, levels);
+        // 1 面だけの境界頂点（なめらかな角）: OpenSubdiv は鋭い角のパッチで近似するので、
+        // 極限ではなく Quality の段まで細分化した位置になる
+        for (v, n0, n1) in corners {
+            lv.pos[v] = corner_at_level(pre[v], pre[n0], pre[n1], levels, o.quality);
+        }
+    }
+
+    // --- PolyMesh に戻す ---
+    let face_mat = lv.face_src.iter().map(|&f| pm.face_mat[f as usize]).collect();
+    let face_smooth = lv.face_src.iter().map(|&f| pm.face_smooth[f as usize]).collect();
+    let mut attrs = Vec::new();
+    let (mut pi, mut ci) = (0, 0);
+    for a in &pm.attrs {
+        let data = match a.domain {
+            0 => {
+                pi += 1;
+                lv.pattrs[pi - 1].clone()
+            }
+            3 => {
+                ci += 1;
+                lv.cattrs[ci - 1].clone()
+            }
+            _ => lv.face_src.iter().map(|&f| a.data[f as usize]).collect(),
+        };
+        attrs.push(PAttr { data, ..a.clone() });
+    }
+    let sharp_edge = lv.edges.iter().zip(&lv.esharp_flag).filter(|(_, s)| **s).map(|(e, _)| (e[0], e[1])).collect();
+    let uv = pm.uv.as_ref().map(|_| lv.fv.iter().map(|&id| [lv.fval[id as usize][0], lv.fval[id as usize][1]]).collect());
+    *pm = PolyMesh {
+        pos: lv.pos,
+        face_off: lv.face_off,
+        corner_vert: lv.cv,
+        face_mat,
+        face_smooth,
+        uv,
+        attrs,
+        edge_crease: HashMap::new(),
+        sharp_edge,
+        vert_crease: Vec::new(),
+        slots: pm.slots.take(),
+        ..Default::default()
+    };
+}
+
+/// PolyMesh から細分化の段 0 を作る（辺の鋭さ・頂点の鋭さ・UV の値の番号）
+pub(super) fn base_level(pm: &PolyMesh, o: &Opts) -> Level {
     // --- 段 0 を作る ---
     let nv = pm.nv();
     let mut edge_index: HashMap<(u32, u32), u32> = HashMap::new();
@@ -217,7 +329,7 @@ pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
                 return 0.0;
             }
             let c = pm.edge_crease.get(&(e[0], e[1])).copied().unwrap_or(0.0);
-            (10.0 * c * c).min(INF)
+            if o.linear_crease { (10.0 * c).min(INF) } else { (10.0 * c * c).min(INF) }
         })
         .collect();
     let vsharp: Vec<f32> = (0..nv)
@@ -229,7 +341,7 @@ pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
                 return 0.0;
             }
             let c = pm.vert_crease[v];
-            (10.0 * c * c).min(INF)
+            if o.linear_crease { (10.0 * c).min(INF) } else { (10.0 * c * c).min(INF) }
         })
         .collect();
     let esharp_flag: Vec<bool> = edges.iter().map(|e| pm.sharp_edge.contains(&(e[0], e[1]))).collect();
@@ -279,63 +391,27 @@ pub fn subdivide(pm: &mut PolyMesh, levels: u32, o: &Opts) {
         face_src: (0..pm.nf() as u32).collect(),
         esharp_flag,
     };
-    for _ in 0..levels {
-        lv = refine(&lv, o);
-    }
-    if o.limit {
-        let corners = smooth_corners(&lv, o);
-        let pre = lv.pos.clone();
-        limit(&mut lv, o, levels);
-        // 1 面だけの境界頂点（なめらかな角）: OpenSubdiv は鋭い角のパッチで近似するので、
-        // 極限ではなく Quality の段まで細分化した位置になる
-        for (v, n0, n1) in corners {
-            lv.pos[v] = corner_at_level(pre[v], pre[n0], pre[n1], levels, o.quality);
+    if o.linear_crease && o.creases {
+        // Cycles（osd.cpp）: 辺が 2 本だけの頂点は、2 本の辺の鋭さの小さいほうを頂点の鋭さに足す
+        let a = lv.adj();
+        for v in 0..nv {
+            let es = &a.ve[a.ve_off[v] as usize..a.ve_off[v + 1] as usize];
+            if es.len() == 2 {
+                let s = lv.esharp[es[0] as usize].min(lv.esharp[es[1] as usize]);
+                lv.vsharp[v] = (lv.vsharp[v] + s).min(INF);
+            }
         }
     }
-
-    // --- PolyMesh に戻す ---
-    let face_mat = lv.face_src.iter().map(|&f| pm.face_mat[f as usize]).collect();
-    let face_smooth = lv.face_src.iter().map(|&f| pm.face_smooth[f as usize]).collect();
-    let mut attrs = Vec::new();
-    let (mut pi, mut ci) = (0, 0);
-    for a in &pm.attrs {
-        let data = match a.domain {
-            0 => {
-                pi += 1;
-                lv.pattrs[pi - 1].clone()
-            }
-            3 => {
-                ci += 1;
-                lv.cattrs[ci - 1].clone()
-            }
-            _ => lv.face_src.iter().map(|&f| a.data[f as usize]).collect(),
-        };
-        attrs.push(PAttr { data, ..a.clone() });
-    }
-    let sharp_edge = lv.edges.iter().zip(&lv.esharp_flag).filter(|(_, s)| **s).map(|(e, _)| (e[0], e[1])).collect();
-    let uv = pm.uv.as_ref().map(|_| lv.fv.iter().map(|&id| [lv.fval[id as usize][0], lv.fval[id as usize][1]]).collect());
-    *pm = PolyMesh {
-        pos: lv.pos,
-        face_off: lv.face_off,
-        corner_vert: lv.cv,
-        face_mat,
-        face_smooth,
-        uv,
-        attrs,
-        edge_crease: HashMap::new(),
-        sharp_edge,
-        vert_crease: Vec::new(),
-        slots: pm.slots.take(),
-    };
+    lv
 }
 
 /// 辺の実際の鋭さ（境界・非多様体の辺は無限）
-fn edge_sharpness(lv: &Level, a: &Adj, e: usize) -> f32 {
+pub(super) fn edge_sharpness(lv: &Level, a: &Adj, e: usize) -> f32 {
     if a.edge_nf[e] != 2 { INF } else { lv.esharp[e] }
 }
 
 /// 頂点の実際の鋭さ（孤立辺につながる頂点、Keep Corners の 1 面だけの境界頂点は無限）
-fn vertex_sharpness(lv: &Level, a: &Adj, v: usize, o: &Opts) -> f32 {
+pub(super) fn vertex_sharpness(lv: &Level, a: &Adj, v: usize, o: &Opts) -> f32 {
     let mut s = lv.vsharp[v];
     let edges = &a.ve[a.ve_off[v] as usize..a.ve_off[v + 1] as usize];
     if edges.iter().any(|&e| a.edge_nf[e as usize] == 0) {
@@ -350,7 +426,7 @@ fn vertex_sharpness(lv: &Level, a: &Adj, v: usize, o: &Opts) -> f32 {
     s
 }
 
-fn refine(lv: &Level, o: &Opts) -> Level {
+pub(super) fn refine(lv: &Level, o: &Opts) -> Level {
     let a = lv.adj();
     let nv = lv.pos.len();
     let ne = lv.edges.len();
@@ -914,4 +990,30 @@ fn limit(lv: &mut Level, o: &Opts, levels: u32) {
         }
     }
     lv.fval = new_vals;
+}
+
+/// 適応的な細分化で三角形に分ける（段階 26）。m はオブジェクト → ワールド
+pub fn tessellate_adaptive(pm: &PolyMesh, a: &Adaptive, d: &super::Dicing, m: &M4) -> PolyMesh {
+    let t0 = std::time::Instant::now();
+    let mut base = pm.clone();
+    base.adaptive = None;
+    let patches = super::patch::Patches::build(&base, &a.opts, a.catmull);
+    let t_patch = t0.elapsed().as_secs_f64();
+    let params = super::dice::DiceParams {
+        dicing_rate: if a.pixel { (a.size * d.rate).max(0.1) } else { a.size * d.rate },
+        max_level: d.max_level,
+        camera: if a.pixel { Some((d.camera.clone(), *m)) } else { None },
+    };
+    let out = super::dice::tessellate(&base, &patches, &params);
+    if std::env::var("BLENDRT_VERBOSE").is_ok() {
+        eprintln!(
+            "適応的な細分化: 面 {} → 三角形 {}（パッチの節 {}、パッチ {:.3} 秒、分割 {:.3} 秒）",
+            pm.nf(),
+            out.nf(),
+            patches.num_nodes(),
+            t_patch,
+            t0.elapsed().as_secs_f64() - t_patch
+        );
+    }
+    out
 }

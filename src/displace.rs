@@ -83,6 +83,11 @@ fn vertex_ids(geo: &Geometry) -> (Vec<u32>, usize) {
     (out, nv)
 }
 
+/// 適応的な細分化のメッシュのコーナーなら、細分化で求めた頂点の法線
+fn subd_normal(geo: &Geometry, c: usize) -> Option<V3> {
+    geo.disp_normals.get(c).copied().filter(|n| !n[0].is_nan())
+}
+
 /// 三角形の単位面法線（つぶれた三角形は 0）
 fn face_normal(p: [V3; 3]) -> V3 {
     let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
@@ -167,7 +172,11 @@ pub fn plan(geo: &Geometry, tri_disp: impl Fn(usize) -> Option<TriDisp>) -> Opti
                 continue;
             }
             done[v] = true;
-            let n = if flat(t) && !corner[t] { normalize(vn[v]) } else { geo.normals[c] };
+            let n = match subd_normal(geo, c) {
+                Some(n) => n,
+                None if flat(t) && !corner[t] => normalize(vn[v]),
+                None => geo.normals[c],
+            };
             items.push([t as u32, k as u32, d.prog, d.obj]);
             nrm.push([n[0], n[1], n[2], 0.0]);
             item_vert.push(v as u32);
@@ -198,6 +207,8 @@ pub fn apply(geo: &Geometry, plan: &Plan, offsets: &[V3], has_uv: impl Fn(usize)
         verts: geo.verts.clone(),
         nverts: geo.nverts,
         flat: geo.flat.clone(),
+        disp_normals: geo.disp_normals.clone(),
+        texspace: geo.texspace,
     };
     for c in 0..nc {
         if let Some(d) = off[cv[c] as usize] {
@@ -246,9 +257,10 @@ fn renormal(geo: &Geometry, out: &mut Geometry, plan: &Plan, t0: usize, t1: usiz
     let is_true = |t: usize| plan.tri[t].is_some_and(|d| !d.both);
     let tri_pts = |pos: &[V3], t: usize| [pos[3 * t], pos[3 * t + 1], pos[3 * t + 2]];
     if (t0..t1).any(is_true) {
-        // 頂点の法線だけのメッシュか（すべてスムーズで、頂点ごとに角の法線が同じ）
-        let mut point_domain = (t0..t1).all(|t| !flat(t));
-        if point_domain {
+        // 頂点の法線だけのメッシュか（すべてスムーズで、頂点ごとに角の法線が同じ。適応的な細分化のメッシュも）
+        let subd = subd_normal(geo, c0).is_some();
+        let mut point_domain = subd || (t0..t1).all(|t| !flat(t));
+        if point_domain && !subd {
             let mut first: Vec<Option<V3>> = vec![None; nl];
             for c in c0..c1 {
                 let v = lv(c);
@@ -278,6 +290,15 @@ fn renormal(geo: &Geometry, out: &mut Geometry, plan: &Plan, t0: usize, t1: usiz
                 let v = lv(c);
                 if touched[v] && length(acc[v]) > 0.0 {
                     out.normals[c] = normalize(acc[v]);
+                }
+            }
+            // 適応的な細分化のフラットな面は、動かした後の幾何法線
+            for t in (t0..t1).filter(|&t| flat(t)) {
+                let n = face_normal(tri_pts(&out.positions, t));
+                if length(n) > 0.0 {
+                    for k in 0..3 {
+                        out.normals[3 * t + k] = n;
+                    }
                 }
             }
         } else {

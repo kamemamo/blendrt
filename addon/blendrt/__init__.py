@@ -442,9 +442,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if vp.scene_dirty:
             vp.scene_dirty = False
             try:
+                # 適応的な細分化はこの視点で（操作中に下げた解像度ではなく、ふつうの解像度で）細かさを決める
+                dw, dh = max(1, w * pct // 100), max(1, h * pct // 100)
                 new_scene = export.build_scene(
                     core, depsgraph, vp.tmpdir, rw, rh, settings.viewport_samples,
-                    with_camera=False, cache=vp.cache)
+                    with_camera=False, cache=vp.cache, dicing_view=view + (dw, dh))
             except Exception as e:
                 vp.status = f"エラー: {e}"
                 new_scene = None

@@ -171,6 +171,86 @@ def mesh_arrays(me, attr_names=frozenset(), warnings=None):
     return (pos, corner_vert, tri_corners, normals, uvs, tri_slot), attrs, tri_flat
 
 
+# サブディビジョンの UV Smooth（DNA の数）
+UV_SMOOTH = {
+    "NONE": 0,
+    "PRESERVE_CORNERS": 1,
+    "PRESERVE_CORNERS_AND_JUNCTIONS": 2,
+    "PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE": 3,
+    "PRESERVE_BOUNDARIES": 4,
+    "SMOOTH_ALL": 5,
+}
+
+
+def adaptive_subsurf(ob, preview):
+    """Cycles と同じく、一番最後のモディファイアが適応的な細分化のサブディビジョン（そのモードで有効）なら、
+    そのモディファイア（元データ）"""
+    mods = ob.original.modifiers
+    if not mods:
+        return None
+    md = mods[-1]
+    if md.type != "SUBSURF" or not getattr(md, "use_adaptive_subdivision", False):
+        return None
+    if not (md.show_viewport if preview else md.show_render):
+        return None
+    return md
+
+
+def adaptive_arrays(ob, md, attr_names, warnings):
+    """適応的な細分化のメッシュ（細分化する前の Blender の mesh_base）を blendrt_core.Scene.add_mesh_adaptive の
+    引数にする。取れなければ None"""
+    try:
+        # mesh_base は GeometrySet の持ち物なので、読み終わるまで geo を持っておく
+        geo = ob.evaluated_geometry()
+        me = geo.mesh_base
+    except (AttributeError, RuntimeError):
+        return None
+    if me is None or len(me.polygons) == 0:
+        return None
+    nv, nl, nf, ne = len(me.vertices), len(me.loops), len(me.polygons), len(me.edges)
+    pos = np.empty(nv * 3, np.float32)
+    me.vertices.foreach_get("co", pos)
+    corner_vert = np.empty(nl, np.int32)
+    me.loops.foreach_get("vertex_index", corner_vert)
+    face_sizes = np.empty(nf, np.int32)
+    me.polygons.foreach_get("loop_total", face_sizes)
+    face_slot = np.empty(nf, np.int32)
+    me.polygons.foreach_get("material_index", face_slot)
+    smooth = np.empty(nf, bool)
+    me.polygons.foreach_get("use_smooth", smooth)
+    face_smooth = smooth.astype(np.int32)
+    edges = np.empty(ne * 2, np.int32)
+    me.edges.foreach_get("vertices", edges)
+
+    def crease(name, domain, n):
+        a = me.attributes.get(name)
+        if a is None or a.domain != domain or a.data_type != "FLOAT" or n == 0:
+            return None
+        v = np.empty(n, np.float32)
+        a.data.foreach_get("value", v)
+        return v
+
+    uvs = None
+    layer = next((l for l in me.uv_layers if l.active_render), None) or me.uv_layers.active
+    if layer is not None:
+        uvs = np.empty(nl * 2, np.float32)
+        layer.data.foreach_get("uv", uvs)
+    attrs = mesh_attrs(me, attr_names, corner_vert, warnings)
+    pixel = md.adaptive_space == "PIXEL"
+    subdiv = (
+        md.subdivision_type == "CATMULL_CLARK",
+        UV_SMOOTH.get(md.uv_smooth, 4),
+        1 if md.boundary_smooth == "PRESERVE_CORNERS" else 0,
+        bool(md.use_creases),
+        pixel,
+        float(md.adaptive_pixel_size if pixel else md.adaptive_object_edge_length),
+    )
+    args = (pos, corner_vert, face_sizes, face_slot, face_smooth, uvs, edges,
+            crease("crease_edge", "EDGE", ne), crease("crease_vert", "POINT", nv), subdiv)
+    del geo
+    return ("adaptive", args, attrs)
+
+
 def object_slots(ob):
     """スロットごとのマテリアル（元データ）"""
     return [s.material.original if s.material else None for s in ob.material_slots]
@@ -390,16 +470,29 @@ def instance_cache_key(inst, ob):
     return ("obj", ob.original.name)
 
 
-def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None, lightgroups=False):
+def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None, lightgroups=False,
+                dicing_view=None):
     """depsgraph から blendrt_core.Scene を作る。
 
     cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
+    dicing_view: 適応的な細分化の細かさを決める視点 (視点→ワールド行列, 投影行列, ニアクリップ, 幅, 高さ)（ビューポート用。
+    無ければシーンのカメラ）
     """
     scene = depsgraph.scene
+    preview = depsgraph.mode != "RENDER"
+    cyc = getattr(scene, "cycles", None)
+    # 適応的な細分化の設定（変わったら細分化し直す）
+    dicing = (
+        (float(cyc.preview_dicing_rate if preview else cyc.dicing_rate), int(cyc.max_subdivisions), float(cyc.offscreen_dicing_scale))
+        if cyc is not None else (8.0 if preview else 1.0, 12, 4.0))
     view_layer = depsgraph.view_layer
     # ビューレイヤーのマテリアル・ワールドの上書き
     override = view_layer.material_override
     sc = core.Scene()
+    sc.set_dicing(*dicing)
+    if dicing_view is not None:
+        v2w, proj, clip, dw, dh = dicing_view
+        sc.set_dicing_view(list(v2w), list(proj), clip, dw, dh)
     mesh_ids = {}  # このシーン内でのメッシュ番号
     used = set()
     skipped = {}
@@ -437,18 +530,32 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
         if dkey is None:
             dkey = disp_keys[tuple(slots)] = material_disp_key(slots)
 
+        # 適応的な細分化（Cycles と同じく複製でない実在のオブジェクトだけ）: 細かさはオブジェクトの行列で決まるので、
+        # オブジェクトごとに渡す
+        amd = adaptive_subsurf(ob, preview) if t == "MESH" and not inst.is_instance else None
+        akey = None
+        if amd is not None:
+            akey = (tuple(round(x, 6) for x in flat(inst.matrix_world)), dicing,
+                    amd.subdivision_type, amd.uv_smooth, amd.boundary_smooth, amd.use_creases, amd.adaptive_space,
+                    amd.adaptive_pixel_size, amd.adaptive_object_edge_length)
         # 同じ形状は 1 回だけ渡す。メッシュは評価後のデータ、それ以外は元オブジェクトで見分ける
-        key = (("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)) + (anames, dkey)
+        if amd is not None:
+            key = ("adaptive", ob.original.name, akey, anames, dkey)
+        else:
+            key = (("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)) + (anames, dkey)
         mid = mesh_ids.get(key)
         if mid is None:
             cache_key = instance_cache_key(inst, ob) if cache is not None else None
             if cache_key:
-                cache_key = cache_key + (anames, dkey)
+                cache_key = cache_key + (anames, dkey, akey)
             hit = cache.meshes.get(cache_key) if cache_key else None
             if hit is not None:
                 arrays, uid = hit
             else:
-                if t == "MESH":
+                arrays = adaptive_arrays(ob, amd, anames, attr_warnings) if amd is not None else None
+                if arrays is not None:
+                    pass
+                elif t == "MESH":
                     arrays = mesh_arrays(ob.data, anames, attr_warnings)
                 else:
                     me = ob.to_mesh()
@@ -469,6 +576,8 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
                 mid = uid_mids[uid]  # 複製元と同じ形状（評価後のデータは別物でも中身は同じ）
             elif uid and uid in cache.gpu_keys:
                 mid = sc.add_mesh_ref(uid)
+            elif arrays[0] == "adaptive":
+                mid = sc.add_mesh_adaptive(*arrays[1], key=uid, attrs=arrays[2] or None)
             else:
                 mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None, tri_flat=arrays[2])
             if uid:

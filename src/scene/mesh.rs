@@ -35,6 +35,12 @@ pub struct PolyMesh {
     pub vert_crease: Vec<f32>,
     /// マテリアルスロットの差し替え（ブーリアンでオペランドのマテリアルを足したとき）。None ならオブジェクトのスロット
     pub slots: Option<Vec<u32>>,
+    /// 頂点ごとの法線（ローカル座標）。あればスムーズな面はこれを使う（適応的な細分化のパッチの法線、段階 26）
+    pub vert_normals: Option<Vec<V3>>,
+    /// 自動のテクスチャ空間を求める頂点の範囲（中心・半径）。適応的な細分化では細分化する前のメッシュのもの
+    pub texspace: Option<(V3, V3)>,
+    /// 最後のサブディビジョンを適応的な細分化で行う（細分化する前の形のまま持ち、置くときに三角形に分ける）
+    pub adaptive: Option<super::subdiv::Adaptive>,
 }
 
 pub fn ekey(a: u32, b: u32) -> (u32, u32) {
@@ -274,7 +280,18 @@ impl PolyMesh {
         }
         // 鏡像ではワールドの頂点の並びが逆回りになり、面法線（Newell 法）が内向きになる。三角形分割には並びと
         // 合った向きのまま使い、コーナーの法線は外向きに戻す（三角形の向きも下で戻す）
-        let mut corner_n = self.corner_normals(&wp, &face_n);
+        let mut corner_n = match &self.vert_normals {
+            Some(vn) => {
+                // 法線の変換は余因子行列（逆転置 × 行列式）。鏡像では向きが逆になり、下でまた戻る
+                let (a, b, c) = ([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]);
+                let (bc, ca, ab) = (cross(b, c), cross(c, a), cross(a, b));
+                self.corner_vert.iter().map(|&v| {
+                    let n = vn[v as usize];
+                    normalize(add(add(mul(bc, n[0]), mul(ca, n[1])), mul(ab, n[2])))
+                }).collect()
+            }
+            None => self.corner_normals(&wp, &face_n),
+        };
         if flip {
             for n in &mut corner_n {
                 *n = mul(*n, -1.0);
@@ -282,6 +299,9 @@ impl PolyMesh {
         }
 
         let start = geo.positions.len();
+        if self.vert_normals.is_some() {
+            geo.disp_normals.resize(start, [f32::NAN; 3]);
+        }
         let mut tris: Vec<[usize; 3]> = Vec::new();
         for f in 0..nf {
             let r = self.face(f);
@@ -313,6 +333,9 @@ impl PolyMesh {
                     geo.verts.push(geo.nverts + vi as u32);
                     geo.positions.push(wp[vi]);
                     geo.normals.push(tri_n.unwrap_or(corner_n[c]));
+                    if self.vert_normals.is_some() {
+                        geo.disp_normals.push(corner_n[c]);
+                    }
                     geo.uvs.push(self.uv.as_ref().map(|u| u[c]).unwrap_or([0.0, 0.0]));
                 }
                 geo.tri_material.push(mat);
