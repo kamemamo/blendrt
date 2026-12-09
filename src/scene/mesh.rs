@@ -310,14 +310,17 @@ impl PolyMesh {
                 };
                 for &c in &cs {
                     let vi = self.corner_vert[c] as usize;
+                    geo.verts.push(geo.nverts + vi as u32);
                     geo.positions.push(wp[vi]);
                     geo.normals.push(tri_n.unwrap_or(corner_n[c]));
                     geo.uvs.push(self.uv.as_ref().map(|u| u[c]).unwrap_or([0.0, 0.0]));
                 }
                 geo.tri_material.push(mat);
                 geo.tri_object.push(obj);
+                geo.flat.push(!self.face_smooth[f]);
             }
         }
+        geo.nverts += nv as u32;
         compute_tangents(geo, start, self.uv.is_some());
         // 属性を三角形のコーナーに広げる（上と同じ順に三角形を作り直す）。
         // 属性が無くても append_attrs は呼ぶ（前のオブジェクトの属性をこの範囲まで「無い」で埋める）

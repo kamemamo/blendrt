@@ -62,7 +62,8 @@ pub fn apply<'a>(_ld: &mut Loader<'a>, md: &View<'a>, pm: &mut PolyMesh, _name: 
         creases: flags & FLAG_USE_CREASE != 0,
         quality: if simple { 1 } else { md.i32_or("quality", 3).clamp(1, 10) as u32 },
     };
-    subdivide(pm, levels.min(6) as u32, &opts);
+    // Blender のレンダーの段数の上限は 11
+    subdivide(pm, levels.min(11) as u32, &opts);
     true
 }
 

@@ -294,6 +294,8 @@ struct GMesh {
     ainfo: u64,
     nattr: u32,
     pad: u32,
+    /// 形を動かす前の位置（コーナーごと。段階 25）。動かしていなければ 0
+    orig: u64,
 }
 
 /// シェーダーの `GInstance`: 形状を置く行列とマテリアル
@@ -355,7 +357,7 @@ fn make_pipeline(
     mode: usize,
     feats: Option<u32>,
 ) -> Result<Pipeline> {
-    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）
+    // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）、9 は形を動かす変位（段階 25）
     let name = NSString::from_str(
         [
             "render_prim",
@@ -367,6 +369,7 @@ fn make_pipeline(
             "ghost_prim",
             "ghost_inst",
             "ghost_merged",
+            "displace",
         ][mode],
     );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
@@ -450,6 +453,10 @@ struct GpuMesh {
     texspace: (V3, V3),
     /// UV マップがある（UV パス用）
     has_uv: bool,
+    /// 形を動かす変位（段階 25）の中身の指紋（0 = 動かしていない）
+    disp_sig: u64,
+    /// 動かす前の形状（ビューポートで、マテリアルが変わったときに動かし直す用。最終レンダリングでは持たない）
+    base: Option<std::sync::Arc<crate::scene::Geometry>>,
 }
 
 impl GpuMesh {
@@ -702,6 +709,8 @@ pub struct Renderer {
     ph_dummy: Buf,
     /// 光子の表を空にするパイプライン
     ph_clear: Option<Pipeline>,
+    /// 形を動かす変位のパイプライン（段階 25。使うときに作る）
+    disp_pipe: Option<Pipeline>,
     /// レンズのゴースト（段階 23。描かなければ None）
     ghost: Option<GhostState>,
 }
@@ -896,6 +905,7 @@ impl Renderer {
             ph_dummy,
             ghost: None,
             ph_clear: None,
+            disp_pipe: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.set_scene(sc)?;
@@ -1066,19 +1076,51 @@ impl Renderer {
         let device_rc = self.device.clone();
         let device = &*device_rc;
 
+        // --- 形を動かす変位（段階 25）: マテリアルの変位のプログラムの表と、そのパイプライン ---
+        let dtab = DispTable::new(sc);
+        let disp_pipe = if dtab.any() {
+            if self.disp_pipe.is_none() {
+                self.disp_pipe = Some(make_pipeline(device, &self.library, 9, None)?);
+            }
+            self.disp_pipe.clone()
+        } else {
+            None
+        };
+
+        // --- テクスチャ（マテリアルが変わったときだけ載せ直す。変位でも読むので形状より先に） ---
+        let new_tex = if sc.keep_textures { None } else { Some(upload_textures(device, sc)?) };
+        let tex = match (&new_tex, &self.tex) {
+            (Some(t), _) | (None, Some(t)) => t,
+            (None, None) => bail!("テクスチャがまだ GPU にありません"),
+        };
+
         // --- 形状（新しいものだけ GPU に載せて BLAS を作る） ---
         enum Src {
             Old(usize),
             New(usize),
         }
+        let dk = DispKit {
+            device,
+            queue: &self.queue,
+            tex,
+            uniforms: &self.uniforms,
+            filter: &self.filter,
+            bsdf_tab: &self.bsdf_tab,
+            dummy: &self.ph_dummy,
+            tab: &dtab,
+            keep_base: !self.wait_spec,
+        };
         let mut srcs = Vec::with_capacity(sc.meshes.len());
-        let mut uploads = Vec::new(); // (key, バッファ, 表, 三角形数)
-        for m in &sc.meshes {
+        let mut uploads: Vec<NewMesh> = Vec::new();
+        for (mi, m) in sc.meshes.iter().enumerate() {
+            let inst = sc.instances.iter().position(|i| i.mesh == mi);
+            let sig = match (&disp_pipe, inst) {
+                (Some(_), Some(ii)) => dtab.signature(sc, ii),
+                _ => 0,
+            };
             match &m.geo {
                 Some(g) if g.tri_count() > 0 => {
-                    let (buf, table) = upload_mesh(device, g)?;
-                    let ts = texspace_of(g.positions.iter().copied());
-                    uploads.push((m.key, buf, table, g.tri_count(), (ts, g.has_uv)));
+                    uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| sig != 0), sc, inst, g, m.key, sig)?);
                     srcs.push(Some(Src::New(uploads.len() - 1)));
                 }
                 Some(_) => srcs.push(None),
@@ -1088,19 +1130,39 @@ impl Renderer {
                         .iter()
                         .position(|g| g.key == m.key)
                         .with_context(|| format!("形状 {} が GPU にありません", m.key))?;
-                    srcs.push(Some(Src::Old(j)));
+                    // ビューポート: 変位のマテリアルや置き方が変わったら、持っておいた動かす前の形状から動かし直す
+                    match &self.meshes[j].base {
+                        Some(base) if self.meshes[j].disp_sig != sig => {
+                            let base = base.clone();
+                            uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| sig != 0), sc, inst, &base, m.key, sig)?);
+                            srcs.push(Some(Src::New(uploads.len() - 1)));
+                        }
+                        _ => srcs.push(Some(Src::Old(j))),
+                    }
                 }
             }
         }
         let uploaded = !uploads.is_empty();
         let blas = {
-            let items: Vec<(&Buf, usize)> = uploads.iter().map(|(_, b, _, n, _)| (b, *n)).collect();
+            let items: Vec<(&Buf, usize)> = uploads.iter().map(|u| (&u.buf, u.ntri)).collect();
             build_blas(device, &self.queue, &items)?
         };
         let mut fresh: Vec<Option<GpuMesh>> = uploads
             .into_iter()
             .zip(blas)
-            .map(|((key, buf, table, ntri, (texspace, has_uv)), blas)| Some(GpuMesh { key, ntri, buf, blas, table, texspace, has_uv }))
+            .map(|(u, blas)| {
+                Some(GpuMesh {
+                    key: u.key,
+                    ntri: u.ntri,
+                    buf: u.buf,
+                    blas,
+                    table: u.table,
+                    texspace: u.texspace,
+                    has_uv: u.has_uv,
+                    disp_sig: u.disp_sig,
+                    base: u.base,
+                })
+            })
             .collect();
         // Scene の形状 → GPU の形状番号
         let mut gpu: Vec<GpuMesh> = Vec::new();
@@ -1117,13 +1179,6 @@ impl Renderer {
             mesh_map.push(Some(gpu.len() as u32));
             gpu.push(m);
         }
-
-        // --- テクスチャ（マテリアルが変わったときだけ載せ直す） ---
-        let new_tex = if sc.keep_textures { None } else { Some(upload_textures(device, sc)?) };
-        let tex = match (&new_tex, &self.tex) {
-            (Some(t), _) | (None, Some(t)) => t,
-            (None, None) => bail!("テクスチャがまだ GPU にありません"),
-        };
 
         // --- マテリアル ---
         let (gmats, mat_emit, any_alpha, prog_code, prog_consts) = build_materials(sc, &tex.avg);
@@ -1303,6 +1358,8 @@ impl Renderer {
             .iter()
             .map(|gi| {
                 let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
+                // 形を動かし直した形状は、同じ識別子でも別物（合わせた形状を使い回さない）
+                k.extend_from_slice(&gpu[gi.info[0] as usize].disp_sig.to_le_bytes());
                 k.extend_from_slice(bytes_of(&gi.m));
                 k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
                 k.extend_from_slice(bytes_of(std::slice::from_ref(&gobjs[gi.emit[1] as usize])));
@@ -2196,7 +2253,8 @@ fn new_buffer<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) -> Re
 }
 
 /// 形状を 1 つのバッファ（頂点 | 法線 | UV | 接線 | スロット番号 | 元のオブジェクト）に載せる
-fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometry) -> Result<(Buf, GMesh)> {
+/// orig: 形を動かす前の（位置, 法線）。動かした形状だけ（段階 25。位置の後ろに法線を続けて置く）
+fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometry, orig: Option<(&[[f32; 3]], &[[f32; 3]])>) -> Result<(Buf, GMesh)> {
     let n = g.tri_count();
     let nc = n * 3;
     if g.positions.len() != nc || g.normals.len() != nc || g.uvs.len() != nc || g.tangents.len() != nc {
@@ -2219,6 +2277,12 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
     ];
     if has_src {
         parts.push(bytes_of(&g.tri_object));
+    }
+    let orig = orig.filter(|(p, n)| p.len() == nc && n.len() == nc);
+    let orig_part = parts.len();
+    if let Some((p, n)) = orig {
+        parts.push(bytes_of(p));
+        parts.push(bytes_of(n));
     }
     let head: usize = parts.iter().map(|p| p.len()).sum();
     let pad = [0u8; 16];
@@ -2253,8 +2317,228 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
         ainfo: a + offs[parts.len() - 1],
         nattr: g.attrs.len() as u32,
         pad: 0,
+        orig: if orig.is_some() { a + offs[orig_part] } else { 0 },
     };
     Ok((buf, table))
+}
+
+/// GPU の GInstance（行列と法線の変換）を行列から作る
+fn make_ginst(m: &M4) -> GInstance {
+    let det = determinant3(m);
+    let sgn = if det < 0.0 { -1.0 } else { 1.0 };
+    let c = |r: usize, k: usize| m[k][r];
+    let cof = [
+        [c(1, 1) * c(2, 2) - c(1, 2) * c(2, 1), c(1, 2) * c(2, 0) - c(1, 0) * c(2, 2), c(1, 0) * c(2, 1) - c(1, 1) * c(2, 0)],
+        [c(0, 2) * c(2, 1) - c(0, 1) * c(2, 2), c(0, 0) * c(2, 2) - c(0, 2) * c(2, 0), c(0, 1) * c(2, 0) - c(0, 0) * c(2, 1)],
+        [c(0, 1) * c(1, 2) - c(0, 2) * c(1, 1), c(0, 2) * c(1, 0) - c(0, 0) * c(1, 2), c(0, 0) * c(1, 1) - c(0, 1) * c(1, 0)],
+    ];
+    let mut gi = GInstance::default();
+    for r in 0..3 {
+        gi.m[r] = [m[0][r], m[1][r], m[2][r], m[3][r]];
+        gi.n[r] = [cof[r][0] * sgn, cof[r][1] * sgn, cof[r][2] * sgn, 0.0];
+    }
+    gi.info = [0, 0, 1, (det < 0.0) as u32];
+    gi
+}
+
+/// 形を動かす変位のプログラムの表（段階 25）。マテリアルの描画のプログラムとは別に、変位のものだけを並べる
+struct DispTable {
+    code: Vec<[u32; crate::scene::INST_WORDS]>,
+    consts: Vec<[f32; 4]>,
+    /// プログラムごとに 2 つ: [命令の位置, 長さ, 定数の位置, フラグ | レジスタの数 << 8], [結果のオペランド, 0, 0, 0]
+    progs: Vec<[u32; 4]>,
+    /// マテリアル → (プログラムの番号, Displacement and Bump)
+    mat: Vec<Option<(u32, bool)>>,
+    /// マテリアルごとの変位の指紋
+    hash: Vec<u64>,
+}
+
+impl DispTable {
+    fn new(sc: &Scene) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut t = DispTable { code: Vec::new(), consts: Vec::new(), progs: Vec::new(), mat: Vec::new(), hash: Vec::new() };
+        for m in &sc.materials {
+            match &m.disp {
+                Some(d) => {
+                    let p = &d.prog;
+                    let idx = (t.progs.len() / 2) as u32;
+                    t.progs.push([t.code.len() as u32, p.code.len() as u32, t.consts.len() as u32, p.flags | (p.nregs << 8)]);
+                    t.progs.push([d.out, 0, 0, 0]);
+                    t.code.extend_from_slice(&p.code);
+                    t.consts.extend_from_slice(&p.consts);
+                    t.mat.push(Some((idx, d.both)));
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    bytes_of(&p.code).hash(&mut h);
+                    bytes_of(&p.consts).hash(&mut h);
+                    (d.out, d.both, p.flags, p.nregs).hash(&mut h);
+                    t.hash.push(h.finish());
+                }
+                None => {
+                    t.mat.push(None);
+                    t.hash.push(0);
+                }
+            }
+        }
+        if t.code.is_empty() {
+            t.code.push([0; crate::scene::INST_WORDS]);
+        }
+        if t.consts.is_empty() {
+            t.consts.push([0.0; 4]);
+        }
+        t
+    }
+
+    fn any(&self) -> bool {
+        self.mat.iter().any(Option::is_some)
+    }
+
+    /// インスタンス ii の形状を動かす変位の指紋（0 = 動かさない）。スロットのマテリアルの変位と、評価する
+    /// オブジェクトの行列が同じなら同じ
+    fn signature(&self, sc: &Scene, ii: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let inst = &sc.instances[ii];
+        let mats: Vec<usize> = if inst.materials.is_empty() { vec![0] } else { inst.materials.iter().map(|&k| k as usize).collect() };
+        if !mats.iter().any(|&k| self.mat.get(k).is_some_and(Option::is_some)) {
+            return 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for &k in &mats {
+            self.hash.get(k).copied().unwrap_or(0).hash(&mut h);
+        }
+        bytes_of(&inst.matrix).hash(&mut h);
+        for o in &sc.objects {
+            bytes_of(&o.matrix).hash(&mut h);
+        }
+        h.finish().max(1)
+    }
+}
+
+/// GPU に載せる新しい形状
+struct NewMesh {
+    key: u64,
+    ntri: usize,
+    buf: Buf,
+    table: GMesh,
+    texspace: (V3, V3),
+    has_uv: bool,
+    disp_sig: u64,
+    base: Option<std::sync::Arc<crate::scene::Geometry>>,
+}
+
+/// 形状を GPU に載せる道具（形を動かす変位を含む）
+struct DispKit<'a> {
+    device: &'a ProtocolObject<dyn MTLDevice>,
+    queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+    tex: &'a TexState,
+    uniforms: &'a Uniforms,
+    filter: &'a Buf,
+    bsdf_tab: &'a Buf,
+    dummy: &'a Buf,
+    tab: &'a DispTable,
+    /// 動かす前の形状を持っておく（ビューポート）
+    keep_base: bool,
+}
+
+impl DispKit<'_> {
+    /// 形状を載せる。pipe があれば、インスタンス inst のスロットのマテリアルで形を動かしてから載せる
+    fn upload(&self, pipe: Option<&Pipeline>, sc: &Scene, inst: Option<usize>, g: &crate::scene::Geometry, key: u64, sig: u64) -> Result<NewMesh> {
+        let texspace = texspace_of(g.positions.iter().copied());
+        let displaced = match (pipe, inst) {
+            (Some(p), Some(ii)) => {
+                let t0 = Instant::now();
+                let d = self.displace(p, sc, ii, g)?;
+                if d.is_some() && std::env::var_os("BLENDRT_VERBOSE").is_some() {
+                    eprintln!("形を動かす変位: 三角形 {} 個（{:.3} 秒）", g.tri_count(), t0.elapsed().as_secs_f64());
+                }
+                d
+            }
+            _ => None,
+        };
+        let (buf, table) = match &displaced {
+            Some(d) => upload_mesh(self.device, d, Some((&g.positions, &g.normals)))?,
+            None => upload_mesh(self.device, g, None)?,
+        };
+        let base = (self.keep_base && displaced.is_some()).then(|| std::sync::Arc::new(g.clone()));
+        Ok(NewMesh { key, ntri: g.tri_count(), buf, table, texspace, has_uv: g.has_uv, disp_sig: sig, base })
+    }
+
+    /// 頂点ごとに変位を GPU で評価して、動かした形状を作る。動かす三角形が無ければ None
+    fn displace(&self, pipe: &Pipeline, sc: &Scene, ii: usize, g: &crate::scene::Geometry) -> Result<Option<crate::scene::Geometry>> {
+        use crate::displace::{apply, plan, TriDisp};
+        let inst = &sc.instances[ii];
+        let ntri = g.tri_count();
+        // 展開した形状（ワールド座標、三角形ごとに元のオブジェクト）か、インスタンスで置く形状（ローカル座標）か
+        let world = g.tri_object.len() == ntri;
+        let nmat = sc.materials.len().max(1) as u32;
+        let ns = inst.materials.len();
+        let mat_of = |t: usize| -> usize {
+            let k = if ns == 0 { 0 } else { inst.materials[(g.tri_material[t] as usize).min(ns - 1)] };
+            if k < nmat { k as usize } else { 0 }
+        };
+        let Some(plan) = plan(g, |t| {
+            let (prog, both) = (*self.tab.mat.get(mat_of(t))?)?;
+            Some(TriDisp { prog, both, obj: if world { g.tri_object[t] } else { 0 } })
+        }) else {
+            return Ok(None);
+        };
+        let step = sc.settings.volume_step_rate;
+        let gobjs: Vec<GObject> = if world {
+            sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, step, &o.link, o.color)).collect()
+        } else {
+            let (tl, tsz) = texspace_of(g.positions.iter().copied());
+            vec![make_object(&inst.matrix, tl, tsz, inst.random, inst.pass_index, g.has_uv, step, &inst.link, inst.color)]
+        };
+        let device = self.device;
+        let (mbuf, table) = upload_mesh(device, g, None)?;
+        let n = plan.items.len();
+        let meshes = new_buffer(device, &[table])?;
+        let insts = new_buffer(device, &[make_ginst(&inst.matrix)])?;
+        let objs = new_buffer(device, &gobjs)?;
+        let code = new_buffer(device, &self.tab.code)?;
+        let consts = new_buffer(device, &self.tab.consts)?;
+        let items = new_buffer(device, &plan.items)?;
+        let nrm = new_buffer(device, &plan.nrm)?;
+        let progs = new_buffer(device, &self.tab.progs)?;
+        let out = new_buffer(device, &vec![[0f32; 4]; n.max(1)])?;
+        // シェーダーの Scene の順（変位が読まないものは空のバッファ）
+        let d = self.dummy;
+        let tex = self.tex;
+        let order: [&Buf; 22] = [
+            &meshes, &insts, d, d, &tex.texs, &tex.ldr, &tex.hdr, d, d, d, d, &tex.marg, &tex.cond, &tex.env_pdf, self.filter, &code, &consts, &objs,
+            self.bsdf_tab, d, d, d,
+        ];
+        let mut st = SceneTable::default();
+        for (i, b) in order.iter().enumerate() {
+            st.ptrs[i] = b.gpuAddress();
+        }
+        let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
+        let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
+        enc.setComputePipelineState(pipe);
+        let nn = n as u32;
+        unsafe {
+            enc.setBytes_length_atIndex(NonNull::from(self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            enc.setBytes_length_atIndex(NonNull::from(&st).cast(), std::mem::size_of::<SceneTable>(), 2);
+            enc.setBuffer_offset_atIndex(Some(&items), 0, 3);
+            enc.setBuffer_offset_atIndex(Some(&nrm), 0, 4);
+            enc.setBuffer_offset_atIndex(Some(&progs), 0, 5);
+            enc.setBuffer_offset_atIndex(Some(&out), 0, 6);
+            enc.setBytes_length_atIndex(NonNull::from(&nn).cast(), 4, 7);
+            let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> =
+                order.iter().copied().chain([&mbuf]).map(|b| NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b))).collect();
+            enc.useResources_count_usage(NonNull::new(res.as_mut_ptr()).unwrap(), res.len(), MTLResourceUsage::Read);
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: n.max(1), height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        check_cb(&cb)?;
+        let res = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const [f32; 4], n) };
+        // ワールドの変位を形状の座標へ（Cycles の object_inverse_dir_transform）
+        let inv = crate::scene::invert_affine(&inst.matrix);
+        let offsets: Vec<V3> = res.iter().map(|d| xform_dir(&inv, [d[0], d[1], d[2]])).collect();
+        let has_uv = |t: usize| if world { sc.objects.get(g.tri_object[t] as usize).is_some_and(|o| o.has_uv) } else { g.has_uv };
+        Ok(Some(apply(g, &plan, &offsets, has_uv)))
+    }
 }
 
 fn triangle_descriptor(buf: &Buf, ntri: usize) -> Retained<MTLPrimitiveAccelerationStructureDescriptor> {

@@ -354,9 +354,10 @@ Cycles との差（0〜255 の平均絶対誤差）は CLI と同じです（tes
   float4 で GPU に渡します。点・面・コーナーの属性、float / int / ベクトル / 2D / 色（バイトの色は sRGB から
   リニアに）/ 四元数に対応。名前の空の Color Attribute はメッシュの既定のカラー属性を読みます。
   無い属性は Cycles と同じく 0 になります。Object Info / Attribute の Color・Alpha はオブジェクトの色。
-- **Displacement / Vector Displacement**: マテリアル出力の Displacement につながった高さをバンプとして
-  法線に反映します（Cycles の「Bump Only」と同じ。「Displacement」「Displacement and Bump」も
-  バンプで近似して警告を出します）。
+- **Displacement / Vector Displacement**（段階 25）: マテリアルの Displacement の方法（Cycles と同じ 3 つ）に従います。
+  「Bump Only」は高さをバンプとして法線に反映し、「Displacement Only」は描く前に頂点を本当に動かし、
+  「Displacement and Bump」は動かした上で、残りの細かい凹凸をバンプで足します。細かく動かしたいときは、Cycles と
+  同じくサブディビジョンで先にメッシュを細かくしておきます（レベルの上限は Blender と同じ 11）。
 - **Ambient Occlusion・Bevel**（段階 18）: ノードの実行の中から光線を飛ばします（Cycles の `svm/ao.h`・`svm/bevel.h` の移植）。
   影の光線・光源の発光・ボリュームの中では、Cycles と同じく AO は 1、Bevel は元の法線になります。
 - **Sky Texture・Gabor Texture**（段階 19）: Sky は 4 つのモデル（Preetham・Hosek-Wilkie・Single Scattering・
@@ -426,6 +427,7 @@ src/
                           射出瞳の範囲・明るさの正規化（段階 21）、反射防止膜の反射率（単層・3 層）とゴーストの確かめる用の
                           計算（段階 23・24）
   diffraction.rs          絞りの回折（段階 24）: 絞りのフーリエ変換・画素で積分した点像の核・FFT のたたみ込み
+  displace.rs             形を動かす変位（段階 25）: 頂点ごとに評価する点を選び、動かした後の法線とタンジェントを作り直す
   shaders/pathtrace.metal パストレーサー本体（MSL、約 1,400 行）
   shaders/nodes.metal     ノード実行器と、Cycles のシェーダーノードの移植（約 1,300 行）
   denoise.rs              OIDN（dlopen）と À-Trous
@@ -451,6 +453,7 @@ scenes/
   make_mix_scene.py       Mix / Add Shader の検証用シーン（18 個の球）
   make_caustics_scene.py  コースティクスの光子の検証用シーン（ガラスの球と金属の輪、光源 5 種類）
   make_lens_scene.py      レンズの設計とゴーストの検証用シーン（画面の中の太陽・夜の街灯・黒い空の光源だけ）
+  make_disp_scene.py      形を動かす変位の検証用シーン（細かく分けた平面・UV の球・フラットな立方体・トーラス・円柱・バンプの球）
   render_cycles.py        Cycles で参考画像を出し、時間を測る
 examples/
   dump_geo.rs             CLI が組み立てた三角形の角（位置・UV・法線）を書き出す（モディファイアの検証用）
@@ -539,7 +542,7 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 
 | モディファイア | 対応しているもの |
 |---|---|
-| サブディビジョンサーフェス | Catmull-Clark とシンプル、レンダーのレベル、Quality、Use Limit Surface、辺と頂点の折り目、境界の Keep Corners、UV Smooth の全種類 |
+| サブディビジョンサーフェス | Catmull-Clark とシンプル、レンダーのレベル（上限は Blender と同じ 11）、Quality、Use Limit Surface、辺と頂点の折り目、境界の Keep Corners、UV Smooth の全種類 |
 | ミラー | 3 軸、二等分（Bisect）とその向きの反転、ミラーオブジェクト、結合、UV の反転 |
 | 配列 | 個数・長さ指定、一定・相対・オブジェクトのオフセット、結合（最初と最後の結合も） |
 | ソリッド化 | シンプルモード: オフセット、均等な厚み、高品質な法線、リム、反転、角度のクランプ、折り目、マテリアルのずらし |
@@ -585,7 +588,7 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
 | テクスチャ | Noise（1〜4D、fBM / Multifractal / Hybrid / Ridged / Hetero Terrain、Distortion）、Voronoi（2D / 3D、F1 / F2 / Smooth F1 / 辺までの距離 / 球の半径、4 種類の距離）、Gradient、Checker、Wave、Magic、White Noise、Brick、Image（任意の座標で）、Gabor（2D / 3D、Value / Phase / Intensity）、Sky（Preetham / Hosek-Wilkie / Single Scattering / Multiple Scattering） |
 | 色・値 | Mix（Float / Vector / Color の全合成モード）、MixRGB、Math（全演算）、Vector Math（全演算）、Map Range（Float / Vector、4 種類の補間）、Clamp、Color Ramp、RGB / Vector / Float Curves、Separate / Combine（XYZ・Color・RGB・HSV）、RGB to BW、Invert、Hue/Saturation、Bright/Contrast、Gamma、Blackbody、Wavelength、Vector Rotate、Vector Transform、Light Falloff |
 | 座標・情報 | Texture Coordinate（Generated / Normal / UV / Object（別オブジェクト基準も）/ Camera / Reflection）、UV Map、Mapping、Geometry、Object Info（Location / Color / Alpha / Random）、Light Path、Fresnel、Layer Weight、Attribute（ジオメトリ）、Color Attribute、Camera Data、Tangent、Wireframe |
-| 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプとして） |
+| 法線 | Bump（高さを 3 点で評価）、Normal Map、Normal、マテリアル出力の Displacement / Vector Displacement（バンプ、または形を動かす。段階 25） |
 | 光線を飛ばす | Ambient Occlusion（Color / AO、Inside・Only Local、Distance 0 はワールドの AO の距離）、Bevel（Radius・Samples・Normal） |
 | シェーダー | Mix Shader の係数が場所で変わる場合（足し合わせる BSDF の重みを点ごとに求める）、Emission の強さが場所で変わる場合 |
 
@@ -600,8 +603,11 @@ CLI は .blend に保存された評価前のメッシュを読むので、描�
   バッファの後ろに並べます（属性ごとに `[k][コーナー]`）。名前は FNV-1a のハッシュで持ち、GPU は当たった
   三角形の 3 コーナーの値を重心座標で補間します。CLI は .blend の属性（5.x の AttributeStorage と 4.x の
   CustomData の両方）を、アドオンは `Mesh.attributes` を `foreach_get` で読みます。辺の属性は未対応（警告）。
-- **Displacement**: 高さを 3 回（その点・x 方向・y 方向）コンパイルし、Bump ノードと同じ計算で法線を
-  作って、表面のノードより前に法線を置き換えます（`OP_SETN`）。表面のノードが読む Normal はこの法線です。
+- **Displacement**: 「Bump Only」と「Displacement and Bump」では、高さを 3 回（その点・x 方向・y 方向）コンパイルし、
+  Bump ノードと同じ計算で法線を作って、表面のノードより前に法線を置き換えます（`OP_SETN`）。表面のノードが読む Normal は
+  この法線です。「Displacement Only」と「Displacement and Bump」では、Displacement の入力（ワールド空間の移動量）を
+  別のプログラムにもコンパイルし、描く前に頂点ごとに 1 回実行して形を動かします（7 章）。「Displacement and Bump」の
+  バンプの高さは、Cycles の `svm_node_enter_bump_eval` と同じく動かす前の位置と法線で評価します（`OP_UNDISP`）。
 - **Ambient Occlusion**（`OP_AO`）: Cycles の `svm_ao` と同じく、法線のまわりの余弦分布で Samples 本の光線を
   Distance まで飛ばし、当たらなかった割合を返します（Inside は法線を裏返す。Only Local は同じオブジェクトだけを数え、
   Metal の `intersection_query` で候補の三角形を全部見る）。Distance が 0 でつながっていなければ、ワールドの
@@ -711,6 +717,29 @@ M3 以降は GPU のレイトレーシングハードウェアがそのまま効
   ちょうどの版ができたら、すべての機能を入れた版も裏で作っておきます。後で機能が増えたとき（霧を入れたなど）は、
   ちょうどの版ができるまでその版で描き続け、できたら切り替えます。最初の 1 枚だけは、ちょうどの版ができるのを待ちます。
 - Metal はコンパイルした結果をディスクに取っておくので、2 回目からはほぼ待ちません。
+
+### 形を動かす変位（段階 25、`src/displace.rs`・シェーダーの `displace`）
+
+Cycles の `mesh_displace.cpp` と同じ手順で、BLAS を作る前にメッシュの頂点を動かします。
+
+1. 変位のあるマテリアル（方法が Displacement か Displacement and Bump）の三角形の頂点ごとに、最初に見つかった
+   三角形の角を評価する点にします（Cycles と同じ。同じ頂点はいつも同じ量だけ動くので、継ぎ目で割れない）。
+   頂点の番号は CLI の多角形のメッシュ・アドオンの `corner_vert` から取ります。
+2. GPU のカーネル `displace` が、その点（重心座標が角、法線は角の法線、視線は法線の向き）でマテリアルの変位の
+   プログラムを実行して、ワールド空間の移動量を返します。ノードの実行器は描くときと同じものです（光線を飛ばす AO・
+   Bevel は当たらない扱い）。値が有限でなければ 0 にします。
+3. CPU で移動量をオブジェクト空間に戻して頂点を動かし、法線を作り直します。頂点の法線だけのメッシュ（すべてスムーズで、
+   頂点ごとに角の法線が同じ）は動かした後の単位面法線の和、角の法線を持つメッシュは Cycles の
+   `apply_corner_normal_delta` と同じく「角の法線 + 頂点の法線の変わった分」、フラットな面は面の法線です。
+   Displacement and Bump だけのメッシュはスムーズな法線を作り直しません（Cycles と同じ）。最後に MikkTSpace で
+   タンジェントを作り直します。
+4. 動かす前の位置と法線をメッシュのバッファの後ろに残します。Generated のテクスチャ座標・Geometry の Tangent・
+   Displacement and Bump のバンプは、Cycles の `ATTR_STD_POSITION_UNDISPLACED` と同じくこの位置を使います。
+
+- インスタンスで共有するメッシュは、最初のインスタンスの行列とオブジェクトで 1 回だけ動かします（Cycles も同じ）。
+- 速さ: 9 万三角形で 0.03 秒、215 万三角形（細分化のレベル 10）で 0.81 秒。変位のあるマテリアルが無ければ何もしません。
+- レンダープレビューでは、動かす前の形状を残しておき、変位のノード・オブジェクトの行列が変わったときに GPU で
+  動かし直します（形状は送り直さない）。マテリアルの方法を切り替えたときは、アドオンが形状を送り直します。
 
 ### サンプリング
 Owen スクランブル付き Sobol（Burley 2020 のハッシュ法）。次元ごとに独立にスクランブルするので
@@ -1367,6 +1396,30 @@ studiolights の HDRI（1024×512）で照らして比べました（512 spp・�
 - 時間: 4096×2048 のマップを作る分、準備が 0.05 秒増え（test 0.06 → 0.10 秒、heavy 0.11 → 0.16 秒）、描画は
   大きくなった表を引く分 1〜2% 遅くなりました（test 2.83 → 2.86 秒、heavy 3.60 → 3.67 秒）。
 
+形を動かす変位（段階 25）は、`scenes/make_disp_scene.py` の 6 つの物体（1280×720・256 spp・デノイズあり）を Cycles 5.3 と
+比べました。細かく分けた平面（シンプル レベル 7、Generated のノイズで、色も同じノイズ）・UV の球（UV の波）・フラットな
+立方体（ボロノイ、Displacement and Bump）・トーラス（Vector Displacement、オブジェクト空間）・スムーズな側面とフラットな
+ふたの円柱（角の法線を持つメッシュ、Wave のリング）・バンプだけの球です。
+
+| | 全体 | 平面 | UV の球 | 立方体（Both） | トーラス | 円柱 | バンプの球 |
+|---|---|---|---|---|---|---|---|
+| CLI | 0.69 | 0.53 | 0.78 | 1.36 | 0.51 | 5.05 | 0.64 |
+| アドオンの F12 | 0.24 | 0.29 | 0.56 | 0.53 | 0.38 | 0.65 | 0.48 |
+
+（0〜255 の平均絶対誤差）
+
+- CLI の円柱だけ差が大きいのは変位ではなく、CLI が作るふたの形の違いです（10 章のシンプルな細分化の n 角形）。
+  同じ円柱をバンプだけにすると CLI でも 0.71 で、アドオン（Blender が作った形をそのまま受け取る）は変位でも 0.65 です。
+- 立方体の Displacement and Bump は、バンプを動かす前の位置だけで評価していたときは 8.16 でした。Cycles は動かす前の
+  法線も使う（`primitive_normal_set_undisplaced`）のに合わせて 1.36 になりました。
+- 細分化のレベルの上限を 6 から Blender と同じ 11 にしました（平面のレベル 7 が 6 で止まり、Cycles より粗くなっていた）。
+- 時間: CLI の合計 3.69 秒（読み込み 0.04 秒、変位 0.03 秒）、Cycles 3.9 秒（2 回目）。
+- レンダープレビュー: 変位のノードの値を変えて GPU で動かし直した絵が、作り直したレンダラーの絵とビット単位で同じ。
+- 変位を使わない参照シーン（test・features・nodes・nodes2・bsdf・mix・mods・heavy とレンズの場面 2 つ）は段階 24 と
+  ビット単位で同じ絵で、heavy の描画の時間も同じ（3.69 秒）。nodes2 の Bump Only の Displacement も同じです。
+
+![左: Cycles / 中: blendrt（CLI）/ 右: blendrt（アドオンの F12）。手前の円柱のふたは CLI だけ形が少し違う](docs/disp_compare.png)
+
 レンズの設計データで描くカメラ（段階 21）は Cycles に無いので、解析の値・薄いレンズのカメラとの比べ・物理的に
 決まる値で確かめました（960×540、デノイズなし）。
 
@@ -1486,7 +1539,9 @@ studiolights の HDRI（1024×512）で照らして比べました（512 spp・�
     凸として扱うので、わずかにへこんだ所の頂点が無くなることがあります（実ファイルで 0.1 mm ほど）。
     Blender の結果にある細く縮退した面は出ないことがあります。
   - サブディビジョン: 半端な折り目（crease が 1 未満）が Quality の段より後まで残る所と、シンプルで四角形でない面は、
-    位置が近似です（検証用シーンで最大 0.04 と 0.009。大きさ 2 ほどの物体で）。
+    位置が近似です（検証用シーンで最大 0.04 と 0.009。大きさ 2 ほどの物体で）。シンプルで Use Limit Surface がオンの
+    n 角形は、中心（n 本の鋭い辺が集まる頂点）のまわりで Blender の OpenSubdiv のパッチの近似とずれます（半径 1 の
+    8 角形をレベル 2 で 0.09、変位の検証用の円柱のふたで 0.06）。
   - ソリッド化の Complex モード・頂点グループ・「Only Rim」、配列のカーブに合わせる・キャップ、溶接の Connected モード、
     Mesh Cache の軸の変換と Integrate。
 - CLI ではカーブ・テキスト・メタボールも未対応（アドオンでは描ける）。ポイントクラウド・ボリュームのオブジェクト
@@ -1501,7 +1556,9 @@ studiolights の HDRI（1024×512）で照らして比べました（512 spp・�
 - Bevel のサンプル数が少ない（8 本の既定など）と、鋭いハイライトが Cycles と少し違う所に出ることがあります。平均の
   法線は Cycles と同じですが、Cycles は本数ぶんの乱数を層別した列から引くので、1 サンプルの法線のばらつき方が違うためです
   （64 本ならそろう）。
-- Displacement は本当に形を動かさず、いつもバンプとして扱う。Attribute ノードのオブジェクト・ビューレイヤーの種類は
+- Displacement（段階 25）: 適応的な細分化（Adaptive Subdivision・Dicing Rate）は未対応で、メッシュの頂点だけを動かします
+  （細かくしたいときはサブディビジョンのレベルで）。Displacement and Bump のバンプは動かす前の位置で評価します（Cycles と同じ）。
+- Attribute ノードのオブジェクト・ビューレイヤーの種類は
   オブジェクトの色（`color`）だけ。Tangent の UV マップは描画に使う UV だけ。
 - Mix / Add Shader で足し合わせる BSDF は 1 つのマテリアルで 8 個まで。超えたら、その Mix Shader はパラメータを混ぜて
   1 つの BSDF にする近似になります（警告を出す）。Add Shader で足した BSDF のアルファは、片方のものだけを使います。
@@ -1549,7 +1606,7 @@ studiolights の HDRI（1024×512）で照らして比べました（512 spp・�
 
 - 凸でないオペランドのブーリアン（CLI）
 - ノードプログラムのあるマテリアルを並べ替えて評価する（分岐の待ちを減らす）
-- 本当に形を動かす Displacement（サブディビジョンとあわせて）
+- 適応的な細分化（Adaptive Subdivision）と、Displacement の細かさを画面の大きさで決める（Dicing Rate）
 - ビューポートでも、しばらく動かないオブジェクトは 1 つの BLAS にまとめる（インスタンス AS の遅さを減らす）
 - ウィンドウを開いてプログレッシブ表示
 

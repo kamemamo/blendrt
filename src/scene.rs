@@ -126,6 +126,8 @@ pub struct Material {
     pub normal: Option<u32>,
     /// 場所で変わる入力（Input::Reg）を求めるノードプログラム
     pub prog: Option<Prog>,
+    /// 形を動かす変位（段階 25。Displacement Only / Displacement and Bump）。None = 動かさない
+    pub disp: Option<DispProg>,
     /// パスインデックス（Material Index パス用）
     pub pass_index: u32,
     /// 分散（アッベ数の逆数。Principled / Glass の Dispersion）
@@ -262,6 +264,7 @@ impl Default for Material {
             normal_strength: 1.0,
             normal: None,
             prog: None,
+            disp: None,
             pass_index: 0,
             dispersion: 0.0,
             sss: Subsurface::default(),
@@ -283,6 +286,16 @@ impl Default for Material {
             bump_correction: true,
         }
     }
+}
+
+/// 形を動かす変位を求めるプログラム（段階 25）。頂点ごとに 1 回評価し、変位のベクトル（ワールド座標）を out に得る
+#[derive(Clone, Debug)]
+pub struct DispProg {
+    pub prog: Prog,
+    /// 変位のベクトルのオペランド（レジスタか定数）
+    pub out: u32,
+    /// Displacement and Bump（形を動かしたうえで、変位をバンプとしても足す）
+    pub both: bool,
 }
 
 pub const EMISSION_SAMPLING_NONE: u8 = 0;
@@ -370,6 +383,7 @@ impl Material {
             normal_strength: l(a.normal_strength, b.normal_strength),
             normal: if t < 0.5 { a.normal } else { b.normal },
             prog: None,
+            disp: None,
             pass_index: a.pass_index,
             dispersion: l(a.dispersion, b.dispersion),
             sss: {
@@ -601,7 +615,7 @@ pub struct WorldVolume {
     pub anisotropy: f32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Geometry {
     /// 頂点（三角形のコーナーごと）
     pub positions: Vec<[f32; 3]>,
@@ -615,6 +629,13 @@ pub struct Geometry {
     pub has_uv: bool,
     /// Attribute / Color Attribute ノードが読む属性（コーナーごと）
     pub attrs: Vec<GeoAttr>,
+    /// コーナーごとの頂点の番号（形を動かす変位で、同じ頂点のコーナーを同じだけ動かすため）。
+    /// 長さが合わなければ、位置が同じコーナーを同じ頂点とみなす
+    pub verts: Vec<u32>,
+    /// 頂点の番号の数（verts の最大 + 1。次のオブジェクトの番号の始まり）
+    pub nverts: u32,
+    /// 三角形ごとのフラットな面か（空ならすべてスムーズ）
+    pub flat: Vec<bool>,
 }
 
 /// 形状の属性 1 つ。コーナーごとに [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)）。
@@ -810,10 +831,14 @@ impl Scene {
             let xn = |n: V3| -> V3 { normalize(mul(std::array::from_fn(|r| cof[r][0] * n[0] + cof[r][1] * n[1] + cof[r][2] * n[2]), sgn)) };
             let ns = inst.materials.len().max(1);
             let start = geo.positions.len();
+            // 頂点の番号はインスタンスごとにずらす（番号が無い形状は、位置で同じ頂点とみなす印として MAX）
+            let has_verts = src.verts.len() == src.positions.len();
+            let vbase = geo.nverts;
             for t in 0..src.tri_count() {
                 let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
                 for k in order {
                     let i = 3 * t + k;
+                    geo.verts.push(if has_verts { vbase + src.verts[i] } else { u32::MAX });
                     geo.positions.push(xform_point(m, src.positions[i]));
                     geo.normals.push(xn(src.normals[i]));
                     geo.uvs.push(src.uvs[i]);
@@ -825,7 +850,9 @@ impl Scene {
                 let slot = (src.tri_material[t] as usize).min(ns - 1);
                 geo.tri_material.push(inst.materials.get(slot).copied().unwrap_or(0));
                 geo.tri_object.push(oi);
+                geo.flat.push(src.flat.get(t).copied().unwrap_or(false));
             }
+            geo.nverts = vbase + if has_verts { src.nverts } else { 0 };
             if !src.attrs.is_empty() || !geo.attrs.is_empty() {
                 let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
                 let new = src
@@ -2779,9 +2806,11 @@ fn read_material_nodes<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
         if let Some(out) = g.output_node(&["ShaderNodeOutputMaterial"]) {
             let mut cx = Cx::new(ld, g);
             let has_volume = cx.linked(0, &out, "Volume");
-            // 変位はバンプとして描く（Cycles の bump_from_displacement）。サーフェスより先に法線を書き換える
-            let disp_n = if cx.linked(0, &out, "Displacement") && cx.linked(0, &out, "Surface") {
-                displacement_bump(&mut cx, &out, ma)
+            // displacement_method: 0 バンプのみ, 1 変位のみ, 2 両方。バンプのみと両方は、変位をバンプとしても描く
+            // （Cycles の bump_from_displacement）。サーフェスより先に法線を書き換える
+            let method = ma.i32_or("displacement_method", 0);
+            let disp_n = if cx.linked(0, &out, "Displacement") && cx.linked(0, &out, "Surface") && method != 1 {
+                displacement_bump(&mut cx, &out, method == 2)
             } else {
                 None
             };
@@ -2806,6 +2835,10 @@ fn read_material_nodes<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
                 }
             }
             finish_program(cx, &mut m, &ma.id_name());
+            // 形を動かす変位（段階 25）: 頂点ごとに評価するプログラムを別に作る
+            if method == 1 || method == 2 {
+                m.disp = read_displacement(ld, &nt, &ma.id_name(), method == 2, &mut m.attrs);
+            }
             if has_volume {
                 // ボリュームは別のプログラムにする（場所ごとに何度も評価するので、サーフェスの命令を含めない）
                 let g2 = Graph::new(&nt);
@@ -2830,14 +2863,11 @@ fn read_material_nodes<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
 
 /// マテリアル出力の Displacement をバンプにする（Cycles の ShaderGraph::bump_from_displacement）。
 /// 3 点（その点・少しずらした 2 点）で変位を法線方向の高さにし、Bump（距離 1、強さ 1）で法線を作って
-/// シェーディング法線を書き換える命令を出す。法線のオペランドを返す
-fn displacement_bump<'a>(cx: &mut Cx<'a, '_>, out: &View<'a>, ma: &View<'a>) -> Option<u32> {
-    // displacement_method: 0 バンプのみ, 1 変位のみ, 2 両方
-    match ma.i32_or("displacement_method", 0) {
-        1 => cx.warn(format!("マテリアル「{}」: 変位（Displacement Only）は未対応です（バンプで近似します）", ma.id_name())),
-        2 => cx.warn(format!("マテリアル「{}」: 変位とバンプ（Displacement and Bump）はバンプだけで近似します", ma.id_name())),
-        _ => {}
-    }
+/// シェーディング法線を書き換える命令を出す。法線のオペランドを返す。
+/// undisplaced: 形を動かしたうえでのバンプ（Displacement and Bump）。Cycles の svm_node_enter_bump_eval と同じく、
+/// バンプの評価の間は位置（と微分）を動かす前の面のものにする
+fn displacement_bump<'a>(cx: &mut Cx<'a, '_>, out: &View<'a>, undisplaced: bool) -> Option<u32> {
+    let enter = undisplaced.then(|| cx.b.emit_op(nodes::OP_UNDISP, 1, &[]));
     let mut h = [0u32; 3];
     for (v, hv) in h.iter_mut().enumerate() {
         cx.variant = v as u8;
@@ -2856,11 +2886,42 @@ fn displacement_bump<'a>(cx: &mut Cx<'a, '_>, out: &View<'a>, ma: &View<'a>) -> 
     let fw = cx.b.kf(0.1);
     cx.b.flags |= PROG_BUMP;
     let bn = cx.b.emit_op(nodes::OP_BUMP, 0, &[one, one, fw, h[0], h[1], h[2], nin]);
+    if let Some(e) = enter {
+        // 法線を書き換える前に位置を戻す（命令は出した順に実行される）
+        cx.b.keep(e);
+        let leave = cx.b.emit_op(nodes::OP_UNDISP, 0, &[bn]);
+        cx.b.keep(leave);
+    }
     let setn = cx.b.emit_op(nodes::OP_SETN, 0, &[bn]);
     cx.b.keep(setn);
     // サーフェスのノードは書き換えた法線で計算し直す
     cx.reset_memo();
     Some(setn)
+}
+
+/// 形を動かす変位のプログラム（段階 25）。マテリアル出力の Displacement を、頂点の位置・法線・UV で評価して
+/// 変位のベクトル（ワールド座標）を出す（Cycles の SHADER_EVAL_DISPLACE）。読む属性は attrs に足す
+fn read_displacement<'a>(ld: &mut Loader<'a>, nt: &View<'a>, name: &str, both: bool, attrs: &mut Vec<String>) -> Option<DispProg> {
+    let g = Graph::new(nt);
+    let out = g.output_node(&["ShaderNodeOutputMaterial"])?;
+    let mut cx = Cx::new(ld, g);
+    if !cx.linked(0, &out, "Displacement") {
+        return None;
+    }
+    let d = cx.inp(0, &out, "Displacement", Ty::V);
+    let Cx { ld, b, attrs: da, .. } = cx;
+    for a in da {
+        if !attrs.contains(&a) {
+            attrs.push(a);
+        }
+    }
+    match b.finish(&[d]) {
+        Some((prog, phys)) => Some(DispProg { prog, out: nodes::remap(d, &phys), both }),
+        None => {
+            ld.warn(format!("マテリアル「{name}」の変位のノードが複雑すぎて GPU で評価できません（形を動かしません）"));
+            None
+        }
+    }
 }
 
 /// DNA のサブサーフェスの方式（3 Christensen-Burley, 4 旧ランダムウォーク, 5 肌, 6 ランダムウォーク）

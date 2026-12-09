@@ -68,6 +68,26 @@ def material_attr_names(materials):
     return frozenset(out)
 
 
+def material_disp_key(materials):
+    """マテリアルの並びのうち、形を動かす変位（段階 25）を使うものの印。変わったら形状を送り直す
+    （動かすかどうかが変わると、レンダラーは動かす前の形状を持っていないことがある）"""
+    out = []
+    for m in materials:
+        method = None
+        if m is not None and m.node_tree is not None:
+            method = getattr(m, "displacement_method", None)
+            if method is None and hasattr(m, "cycles"):
+                method = getattr(m.cycles, "displacement_method", None)
+            if method not in ("DISPLACEMENT", "BOTH"):
+                method = None
+            else:
+                outs = [n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
+                if not any(o.inputs["Displacement"].is_linked for o in outs):
+                    method = None
+        out.append(method)
+    return tuple(out)
+
+
 def mesh_attrs(me, names, corner_vert, warnings):
     """属性をコーナーごとの float4 にして (名前, float2, 配列) の並びにする"""
     if not names:
@@ -389,6 +409,7 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     linked = set()  # ライトリンクを渡したオブジェクト
     groups = {g.name: i + 1 for i, g in enumerate(getattr(view_layer, "lightgroups", []))}
     attr_names = {}  # スロットのマテリアルの並び → 読む属性の名前
+    disp_keys = {}  # スロットのマテリアルの並び → 形を動かす変位の印
     attr_warnings = []
 
     for inst in depsgraph.object_instances:
@@ -412,14 +433,17 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
         anames = attr_names.get(tuple(slots))
         if anames is None:
             anames = attr_names[tuple(slots)] = material_attr_names(slots)
+        dkey = disp_keys.get(tuple(slots))
+        if dkey is None:
+            dkey = disp_keys[tuple(slots)] = material_disp_key(slots)
 
         # 同じ形状は 1 回だけ渡す。メッシュは評価後のデータ、それ以外は元オブジェクトで見分ける
-        key = (("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)) + (anames,)
+        key = (("mesh", ob.data.as_pointer()) if t == "MESH" else ("obj", ob.original.name)) + (anames, dkey)
         mid = mesh_ids.get(key)
         if mid is None:
             cache_key = instance_cache_key(inst, ob) if cache is not None else None
             if cache_key:
-                cache_key = cache_key + (anames,)
+                cache_key = cache_key + (anames, dkey)
             hit = cache.meshes.get(cache_key) if cache_key else None
             if hit is not None:
                 arrays, uid = hit

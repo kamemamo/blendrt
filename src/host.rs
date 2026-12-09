@@ -438,12 +438,15 @@ fn mesh_geometry(me: &MeshData) -> Geometry {
         };
         for &corner in tc {
             let corner = corner as usize;
+            geo.verts.push(me.corner_vert[corner]);
             geo.positions.push(me.positions[me.corner_vert[corner] as usize]);
             geo.normals.push(tri_n.unwrap_or_else(|| normalize(me.corner_normals[corner])));
             geo.uvs.push(me.uvs.as_ref().map(|u| u[corner]).unwrap_or([0.0, 0.0]));
         }
         geo.tri_material.push(me.tri_slot[t]);
+        geo.flat.push(me.tri_flat.get(t).copied().unwrap_or(false));
     }
+    geo.nverts = me.positions.len() as u32;
     compute_tangents(&mut geo, 0, me.uvs.is_some());
     geo.has_uv = me.uvs.is_some();
     geo.attrs = me

@@ -25,7 +25,7 @@ enum NodeOp : uint {
     OP_FRESNEL = 31, OP_LAYERW = 32, OP_BUMP = 33, OP_NORMALMAP = 34,
     OP_ATTR = 35, OP_VROT = 36, OP_VXFORM = 37, OP_BLACKBODY = 38, OP_LUT = 39, OP_LFALLOFF = 40,
     OP_CAMDATA = 41, OP_SETN = 42, OP_DISP = 43, OP_VDISP = 44, OP_CURVES = 45, OP_TANGENT = 46,
-    OP_WIRE = 47, OP_AO = 48, OP_BEVEL = 49, OP_SKY = 50, OP_GABOR = 51,
+    OP_WIRE = 47, OP_AO = 48, OP_BEVEL = 49, OP_SKY = 50, OP_GABOR = 51, OP_UNDISP = 52,
 };
 
 // ノードが読む、シェーディングする点の情報
@@ -1165,6 +1165,34 @@ inline void tri_corners(constant Scene& S, thread const ShadeCtx& C, thread floa
     }
 }
 
+// 三角形の重心座標 b の点（ワールド）。P は形状のコーナーごとの位置（今の位置か、形を動かす前の位置）。
+// make_hit と同じく、角をワールドに移してから補間する
+inline float3 tri_point(constant Scene& S, thread const ShadeCtx& C, device const packed_float3* P, float2 b) {
+    float3 co[3];
+    for (uint k = 0; k < 3u; k++) {
+        float3 p = float3(P[3u * C.tri + k]);
+        if (C.xf != 0u) {
+            device const GInstance& I = S.insts[C.inst];
+            float4 q = float4(p, 1.0f);
+            p = float3(dot(I.m0, q), dot(I.m1, q), dot(I.m2, q));
+        }
+        co[k] = p;
+    }
+    return co[0] * (1.0f - b.x - b.y) + co[1] * b.x + co[2] * b.y;
+}
+
+// Generated 座標に使う位置: 形を動かした形状では動かす前の位置（Cycles の Generated は動かす前の頂点の属性）
+inline float3 nd_orig_pos(constant Scene& S, thread const ShadeCtx& C, uint variant) {
+    if (C.tri != 0xffffffffu) {
+        device const GMesh& M = S.meshes[C.mesh];
+        if (M.orig != nullptr) {
+            float2 b = C.bary + (variant == 1u ? C.dbx : variant == 2u ? C.dby : float2(0.0f));
+            return tri_point(S, C, M.orig, b);
+        }
+    }
+    return nd_pos(C, variant);
+}
+
 // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）ための道具。NoTrace はレイを飛ばせない所（影レイ・光源の
 // サンプル・ボリューム）で使い、Cycles と同じく AO = 1、Bevel = シェーディング法線にする（Cycles もこれらの評価では
 // KERNEL_FEATURE_NODE_RAYTRACE を外す）。レイを飛ばせる版（NodeTrace）は交差の関数の後で定義する
@@ -1306,7 +1334,7 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
                 float3 P = nd_pos(C, variant);
                 float3 v = 0.0f;
                 switch (kind) {
-                    case 0: v = obj_point(O, P) * O.gmul.xyz - O.gsub.xyz; break;
+                    case 0: v = obj_point(O, nd_orig_pos(S, C, variant)) * O.gmul.xyz - O.gsub.xyz; break;
                     case 1: v = obj_normal(O, C.N); break;
                     case 2: v = float3(nd_uv(C, variant), 0.0f); break;
                     case 3: {
@@ -1337,7 +1365,7 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
                     case 1: r = float4(C.N, 0.0f); break;
                     case 2: {
                         // Generated の Z 軸まわりの接線（primitive_tangent）
-                        float3 g = obj_point(O, C.P) * O.gmul.xyz - O.gsub.xyz;
+                        float3 g = obj_point(O, nd_orig_pos(S, C, 0u)) * O.gmul.xyz - O.gsub.xyz;
                         float3 t = float3(-(g.y - 0.5f), g.x - 0.5f, 0.0f);
                         t = O.m0.xyz * t.x + O.m1.xyz * t.y + O.m2.xyz * t.z;
                         t = float3(dot(O.i0.xyz, t), dot(O.i1.xyz, t), dot(O.i2.xyz, t));
@@ -1584,6 +1612,37 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
             case OP_CAMDATA: {
                 float3 v = cam_dir(U, C.P - U.cam_pos.xyz);
                 r = mode == 0u ? float4(normalize(v), 0.0f) : mode == 1u ? float4(v.z) : float4(length(v));
+                break;
+            }
+            case OP_UNDISP: {
+                // 形を動かした面のバンプ（Displacement and Bump）: 入る（mode 1）と位置と微分を動かす前の面のものに、
+                // 出る（mode 0）と今の面のものに戻す（Cycles の svm_node_enter_bump_eval / leave_bump_eval）
+                if (C.tri != 0xffffffffu) {
+                    device const GMesh& M = S.meshes[C.mesh];
+                    if (M.orig != nullptr) {
+                        device const packed_float3* src = mode == 1u ? M.orig : M.pos;
+                        float3 p = tri_point(S, C, src, C.bary);
+                        if (any(C.dbx != 0.0f) || any(C.dby != 0.0f)) {
+                            C.dPdx = tri_point(S, C, src, C.bary + C.dbx) - p;
+                            C.dPdy = tri_point(S, C, src, C.bary + C.dby) - p;
+                        }
+                        C.P = p;
+                        if (mode == 1u) {
+                            // 法線も動かす前の面のもの（primitive_normal_set_undisplaced。フラットな面は動かす前の三角形の
+                            // 面法線を角の法線に入れてある）。出るときは戻さない（バンプの結果で書き換える）
+                            device const packed_float3* on = M.orig + 3u * M.ntri;
+                            float2 b = C.bary;
+                            float3 n = float3(on[3u * C.tri]) * (1.0f - b.x - b.y) + float3(on[3u * C.tri + 1u]) * b.x + float3(on[3u * C.tri + 2u]) * b.y;
+                            if (C.xf != 0u) {
+                                device const GInstance& I = S.insts[C.inst];
+                                n = float3(dot(I.n0.xyz, n), dot(I.n1.xyz, n), dot(I.n2.xyz, n));
+                            }
+                            float ln = length(n);
+                            if (ln > 0.0f && isfinite(ln)) C.N = C.backfacing != 0u ? -n / ln : n / ln;
+                        }
+                    }
+                }
+                r = 0.0f;
                 break;
             }
             case OP_SETN: {

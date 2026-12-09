@@ -180,6 +180,7 @@ struct GMesh {
     device const uint2*         ainfo;  // 属性ごとの（名前のハッシュ, bit0 float2）
     uint nattr;
     uint pad;
+    device const packed_float3* orig;   // 形を動かす前の位置（コーナーごと。段階 25）と、その後ろに法線。動かしていなければ null
 };
 
 // Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -5046,4 +5047,62 @@ kernel void ghost_merged(uint id [[thread_position_in_grid]], constant Uniforms&
                          primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
                          device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]]) {
     ghost_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, acc, src);
+}
+
+// ---------------------------------------------------------------------------
+// 形を動かす変位（段階 25）: 頂点ごとにマテリアル出力の Displacement を評価する（Cycles の SHADER_EVAL_DISPLACE と
+// shader_setup_from_displace）。頂点は、その頂点を使う最初の（変位のマテリアルの）三角形の角で評価する。
+// Scene の meshes[0] は動かす前の形状、insts[0] はそれを置くオブジェクトの行列、objects は Object Info などが読む
+// オブジェクト。items: x 三角形, y 角（0..2）, z プログラムの番号, w オブジェクトの番号。
+// nrm: 評価に使う法線（形状の座標。スムーズな面は角の法線、フラットな面は頂点の法線）。
+// progs: プログラムごとに [命令の位置・長さ・定数の位置・フラグ, (結果のオペランド, 0, 0, 0)]。
+// out: 変位のベクトル（ワールド）
+// ---------------------------------------------------------------------------
+kernel void displace(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]], constant Scene& S [[buffer(2)]],
+                     device const uint4* items [[buffer(3)]], device const float4* nrm [[buffer(4)]],
+                     device const uint4* progs [[buffer(5)]], device float4* out [[buffer(6)]], constant uint& n [[buffer(7)]]) {
+    if (id >= n) return;
+    uint4 it = items[id];
+    uint4 prog = progs[2u * it.z];
+    uint res = progs[2u * it.z + 1u].x;
+    device const GMesh& M = S.meshes[0];
+    device const GInstance& I = S.insts[0];
+    uint t = it.x, k = it.y;
+    float3 p[3];
+    for (uint j = 0; j < 3u; j++) p[j] = xf_point<true>(I, float3(M.pos[3u * t + j]));
+    // 幾何法線（鏡像のオブジェクトでは裏返す。triangle_point_normal）
+    float3 ng = cross(p[1] - p[0], p[2] - p[0]);
+    if ((I.info.w & 1u) != 0u) ng = -ng;
+    float lg = length(ng);
+    ng = lg > 0.0f ? ng / lg : float3(0.0f, 0.0f, 1.0f);
+    float3 nn = xf_normal<true>(I, nrm[id].xyz);
+    float ln = length(nn);
+    nn = ln > 0.0f ? nn / ln : ng;
+    ShadeCtx C;
+    C.P = p[k];
+    C.N = nn; C.Ng = ng; C.Ns = nn;
+    // 視点への向きは無い（Cycles は wi = N にする）
+    C.I = nn;
+    float4 tl = M.tan[3u * t + k];
+    float3 tw = xf_dir<true>(I, tl.xyz);
+    float lt = length(tw);
+    C.T = float4(lt > 0.0f ? tw / lt : float3(1.0f, 0.0f, 0.0f), (I.info.w & 1u) != 0u ? -tl.w : tl.w);
+    C.uv = M.uv[3u * t + k];
+    C.dPdx = 0.0f; C.dPdy = 0.0f; C.duvdx = 0.0f; C.duvdy = 0.0f;
+    C.obj = it.w;
+    C.backfacing = 0u;
+    C.path = 0u;
+    C.ray_length = 0.0f;
+    C.depth = 0u;
+    C.trans_depth = 0u;
+    C.foot = 0.0f;
+    C.inst = 0u; C.mesh = 0u; C.tri = t; C.xf = 1u;
+    C.bary = k == 1u ? float2(1.0f, 0.0f) : k == 2u ? float2(0.0f, 1.0f) : float2(0.0f);
+    C.dbx = 0.0f; C.dby = 0.0f;
+    float4 R[MAX_REGS];
+    for (uint j = 0; j < MAX_REGS; j++) R[j] = 0.0f;
+    NoTrace tr;
+    run_prog(S, U, C, prog, R, tr);
+    float3 d = nd_fetch(R, S.prog_consts + prog.z, res).xyz;
+    out[id] = float4(all(isfinite(d)) ? d : float3(0.0f), 0.0f);
 }

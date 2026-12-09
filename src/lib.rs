@@ -6,6 +6,7 @@ pub mod blend;
 pub mod bsdf_tables;
 pub mod denoise;
 pub mod diffraction;
+pub mod displace;
 pub mod effects;
 pub mod host;
 pub mod lens;

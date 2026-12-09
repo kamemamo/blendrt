@@ -66,6 +66,8 @@ pub const OP_AO: u32 = 48;
 pub const OP_BEVEL: u32 = 49;
 pub const OP_SKY: u32 = 50;
 pub const OP_GABOR: u32 = 51;
+/// 形を動かした面で、バンプの評価の間だけ位置を動かす前の位置にする（mode 1 入る, 0 出る。段階 25）
+pub const OP_UNDISP: u32 = 52;
 
 /// GPU のレジスタ数
 pub const MAX_REGS: usize = 32;
