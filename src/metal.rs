@@ -1252,7 +1252,9 @@ impl Renderer {
         let mut emit_pow: Vec<f32> = Vec::new();
         let mut emit_area: Vec<f32> = Vec::new();
         let mut emit_pdf: Vec<f32> = Vec::new();
-        let mut emit_tri: Vec<([V3; 3], V3, u64)> = Vec::new();
+        // 発光三角形: 頂点（ワールド）, 発光の見積もり, 照らすライトセット, 光源としてサンプルする面の向き
+        // （両面なら None、片面ならその面の法線の向き）
+        let mut emit_tri: Vec<([V3; 3], V3, u64, Option<V3>)> = Vec::new();
         for (ii, gi) in ginsts.iter_mut().enumerate() {
             if gi.info[3] & 2 != 0 {
                 continue; // 合わせた形状（発光はメンバーのほうで数える）
@@ -1285,7 +1287,15 @@ impl Renderer {
                 // ライトリンクで照らすセット
                 let ob = srcs.map(|s| s[t]).unwrap_or(gi.emit[1]) as usize;
                 let lm = f.gobjs.get(ob).map(|o| o.mask[0] as u64 | (o.mask[1] as u64) << 32).unwrap_or(u64::MAX);
-                emit_tri.push(([p0, p1, p2], e, lm));
+                // 片面だけサンプルする（Emission Sampling が Front か Back）なら、その面の向き。
+                // 鏡像のインスタンスは三角形の向きが裏返るので戻す（シェーダーの make_hit と同じ）
+                let sides = (f.gmats[k as usize].tex1[3] >> 3) & 3;
+                let face = (sides != 3).then(|| {
+                    let n = cross(sub(p1, p0), sub(p2, p0));
+                    let flip = (gi.info[3] & 1 != 0) != (sides == 2);
+                    if flip { mul(n, -1.0) } else { n }
+                });
+                emit_tri.push(([p0, p1, p2], e, lm, face));
             }
         }
         let total: f64 = emit_pow.iter().map(|&p| p as f64).sum();
@@ -1324,13 +1334,18 @@ impl Renderer {
                 }
             }
             let n_light_prims = prims.len();
-            for (k, (v, e, lm)) in emit_tri.iter().enumerate() {
+            for (k, (v, e, lm, face)) in emit_tri.iter().enumerate() {
                 let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
                 let area = 0.5 * length(n);
                 let energy = (e[0] + e[1] + e[2]) / 3.0 * area;
                 if energy > 0.0 {
-                    // 両面で光る: 面の中の向きを軸にして theta_o = π/2
-                    let c = lighttree::cone(sub(v[0], v[1]), std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+                    use std::f32::consts::FRAC_PI_2;
+                    // 両面をサンプルする: 面の中の向きを軸にして theta_o = π/2。
+                    // 片面だけ: その面の法線を軸にして theta_o = 0（Cycles と同じ）
+                    let c = match face {
+                        None => lighttree::cone(sub(v[0], v[1]), FRAC_PI_2, FRAC_PI_2),
+                        Some(d) => lighttree::cone(*d, 0.0, FRAC_PI_2),
+                    };
                     prims.push(lighttree::Prim::new(v, c, energy, *lm, TRI_BIT | k as u32));
                 }
             }
@@ -2065,13 +2080,16 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         } else {
             m.emission_estimate()
         };
-        let emissive = m.emission_strength > 0.0 && (emission[0] + emission[1] + emission[2]) > 0.0;
+        // 光源としてサンプルする面（Emission Sampling）。どちらの面もサンプルしないものは発光三角形の表に入れない
+        // （当たったときの発光は数える）
+        let sides = m.emission_sides();
+        let emissive = m.emission_strength > 0.0 && (emission[0] + emission[1] + emission[2]) > 0.0 && sides != 0;
         let mut flags = 0;
         if has_alpha {
             flags |= 1;
         }
         if emissive {
-            flags |= 2;
+            flags |= 2 | (sides as i32) << 3;
         }
         // 光源として選ぶ確率に使う発光の見積もり（テクスチャは平均色、ノードは強さだけ）
         emit.push(emissive.then(|| {

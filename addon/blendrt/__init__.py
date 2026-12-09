@@ -721,6 +721,23 @@ class MATERIAL_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
         draw_node_view(self.layout, context.material, "ShaderNodeOutputMaterial", "Volume")
 
 
+class MATERIAL_PT_blendrt_settings(BlendrtPanel, bpy.types.Panel):
+    bl_label = "設定"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and hasattr(mat, "cycles") and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        # Cycles の設定をそのまま使う（光る面を光源としてサンプルするか。Auto は発光が弱ければしない）
+        layout.prop(context.material.cycles, "emission_sampling")
+
+
 class WORLD_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
     bl_label = "ボリューム"
     bl_context = "world"
@@ -1015,6 +1032,7 @@ classes = (
     WORLD_PT_blendrt_lightgroup,
     MATERIAL_PT_blendrt_surface,
     MATERIAL_PT_blendrt_volume,
+    MATERIAL_PT_blendrt_settings,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

@@ -74,7 +74,8 @@ struct GMaterial {
     float4 p1;          // x コートラフネス, y コート IOR, z シーン, w ノーマル強さ
     float4 emission;    // rgb 発光（色×強さ）
     int4   tex0;        // ベースカラー, メタリック, ラフネス, アルファ のテクスチャ番号（-1 なし）
-    int4   tex1;        // 発光, ノーマルマップ, パスインデックス, フラグ(bit0 アルファあり, bit1 発光, bit2 aniso・film・sheen を使う)
+    int4   tex1;        // 発光, ノーマルマップ, パスインデックス, フラグ(bit0 アルファあり, bit1 発光, bit2 aniso・film・sheen を使う,
+                        //   bit3 表を光源としてサンプルする, bit4 裏をサンプルする（Emission Sampling）)
     int4   chan;        // 上の 4 つのテクスチャチャンネル（0 カラー, 1 アルファ）
     uint4  reg0;        // ノードプログラムの値（0xffffffff = 使わない）: ベースカラー, メタリック, ラフネス, アルファ
     uint4  reg1;        // 発光, 法線, 透過, -
@@ -1671,6 +1672,9 @@ struct VolStack {
     uint n;
     uint obj[4];
     uint mat[4];
+    // 影レイが通り抜けてよいアルファの面の数（Cycles と同じく、透明バウンスの上限 − パスのここまでの透明バウンス。
+    // 超えたら影にする）。ボリュームとは関係ないが、影レイを出す所へいつも一緒に渡すのでここに持つ
+    uint thit;
 };
 
 inline uint obj_of(constant Scene& S, uint inst, uint tri) {
@@ -1945,6 +1949,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
     VolStack st = vs;
     float uj = vols ? ray_jitter(o, d) : 0.0f;
     float3 tr = 1.0f;
+    uint nhit = 0;   // 通り抜けたアルファの面の数
     for (uint i = 0; i < 16u; i++) {
         auto res = isect.intersect(r, accel);
         if (vols) {
@@ -1963,6 +1968,7 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
         bool vonly = (vf & 8u) != 0u ||
                      (!all(sm == 0xffffffffu) && !mask_has(sm, s.objects[obj_of(s, id.x, id.y)].link.y));
         if (!vonly && (m.tex1.w & 1) == 0) return 0.0f;
+        if (!vonly && ++nhit > vs.thit) return 0.0f;   // 通り抜けてよい数を超えた
         Hit h = make_hit<Inst>(s, id.x, id.y, res.triangle_barycentric_coord);
         if (!vonly) {
             float op;
@@ -2510,6 +2516,13 @@ inline bool emit_tri_point(constant Scene& S, uint k, float3 x, float2 ub, threa
     ts.inst = et.x;
     ts.tri = t;
     if (!(ln > 0.0f)) return false;
+    // Emission Sampling が片面だけなら、x がサンプルしない面の側にあるときは光源として選ばない（Cycles と同じ。
+    // その面に BSDF の光線で当たったときは MIS をかけずに数える）
+    uint sides = (uint(S.mats[tri_material(S, EI, EM, t)].tex1.w) >> 3) & 3u;
+    if (sides != 3u) {
+        float3 Nf = (Inst && (EI.info.w & 1u) != 0u) ? -N : N;   // 鏡像のインスタンスは向きを戻す
+        if ((sides & (dot(Nf, q0 - x) > 0.0f ? 2u : 1u)) == 0u) return false;
+    }
     float bu, bv;   // q1・q2 の重み
     if (tri_use_solid_angle(q0, q1, q2, x)) {
         // Arvo, "Stratified Sampling of Spherical Triangles"（Cycles と同じ手順）
@@ -3132,6 +3145,7 @@ inline void render_impl(
     float3 L = 0.0f;
     VolStack vs;            // いま中にいるボリューム
     vs.n = 0u;
+    vs.thit = U.misc.x;
     if (FC_VOL && U.vol.y != 0u && !blocked) {
         // カメラが入っているボリューム: Cycles と同じく、カメラの位置から +Z 向きに光線を飛ばし、
         // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
@@ -3172,6 +3186,9 @@ inline void render_impl(
     // バウンスの上限に届いた（Cycles の PATH_RAY_TERMINATE_AFTER_TRANSPARENT）: この光線の先では発光・光源・背景と
     // 透明な面の通り抜けだけを数えて終える（光源サンプリングの MIS の相手になる、反射で当たる側を落とさない）
     bool term_after = false;
+    // 透明バウンスの上限の回数めに通り抜けた（Cycles の PATH_RAY_TERMINATE_ON_NEXT_SURFACE）: 次の面では発光だけを
+    // 数えて終える（その面のアルファで通り抜けることも、データパスを取ることもしない）
+    bool term_next = false;
     uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
@@ -3420,6 +3437,7 @@ inline void render_impl(
         uint vfl = FC_VOL ? vol_flags(S, h.mat) : 0u;
         if ((vfl & 8u) != 0u) {
             // ボリュームだけの面: 出入りを記録して通り抜ける（Cycles と同じく透明バウンスには数えない）
+            if (term_next) { term = 9; break; }
             vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
             ro = offset_ray(h.p, dot(rd, h.ng) > 0.0f ? h.ng : -h.ng);
             continue;
@@ -3438,7 +3456,7 @@ inline void render_impl(
         bool has_alpha = FC_ALPHA && (gm.tex1.w & 1) != 0;
 
         // データパス（Cycles と同じく、カメラから透明な面だけを抜けてきた最初の十分に不透明な面で取る）
-        if (data_on && bounce == 0u) {
+        if (data_on && bounce == 0u && !term_next) {
             float op = has_alpha ? sf.opacity : 1.0f;
             float3 dp = h.p - U.cam_pos.xyz;
             float zd = dot(dp, U.cam_fwd.xyz);
@@ -3480,11 +3498,12 @@ inline void render_impl(
         if (has_alpha) {
             float2 ua = sp.next();
             if (ua.x >= sf.opacity) {
-                if (rr_kill) { term = 6; break; }
+                if (rr_kill || term_next) { term = 6; break; }
                 thr /= q_rr;
                 last_transp = true;
                 ntr++;
-                if (ntr > U.misc.x) break;
+                if (ntr >= U.misc.x) term_next = true;
+                vs.thit = U.misc.x > ntr ? U.misc.x - ntr : 0u;
                 if ((vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
                 ro = offset_ray(h.p, dot(rd, h.ng) > 0.0f ? h.ng : -h.ng);
                 continue;
@@ -3504,7 +3523,10 @@ inline void render_impl(
         }
         if (FC_EMIT && max3(sf.emission) > 0.0f && direct_w > 0.0f && em_on) {
             float w = 1.0f;
-            if (prev_pdf > 0.0f) {
+            // 当たった面を光源としてサンプルしていなければ（Emission Sampling）、MIS をかけずにそのまま数える
+            uint e_sides = (uint(gm.tex1.w) >> 3) & 3u;
+            bool e_mis = (e_sides & (dot(rd, h.ng) > 0.0f ? 2u : 1u)) != 0u;
+            if (prev_pdf > 0.0f && e_mis) {
                 // 光源サンプリングと同じ選び方の pdf（立体角か面積か）× 三角形を選ぶ確率
                 device const GInstance& HI = S.insts[h.inst];
                 device const GMesh& HM = S.meshes[HI.info.x];
@@ -3526,7 +3548,7 @@ inline void render_impl(
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, ce);
         }
 
-        if (term_after) { term = 9; break; }
+        if (term_after || term_next) { term = 9; break; }
         if (rr_kill) { term = 6; break; }
         thr /= q_rr;
         last_transp = false;

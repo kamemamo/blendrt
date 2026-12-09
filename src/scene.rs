@@ -157,6 +157,8 @@ pub struct Material {
     /// Mix / Add Shader で足し合わせる BSDF（Cycles のクロージャ）。空なら自分自身が 1 つの BSDF。
     /// 葉があるとき、このマテリアル自身の値で使うのはアルファ・発光・ボリューム・パスインデックスだけ
     pub leaves: Vec<Leaf>,
+    /// Cycles の Emission Sampling（EMISSION_SAMPLING_*: 0 None, 1 Auto, 2 Front, 3 Back, 4 Front & Back）
+    pub emission_sampling: u8,
 }
 
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
@@ -260,11 +262,46 @@ impl Default for Material {
             conductor_n: [0.0; 3],
             conductor_k: [0.0; 3],
             leaves: Vec::new(),
+            emission_sampling: EMISSION_SAMPLING_AUTO,
         }
     }
 }
 
+pub const EMISSION_SAMPLING_NONE: u8 = 0;
+pub const EMISSION_SAMPLING_AUTO: u8 = 1;
+pub const EMISSION_SAMPLING_FRONT: u8 = 2;
+pub const EMISSION_SAMPLING_BACK: u8 = 3;
+pub const EMISSION_SAMPLING_FRONT_BACK: u8 = 4;
+
 impl Material {
+    /// 光源としてサンプルする面（bit0 表, bit1 裏。0 = 光源としてサンプルしない）。
+    /// Auto は Cycles と同じく、発光の見積もり（色 × 強さ。色がテクスチャやノードならその色を 1 とみなす）の
+    /// RGB の最大が 0.5 を超えるときだけ両面をサンプルする（Mix Shader は係数を掛け、Add Shader は足したもの）
+    pub fn emission_sides(&self) -> u8 {
+        let c = match self.emission_color {
+            Input::Const(v) => [v[0], v[1], v[2]],
+            _ => [1.0; 3],
+        };
+        let est = mul(c, self.emission_strength);
+        let mx = est[0].max(est[1]).max(est[2]);
+        if !(mx > 0.0) {
+            return 0;
+        }
+        match self.emission_sampling {
+            EMISSION_SAMPLING_NONE => 0,
+            EMISSION_SAMPLING_FRONT => 1,
+            EMISSION_SAMPLING_BACK => 2,
+            EMISSION_SAMPLING_FRONT_BACK => 3,
+            _ => {
+                if mx > 0.5 {
+                    3
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     /// 発光の大まかな強さ（メッシュライトの選択確率に使う）
     pub fn emission_estimate(&self) -> V3 {
         let c = self.emission_color.color();
@@ -345,6 +382,7 @@ impl Material {
             conductor_n: lv(a.conductor_n, b.conductor_n),
             conductor_k: lv(a.conductor_k, b.conductor_k),
             leaves: Vec::new(),
+            emission_sampling: EMISSION_SAMPLING_AUTO,
         }
     }
 }
@@ -1102,7 +1140,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
-/// Scene の Cycles 設定（IDProperty "cycles"）を数値として読む
+/// Scene・Material などの Cycles 設定（IDProperty "cycles"）を数値として読む（既定値のままのものは入っていない）
 fn cycles_props(sc: &View) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     let Some(id) = sc.sub("id") else { return out };
@@ -2467,6 +2505,15 @@ fn shader_is<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, id
 }
 
 fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
+    let mut m = read_material_nodes(ld, ma);
+    // Emission Sampling（Cycles の設定。既定は Auto）
+    if let Some(v) = cycles_props(ma).get("emission_sampling") {
+        m.emission_sampling = (*v as i64).clamp(0, 4) as u8;
+    }
+    m
+}
+
+fn read_material_nodes<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     if let Some(nt) = ma.deref("nodetree") {
         let g = Graph::new(&nt);
         if let Some(out) = g.output_node(&["ShaderNodeOutputMaterial"]) {
