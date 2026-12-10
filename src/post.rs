@@ -18,7 +18,9 @@ fn mat3_mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// AgX（Troy Sobotka の AgX を多項式で近似したもの）。出力はディスプレイ値（sRGB エンコード済み）
+/// AgX（Troy Sobotka の AgX を多項式で近似したもの。Benjamin Wrensch の Minimal AgX Implementation から:
+/// https://iolite-engine.com/blog_posts/minimal_agx_implementation 、MIT, Copyright (c) 2024 Missing Deadlines
+/// (Benjamin Wrensch)）。出力はディスプレイ値（sRGB エンコード済み）
 fn agx(rgb: [f32; 3], punchy: bool) -> [f32; 3] {
     const AGX: [[f32; 3]; 3] = [
         [0.842479062253094, 0.0423282422610123, 0.0423756549057051],
@@ -52,7 +54,7 @@ fn agx(rgb: [f32; 3], punchy: bool) -> [f32; 3] {
     [lin[0].clamp(0.0, 1.0), lin[1].clamp(0.0, 1.0), lin[2].clamp(0.0, 1.0)]
 }
 
-/// Khronos PBR Neutral トーンマッパー
+/// Khronos PBR Neutral トーンマッパー（https://github.com/KhronosGroup/ToneMapping 、Apache-2.0）
 fn pbr_neutral(c: [f32; 3]) -> [f32; 3] {
     let start = 0.8 - 0.04;
     let desat = 0.15;

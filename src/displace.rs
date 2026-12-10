@@ -12,6 +12,8 @@
 //!   和を正規化したもの（Cycles の add_vertex_normals: 面積によらない単位面法線の和）。角の法線を持つメッシュ
 //!   （シャープな辺・フラットな面・カスタム法線）では、角の法線に頂点の法線の変化を足す（apply_corner_normal_delta）。
 //!   フラットな面は動かした後の三角形の幾何法線。
+//!
+//! Cycles の部分: Copyright Blender Foundation, SPDX-License-Identifier: Apache-2.0
 
 use crate::math::*;
 use crate::scene::Geometry;

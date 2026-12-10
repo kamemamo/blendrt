@@ -6,6 +6,9 @@
 // Metal に移植したもの:
 //   Copyright 2011-2022 Blender Foundation
 //   SPDX-License-Identifier: Apache-2.0
+// ただし、パーリンノイズ（noise.h）・フレネル（bsdf_util.h）・黒体（blackbody.h）・ワイヤーフレーム（wireframe.h）は
+// Open Shading Language から来たもので BSD-3-Clause（2009-2010 Sony Pictures Imageworks Inc., et al.）、ボロノイの一部は
+// MIT（(c) 2013 Inigo Quilez）。ライセンス文は THIRD_PARTY_LICENSES.md
 //
 // 命令は 16 個の u32: [op | mode << 8, 結果, 結果2, 引数 × 13]
 // 引数（オペランド）: bit31 定数（マテリアルの定数表の番号）, bit28-30 0 = 4 成分 / 1-4 = その成分を 4 つに,

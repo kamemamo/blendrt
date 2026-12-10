@@ -626,6 +626,9 @@ tools/
                           D65・太陽・素材の分光反射率の形と一緒に出す。段階 32・35）
   night_data.py           夜空の表 src/data/ を、Yale の星表と NASA の月の地図から作る（Blender で動かす。段階 37）
   karakami_pattern.py     桐紋の表 src/data/kiri.png を、式と点から作る（段階 38）
+  licenses.py             THIRD_PARTY_LICENSES.md のライブラリの章を、Cargo.lock に合わせて作り直す
+LICENSE                   GPL-3.0 の全文
+THIRD_PARTY_LICENSES.md   借りたコード・データ・ライブラリの一覧と、そのライセンス文
 examples/
   dump_geo.rs             CLI が組み立てた三角形の角（位置・UV・法線）を書き出す（モディファイアの検証用）
   sky_eval.rs             Sky Texture を CPU で評価して正距円筒の画像にする（空の検証用）
@@ -3081,3 +3084,14 @@ Cycles と同じ結果にそろえる検証が使えない機能は、機能ご�
   ゴーストを、波長ごとの回折の向きで出す
 - **コースティクスの光子を広げる**（段階 22 の続き）: 発光するメッシュからも光子を出す、ボリュームの中の光の筋
   （水の中の光のカーテン）を光子で描く、粗いガラスを通った光も光子にする
+
+---
+
+## 12. ライセンス
+
+**GPL-3.0-or-later** です（全文は [LICENSE](LICENSE)）。Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移した所があり、
+両方の条件に合うのがこのライセンスだからです。
+
+移したコード・入っているデータ・Rust のライブラリの著作権表示とライセンス文は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) に
+まとめています。条件をまだ確かめられていないデータ（星の表とレンズの数値）も、そこに書いています。`Cargo.lock` を変えたら、
+`python3 tools/licenses.py` で一覧を作り直します。

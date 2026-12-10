@@ -3806,7 +3806,8 @@ pub fn planck_scale(t: f32) -> f32 {
     (1.0 / y) as f32
 }
 
-/// Cycles の svm_math_blackbody_color_rec709（明るさは 1。Blender のライトの色温度も同じ式で、負は 0 にする）
+/// Cycles の svm_math_blackbody_color_rec709（明るさは 1。Blender のライトの色温度も同じ式で、負は 0 にする）。
+/// kernel/svm/blackbody.h（BSD-3-Clause, 2009-2010 Sony Pictures Imageworks Inc., et al. / 2011-2022 Blender Foundation）
 pub fn blackbody_rec709(t: f32) -> V3 {
     const R: [[f32; 3]; 7] = [
         [1.61919106e+03, -2.05010916e-03, 5.02995757e+00],

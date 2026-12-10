@@ -8,6 +8,10 @@
 //   - BSDF: Principled 風（拡散 + GGX 誘電体反射 + 金属 + GGX ガラス + コート）
 //   - 光源: 点/スポット（球）, サン（円錐）, エリア（矩形/楕円）, 発光メッシュ, 環境マップ
 //   - 光源サンプリングと BSDF サンプリングを多重重点サンプリング（パワーヒューリスティック）で合成
+//
+// 「Cycles の」と書いた所には、Cycles のコードを移したものがある（Apache-2.0, 2011-2022 Blender Foundation。
+// bsdf_util.h・bsdf_microfacet.h は BSD-3-Clause, 2009-2010 Sony Pictures Imageworks Inc., et al.、shift_cos_in は
+// MIT, (c) 2019 Francois Beaune, The appleseedhq Organization）。一覧とライセンス文は THIRD_PARTY_LICENSES.md
 
 #include <metal_stdlib>
 #include <metal_raytracing>

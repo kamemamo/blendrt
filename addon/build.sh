@@ -19,6 +19,10 @@ cargo build --release -p blendrt_py
 cp target/release/libblendrt_core.dylib addon/blendrt/blendrt_core.abi3.so
 rm -rf addon/blendrt/bin         # 段階 1 の実行ファイルは使わない
 
+# LICENSE と、借りたコード・データの一覧も zip に入れる（アドオンのフォルダには残さない）
+trap 'rm -f addon/blendrt/LICENSE addon/blendrt/THIRD_PARTY_LICENSES.md' EXIT
+cp LICENSE THIRD_PARTY_LICENSES.md addon/blendrt/
+
 mkdir -p dist
 "$BLENDER" --factory-startup --command extension build \
     --source-dir addon/blendrt --output-dir dist

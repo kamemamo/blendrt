@@ -2,6 +2,9 @@
 //! シェーダーは受ける点から見た「重要度」に比例して子を選びながら根から葉へ下り、
 //! 葉の中の光源を 1 つ選ぶ（Cycles の light_tree.cpp / tree.h と同じ考え方。
 //! Conty & Kulla 2018 "Importance Sampling of Many Lights with Adaptive Tree Splitting"）。
+//! Cycles の部分:
+//!   SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//!   SPDX-License-Identifier: Apache-2.0
 
 use crate::math::{add, cross, dot, length, mul, normalize, sub, V3};
 use std::f32::consts::{FRAC_PI_2, PI};

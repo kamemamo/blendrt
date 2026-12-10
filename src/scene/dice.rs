@@ -1,5 +1,7 @@
 //! 適応的な細分化（段階 26）: 細分化する前のメッシュを、画面の上（または物体の大きさ）で決めた細かさの
-//! 三角形に分ける。Cycles の DiagSplit（`subd/split.cpp`）と EdgeDice（`subd/dice.cpp`）の移植。
+//! 三角形に分ける。Cycles の DiagSplit（`subd/split.cpp`）と EdgeDice（`subd/dice.cpp`）の移植:
+//!   SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//!   SPDX-License-Identifier: Apache-2.0
 //!
 //! 1. 面ごとのパッチ（`patch.rs`）を、辺ごとの分割数 T がそろうまで縦横に分ける（DiagSplit）。
 //!    T は辺の上の 3 点の間の長さ（画素の数、または物体の長さ）を Dicing Rate で割って決める

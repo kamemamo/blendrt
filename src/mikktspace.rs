@@ -46,7 +46,8 @@ fn unpack(i: u32) -> (u32, u32) {
     (i >> 2, i & 3)
 }
 
-/// Cycles の util/math_fast.h の fast_acosf
+/// Cycles の util/math_fast.h の fast_acosf（OpenImageIO から。BSD-3-Clause, Copyright 2004 NVIDIA Corporation,
+/// 2008-2014 Larry Gritz, 2009-2014 Sony Pictures Imageworks Inc., et al.）
 fn fast_acosf(x: f32) -> f32 {
     let f = x.abs();
     let m = if f < 1.0 { 1.0 - (1.0 - f) } else { 1.0 };
