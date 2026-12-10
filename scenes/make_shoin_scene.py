@@ -24,14 +24,15 @@
 # 段階 44: shokudai を付けると、金屏風の前に和ろうそくの燭台を 1 本立て、はだかの炎をゆらす（blendrt の炎の「ゆらぎ」）。
 # アニメーション用に 24 fps で 96 フレーム（4 秒）にしてある。既定の出力は shoin_shokudai.blend
 # 段階 45: raden を付けると、朝の障子のそばの畳に、桜と流水の螺鈿の手箱（blendrt の「螺鈿」）を置く。既定の出力は shoin_raden.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden]]
+# 段階 46: makie を付けると、同じ場所に、溜塗の角盆と、芒に月の蒔絵の棗（blendrt の「漆」）を置く。既定の出力は shoin_makie.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -41,12 +42,13 @@ karakami = "karakami" in args
 hiroen = "hiroen" in args
 shokudai = "shokudai" in args
 raden = "raden" in args
+makie = "makie" in args
 kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden")]
-out_path = args[0] if args else os.path.join(here, "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie")]
+out_path = args[0] if args else os.path.join(here, "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 sozai = hiroen or kinbyobu or amaagari      # 段階 40 からの素材を使う場面
@@ -775,6 +777,140 @@ def tebako(x, y, z0, rot):
             s, j = e, j + 1
 
 
+def makie_natsume(x, y, z0, rot):
+    """溜塗の角盆（22 cm 角）と、芒に月の蒔絵の棗（径 6.9 cm、高さ 6.9 cm）。蒔絵の葉 1 枚・穂 1 本ごとに、棗の面に沿う薄い面を貼る"""
+    from mathutils.geometry import delaunay_2d_cdt
+    rnd = random.Random(46)
+    KURO = (0.0045, 0.0035, 0.003)
+    def urushi(name, base, rough=0.08, **kw):
+        m = principled(name, base, rough)
+        m.node_tree.nodes["Principled BSDF"].inputs["IOR"].default_value = 1.53
+        blendrt(m, use_urushi=True, **kw)
+        return m
+    def add(name, v, f, mat, M, sharp=None):
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(v, [], f)
+        me.materials.append(mat)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        if sharp:
+            me.set_sharp_from_angle(angle=math.radians(sharp))
+        o = bpy.data.objects.new(name, me)
+        o.matrix_world = M
+        sc.collection.objects.link(o)
+        return me
+    # --- 溜塗の角盆: 朱の下塗りに透き漆。縁の角では漆が薄く、朱が透ける
+    tame = urushi("Tamenuri", (0.60, 0.055, 0.022), urushi_thick=75.0, urushi_edge=0.0035, urushi_edge_min=0.10, urushi_mura=0.05)
+    H, RB, N = 0.110, 0.018, 10
+    prof = [(-0.006, 0.0), (-0.0015, 0.0006), (0.0, 0.003), (0.0, 0.0170), (-0.0004, 0.0184), (-0.0014, 0.0190), (-0.0036, 0.0190), (-0.0046, 0.0184),
+            (-0.0050, 0.0170), (-0.0056, 0.0080), (-0.0066, 0.0062), (-0.0086, 0.0055)]
+    def ring(d):
+        a, r = H + d, RB + d
+        return [(sx * (a - r) + r * math.cos(t), sy * (a - r) + r * math.sin(t)) for q, (sx, sy) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1)))
+                for t in [math.pi / 2 * (q + k / N) for k in range(N + 1)]]
+    v, f, K = [], [], 4 * (N + 1)
+    for d, z in prof:
+        v += [(px, py, z) for px, py in ring(d)]
+    for i in range(len(prof) - 1):
+        f += [(i * K + k, i * K + (k + 1) % K, (i + 1) * K + (k + 1) % K, (i + 1) * K + k) for k in range(K)]
+    f += [tuple(reversed(range(K))), tuple((len(prof) - 1) * K + k for k in range(K))]
+    M = Matrix.Translation((x, y, z0)) @ Matrix.Rotation(rot, 4, "Z")
+    add("Bon", v, f, tame, M, sharp=40.0)
+    # --- 棗: 輪郭（半径, 高さ）を、道のり s で引ける滑らかな曲線にする
+    key = [(0.0, 0.0), (0.0195, 0.0), (0.0235, 0.0010), (0.0290, 0.0060), (0.0328, 0.0150), (0.0343, 0.0260), (0.0345, 0.0380), (0.0343, 0.0480),
+           (0.0330, 0.0560), (0.0300, 0.0620), (0.0240, 0.0662), (0.0150, 0.0684), (0.0070, 0.0690), (0.0, 0.0691)]
+    P = []
+    for i in range(len(key) - 1):
+        p0, p1, p2, p3 = (Vector(key[min(max(i + j, 0), len(key) - 1)]) for j in (-1, 0, 1, 2))
+        for k in range(12):
+            u = k / 12
+            P.append(0.5 * (2 * p1 + (p2 - p0) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (3 * p1 - p0 - 3 * p2 + p3) * u ** 3))
+    P.append(Vector(key[-1]))
+    S = [0.0]
+    for a, b in zip(P, P[1:]):
+        S.append(S[-1] + (b - a).length)
+    def at(s):
+        s = min(max(s, 0.0), S[-1] - 1e-7)
+        i = max(j for j in range(len(S) - 1) if S[j] <= s)
+        u = (s - S[i]) / (S[i + 1] - S[i])
+        g = lambda j: (P[min(j + 1, len(P) - 1)] - P[max(j - 1, 0)]).normalized()
+        d = g(i).lerp(g(i + 1), u)
+        return P[i].lerp(P[i + 1], u), Vector((d.y, -d.x)).normalized()
+    s_of = lambda z: next(S[i] for i in range(len(P)) if P[i].y >= z and P[i].x > 0.02)
+    MN = M @ Matrix.Translation((0.004, -0.002, 0.0056))
+    roiro = principled("RoiroNatsume", KURO, 0.08)
+    seam, seg = s_of(0.0420), 128
+    ss = [s for s in S if abs(s - seam) > 0.0006]
+    prof2 = sorted([(s, 0.0) for s in ss] + [(seam - 0.0003, 0.0), (seam - 0.0002, -0.0005), (seam + 0.0002, -0.0005), (seam + 0.0003, 0.0)])
+    v, f = [], []
+    for s, d in prof2:
+        p, _ = at(s)
+        v += [((p.x + d) * math.cos(2 * math.pi * k / seg), (p.x + d) * math.sin(2 * math.pi * k / seg), p.y) for k in range(seg)]
+    for i in range(len(prof2) - 1):
+        f += [(i * seg + k, i * seg + (k + 1) % seg, (i + 1) * seg + (k + 1) % seg, (i + 1) * seg + k) for k in range(seg)]
+    add("Natsume", v, f, roiro, MN, sharp=60.0)
+    # 蒔絵: 面の座標（角度 × 半径 R0, 輪郭の道のり s）の輪郭を三角形に分けて、棗の面に貼る
+    R0 = 0.0345
+    def patch(name, poly, mat, lift=0.00004, step=0.0012):
+        pts = [Vector(p) for p in poly]
+        if sum(a.x * b.y - b.x * a.y for a, b in zip(pts, pts[1:] + pts[:1])) < 0:
+            pts.reverse()
+        x0, x1, y0, y1 = (g(p[k] for p in pts) for k in (0, 1) for g in (min, max))
+        n = len(pts)
+        for i in range(int((x1 - x0) / step) + 1):
+            for j in range(int((y1 - y0) / step) + 1):
+                pts.append(Vector((x0 + (i + 0.5 * (j % 2)) * step, y0 + j * step)))
+        vv, _, ff, *_ = delaunay_2d_cdt(pts, [], [list(range(n))], 1, 1e-7)
+        co, no = [], []
+        for q in vv:
+            p, m = at(q[1])
+            c, s = math.cos(q[0] / R0), math.sin(q[0] / R0)
+            co.append(((p.x + m.x * lift) * c, (p.x + m.x * lift) * s, p.y + m.y * lift))
+            no.append((m.x * c, m.x * s, m.y))
+        add(name, co, ff, mat, MN).normals_split_custom_set_from_vertices(no)
+    def stroke(name, a, b, c, w, mat, n=22, root=0.35):
+        """2 次のベジエ a → b → c に沿う、先の細い筆の線（w は一番太い所の幅）"""
+        a, b, c = Vector(a), Vector(b), Vector(c)
+        L, R = [], []
+        for k in range(n + 1):
+            u = k / n
+            p, d = a * (1 - u) ** 2 + b * 2 * u * (1 - u) + c * u * u, (b - a) * (1 - u) + (c - b) * u
+            h = 0.5 * w * max((root + (1 - root) * math.sin(math.pi * min(u * 1.25, 1.0) * 0.5)) * (1 - u) ** 0.6, 0.06)
+            m = Vector((-d.y, d.x)).normalized() * h
+            L.append(p - m)
+            R.append(p + m)
+        patch(name, [tuple(q) for q in L + R[::-1]], mat)
+    fun = dict(urushi_thick=12.0, urushi_edge=0.0, urushi_mura=0.0, urushi_powder=1, urushi_kasumi=0.0)
+    kin = urushi("KinMakie", KURO, urushi_amount=0.88, urushi_size=0.00013, urushi_polish=0.75, **fun)
+    usu = urushi("KinMakieUsu", KURO, urushi_amount=0.55, urushi_size=0.00013, urushi_polish=0.55, **fun)
+    gin = urushi("GinMakie", KURO, urushi_amount=0.80, urushi_size=0.00013, urushi_polish=0.7, urushi_metal=1, **fun)
+    tsuyu = principled("Tsuyu", KURO, 0.08)
+    blendrt(tsuyu, use_raden=True, raden_pattern=0, raden_period=350.0, raden_var=0.08, raden_wave=math.radians(6.0), raden_wave_size=0.002, raden_spread=math.radians(4.0))
+    # 月（銀）は、草の後ろに沈める
+    mu, ms = -0.012, 0.0755
+    patch("Tsuki", [(mu + 0.0105 * math.cos(2 * math.pi * k / 72), ms + 0.0105 * math.sin(2 * math.pi * k / 72)) for k in range(72)], gin, lift=0.00002)
+    g0 = 0.0215
+    for i in range(64):      # 葉: 根元の株から弓なりに伸び、先が垂れる。株は棗を一回りする
+        stem = rnd.choice((-0.085, -0.052, -0.022, 0.010, 0.030, 0.062, 0.092))
+        u = stem + rnd.gauss(0, 0.0035)
+        lean = rnd.gauss(0.004, 0.014)
+        top = rnd.uniform(0.022, 0.046)
+        droop = rnd.uniform(0.0, 0.010)
+        stroke(f"Ha{i}", (u, g0), (u + 0.25 * lean, g0 + top), (u + 1.5 * lean, g0 + top - droop), rnd.uniform(0.0007, 0.0013), kin if i % 3 else usu)
+    for i, (u, lean, top) in enumerate(((-0.023, 0.016, 0.054), (-0.019, 0.027, 0.047), (0.011, -0.013, 0.057), (0.013, 0.012, 0.050), (0.031, 0.014, 0.055),
+                                        (-0.053, -0.012, 0.052), (-0.084, 0.013, 0.053), (0.062, -0.012, 0.054), (0.093, 0.012, 0.050))):
+        a, b, c = Vector((u, g0)), Vector((u + 0.15 * lean, g0 + 0.75 * top)), Vector((u + lean, g0 + top))
+        stroke(f"Kuki{i}", a, b, c, 0.00045, kin, root=0.9)
+        for k in range(34):      # 穂: 茎の先から、細い毛が片側へなびく
+            q = 0.60 + 0.40 * k / 33
+            p = a * (1 - q) ** 2 + b * 2 * q * (1 - q) + c * q * q
+            s = (1 if lean > 0 else -1) * (1 if k % 3 else -0.5)
+            e = Vector((s * rnd.uniform(0.0026, 0.0056), rnd.uniform(0.0010, 0.0040)))
+            stroke(f"Ho{i}_{k}", p, p + Vector((0.45 * e.x, 0.9 * e.y)), p + e, 0.00042, usu if k % 2 else kin, n=8)
+    for i in range(16):      # 露（螺鈿）
+        u, s, r = rnd.uniform(-0.1, 0.1), g0 + rnd.uniform(0.004, 0.036), rnd.uniform(0.00045, 0.0008)
+        patch(f"Tsuyu{i}", [(u + r * math.cos(2 * math.pi * k / 16), s + r * math.sin(2 * math.pi * k / 16)) for k in range(16)], tsuyu, lift=0.00007, step=0.0005)
+
+
 def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
     """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
     おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
@@ -807,7 +943,9 @@ def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
 
 
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
-if raden:
+if makie:
+    makie_natsume(2.95, 3.05, 0.055, math.radians(-97.0))
+elif raden:
     tebako(2.95, 3.05, 0.055, math.radians(62.0))
 elif hiroen:
     andon(W + 0.62, L - 0.22, 0.0)
@@ -879,6 +1017,11 @@ if amaagari:
     cam.lens = 27.0
     co.location = (11.6, 3.85, GROUND + 1.05)
     look = Vector((6.6, 2.62, GROUND + 0.27))
+if makie:
+    # 盆の前に座って、棗を見下ろす
+    cam.lens = 78.0
+    co.location = (2.70, 2.56, 0.33)
+    look = Vector((2.952, 3.04, 0.084))
 if raden:
     # 手箱の前に座って、障子の方を見る
     cam.lens = 47.0
@@ -891,6 +1034,6 @@ if kinbyobu:
     sc.view_settings.use_white_balance = True
     sc.view_settings.white_balance_temperature = 3000.0
     sc.view_settings.white_balance_tint = -40.0
-sc.view_settings.exposure = -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

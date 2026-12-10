@@ -186,6 +186,8 @@ pub struct Material {
     pub nure: Option<Nure>,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
+    /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
+    pub urushi: Option<Urushi>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -378,6 +380,48 @@ impl Default for Nure {
     }
 }
 
+/// 透き漆（段階 46。アドオンの設定）: 下地（元の BSDF の拡散）の上に、飴色に光を吸う漆の層を掛け、その中に金銀の粉を沈める
+#[derive(Clone, Copy, Debug)]
+pub struct Urushi {
+    /// 透き漆の層の厚さ（µm）と、色の濃さ（1 = 測定値から作った吸収）
+    pub thick: f32,
+    pub dense: f32,
+    /// 角で薄くなる幅（m。0 = なし）と、角に残る厚さの割合
+    pub edge: f32,
+    pub edge_min: f32,
+    /// 刷毛のむら（厚さの標準偏差の割合）
+    pub mura: f32,
+    /// 0 なし, 1 丸粉（研出蒔絵）, 2 梨地粉
+    pub powder: u32,
+    /// 0 金, 1 銀, 2 銅
+    pub metal: u32,
+    /// 粉が覆う割合、1 粒の大きさ（m）、梨地粉の傾き（標準偏差。ラジアン）、丸粉の研ぎ出しの深さ（0〜1）、霞
+    pub amount: f32,
+    pub size: f32,
+    pub tilt: f32,
+    pub polish: f32,
+    pub kasumi: f32,
+}
+
+impl Default for Urushi {
+    fn default() -> Self {
+        Urushi {
+            thick: 30.0,
+            dense: 1.0,
+            edge: 0.004,
+            edge_min: 0.3,
+            mura: 0.06,
+            powder: 0,
+            metal: 0,
+            amount: 0.5,
+            size: 0.0002,
+            tilt: 8f32.to_radians(),
+            polish: 0.6,
+            kasumi: 0.0,
+        }
+    }
+}
+
 /// 螺鈿の貝（段階 45。アドオンの設定）: 漆の面に、研いで平らに埋めた貝の薄片。貝のない所は元の BSDF
 #[derive(Clone, Copy, Debug)]
 pub struct Raden {
@@ -437,7 +481,7 @@ impl Material {
         let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
         let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
         let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
-        self.haku.is_none() && self.raden.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+        self.haku.is_none() && self.raden.is_none() && self.urushi.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
     }
 }
 
@@ -474,7 +518,7 @@ pub const BSDF_TSUCHI: u32 = 1 << 19;
 /// 箔（段階 41）。bit 21-22 に金属の種類
 pub const BSDF_HAKU: u32 = 1 << 20;
 pub const BSDF_HAKU_SHIFT: u32 = 21;
-/// 螺鈿の貝（段階 45）: フラグの空きがないので、箔の金属の種類 3 で表す
+/// 螺鈿の貝（段階 45）: フラグの空きがないので、箔の金属の種類 3 で表す。透き漆（段階 46）も同じ値で、ita2 の 3 番目が 3 以上なら漆
 pub const BSDF_RADEN: u32 = BSDF_HAKU | (3 << BSDF_HAKU_SHIFT);
 /// 濡れ（段階 42）。フラグは f32 に入れて運ぶので、ここ（bit 23）が最後
 pub const BSDF_NURE: u32 = 1 << 23;
@@ -574,6 +618,7 @@ impl Default for Material {
             haku: None,
             nure: None,
             raden: None,
+            urushi: None,
             spec_shape: 0,
         }
     }
@@ -717,6 +762,7 @@ impl Material {
             haku: None,
             nure: None,
             raden: None,
+            urushi: None,
             spec_shape: 0,
         }
     }
@@ -3559,6 +3605,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 螺鈿は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔のない不透明な面だけで使えます（下地だけを描きます）", m.name));
         }
     }
+    // 透き漆と蒔絵（段階 46。アドオンの設定。葉にも同じ値を入れる）
+    m.urushi = read_urushi(ma);
+    if m.urushi.is_some() {
+        for l in &mut m.leaves {
+            l.m.urushi = m.urushi;
+        }
+        if !urushi_ok(&m) && !m.leaves.iter().any(|l| urushi_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 漆は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿のない不透明な面だけで使えます（下地だけを描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3627,9 +3683,53 @@ pub fn raden_ok(m: &Material) -> bool {
     m.haku.is_none() && haku_ok(m)
 }
 
-/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿でないもの）
-pub fn nure_ok(m: &Material) -> bool {
+/// 透き漆（段階 46）を使える BSDF か（箔と同じ条件で、箔・螺鈿でないもの）
+pub fn urushi_ok(m: &Material) -> bool {
     m.raden.is_none() && raden_ok(m)
+}
+
+/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆でないもの）
+pub fn nure_ok(m: &Material) -> bool {
+    m.urushi.is_none() && urushi_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から透き漆と蒔絵を読む（段階 46）。use_urushi が入っていなければ None
+fn read_urushi(ma: &View) -> Option<Urushi> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Urushi::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_urushi") => on = v != 0.0,
+            Some("urushi_thick") => w.thick = f,
+            Some("urushi_dense") => w.dense = f,
+            Some("urushi_edge") => w.edge = f,
+            Some("urushi_edge_min") => w.edge_min = f,
+            Some("urushi_mura") => w.mura = f,
+            Some("urushi_powder") => w.powder = (v as i64).clamp(0, 2) as u32,
+            Some("urushi_metal") => w.metal = (v as i64).clamp(0, 2) as u32,
+            Some("urushi_amount") => w.amount = f,
+            Some("urushi_size") => w.size = f,
+            Some("urushi_tilt") => w.tilt = f,
+            Some("urushi_polish") => w.polish = f,
+            Some("urushi_kasumi") => w.kasumi = f,
+            _ => {}
+        }
+    }
+    w.thick = w.thick.clamp(0.0, 1000.0);
+    w.dense = w.dense.clamp(0.0, 10.0);
+    w.edge = w.edge.max(0.0);
+    w.edge_min = w.edge_min.clamp(0.0, 1.0);
+    w.mura = w.mura.clamp(0.0, 0.5);
+    // 1 升に置ける粉の数で、覆える割合の上限が決まる
+    w.amount = w.amount.clamp(0.0, if w.powder == 2 { 0.8 } else { 0.89 });
+    w.size = w.size.max(1e-6);
+    w.tilt = w.tilt.clamp(0.0, 0.6);
+    w.polish = w.polish.clamp(0.0, 1.0);
+    w.kasumi = w.kasumi.clamp(0.0, 1.0);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から螺鈿の貝を読む（段階 45）。use_raden が入っていなければ None

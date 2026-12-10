@@ -267,8 +267,8 @@ def render_window(scene, w, h):
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -640,6 +640,55 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     raden_amount: FloatProperty(
         name="撒く量", description="微塵貝が覆う面積の割合",
         default=0.3, min=0.0, max=0.6)
+
+    use_urushi: BoolProperty(
+        name="漆",
+        description="下地（ベースカラー）の上に、飴色の透き漆の層を掛ける。角で漆が薄くなって下地が透ける溜塗や、金銀の粉を沈めて研ぎ出す"
+        "蒔絵・梨地になる（Cycles にはない）。面の艶は元のマテリアルのまま。スペクトルで描く設定と一緒に使う",
+        default=False,
+    )
+    urushi_thick: FloatProperty(
+        name="漆の厚さ (µm)", description="透き漆の層の厚さ。厚いほど深く、赤黒くなる。0 でベースカラーのまま",
+        default=30.0, min=0.0, max=1000.0, soft_max=150.0, precision=0, step=100)
+    urushi_dense: FloatProperty(
+        name="色の濃さ", description="光の吸い方の倍率。1 が測定値から作った濃さ。漆は年月がたつと透けてくるので、古い物では下げる",
+        default=1.0, min=0.0, max=10.0, soft_max=3.0)
+    urushi_edge: FloatProperty(
+        name="角の幅", description="出っ張った角から、漆が薄くなる範囲。同じオブジェクトの面だけを見る。0 でなし",
+        subtype="DISTANCE", default=0.004, min=0.0, soft_max=0.02, precision=4)
+    urushi_edge_min: FloatProperty(
+        name="角に残る漆", description="直角の角の上に残る漆の厚さの割合。小さいほど、角で下地がはっきり透ける",
+        default=0.3, min=0.0, max=1.0)
+    urushi_mura: FloatProperty(
+        name="刷毛のむら", description="厚さのむら（標準偏差の割合）。オブジェクトの X（X を向いた面では Y）に沿って長い",
+        default=0.06, min=0.0, max=0.5, soft_max=0.2)
+    # 番号は .blend に残る値（CLI の scene.rs の read_urushi と同じ）
+    urushi_powder: EnumProperty(
+        name="蒔く粉",
+        description="漆の中に沈める金属の粉",
+        items=[
+            ("NONE", "なし", "透き漆だけ（溜塗・春慶塗など）", 0),
+            ("MARU", "丸粉（研出蒔絵）", "丸い粉を蒔いて漆を塗り、平らに研いで粉の頭を出す", 1),
+            ("NASHIJI", "梨地粉（梨地）", "平たい粉を、漆の層のいろいろな深さに沈める。深い粉ほど赤く見える", 2),
+        ],
+        default="NONE",
+    )
+    urushi_metal: EnumProperty(
+        name="金属", description="粉の金属",
+        items=[("GOLD", "金", "", 0), ("SILVER", "銀", "", 1), ("COPPER", "銅", "", 2)], default="GOLD")
+    urushi_amount: FloatProperty(
+        name="蒔く量", description="粉が覆う面積の割合（上限は丸粉で 0.89、梨地粉で 0.8）", default=0.5, min=0.0, max=0.89)
+    urushi_size: FloatProperty(
+        name="粉の大きさ", description="一番大きい粒の大きさ（丸粉は直径、梨地粉は長さ）",
+        subtype="DISTANCE", default=0.0002, min=0.000001, soft_min=0.00002, soft_max=0.002, precision=5)
+    urushi_tilt: FloatProperty(
+        name="粉の傾き", description="梨地粉の片の傾き（標準偏差）。大きいほど、見る向きでばらばらにきらめく",
+        subtype="ANGLE", default=math.radians(8.0), min=0.0, max=0.6, soft_max=math.radians(25.0))
+    urushi_polish: FloatProperty(
+        name="研ぎ出し", description="丸粉をどこまで研ぐか。0 で粉はほとんど漆の下、1 で粉の真ん中まで研いで、平らな金属の面が広く出る",
+        default=0.6, min=0.0, max=1.0)
+    urushi_kasumi: FloatProperty(
+        name="霞", description="粉の濃い所と薄い所を、横に長い雲の形に作る強さ。0 で一様", default=0.0, min=0.0, max=1.0)
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
     spec_shape: EnumProperty(
@@ -1558,6 +1607,46 @@ class MATERIAL_PT_blendrt_raden(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_urushi(BlendrtPanel, bpy.types.Panel):
+    bl_label = "漆（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_urushi", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_urushi and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden)
+        col = layout.column(align=True)
+        col.prop(b, "urushi_thick")
+        col.prop(b, "urushi_dense")
+        col.prop(b, "urushi_mura")
+        col = layout.column(align=True)
+        col.prop(b, "urushi_edge")
+        sub = col.column(align=True)
+        sub.active = b.urushi_edge > 0.0
+        sub.prop(b, "urushi_edge_min")
+        layout.prop(b, "urushi_powder")
+        if b.urushi_powder != "NONE":
+            layout.prop(b, "urushi_metal")
+            col = layout.column(align=True)
+            col.prop(b, "urushi_amount")
+            col.prop(b, "urushi_size")
+            col.prop(b, "urushi_tilt" if b.urushi_powder == "NASHIJI" else "urushi_polish")
+            col.prop(b, "urushi_kasumi")
+        if not context.scene.blendrt.use_spectral:
+            layout.label(text="「スペクトル」を切っていると、赤が明るくなりすぎます", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
     bl_label = "濡れ（Utsuroi）"
     bl_context = "material"
@@ -1575,7 +1664,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         b = context.material.blendrt
-        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden)
+        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi)
         col = layout.column(align=True)
         col.prop(b, "nure_amount")
         sub = col.column(align=True)
@@ -1590,7 +1679,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         sub = col.column(align=True)
         sub.active = b.nure_puddle < 1.0
         sub.prop(b, "nure_puddle_size")
-        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿とは一緒に使えません）", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆とは一緒に使えません）", icon="INFO")
 
 
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
@@ -2138,6 +2227,7 @@ classes = (
     MATERIAL_PT_blendrt_tsuchi,
     MATERIAL_PT_blendrt_haku,
     MATERIAL_PT_blendrt_raden,
+    MATERIAL_PT_blendrt_urushi,
     MATERIAL_PT_blendrt_nure,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,

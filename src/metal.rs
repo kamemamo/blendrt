@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, raden_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, raden_ok, urushi_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -178,7 +178,9 @@ struct GMaterial {
     /// 濡れ（段階 42。BSDF_NURE のとき）: 膜のしきい値, まだらの大きさ（m）, しみ込み, 膜のなめらかさ | 膜の GGX の α,
     /// 水たまりのしきい値, 水たまりの大きさ（m）。
     /// 螺鈿（段階 45。BSDF_RADEN のとき）: 1 周期の厚さ（nm）, 場所のちがい, うねり, うねりの大きさ（m） | GGX の α, ばらつきの表の番号,
-    /// 0 全面 1 割貝 2 微塵貝, 地の白さ | 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ
+    /// 0 全面 1 割貝 2 微塵貝, 地の白さ | 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ。
+    /// 透き漆（段階 46。BSDF_RADEN で ita[1][2] が 3 以上）: 厚さ × 濃さ（µm）, 角の幅（m）, 角に残る割合, むら | 粒の大きさ（m）, 傾き,
+    /// 3 粉なし 4 丸粉 5 梨地粉, 覆う割合 | 研ぎ出し, 霞, 金属, 濃さ
     ita: [[f32; 4]; 3],
 }
 
@@ -385,40 +387,41 @@ const GUIDE_TRAIN: u32 = 1024;
 const GUIDE_MODE: usize = 13;
 
 // シェーダーの関数定数（段階 16）。シーンで使う機能のビット。番号は pathtrace.metal の FEATURE と同じ
-const FC_LT: u32 = 1 << 0; // ライトツリー
-const FC_LINKS: u32 = 1 << 1; // ライトリンク・シャドウリンク
-const FC_LG: u32 = 1 << 2; // ライトグループのパス
-const FC_VOL: u32 = 1 << 3; // ボリューム
-const FC_FOG: u32 = 1 << 4; // 霧
-const FC_ALPHA: u32 = 1 << 5; // アルファ・影レイの遅い経路
-const FC_EMIT: u32 = 1 << 6; // 発光する面
-const FC_NODES: u32 = 1 << 7; // ノードプログラム
-const FC_MIX: u32 = 1 << 8; // 足し合わせる BSDF
-const FC_SSS: u32 = 1 << 9; // サブサーフェス
-const FC_EXT: u32 = 1 << 10; // 段階 12 の BSDF
-const FC_DISP: u32 = 1 << 11; // 分散
-const FC_FILM: u32 = 1 << 12; // 透過フィルム・データパス
-const FC_RT: u32 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
-const FC_SKY: u32 = 1 << 14; // Sky Texture（ワールド・マテリアル）
-const FC_GABOR: u32 = 1 << 15; // Gabor Texture
-const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
-const FC_PHOTON: u32 = 1 << 17; // コースティクスの光子を集める
-const FC_TL: u32 = 1 << 18; // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
-const FC_SPEC: u32 = 1 << 19; // スペクトルで描く（段階 32）
-const FC_FLAME: u32 = 1 << 20; // 炎の光源（段階 36）
-const FC_PLANCK: u32 = 1 << 21; // 黒体の光（スペクトルで描くときの色温度。段階 36）
-const FC_NIGHT: u32 = 1 << 22; // 月夜の空（段階 37）
-const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
-const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
-const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
-const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
-const FC_HAKU: u32 = 1 << 27; // 箔（段階 41）
-const FC_NURE: u32 = 1 << 28; // 濡れ（段階 42）
-const FC_GUIDE: u32 = 1 << 29; // 光の来る向きの学習（段階 43）
-const FC_FLICK: u32 = 1 << 30; // 曲がった炎（段階 44）
-const FC_RADEN: u32 = 1 << 31; // 螺鈿の貝（段階 45。u32 の最後のビット）
-const FC_COUNT: usize = 32;
-const FC_ALL: u32 = u32::MAX;
+const FC_LT: u64 = 1 << 0; // ライトツリー
+const FC_LINKS: u64 = 1 << 1; // ライトリンク・シャドウリンク
+const FC_LG: u64 = 1 << 2; // ライトグループのパス
+const FC_VOL: u64 = 1 << 3; // ボリューム
+const FC_FOG: u64 = 1 << 4; // 霧
+const FC_ALPHA: u64 = 1 << 5; // アルファ・影レイの遅い経路
+const FC_EMIT: u64 = 1 << 6; // 発光する面
+const FC_NODES: u64 = 1 << 7; // ノードプログラム
+const FC_MIX: u64 = 1 << 8; // 足し合わせる BSDF
+const FC_SSS: u64 = 1 << 9; // サブサーフェス
+const FC_EXT: u64 = 1 << 10; // 段階 12 の BSDF
+const FC_DISP: u64 = 1 << 11; // 分散
+const FC_FILM: u64 = 1 << 12; // 透過フィルム・データパス
+const FC_RT: u64 = 1 << 13; // ノードの中でレイを飛ばす（Ambient Occlusion・Bevel）
+const FC_SKY: u64 = 1 << 14; // Sky Texture（ワールド・マテリアル）
+const FC_GABOR: u64 = 1 << 15; // Gabor Texture
+const FC_LENS: u64 = 1 << 16; // レンズの設計データで描くカメラ
+const FC_PHOTON: u64 = 1 << 17; // コースティクスの光子を集める
+const FC_TL: u64 = 1 << 18; // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
+const FC_SPEC: u64 = 1 << 19; // スペクトルで描く（段階 32）
+const FC_FLAME: u64 = 1 << 20; // 炎の光源（段階 36）
+const FC_PLANCK: u64 = 1 << 21; // 黒体の光（スペクトルで描くときの色温度。段階 36）
+const FC_NIGHT: u64 = 1 << 22; // 月夜の空（段階 37）
+const FC_ROD: u64 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
+const FC_KARA: u64 = 1 << 24; // 唐紙の雲母（段階 38）
+const FC_DUSK: u64 = 1 << 25; // 沈んだ太陽の空（段階 39）
+const FC_ITA: u64 = 1 << 26; // 磨いた板と土壁（段階 40）
+const FC_HAKU: u64 = 1 << 27; // 箔（段階 41）
+const FC_NURE: u64 = 1 << 28; // 濡れ（段階 42）
+const FC_GUIDE: u64 = 1 << 29; // 光の来る向きの学習（段階 43）
+const FC_FLICK: u64 = 1 << 30; // 曲がった炎（段階 44）
+const FC_RADEN: u64 = 1 << 31; // 螺鈿の貝（段階 45）
+const FC_URU: u64 = 1 << 32; // 透き漆と蒔絵（段階 46）
+const FC_COUNT: usize = 33;
+const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -426,7 +429,7 @@ fn make_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     mode: usize,
-    feats: Option<u32>,
+    feats: Option<u64>,
 ) -> Result<Pipeline> {
     // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）、9 は形を動かす変位（段階 25）、
     // 10〜12 は障子越しの光の下見（段階 31）、13 は向きの学習の表を作る（段階 43）
@@ -471,8 +474,8 @@ fn make_pipeline(
 }
 
 /// マテリアルが使う機能のビット（FC_*）
-fn material_features(gmats: &[GMaterial]) -> u32 {
-    let mut f = 0;
+fn material_features(gmats: &[GMaterial]) -> u64 {
+    let mut f = 0u64;
     for m in gmats {
         if m.tex1[3] & 1 != 0 {
             f |= FC_ALPHA;
@@ -515,7 +518,12 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
                 f |= FC_ITA;
             }
             if m.aniso[2] as u32 & BSDF_RADEN == BSDF_RADEN {
-                f |= FC_RADEN;
+                if m.ita[1][2] > 2.5 {
+                    // 研ぎ出した丸粉は箔と同じ金属の面になる
+                    f |= FC_URU | if m.ita[1][2] == 4.0 { FC_HAKU } else { 0 };
+                } else {
+                    f |= FC_RADEN;
+                }
             } else if m.aniso[2] as u32 & BSDF_HAKU != 0 {
                 f |= FC_HAKU;
             }
@@ -530,7 +538,7 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
 /// 裏のスレッドで作っている、使わない機能を消したパイプライン
 struct SpecJob {
     mode: usize,
-    feats: u32,
+    feats: u64,
     handle: std::thread::JoinHandle<Result<SendBox<Pipeline>>>,
 }
 
@@ -615,7 +623,7 @@ struct Frame {
     /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
     direct: bool,
     /// マテリアルが使う機能（FC_*）
-    mat_feats: u32,
+    mat_feats: u64,
 }
 
 /// 止まっているインスタンスをワールド座標の 1 つの形状に合わせたもの（段階 5）。
@@ -752,15 +760,15 @@ pub struct Renderer {
     /// [BLAS を直接たどる版, インスタンス AS 版, 合わせた形状の BLAS を直接たどる版]（使うときに作る）
     pipelines: [Option<Pipeline>; 14],
     /// 使わない機能を消したパイプライン（版, 機能のビット, パイプライン）
-    spec: Vec<(usize, u32, Pipeline)>,
+    spec: Vec<(usize, u64, Pipeline)>,
     /// 裏で作っているもの
     spec_jobs: Vec<SpecJob>,
     /// 作れなかったもの（版, 機能のビット）。作り直さない
-    spec_failed: Vec<(usize, u32)>,
+    spec_failed: Vec<(usize, u64)>,
     /// 使わない機能を消したパイプラインができるのを待つ（最終レンダリング）
     wait_spec: bool,
     /// 今描いている版（版, 機能のビット。汎用の版は u32::MAX）。BLENDRT_VERBOSE で切り替えを表示する
-    cur_pipe: Option<(usize, u32)>,
+    cur_pipe: Option<(usize, u64)>,
     /// 今使う版（0 = BLAS を直接, 1 = インスタンス AS, 2 = 合わせた形状の BLAS を直接）
     mode: usize,
     /// たどる AS（BLAS そのもの、またはインスタンス AS）
@@ -1055,7 +1063,7 @@ impl Renderer {
     }
 
     /// 今のシーンが使う機能（FC_*）
-    fn features(&self) -> u32 {
+    fn features(&self) -> u64 {
         let u = &self.uniforms;
         let mut f = self.frame.as_ref().map_or(FC_ALL, |f| f.mat_feats);
         if u.lt[0] > 0 {
@@ -1152,7 +1160,7 @@ impl Renderer {
     }
 
     /// 使わない機能を消したパイプラインを裏で作り始める（もうあるか作っている途中なら何もしない）
-    fn start_spec(&mut self, mode: usize, feats: u32) {
+    fn start_spec(&mut self, mode: usize, feats: u64) {
         if self.spec.iter().any(|(m, f, _)| *m == mode && *f == feats)
             || self.spec_jobs.iter().any(|j| j.mode == mode && j.feats == feats)
             || self.spec_failed.contains(&(mode, feats))
@@ -1206,7 +1214,7 @@ impl Renderer {
                 (f, p)
             }
             // 作れなかったときは汎用の版
-            None => (u32::MAX, self.pipeline(mode)?),
+            None => (u64::MAX, self.pipeline(mode)?),
         };
         if self.cur_pipe != Some((mode, f)) {
             self.cur_pipe = Some((mode, f));
@@ -3432,6 +3440,16 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         let alpha = (std::f32::consts::SQRT_2 * g.spread.tan()).clamp(1e-3, 1.0);
         let thr = if g.wear > 0.0 { crate::karakami::quantile(1.0 - g.wear as f64) as f32 } else { 1e9 };
         ita = [[g.size, g.ashi, alpha, g.wrinkle.tan()], [thr, g.mura, g.pattern as f32, g.amount], [g.piece, g.noge, g.kasumi, 0.0]];
+    }
+    // 透き漆と蒔絵（段階 46）
+    if let Some(g) = m.urushi.filter(|_| urushi_ok(m)) {
+        bsdf_flags |= BSDF_RADEN;
+        flags |= 4;
+        ita = [
+            [g.thick * g.dense, g.edge, g.edge_min, g.mura],
+            [g.size, g.tilt.tan(), (3 + g.powder) as f32, g.amount],
+            [g.polish, g.kasumi, g.metal as f32, g.dense],
+        ];
     }
     // 螺鈿の貝（段階 45）
     if let Some(g) = m.raden.filter(|_| raden_ok(m)) {

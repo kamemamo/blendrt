@@ -1202,6 +1202,7 @@ inline float3 nd_orig_pos(constant Scene& S, thread const ShadeCtx& C, uint vari
 struct NoTrace {};
 inline bool nd_rt(thread NoTrace&) { return false; }
 inline float nd_ao(thread NoTrace&, constant Scene&, thread const ShadeCtx&, float3, float3, float, uint) { return 1.0f; }
+inline float nd_convex(thread NoTrace&, constant Scene&, thread const Hit&, float3, float) { return 0.0f; }
 inline float3 nd_bevel(thread NoTrace&, constant Scene&, thread const ShadeCtx& C, float3, float, uint) { return C.N; }
 
 // プログラムを最後まで実行する（結果はレジスタ R に残る）
