@@ -3,6 +3,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 pub mod ame;
+pub mod honoo;
 pub mod blend;
 pub mod bsdf_tables;
 pub mod denoise;

@@ -413,7 +413,8 @@ const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
 const FC_HAKU: u32 = 1 << 27; // 箔（段階 41）
 const FC_NURE: u32 = 1 << 28; // 濡れ（段階 42）
 const FC_GUIDE: u32 = 1 << 29; // 光の来る向きの学習（段階 43）
-const FC_COUNT: usize = 30;
+const FC_FLICK: u32 = 1 << 30; // 曲がった炎（段階 44）
+const FC_COUNT: usize = 31;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -1097,6 +1098,9 @@ impl Renderer {
         if u.tl[2] & 1 != 0 {
             f |= FC_FLAME;
         }
+        if u.tl[2] & 4 != 0 {
+            f |= FC_FLICK;
+        }
         if u.tl[2] & 2 != 0 {
             f |= FC_PLANCK;
         }
@@ -1528,7 +1532,8 @@ impl Renderer {
         u.tl[1] = fx.spectral as u32;
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
         star_sigma(&mut u);
-        u.tl[2] = glights.iter().any(|l| l.pos[3] == 4.0) as u32 | (glights.iter().any(|l| l.ext[2] != 0) as u32) << 1;
+        u.tl[2] = glights.iter().any(|l| l.pos[3] == 4.0) as u32 | (glights.iter().any(|l| l.ext[2] != 0) as u32) << 1
+            | (glights.iter().any(|l| l.pos[3] == 4.0 && l.v[3] > 0.0) as u32) << 2;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
@@ -3590,10 +3595,15 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
             }
             LightKind::Flame(f) => {
                 // ライトの原点が根元、ローカルの +Z（dir の逆）が上。位置は炎の真ん中にして、高さの半分を半径とする球の形で渡す
-                let half = 0.5 * f.height;
+                // ゆらぎ（段階 44）: 高さと光度に倍率を掛け、軸の曲がりを u.yzw（h² の係数）と v（h の係数, w ずれの上限）に入れる
+                let half = 0.5 * f.height * f.pose.scale;
                 gl.pos = [l.pos[0] - l.dir[0] * half, l.pos[1] - l.dir[1] * half, l.pos[2] - l.dir[2] * half, 4.0];
                 gl.dir[3] = half;
-                gl.u = [0.5 * f.width, 0.0, 0.0, 0.0];
+                let [b1, b2] = crate::honoo::bend_world(&f.pose, l.axis_u, l.axis_v);
+                let len = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                gl.u = [0.5 * f.width, b2[0], b2[1], b2[2]];
+                gl.v = [b1[0], b1[1], b1[2], len(b1) + len(b2)];
+                let s = s.map(|s| s * f.pose.scale);
                 let k = 1.0 / (std::f32::consts::PI * half * half);
                 gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
             }

@@ -732,14 +732,23 @@ pub struct Flame {
     pub candela: f32,
     /// 色温度（K）
     pub temperature: f32,
+    /// ゆらぎ（段階 44）: 光度のゆらぎの大きさ（ln の標準偏差。0 = 止まった炎）・部屋の空気の流れの速さ（m/s）・乱数の種
+    pub flicker: f32,
+    pub draught: f32,
+    pub seed: u32,
+    /// 今の時刻の形（Scene::set_time が決める）
+    pub pose: crate::honoo::Pose,
 }
 
 impl Default for Flame {
     /// 和ろうそくの炎（光度は 1 m で 1.12 lx という測定値から。形と色温度は、ろうそくのおよその値）
     fn default() -> Self {
-        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0 }
+        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0, flicker: 0.0, draught: 0.0, seed: 0, pose: Default::default() }
     }
 }
+
+/// 炎のゆらぎ（段階 44）の既定: 光度のゆらぎの大きさと、空気の流れの速さ（m/s）
+pub const FLICKER_DEFAULT: (f32, f32) = (0.15, 0.05);
 
 /// 最大の視感効果度（lm/W）。シーンの値の 1 は「∫ L ȳ dλ = 1 W」の白で、輝度にすると 683 cd/m²（Sky Texture の空と同じ単位）
 pub const LUMINOUS_EFFICACY: f32 = 683.0;
@@ -1226,8 +1235,10 @@ pub struct LightFx {
     pub night_eye: f32,
     pub night_blue: f32,
     pub night_blur: f32,
-    /// アドオンから描くときの、今のフレームの時刻（秒）。雨の波紋に使う（段階 42。CLI では World::rain に入っている）
+    /// 今のフレームの時刻（秒）。雨の波紋（段階 42）と炎のゆらぎ（段階 44）に使う
     pub time: f32,
+    /// 1 フレームの長さ（秒）。炎のゆらぎは、この半分の間（180° のシャッター）の平均にする
+    pub frame_len: f32,
     /// 向きの学習（段階 43）: 学習した向きを選ぶ確率（0 = 使わない）
     pub guide: f32,
 }
@@ -1329,6 +1340,26 @@ impl Scene {
         self.prepare_lens();
         self.prepare_caustics();
         self.prepare_spectral();
+        self.prepare_flames();
+    }
+
+    /// 時刻（秒）を変える（CLI の --time）。雨の波紋と炎のゆらぎだけが動く
+    pub fn set_time(&mut self, time: f32) {
+        self.settings.light_fx.time = time;
+        if let Some(r) = &mut self.world.rain {
+            r.time = time;
+        }
+    }
+
+    /// 炎のゆらぎ（段階 44）: 今の時刻の炎の高さ・光度・曲がりを決める
+    pub fn prepare_flames(&mut self) {
+        let fx = &self.settings.light_fx;
+        let (time, shutter) = (fx.time as f64, 0.5 * fx.frame_len as f64);
+        for l in &mut self.lights {
+            if let LightKind::Flame(f) = &mut l.kind {
+                f.pose = crate::honoo::pose(f, time, shutter);
+            }
+        }
     }
 
     /// スペクトルで描けるか確かめる（段階 32）。ボリューム・霧・コースティクスの光子とは一緒に使えないので、警告して RGB で描く
@@ -1587,7 +1618,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
     // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）・向きの学習（段階 43）だけ
-    let mut light_fx = LightFx::default();
+    let mut light_fx = LightFx { time: ld.frame / ld.fps, frame_len: 1.0 / ld.fps, ..Default::default() };
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
         let mut spectral = false;
@@ -2147,7 +2178,8 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
 fn read_flame(la: &View) -> Option<Flame> {
     let g = idprop_group(la, "blendrt")?;
     let mut f = Flame::default();
-    let mut on = false;
+    let (mut on, mut flicker_on) = (false, false);
+    let (mut flicker, mut draught) = FLICKER_DEFAULT;
     for p in idprop_children(&g) {
         let Some(v) = idprop_number(&p) else { continue };
         match p.string("name").as_deref() {
@@ -2156,8 +2188,14 @@ fn read_flame(la: &View) -> Option<Flame> {
             Some("flame_width") => f.width = v as f32,
             Some("flame_candela") => f.candela = v as f32,
             Some("flame_temperature") => f.temperature = v as f32,
+            Some("use_flicker") => flicker_on = v != 0.0,
+            Some("flame_flicker") => flicker = v as f32,
+            Some("flame_draught") => draught = v as f32,
             _ => {}
         }
+    }
+    if flicker_on {
+        (f.flicker, f.draught) = (flicker, draught);
     }
     on.then_some(f)
 }
@@ -2188,6 +2226,10 @@ pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) 
             width: f.width.max(1e-5),
             candela: f.candela.max(0.0),
             temperature: f.temperature.max(800.0),
+            flicker: f.flicker.clamp(0.0, 1.0),
+            draught: f.draught.clamp(0.0, 5.0),
+            seed: crate::honoo::seed(&name),
+            pose: Default::default(),
         };
         kind = LightKind::Flame(f);
         s.strength = [f.candela / LUMINOUS_EFFICACY; 3]; // 光度（W/sr）

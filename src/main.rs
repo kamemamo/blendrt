@@ -24,6 +24,7 @@ struct Args {
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     guide: Option<f32>,
+    time: Option<f32>,
     ghosts: Option<u32>,
     diffraction: Option<f32>,
     spectral: bool,
@@ -75,6 +76,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --size <w> <h>     出力のピクセル数を直接指定
       --caustics <n>     コースティクスを光子で描く。1 サンプルごとの光子の数（0 = 使わない。既定: .blend の設定）
       --caustic-radius <x>  光子を集める半径の倍率（既定 1）
+      --time <秒>        雨の波紋と炎のゆらぎの時刻（既定: .blend の今のフレーム）。ほかのアニメーションは動かない
       --guide <x>        光の来る向きを学習しながら描く。x は学習した向きを選ぶ確率（0 = 使わない。既定: .blend の設定）
       --ghosts <n>       レンズの設計で描くとき、ゴーストを描く。1 サンプルごとに光源から飛ばす光線の数
                          （0 = 描かない。既定: .blend の設定）
@@ -107,6 +109,7 @@ fn parse_args() -> Result<Args> {
         caustics: None,
         caustic_radius: None,
         guide: None,
+        time: None,
         ghosts: None,
         diffraction: None,
         spectral: false,
@@ -133,6 +136,7 @@ fn parse_args() -> Result<Args> {
             "--view" => a.view = Some(parse_view(&it.next().context("--view の後に数値")?)?),
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
+            "--time" => a.time = Some(it.next().context("--time の後に秒")?.parse()?),
             "--guide" => a.guide = Some(it.next().context("--guide の後に確率")?.parse()?),
             "--caustic-radius" => a.caustic_radius = Some(it.next().context("--caustic-radius の後に倍率")?.parse()?),
             "--ghosts" => a.ghosts = Some(it.next().context("--ghosts の後に光線の数")?.parse()?),
@@ -202,6 +206,9 @@ fn run() -> Result<()> {
     }
     if let Some(r) = args.caustic_radius {
         sc.settings.light_fx.caustic_radius = r;
+    }
+    if let Some(t) = args.time {
+        sc.set_time(t);
     }
     if let Some(x) = args.guide {
         sc.settings.light_fx.guide = x;

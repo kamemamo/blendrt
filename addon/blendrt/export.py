@@ -321,6 +321,8 @@ def add_light(sc, ob, matrix, lightgroup=0):
     st = getattr(la, "blendrt", None)
     if la.type == "POINT" and st is not None and st.use_flame:
         kw["flame"] = [st.flame_height, st.flame_width, st.flame_candela, st.flame_temperature]
+        if st.use_flicker:   # 炎のゆらぎ（段階 44）
+            kw["flicker"] = [st.flame_flicker, st.flame_draught]
     if la.type == "SPOT":
         kw["spot_size"] = la.spot_size
         kw["spot_blend"] = la.spot_blend
@@ -438,7 +440,8 @@ def light_fx_settings(scene):
         night_blue=b.night_blue,
         night_blur=b.night_blur,
         guide=b.guide if b.use_guide else 0.0,   # 光の来る向きの学習（段階 43）
-        time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋
+        time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋・炎のゆらぎ
+        frame_len=scene.render.fps_base / scene.render.fps,
     )
 
 

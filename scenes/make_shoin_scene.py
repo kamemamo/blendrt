@@ -21,14 +21,16 @@
 # blendrt の「箔」）。木と土壁は段階 40 の素材にする。既定の出力は shoin_kinbyobu.blend
 # 段階 42: amaagari を付けると、雨上がりの夕暮れに、庭から灯のともった障子を見る。庭の土・苔・石を blendrt の「濡れ」にし、
 # 水たまりに、軒や木から落ちるしずくの波紋を立てる（ワールドの「雨」）。既定の出力は shoin_amaagari.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari]]
+# 段階 44: shokudai を付けると、金屏風の前に和ろうそくの燭台を 1 本立て、はだかの炎をゆらす（blendrt の炎の「ゆらぎ」）。
+# アニメーション用に 24 fps で 96 フレーム（4 秒）にしてある。既定の出力は shoin_shokudai.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -36,12 +38,13 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 karakami = "karakami" in args
 hiroen = "hiroen" in args
-kinbyobu = "kinbyobu" in args
+shokudai = "shokudai" in args
+kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari")]
-out_path = args[0] if args else os.path.join(here, "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai")]
+out_path = args[0] if args else os.path.join(here, "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 sozai = hiroen or kinbyobu or amaagari      # 段階 40 からの素材を使う場面
@@ -625,6 +628,43 @@ def andon(x, y, z0):
 
 
 
+def shokudai_at(x, y, z0):
+    """燭台: 鉄の台と柄と受け皿に、上の方が太い碇型の和ろうそく（長さ 15 cm）を立てる"""
+    tetsu = principled("Tetsu", (0.030, 0.026, 0.024), 0.45, Metallic=0.6)
+    rou = principled("Rou", (0.86, 0.80, 0.66), 0.45)
+    b = rou.node_tree.nodes["Principled BSDF"]      # 櫨の蝋: 炎のすぐ下が少し透ける
+    b.inputs["Subsurface Weight"].default_value = 1.0
+    b.inputs["Subsurface Radius"].default_value = (1.0, 0.6, 0.35)
+    b.inputs["Subsurface Scale"].default_value = 0.006
+    wick = principled("Toshin", (0.02, 0.016, 0.014), 0.9)
+
+    def spin(name, mat, prof, n=64):
+        """断面 (半径, 高さ) の並びを軸のまわりに回す"""
+        v = [(x + r * math.cos(2 * math.pi * k / n), y + r * math.sin(2 * math.pi * k / n), z0 + z) for r, z in prof for k in range(n)]
+        f = [(i * n + k, i * n + (k + 1) % n, (i + 1) * n + (k + 1) % n, (i + 1) * n + k) for i in range(len(prof) - 1) for k in range(n)]
+        f += [tuple(range(n))[::-1], tuple((len(prof) - 1) * n + k for k in range(n))]
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(v, [], f)
+        me.materials.append(mat)
+        for q in me.polygons:
+            q.use_smooth = len(q.vertices) == 4
+        me.set_sharp_from_angle(angle=math.radians(40.0))
+        sc.collection.objects.link(bpy.data.objects.new(name, me))
+
+    spin("ShokudaiDai", tetsu, [(0.095, 0.0), (0.095, 0.008), (0.085, 0.014), (0.030, 0.026), (0.012, 0.045), (0.007, 0.07), (0.006, 0.28), (0.010, 0.29),
+                                (0.010, 0.30), (0.006, 0.31), (0.006, 0.500), (0.012, 0.512)])
+    spin("ShokudaiSara", tetsu, [(0.012, 0.512), (0.045, 0.516), (0.056, 0.524), (0.054, 0.525), (0.043, 0.519), (0.004, 0.518)])
+    spin("Rosoku", rou, [(0.0095, 0.520), (0.0100, 0.56), (0.0115, 0.61), (0.0135, 0.655), (0.0138, 0.664), (0.0128, 0.669), (0.0060, 0.6665)])
+    spin("RosokuShin", wick, [(0.0030, 0.664), (0.0030, 0.676), (0.0018, 0.681)], 24)
+    l = bpy.data.lights.new("Honoo", "POINT")
+    l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 1.1 / LM, (1.0, 0.68, 0.35), 0.01     # blendrt 以外で描くときの値
+    blendrt(l, use_flame=True, flame_height=0.045, flame_width=0.012, flame_candela=1.1, flame_temperature=1900.0,
+            use_flicker=True, flame_flicker=0.15, flame_draught=0.15)
+    o = bpy.data.objects.new("Honoo", l)
+    o.location = (x, y, z0 + 0.674)
+    sc.collection.objects.link(o)
+
+
 def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
     """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
     おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
@@ -672,7 +712,10 @@ elif yoru:
         andon(AX, AY, 0.055)
     elif kinbyobu:
         byobu(0.42, 0.75, math.radians(90.0))
-        andon(1.35, 1.65, 0.055)
+        if shokudai:
+            shokudai_at(1.15, 2.30, 0.055)
+        else:
+            andon(1.35, 1.65, 0.055)
     else:
         andon(2.35, 2.75, 0.055)
     # 月: 朝の太陽と同じ向きから
@@ -712,6 +755,13 @@ if kinbyobu:
     cam.lens = 24.0
     co.location = (3.35, 3.95, 0.80)
     look = Vector((0.55, 1.55, 0.72))
+if shokudai:
+    # 燭台の近くに座って、炎の高さで金屏風を見る
+    cam.lens = 58.0
+    co.location = (2.70, 2.95, 0.80)
+    look = Vector((0.70, 2.16, 0.735))
+    sc.render.fps, sc.frame_start, sc.frame_end = 24, 1, 96
+    blendrt(sc, use_guide=True)
 if amaagari:
     # 庭に立って、飛石の先の広縁と障子を見る
     cam.lens = 27.0
@@ -724,6 +774,6 @@ if kinbyobu:
     sc.view_settings.use_white_balance = True
     sc.view_settings.white_balance_temperature = 3000.0
     sc.view_settings.white_balance_tint = -40.0
-sc.view_settings.exposure = 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

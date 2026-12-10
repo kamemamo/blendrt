@@ -260,8 +260,9 @@ impl PyScene {
     }
 
     /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）、temperature は色温度（K。0 = 使わない）。
-    /// flame（高さ m, 太さ m, 光度 cd, 色温度 K）を渡すと、点のライトを炎にする（段階 36）
-    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0, temperature=0.0, flame=None))]
+    /// flame（高さ m, 太さ m, 光度 cd, 色温度 K）を渡すと、点のライトを炎にする（段階 36）。
+    /// flicker（光度のゆらぎの大きさ, 空気の流れ m/s）は炎のゆらぎ（段階 44）
+    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0, temperature=0.0, flame=None, flicker=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_light(
         &self,
@@ -280,6 +281,7 @@ impl PyScene {
         lightgroup: u32,
         temperature: f32,
         flame: Option<[f32; 4]>,
+        flicker: Option<[f32; 2]>,
     ) -> PyResult<()> {
         let kind = match kind {
             "POINT" => LightKind::Point,
@@ -289,7 +291,7 @@ impl PyScene {
             k => return Err(PyValueError::new_err(format!("ライトの種類 {k} は未対応です"))),
         };
         let m = mat16(matrix, "matrix")?;
-        let flame = flame.map(|f| blendrt::scene::Flame { height: f[0], width: f[1], candela: f[2], temperature: f[3] });
+        let flame = flame.map(|f| blendrt::scene::Flame { height: f[0], width: f[1], candela: f[2], temperature: f[3], flicker: flicker.map_or(0.0, |k| k[0]), draught: flicker.map_or(0.0, |k| k[1]), ..Default::default() });
         let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff, temperature, flame };
         self.with(|h| {
             h.add_light(name, kind, &m, shape, lightgroup);
@@ -344,10 +346,11 @@ impl PyScene {
 
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
     /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）・
-    /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋の時刻・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）
+    /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋と炎のゆらぎの時刻（秒）・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）・
+    /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
-                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0))]
+                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -366,6 +369,7 @@ impl PyScene {
         night_blur: f32,
         time: f32,
         guide: f32,
+        frame_len: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -384,6 +388,7 @@ impl PyScene {
                 night_blur,
                 time,
                 guide,
+                frame_len,
             };
             Ok(())
         })

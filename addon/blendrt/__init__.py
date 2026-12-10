@@ -633,6 +633,21 @@ class BlendrtLightSettings(bpy.types.PropertyGroup):
         description="炎の光の色温度。ろうそくと油の灯は 1800〜1950 K ほど。スペクトルで描くときはプランクの式で波長ごとに求める",
         subtype="COLOR_TEMPERATURE", default=1900.0, min=800.0, max=20000.0, soft_min=1000.0, soft_max=4000.0,
     )
+    # ---- 炎のゆらぎ（段階 44）。既定の値は CLI の scene.rs の FLICKER_DEFAULT と同じ ----
+    use_flicker: BoolProperty(
+        name="ゆらぎ",
+        description="炎をフレームに合わせてゆらす。高さと光度が、ゆっくりした揺れと 1 秒に 10 回ほどの伸び縮みで変わり、部屋の空気の"
+        "流れで傾く。時間の平均の明るさは変わらない。動き方はオブジェクトの名前で決まる",
+        default=False,
+    )
+    flame_flicker: FloatProperty(
+        name="明るさの揺れ", description="光度のゆらぎの大きさ（平均に対する標準偏差）。0.15 なら、ふだんは ±15% ほど変わる",
+        default=0.15, min=0.0, max=1.0, soft_max=0.5,
+    )
+    flame_draught: FloatProperty(
+        name="空気の流れ (m/s)", description="炎を傾ける、部屋の空気の流れの速さ（二乗平均）。閉めた部屋で 0.05、すきま風で 0.1〜0.3 ほど",
+        default=0.05, min=0.0, max=5.0, soft_max=0.5,
+    )
 
 
 class BlendrtWorldSettings(bpy.types.PropertyGroup):
@@ -1899,6 +1914,11 @@ def draw_flame(layout, context, st):
     sub = col.column(align=True)
     sub.prop(st, "flame_height")
     sub.prop(st, "flame_width")
+    col.prop(st, "use_flicker")
+    if st.use_flicker:
+        sub = col.column(align=True)
+        sub.prop(st, "flame_flicker")
+        sub.prop(st, "flame_draught")
     col.label(text="暗いときは色管理の露出を上げる", icon="INFO")
 
 

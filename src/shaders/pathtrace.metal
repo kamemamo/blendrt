@@ -56,6 +56,7 @@ FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
 FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
 FEATURE(FC_HAKU, 27)   // 箔（段階 41）
 FEATURE(FC_NURE, 28)   // 濡れ（段階 42）
+FEATURE(FC_FLICK, 30)  // 曲がった炎（段階 44）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -103,7 +104,7 @@ struct Uniforms {
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
     uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
-                         // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
+                         // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）, bit2 曲がった炎がある（段階 44）
     float4 night[8];     // 月夜の空（段階 37）: night.rs の Night::uniform
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
     float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ
@@ -3946,10 +3947,13 @@ inline float spot_atten(GLight L, float3 to_point) {
 
 // 炎の光源（段階 36）: しずく形の中が場所ごとに光り、光を遮らない（すすの薄い炎）。GLight の値は
 //   pos 炎の真ん中, dir 炎の軸（上）の逆, dir.w 高さの半分, u.x 半径（一番太い所）,
+//   u.yzw・v.xyz ゆらぎによる軸のずれ（高さ h で v h + u.yzw h²。軸に垂直）, v.w ずれの上限（段階 44）,
 //   strength 高さの半分を半径とする球とみなしたときの放射輝度（光度 I / (π (高さ/2)²)。ライトツリー・光子は球として扱う）
 // 高さ h（0 = 根元, 1 = 先）での半径は R √r2(h)、r2 = c h (1 − h)^2.4。光の量は高さでは P(h) = a b h^(a−1) (1 − h^a)^(b−1)
 // （a = 2.5, b = 3.4。累積が式で解ける Kumaraswamy 分布）、断面では 2 (1 − s)（s = (軸からの距離 / 半径)²）に分ける。
 // 根元は暗く、高さの 6〜7 割の所が一番明るい。体積での密度 p（積分すると 1）に光度を掛けたものが、場所ごとの発光になる
+inline bool flame_bent(GLight L) { return FC_FLICK && L.v.w > 0.0f; }
+inline float3 flame_shift(GLight L, float h) { return (L.v.xyz + L.u.yzw * h) * h; }
 inline float flame_r2(float h) { return 7.8435f * h * pow(max(1.0f - h, 0.0f), 2.4f); }
 // 体積の中の点を、光の量に比例して選ぶ
 inline float3 flame_point(GLight L, float2 u) {
@@ -3960,7 +3964,8 @@ inline float3 flame_point(GLight L, float2 u) {
     float r = L.u.x * sqrt(flame_r2(h) * s), ph = 2.0f * PI * u3;
     float3 up = -L.dir.xyz, t, b;
     make_frame(up, t, b);
-    return L.pos.xyz + up * ((2.0f * h - 1.0f) * L.dir.w) + t * (r * cos(ph)) + b * (r * sin(ph));
+    float3 y = L.pos.xyz + up * ((2.0f * h - 1.0f) * L.dir.w) + t * (r * cos(ph)) + b * (r * sin(ph));
+    return flame_bent(L) ? y + flame_shift(L, h) : y;
 }
 // 点 o から d の向きの直線に沿った積分: x = 区間 t0〜t1 の ∫ p dt（× 光度で放射輝度）, y = o から先すべての ∫ p t² dt
 // （flame_point で点を選んだときの、向きの立体角の pdf）。求積は 16 点の中点則（総量の誤差は 0.2% 以内）
@@ -3970,7 +3975,10 @@ inline float2 flame_line(GLight L, float3 o, float3 d, float t0, float t1) {
     // 炎に一番近い点を基準にする（遠くから見たときに float の桁が落ちないように）
     float tc = dot(L.pos.xyz - o, d);
     float3 q = (o - L.pos.xyz) + tc * d;
-    if (dot(q, q) > L.dir.w * L.dir.w + R2) return 0.0f;
+    bool bent = flame_bent(L);
+    float reach2 = L.dir.w * L.dir.w + R2;
+    if (bent) { float r = sqrt(reach2) + L.v.w; reach2 = r * r; }
+    if (dot(q, q) > reach2) return 0.0f;
     float qz = dot(q, up) + L.dir.w, dz = dot(d, up);
     float3 qp = q - (qz - L.dir.w) * up, dp = d - dz * up;
     float A = max(dot(dp, dp), 1e-12f), B = dot(qp, dp), C = dot(qp, qp);
@@ -3979,6 +3987,15 @@ inline float2 flame_line(GLight L, float3 o, float3 d, float t0, float t1) {
     float za = -qz * iz, zb = (H - qz) * iz;
     float lo = min(za, zb), hi = max(za, zb), rm = R2;
     for (uint k = 0; k < 3u; k++) {
+        if (bent) {
+            // 曲がった炎: 今の区間の高さの真ん中で軸を直線に直し、傾いた直線として切る。残りの曲がりの分だけ太くしておく
+            float h1 = saturate((qz + lo * dz) / H), h2 = saturate((qz + hi * dz) / H), hm = 0.5f * (h1 + h2);
+            float3 sl = L.v.xyz + 2.0f * hm * L.u.yzw;
+            float3 p0 = qp - flame_shift(L, hm) - sl * (qz / H - hm), p1 = dp - sl * (dz / H);
+            A = max(dot(p1, p1), 1e-12f), B = dot(p0, p1), C = dot(p0, p0);
+            float r = sqrt(rm) + length(L.u.yzw) * 0.25f * (h2 - h1) * (h2 - h1);
+            rm = r * r;
+        }
         float disc = B * B - A * (C - rm);
         if (disc <= 0.0f) return 0.0f;
         float sq = sqrt(disc);
@@ -3997,7 +4014,11 @@ inline float2 flame_line(GLight L, float3 o, float3 d, float t0, float t1) {
         float h = (qz + t * dz) / H;
         if (h <= 0.0f || h >= 1.0f) continue;
         float r2 = flame_r2(h);
-        float s = (C + t * (2.0f * B + t * A)) / (R2 * r2);
+        float s;
+        if (bent) {
+            float3 a = qp + t * dp - flame_shift(L, h);
+            s = dot(a, a) / (R2 * r2);
+        } else s = (C + t * (2.0f * B + t * A)) / (R2 * r2);
         if (s >= 1.0f) continue;
         float h15 = h * sqrt(h);
         float p = 8.5f * h15 * pow(max(1.0f - h15 * h, 0.0f), 2.4f) * (1.0f - s) / r2;
