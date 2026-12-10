@@ -44,7 +44,7 @@ fn orders(x: f64) -> (f64, f64) {
 }
 
 /// 標準正規分布の分位点（二分法。表を作るときだけ使う）
-fn quantile(p: f64) -> f64 {
+pub fn quantile(p: f64) -> f64 {
     let cdf = |x: f64| {
         // 台形則（0 から x まで）
         let n = 200;

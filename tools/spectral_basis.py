@@ -14,6 +14,10 @@
 #   ρ(λ) = s(λ) Σ_j B_j(λ) (N c)_j、 N = [ (1/340) ∫ w_i s B_j dλ ]⁻¹
 # とする。D65 の下で見ると、どの色 c でもちょうど RGB c になる。
 #
+# 箔の金属（段階 41）は、金・銀・銅の屈折率 n・消衰係数 k の測定値（Johnson & Christy 1972, Phys. Rev. B 6, 4370。
+# refractiveindex.info の表から書き写した）を 5 nm ごとに線形補間する。RGB で描くときの F0 と F82 は、同じ値から求めた
+# 反射率のスペクトルを D65 の下で RGB に戻したもの。
+#
 # 使い方: Blender の Python（numpy が要る）で  python3 tools/spectral_basis.py > src/shaders/spectral.metal
 import os
 import re
@@ -167,3 +171,35 @@ print(f"#define WL_NSHAPE {len(S)}")
 print(f"constant float WL_SHAPE[{len(S) * N}] = {{\n    " + ",\n    ".join(f1(s) for _, s in S) + "\n};")
 print("// D65 の下で RGB がそのままの値になるように、基底に掛ける行列 N（列ごと）")
 print(f"constant float3x3 WL_SHAPE_INV[{len(S)}] = {{\n    " + ",\n    ".join("float3x3(" + ", ".join(f3(m[:, j]) for j in range(3)) + ")" for m in inv) + "\n};")
+
+# 箔の金属（段階 41）: 波長（nm）と、金・銀・銅の (n, k)
+JC_L = np.array([367.9, 381.5, 397.4, 413.3, 430.5, 450.9, 471.4, 495.9, 520.9, 548.6, 582.1, 616.8, 659.5, 704.5, 756.0])
+JC = [
+    ("金", [1.48, 1.46, 1.47, 1.46, 1.45, 1.38, 1.31, 1.04, 0.62, 0.43, 0.29, 0.21, 0.14, 0.13, 0.14],
+     [1.895, 1.933, 1.952, 1.958, 1.948, 1.914, 1.849, 1.833, 2.081, 2.455, 2.863, 3.272, 3.697, 4.103, 4.542]),
+    ("銀", [0.07, 0.05, 0.05, 0.05, 0.04, 0.04, 0.05, 0.05, 0.05, 0.06, 0.05, 0.06, 0.05, 0.04, 0.03],
+     [1.657, 1.864, 2.070, 2.275, 2.462, 2.657, 2.869, 3.093, 3.324, 3.586, 3.858, 4.152, 4.483, 4.838, 5.242]),
+    ("銅", [1.36, 1.33, 1.32, 1.28, 1.25, 1.24, 1.25, 1.22, 1.18, 1.02, 0.70, 0.30, 0.22, 0.21, 0.24],
+     [1.975, 2.045, 2.116, 2.207, 2.305, 2.397, 2.483, 2.564, 2.608, 2.577, 2.704, 3.205, 3.747, 4.205, 4.665]),
+]
+
+
+def conductor(n, k, c):
+    """空気の中の導体の反射率（偏りのない光。c は入射角の余弦）"""
+    m = n + 1j * k
+    ct = np.sqrt(1 - (1 - c * c) / (m * m))
+    return (np.abs((c - m * ct) / (c + m * ct)) ** 2 + np.abs((m * c - ct) / (m * c + ct)) ** 2) / 2
+
+
+nk = [(name, np.interp(nodes, JC_L, n), np.interp(nodes, JC_L, k)) for name, n, k in JC]
+f0 = [to_rgb(lerp(nodes, conductor(n, k, 1.0))) for _, n, k in nk]
+f82 = [to_rgb(lerp(nodes, conductor(n, k, 1.0 / 7.0))) for _, n, k in nk]
+tint = [f / (a + (1 - a) * (6.0 / 7.0) ** 5) for f, a in zip(f82, f0)]
+for (name, _, _), a, b, c in zip(nk, f0, f82, tint):
+    print(name, "F0", a.round(4), "F82", b.round(4), "F82 ティント", c.round(4), file=sys.stderr)
+print("// 箔の金属（段階 41。金・銀・銅）の屈折率 n と消衰係数 k（Johnson & Christy 1972）。5 nm ごと")
+print(f"constant float2 WL_METAL[{len(nk) * N}] = {{\n    " + ",\n    ".join(
+    ", ".join(f"float2({a:.4f}f, {b:.4f}f)" for a, b in zip(n[i:i + 4], k[i:i + 4])) for _, n, k in nk for i in range(0, N, 4)) + "\n};")
+print("// 同じ金属の、D65 の下での RGB の F0 と F82 ティント（スペクトルで描かないとき）")
+print("constant float3 METAL_F0[3] = {" + ", ".join(f3(v, 4) for v in f0) + "};")
+print("constant float3 METAL_F82[3] = {" + ", ".join(f3(np.minimum(v, 1.0), 4) for v in tint) + "};")

@@ -180,6 +180,8 @@ pub struct Material {
     pub ita: Option<Ita>,
     /// 土壁（Utsuroi 独自、段階 40）: 砂のざらつき・こてむらと、塗り込んだ藁。不透明な BSDF だけに効く
     pub tsuchi: Option<Tsuchi>,
+    /// 箔（段階 41）。板・土壁があれば使わない
+    pub haku: Option<Haku>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -315,7 +317,38 @@ pub struct Tsuchi {
 
 impl Default for Tsuchi {
     fn default() -> Self {
-        Tsuchi { grain: 0.001, relief: 7f32.to_radians(), trowel: 1.5f32.to_radians(), mura: 0.3, straw: 0.3, straw_size: 0.02 }
+        Tsuchi { grain: 0.001, relief: 7f32.to_radians(), trowel: 2.9f32.to_radians(), mura: 0.3, straw: 0.3, straw_size: 0.02 }
+    }
+}
+
+/// 箔（段階 41。アドオンの設定）: 面に押した金箔・銀箔・銅箔と、細かく切って撒いた砂子。箔のない所は元の BSDF
+#[derive(Clone, Copy, Debug)]
+pub struct Haku {
+    /// 金属（0 金, 1 銀, 2 銅）
+    pub metal: u32,
+    /// 0 箔押し, 1 砂子
+    pub pattern: u32,
+    /// 箔の 1 辺と、重ねる幅（箔足）（m）
+    pub size: f32,
+    pub ashi: f32,
+    /// 見えない細かい凹凸の傾き（標準偏差。ラジアン）と、皺・砂子の 1 片ごとの傾き（標準偏差。ラジアン）
+    pub spread: f32,
+    pub wrinkle: f32,
+    /// 箔ごとの向きと艶のちがい
+    pub mura: f32,
+    /// 箔 1 枚の、擦れて抜けた面積の割合
+    pub wear: f32,
+    /// 砂子: 覆う割合, 切箔の 1 辺（m）, 野毛の割合, 霞（撒く量の濃淡）
+    pub amount: f32,
+    pub piece: f32,
+    pub noge: f32,
+    pub kasumi: f32,
+}
+
+impl Default for Haku {
+    fn default() -> Self {
+        Haku { metal: 0, pattern: 0, size: 0.109, ashi: 0.003, spread: 8f32.to_radians(), wrinkle: 3f32.to_radians(), mura: 0.5, wear: 0.03,
+               amount: 0.35, piece: 0.005, noge: 0.1, kasumi: 1.0 }
     }
 }
 
@@ -337,7 +370,7 @@ impl Material {
         let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
         let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
         let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
-        rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+        self.haku.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
     }
 }
 
@@ -371,6 +404,9 @@ pub const BSDF_KARAKAMI: u32 = 1 << 17;
 pub const BSDF_ITA: u32 = 1 << 18;
 /// 土壁（段階 40）: 値は GPU のマテリアルの ita に入れる
 pub const BSDF_TSUCHI: u32 = 1 << 19;
+/// 箔（段階 41）。bit 21-22 に金属の種類
+pub const BSDF_HAKU: u32 = 1 << 20;
+pub const BSDF_HAKU_SHIFT: u32 = 21;
 /// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
 pub const BSDF_SHAPE_SHIFT: u32 = 14;
 /// 分光反射率の形の数
@@ -464,6 +500,7 @@ impl Default for Material {
             karakami: None,
             ita: None,
             tsuchi: None,
+            haku: None,
             spec_shape: 0,
         }
     }
@@ -604,6 +641,7 @@ impl Material {
             karakami: None,
             ita: None,
             tsuchi: None,
+            haku: None,
             spec_shape: 0,
         }
     }
@@ -1196,6 +1234,8 @@ pub struct Settings {
     pub look: String,
     pub exposure: f32,
     pub gamma: f32,
+    /// ホワイトバランスの色温度（K）と色かぶり（段階 41）。使わなければ None
+    pub white_balance: Option<[f32; 2]>,
     /// ライトグループの数（パスを作るもの。0 = なし）と、ワールドのライトグループ（0 = なし、1 から）
     pub lightgroups: u32,
     pub world_lightgroup: u32,
@@ -1566,6 +1606,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         look: vs.and_then(|v| v.string("look")).unwrap_or_default(),
         exposure: vs.map(|v| v.f32_or("exposure", 0.0)).unwrap_or(0.0),
         gamma: vs.map(|v| v.f32_or("gamma", 1.0)).unwrap_or(1.0),
+        // flag の bit 2 = COLORMANAGE_VIEW_USE_WHITE_BALANCE
+        white_balance: vs.filter(|v| v.i32_or("flag", 0) & 4 != 0).map(|v| [v.f32_or("temperature", 6500.0), v.f32_or("tint", 10.0)]),
         lightgroups: 0,
         world_lightgroup: 0,
     };
@@ -3356,6 +3398,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: {name}は、透過・サブサーフェス・コート・い草・唐紙のない不透明な面だけで使えます（ふつうの面として描きます）", m.name));
         }
     }
+    // 箔（段階 41。アドオンの設定。葉にも同じ値を入れる）
+    m.haku = read_haku(ma);
+    if m.haku.is_some() {
+        for l in &mut m.leaves {
+            l.m.haku = m.haku;
+        }
+        if !haku_ok(&m) && !m.leaves.iter().any(|l| haku_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 箔は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁のない不透明な面だけで使えます（下地だけを描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3412,6 +3464,49 @@ pub fn karakami_ok(m: &Material) -> bool {
 /// 磨いた板・土壁（段階 40）を使える BSDF か（唐紙と同じ条件で、唐紙でないもの）
 pub fn ita_ok(m: &Material) -> bool {
     m.karakami.is_none() && karakami_ok(m)
+}
+
+/// 箔（段階 41）を押せる BSDF か（磨いた板・土壁と同じ条件で、そのどちらでもないもの）
+pub fn haku_ok(m: &Material) -> bool {
+    m.ita.is_none() && m.tsuchi.is_none() && ita_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から箔を読む（段階 41）。use_haku が入っていなければ None
+fn read_haku(ma: &View) -> Option<Haku> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Haku::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_haku") => on = v != 0.0,
+            Some("haku_metal") => w.metal = (v as i64).clamp(0, 2) as u32,
+            Some("haku_pattern") => w.pattern = (v as i64).clamp(0, 1) as u32,
+            Some("haku_size") => w.size = f,
+            Some("haku_ashi") => w.ashi = f,
+            Some("haku_spread") => w.spread = f,
+            Some("haku_wrinkle") => w.wrinkle = f,
+            Some("haku_mura") => w.mura = f,
+            Some("haku_wear") => w.wear = f,
+            Some("haku_amount") => w.amount = f,
+            Some("haku_piece") => w.piece = f,
+            Some("haku_noge") => w.noge = f,
+            Some("haku_kasumi") => w.kasumi = f,
+            _ => {}
+        }
+    }
+    w.size = w.size.max(1e-4);
+    w.ashi = w.ashi.clamp(0.0, 0.4 * w.size);
+    w.spread = w.spread.clamp(1e-3, 0.6);
+    w.wrinkle = w.wrinkle.clamp(0.0, 0.5);
+    w.mura = w.mura.clamp(0.0, 1.0);
+    w.wear = w.wear.clamp(0.0, 0.95);
+    w.amount = w.amount.clamp(0.0, 0.95);
+    w.piece = w.piece.max(1e-5);
+    w.noge = w.noge.clamp(0.0, 1.0);
+    w.kasumi = w.kasumi.clamp(0.0, 1.0);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から磨いた板を読む（段階 40）。use_ita が入っていなければ None

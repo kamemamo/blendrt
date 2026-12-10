@@ -258,8 +258,8 @@ def render_window(scene, w, h):
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -461,7 +461,7 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     tsuchi_trowel: FloatProperty(
         name="こてむら",
         description="こてで塗った面のゆるい波の傾き（標準偏差）。すれすれの光で見える。0 でなし",
-        subtype="ANGLE", default=math.radians(1.5), min=0.0, max=0.3, soft_max=math.radians(6.0),
+        subtype="ANGLE", default=math.radians(2.9), min=0.0, max=0.3, soft_max=math.radians(6.0),
     )
     tsuchi_mura: FloatProperty(
         name="色むら",
@@ -477,6 +477,79 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="藁の長さ",
         description="いちばん長い切り藁の長さ",
         subtype="DISTANCE", default=0.02, min=0.0001, soft_max=0.1, precision=3,
+    )
+
+    use_haku: BoolProperty(
+        name="箔",
+        description="面に金箔・銀箔・銅箔を押す。または、細かく切った箔（砂子）を撒く（Cycles にはない）。金属の色は屈折率の"
+        "測定値から計算し、箔のない所（擦れ・砂子の間）は元のマテリアルのままになる",
+        default=False,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_haku と同じ）
+    haku_metal: EnumProperty(
+        name="金属",
+        description="箔の金属",
+        items=[("GOLD", "金", "", 0), ("SILVER", "銀", "", 1), ("COPPER", "銅", "", 2)],
+        default="GOLD",
+    )
+    haku_pattern: EnumProperty(
+        name="使い方",
+        description="箔の使い方",
+        items=[
+            ("LEAF", "箔押し", "四角い箔を、少しずつ重ねて並べる", 0),
+            ("SUNAGO", "砂子", "粉・四角い切箔・細い野毛を撒く", 1),
+        ],
+        default="LEAF",
+    )
+    haku_size: FloatProperty(
+        name="箔の大きさ",
+        description="箔 1 枚の 1 辺。今の金箔は 109 mm（三寸六分）が多い",
+        subtype="DISTANCE", default=0.109, min=0.0001, soft_max=0.2, precision=4,
+    )
+    haku_ashi: FloatProperty(
+        name="箔足",
+        description="隣の箔と重ねる幅。重なった所は下地が見えにくく、艶が少し強いので、格子の線に見える",
+        subtype="DISTANCE", default=0.003, min=0.0, soft_max=0.02, precision=4,
+    )
+    haku_spread: FloatProperty(
+        name="映り込みの広がり",
+        description="見えないほど細かい凹凸の傾き（標準偏差）。下地の紙の粗さで決まる。小さいほど鏡に近い",
+        subtype="ANGLE", default=math.radians(8.0), min=0.001, max=0.6, soft_max=math.radians(25.0),
+    )
+    haku_wrinkle: FloatProperty(
+        name="皺",
+        description="箔押しでは皺・しぼ・下地のうねりの傾き、砂子では 1 片ごとの向きのばらつき（標準偏差）。0 でなし",
+        subtype="ANGLE", default=math.radians(3.0), min=0.0, max=0.5, soft_max=math.radians(12.0),
+    )
+    haku_mura: FloatProperty(
+        name="箔ごとのちがい",
+        description="1 枚ごとの向きと艶のちがい。0 でなし",
+        default=0.5, min=0.0, max=1.0,
+    )
+    haku_wear: FloatProperty(
+        name="擦れ",
+        description="箔 1 枚のうち、擦れや穴で抜けた面積の割合。抜けた所には、下に重なった箔か元のマテリアルが見える",
+        default=0.03, min=0.0, max=0.95, soft_max=0.4,
+    )
+    haku_amount: FloatProperty(
+        name="撒く量",
+        description="砂子が覆う面積の割合",
+        default=0.35, min=0.0, max=0.9,
+    )
+    haku_piece: FloatProperty(
+        name="切箔の大きさ",
+        description="四角い切箔の 1 辺。砂子はその 1/12〜1/5、野毛の長さは 2〜4 倍",
+        subtype="DISTANCE", default=0.005, min=0.00001, soft_max=0.02, precision=4,
+    )
+    haku_noge: FloatProperty(
+        name="野毛",
+        description="撒いた箔のうち、細長い野毛の割合（量の多い所では、置き切れない分が切箔と砂子になる）",
+        default=0.1, min=0.0, max=1.0, soft_max=0.5,
+    )
+    haku_kasumi: FloatProperty(
+        name="霞",
+        description="横に長い雲の形に、撒く量を濃くしたり薄くしたりする強さ。0 で一様（横はオブジェクトの X か Y）",
+        default=1.0, min=0.0, max=1.0,
     )
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
@@ -1297,6 +1370,44 @@ class MATERIAL_PT_blendrt_tsuchi(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（磨いた板と両方なら板）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_haku(BlendrtPanel, bpy.types.Panel):
+    bl_label = "箔（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_haku", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_haku and not (b.use_ita or b.use_tsuchi or b.use_karakami)
+        col = layout.column(align=True)
+        col.prop(b, "haku_metal")
+        col.prop(b, "haku_pattern")
+        col = layout.column(align=True)
+        if b.haku_pattern == "LEAF":
+            col.prop(b, "haku_size")
+            col.prop(b, "haku_ashi")
+            col.prop(b, "haku_mura")
+            col.prop(b, "haku_wear")
+        else:
+            col.prop(b, "haku_amount")
+            col.prop(b, "haku_piece")
+            col.prop(b, "haku_noge")
+            col.prop(b, "haku_kasumi")
+        col = layout.column(align=True)
+        col.prop(b, "haku_spread")
+        col.prop(b, "haku_wrinkle")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
     bl_label = "スペクトル（Utsuroi）"
     bl_context = "material"
@@ -1801,6 +1912,7 @@ classes = (
     MATERIAL_PT_blendrt_karakami,
     MATERIAL_PT_blendrt_ita,
     MATERIAL_PT_blendrt_tsuchi,
+    MATERIAL_PT_blendrt_haku,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,

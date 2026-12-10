@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -170,7 +170,9 @@ struct GMaterial {
     kara2: [f32; 4],
     /// 磨いた板（段階 40。BSDF_ITA のとき）: 板の幅, 板の長さ, 年輪の幅（m）, 木目の濃さ | 繊維の反射 k, 広がり β, 杢, 磨き |
     /// 人の通る幅の半分（m）, 磨きのむら, うねり, 目やせ（m）。
-    /// 土壁（BSDF_TSUCHI のとき）: 砂の粒（m）, ざらつき, こてむら, 色むら | 藁の量, 藁の長さ（m）, 藁の繊維の反射 k, 広がり β
+    /// 土壁（BSDF_TSUCHI のとき）: 砂の粒（m）, ざらつき, こてむら, 色むら | 藁の量, 藁の長さ（m）, 藁の繊維の反射 k, 広がり β。
+    /// 箔（段階 41。BSDF_HAKU のとき）: 1 辺, 箔足（m）, GGX の α, 皺 | 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 |
+    /// 切箔の 1 辺（m）, 野毛の割合, 霞
     ita: [[f32; 4]; 3],
 }
 
@@ -392,7 +394,8 @@ const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。
 const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
 const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
 const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
-const FC_COUNT: usize = 27;
+const FC_HAKU: u32 = 1 << 27; // 箔（段階 41）
+const FC_COUNT: usize = 28;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -487,6 +490,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
             }
             if m.aniso[2] as u32 & (BSDF_ITA | BSDF_TSUCHI) != 0 {
                 f |= FC_ITA;
+            }
+            if m.aniso[2] as u32 & BSDF_HAKU != 0 {
+                f |= FC_HAKU;
             }
         }
     }
@@ -3329,6 +3335,15 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
             flags |= 4;
             ita = [[g.grain, g.relief, g.trowel, g.mura], [g.straw, g.straw_size, 0.2, 12f32.to_radians()], [0.0; 4]];
         }
+    }
+    // 箔（段階 41）: 板・土壁がなければ。下地は不透明な BSDF だけ
+    if let Some(g) = m.haku.filter(|_| haku_ok(m)) {
+        bsdf_flags |= BSDF_HAKU | (g.metal << BSDF_HAKU_SHIFT);
+        flags |= 4;
+        // 微小面の傾きの標準偏差（1 方向）σ → GGX の α = √2 tan σ
+        let alpha = (std::f32::consts::SQRT_2 * g.spread.tan()).clamp(1e-3, 1.0);
+        let thr = if g.wear > 0.0 { crate::karakami::quantile(1.0 - g.wear as f64) as f32 } else { 1e9 };
+        ita = [[g.size, g.ashi, alpha, g.wrinkle.tan()], [thr, g.mura, g.pattern as f32, g.amount], [g.piece, g.noge, g.kasumi, 0.0]];
     }
     // 分光反射率の形（段階 35）
     if m.spec_shape != 0 {

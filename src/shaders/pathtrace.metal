@@ -50,6 +50,7 @@ FEATURE(FC_ROD, 23)    // 桿体の明るさも足し込む（夜の目。段階
 FEATURE(FC_KARA, 24)   // 唐紙の雲母（段階 38）
 FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
 FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
+FEATURE(FC_HAKU, 27)   // 箔（段階 41）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -138,6 +139,8 @@ struct GMaterial {
     float4 ita2;        // 板: x 繊維の反射 k, y 広がり β, z 杢（繊維の傾き）, w 磨き
                         // 土壁: x 藁の量, y 藁の長さ（m）, z 藁の繊維の反射 k, w β
     float4 ita3;        // 板: x 人の通る幅の半分（m。0 = 全体）, y 磨きのむら, z うねり（傾き）, w 目やせ（m）
+                        // 箔（段階 41、SF_HAKU のとき）: ita = 箔の 1 辺（m）, 箔足の幅（m）, GGX の α, 皺（傾き）
+                        // ita2 = 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 | ita3 = 切箔の 1 辺（m）, 野毛の割合, 霞
 };
 
 struct GTexture {
@@ -722,6 +725,8 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 // 面から傾いていてよい）を入れる。bit 12-13 に板の木目の軸（オブジェクト。い草と同じ場所）
 #define SF_ITA 262144u
 #define SF_TSUCHI 524288u    // Surf.flags: 土壁（段階 40）。面の値は eval_surface で決め、藁の上だけ SF_ITA を付ける
+#define SF_HAKU 1048576u     // Surf.flags: 箔（段階 41）。eval_surface のあとは、箔のある所だけに残る
+#define SF_HAKU_SHIFT 21u    // Surf.flags: bit 21-22 に箔の金属（0 金, 1 銀, 2 銅）
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -2651,11 +2656,11 @@ inline void tsuchi_surface(thread Surf& sf, thread Hit& h, float2 p, float3 eu, 
             if (r2 < 1.0f) sl -= q * ((1.0f - r2) * (0.4f + 1.2f * r.w));
         }
     }
-    // 傾きの標準偏差を g1.y にそろえる（1 方向。上の和では 0.244）。細かいざらつきと、こての跡（横に長い）のゆるい傾きを足す
-    // （perlin_2d の標準偏差 ≒ 0.25 なので 4 倍する。格子の向きが見えないよう、回した座標で読む）
+    // 粒の傾きの標準偏差を 0.85 g1.y にする（1 方向。上の和では 0.244）。ゆるいざらつき（0.96 g1.y）と、こての跡（横に長い。g1.z）の傾きを足す
+    // （perlin_2d の標準偏差は 0.482。格子の向きが見えないよう、回した座標で読む）
     float2 ar = float2(0.80f * a.x - 0.60f * a.y, 0.60f * a.x + 0.80f * a.y);
-    sl = g1.y * (0.85f / 0.244f * sl + 4.0f * 0.5f * float2(perlin_2d(ar.x * 0.37f + 3.3f, ar.y * 0.37f), perlin_2d(ar.x * 0.37f, ar.y * 0.37f + 8.7f)));
-    sl += g1.z * 4.0f * (0.8f * float2(perlin_2d(p.x * 3.0f + 1.7f, p.y * 8.0f), perlin_2d(p.x * 3.0f, p.y * 8.0f - 4.1f))
+    sl = g1.y * (0.85f / 0.244f * sl + 2.0f * float2(perlin_2d(ar.x * 0.37f + 3.3f, ar.y * 0.37f), perlin_2d(ar.x * 0.37f, ar.y * 0.37f + 8.7f)));
+    sl += g1.z * 2.073f * (0.8f * float2(perlin_2d(p.x * 3.0f + 1.7f, p.y * 8.0f), perlin_2d(p.x * 3.0f, p.y * 8.0f - 4.1f))
                          + 0.6f * float2(perlin_2d(p.x * 17.0f, p.y * 31.0f + 2.9f), perlin_2d(p.x * 17.0f - 6.3f, p.y * 31.0f)));
     float m = 0.5f * perlin_2d(p.x * 2.3f, p.y * 3.1f + 5.0f) + 0.4f * perlin_2d(p.x * 23.0f, p.y * 23.0f) + 0.5f * perlin_2d(ar.x * 0.7f + 9.0f, ar.y * 0.7f);
     float3 base = clamp(sf.base, 1e-4f, 1.0f);
@@ -2703,6 +2708,136 @@ inline void tsuchi_surface(thread Surf& sf, thread Hit& h, float2 p, float3 eu, 
     }
     sf.base = pow(base, max(ex, 0.05f));
     h.ns = normalize(h.ns - eu * sl.x - ev * sl.y);
+}
+
+// スペクトルの表（段階 32・35）と箔の金属の表（段階 41）
+// @SPECTRAL@
+
+// --- 箔（段階 41）: 金箔・銀箔・銅箔を押した面と、細かく切って撒いた砂子 ---
+// 厚さ 0.1 µm の箔は、反射が金属の塊と同じで、光をほとんど通さない（金は緑で 1.4%。下地で返ってまた箔を抜ける光は 0.02% より
+// 少ない）。そこで、箔のある所は金属（n・k の測定値のフレネル）、箔のない所（擦れ・すき間・砂子の間）は下地の BSDF のままにする。
+inline uint hash_cell(float2 c, uint s) { return hash_u(uint(int(c.x)) * 0x8da6b343u ^ uint(int(c.y)) * 0xd8163841u ^ s); }
+
+// 平均 0・標準偏差 1 のなめらかな雑音（2 つの大きさの和。perlin_2d の標準偏差は 0.482。ほぼ正規分布）
+inline float haku_noise(float2 p, float a) {
+    return 2.073f * (0.8f * perlin_2d(p.x * a, p.y * a) + 0.6f * perlin_2d(p.x * a * 4.3f + 5.1f, p.y * a * 4.3f - 2.7f));
+}
+
+// 箔 1 枚の p（箔の中の座標。m）が、擦れ・破れで抜けているか。thr は標準正規分布の分位点（割合 → しきい値。CPU で求める）
+inline bool haku_hole(float2 p, float thr) {
+    // 擦れた所の大きなむら（3 cm）と、細かい穴（0.2〜0.8 mm）。細かい方を主にする
+    return 0.447f * haku_noise(p, 33.0f) + 0.894f * haku_noise(p + 3.7f, 1300.0f) > thr;
+}
+
+// 折れ皺の傾き: なめらかな雑音が 0 になる曲線に沿って、幅の細い山を立てる。雑音のもう 1 つで、ところどころだけにする
+inline float2 haku_fold(float2 p, float a) {
+    float2 q = p * a;
+    float m = 4.0f * perlin_2d(q.x * 0.9f + 11.3f, q.y * 0.9f);
+    if (m <= 0.4f) return 0.0f;
+    const float e = 0.02f;
+    float n = perlin_2d(q.x, q.y);
+    float2 g = float2(perlin_2d(q.x + e, q.y) - n, perlin_2d(q.x, q.y + e) - n) / e;
+    float l = length(g), x = n / max(l, 1e-3f) / 0.02f;      // 曲線までの距離 / 山の幅
+    return g / max(l, 1e-3f) * (7.0f * saturate(m - 0.4f) * x * exp(-x * x));
+}
+
+// 箔のある所の面の値: 完全な金属にする
+inline void haku_metal(thread Surf& sf, uint metal, float alpha) {
+    sf.base = saturate(METAL_F0[metal]);
+    sf.spec_tint = METAL_F82[metal];
+    sf.metallic = 1.0f; sf.trans = 0.0f;
+    sf.alpha_r = max(alpha, ALPHA_MIN);
+    sf.aniso = 0.0f; sf.aniso_rot = 0.0f; sf.T = 0.0f;
+    sf.film_t = 0.0f; sf.film_ior = 0.0f;
+    sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
+    sf.flags = (sf.flags & ~((3u << SF_METAL_SHIFT) | SF_GLOSSY_ANISO | SF_NO_MS)) | SF_HAKU;
+}
+
+// 箔押し: 1 辺 g1.x の箔を、g1.y（箔足）だけ重ねて並べる。p は面の座標（m）、戻り値は面の傾き。箔がなければ SF_HAKU を消す
+inline float2 haku_leaf(thread Surf& sf, float2 p, uint seed, uint metal, float4 g1, float4 g2) {
+    float pitch = max(g1.x - g1.y, 1e-5f);
+    float2 c0 = floor(p / pitch);
+    // 重なる箔（最大で 9 枚）のうち、上から順に見て、擦れていない最初の箔が見える。あとから押した箔（右・上）が上になる
+    // 箔足では、上の箔が下の箔のなめらかな面に載って下地の紙の凹凸から離れるので、凹凸と皺を 3 割小さくする
+    float2 sl = 0.0f;
+    bool hit = false;
+    for (int dy = 1; dy >= -1; dy--) {
+        for (int dx = 1; dx >= -1; dx--) {
+            float2 ci = c0 + float2(dx, dy);
+            uint h = hash_cell(ci, seed);
+            float4 r = hash4(h), r2 = hash4(hash_u(h ^ 0x5bd1e995u));
+            // 押す位置のずれ（箔足の幅の ±1/4）と傾き（±0.4°）
+            float2 q = p - ci * pitch - 0.5f * pitch - (r.xy - 0.5f) * 0.5f * g1.y;
+            float an = (r.z - 0.5f) * 0.014f;
+            q = float2(q.x + an * q.y, q.y - an * q.x);
+            if (max(abs(q.x), abs(q.y)) >= 0.5f * g1.x) continue;
+            if (hit) {      // 見えている箔の下に、もう 1 枚ある
+                sl = 0.7f * sl;
+                sf.alpha_r = max(0.7f * sf.alpha_r, ALPHA_MIN);
+                return sl;
+            }
+            float2 w = q + r2.xy * 7.0f;        // 箔ごとに別の所の雑音を読む
+            if (haku_hole(w, g2.x)) continue;
+            // 皺: 箔を置いて綿で押さえたときに寄る、まばらで鋭い折れ（箔ごとに別）、箔打ち紙から移った細かいしぼ、
+            // 下地の紙のゆるいうねり（箔をまたいで続く）。和の標準偏差（1 方向）がおよそ g1.w になる
+            float2 f = 0.5f * (haku_fold(w, 14.0f) + haku_fold(w + 2.9f, 31.0f));
+            f += 0.85f * float2(haku_noise(w + 1.3f, 700.0f), haku_noise(w - 2.9f, 700.0f));
+            f += 0.3f * 2.073f * float2(perlin_2d(p.x * 7.0f + 5.3f, p.y * 7.0f), perlin_2d(p.x * 7.0f, p.y * 7.0f - 8.1f));
+            sl = g1.w * f;
+            // 箔ごとの向きと艶のちがい
+            sl += g2.y * (r2.zw - 0.5f) * 0.07f;
+            haku_metal(sf, metal, g1.z * (1.0f + g2.y * 0.6f * (r.w - 0.5f)));
+            hit = true;
+        }
+    }
+    return sl;
+}
+
+// 撒いた片の面積の和 / 面の面積（でたらめに撒くと、覆う割合は 1 − e^(−τ)）。霞: 横に長い雲の形に、量を濃くしたり薄くしたりする
+inline float haku_tau(float2 p, uint seed, float cov, float kasumi) {
+    if (kasumi > 0.0f) {
+        float n = 4.0f * (0.75f * perlin_2d(p.x * 1.6f + float(seed & 255u), p.y * 5.5f) + 0.5f * perlin_2d(p.x * 4.1f, p.y * 13.0f + 9.0f)
+                          + 0.3f * perlin_2d(p.x * 23.0f, p.y * 31.0f - 3.0f));
+        cov *= mix(1.0f, exp(1.5f * n - 0.9f), kasumi);
+    }
+    return -log(1.0f - clamp(cov, 0.0f, 0.9f));
+}
+
+// 砂子: 粉（砂子）・四角い切箔・細い野毛を撒く。g2 = (-, -, 種類, 覆う割合), g3 = (切箔の 1 辺 m, 野毛の割合, 霞, -)
+inline float2 haku_sunago(thread Surf& sf, float2 p, uint seed, uint metal, float4 g1, float4 g2, float4 g3) {
+    // 大きさの違う 3 種類を、上から野毛、切箔、砂子の順に見る。ka = 1 升の候補の数 × 1 枚の平均の面積 / 升の面積（置ける τ の上限）
+    //   野毛: 長さ 2〜4 sq・幅 0.12 sq、切箔: 1 辺 0.8〜1.2 sq、砂子: 1 辺 0.08〜0.2 sq
+    float sq = g3.x, fn = g3.y;
+    for (uint kind = fn > 0.0f ? 0u : 1u; kind < 3u; kind++) {
+        float cell = kind == 0u ? 4.0f * sq : kind == 1u ? 1.5f * sq : 0.2f * sq;
+        uint K = kind == 0u ? 12u : 3u;
+        float ka = kind == 0u ? 12.0f * 0.75f * 0.03f : kind == 1u ? 3.0f * 1.0133f / 2.25f : 3.0f * 0.52f;
+        float2 a = p / cell, c0 = floor(a);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                float2 ci = c0 + float2(dx, dy);
+                uint hc = hash_cell(ci, seed ^ (kind * 0x2545f491u));
+                for (uint i = 0u; i < K; i++) {
+                    uint h = hash_u(hc + i * 0x9e3779b9u);
+                    float4 r = hash4(h);
+                    float4 r2 = hash4(hash_u(h ^ 0x5bd1e995u));
+                    float2 q = a - ci - r.xy;
+                    float an = 2.0f * PI * r.z, ct = cos(an), st = sin(an);
+                    q = abs(float2(ct * q.x + st * q.y, ct * q.y - st * q.x));
+                    float2 e = kind == 0u ? float2(0.5f + 0.5f * r2.x, 0.03f) * 0.5f
+                             : kind == 1u ? float2(0.8f + 0.4f * r2.x) / 3.0f : float2(0.4f + 0.6f * r2.x) * 0.5f;
+                    if (q.x >= e.x || q.y >= e.y) continue;
+                    // 量は片の中心で決める（縁で片が欠けないように）。野毛が置き切れない分は、切箔と砂子に回す
+                    float tau = haku_tau((ci + r.xy) * cell, seed, g2.w, g3.z), tn = min(tau * fn, 12.0f * 0.75f * 0.03f);
+                    if (r.w * ka >= (kind == 0u ? tn : (tau - tn) * (kind == 1u ? 0.55f : 0.45f))) continue;
+                    // 1 片ごとに、紙の繊維の上で少しずつ向きが違う（細かいほど大きい）
+                    haku_metal(sf, metal, g1.z);
+                    return g1.w * (kind == 2u ? 2.5f : 1.2f) * 3.46f * (r2.zw - 0.5f);
+                }
+            }
+        }
+    }
+    return 0.0f;
 }
 
 // 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
@@ -2821,6 +2956,20 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             tsuchi_surface(sf, h, p, normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2);
         }
     }
+    if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng)), eu = float3(1.0f, 0.0f, 0.0f), ev = float3(0.0f, 0.0f, 1.0f);
+        float2 p = q.xz;
+        if (an.x >= an.y && an.x >= an.z) { p = q.yz; eu = float3(0.0f, 1.0f, 0.0f); }
+        else if (an.z > an.y) { p = q.xy; ev = float3(0.0f, 1.0f, 0.0f); }
+        uint metal = min((sf.flags >> SF_HAKU_SHIFT) & 3u, 2u), seed = hash_u(as_type<uint>(O.gmul.w));
+        sf.flags &= ~SF_HAKU;       // 箔のない所は、下地のまま
+        float2 sl = m.ita2.z > 0.5f ? haku_sunago(sf, p, seed, metal, m.ita, m.ita2, m.ita3) : haku_leaf(sf, p, seed, metal, m.ita, m.ita2);
+        if ((sf.flags & SF_HAKU) != 0u) h.ns = normalize(h.ns - normalize(obj_dir(O, eu)) * sl.x - normalize(obj_dir(O, ev)) * sl.y);
+    }
     return sf;
 }
 
@@ -2926,7 +3075,6 @@ inline float3 spectral_weight(float lam) {
 // tools/spectral_basis.py で求めた、0〜1 で和が 1、下の wl_w で RGB に戻すとちょうど単位ベクトルになるもの）。
 // 線形なので、反射率にも光源の色にも同じ変換を使える
 // ---------------------------------------------------------------------------
-// @SPECTRAL@
 
 // 波長 λ の基底の値 (B_r, B_g, B_b)
 inline float3 wl_basis(float lam) {
@@ -3014,6 +3162,20 @@ inline float3 wl_shape(Wl w, uint k, float3 c) {
 }
 inline void wl_surf(thread Surf& sf, Wl w) {   // 発光は wl_emit で別に変える
     float3x3 up = w.up;
+    if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) {
+        // 箔（段階 41）: 金属の n・k の測定値を、運んでいる 3 つの波長で読む
+        uint mt = min((sf.flags >> SF_HAKU_SHIFT) & 3u, 2u);
+        for (uint i = 0; i < 3u; i++) {
+            float x = clamp((w.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
+            uint j = min(uint(x), 67u);
+            float2 nk = mix(WL_METAL[mt * 69u + j], WL_METAL[mt * 69u + j + 1u], x - float(j));
+            sf.base[i] = nk.x;
+            sf.spec_tint[i] = nk.y;
+        }
+        sf.flags = (sf.flags & ~(3u << SF_METAL_SHIFT)) | (2u << SF_METAL_SHIFT);
+        sf.coat_tint = up * sf.coat_tint;
+        return;
+    }
     uint k = FC_EXT ? (sf.flags >> SF_SHAPE_SHIFT) & 7u : 0u;
     if (k != 0u && ((sf.flags >> SF_METAL_SHIFT) & 3u) != 2u) {
         sf.base = wl_shape(w, k - 1u, sf.base);
@@ -5834,6 +5996,8 @@ inline void render_impl(
             float3 alb = wl_on ? alb_rgb : surf_albedo(sf);
             aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
+            // 箔（段階 41）: 1 枚・1 片ごとの傾きは数度しかなく、デノイザーが境目をならしてしまうので、この手がかりだけ 6 倍に傾ける
+            if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) aov_normal = normalize(bc.ng + 6.0f * (bc.n - bc.ng));
             aov_done = true;
         }
 

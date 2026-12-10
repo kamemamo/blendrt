@@ -197,6 +197,94 @@ fn agx_blender(lut: &Lut3d, c: [f32; 3]) -> [f32; 3] {
     o.map(|v| srgb_oetf(v.max(0.0).powf(2.4)))
 }
 
+/// Blender のホワイトバランス（View の White Balance。段階 41）の白色点を、明るさ Y = 1 の線形 sRGB で求める。
+/// 色温度（K）に合う黒体の色を、Robertson（1968）の等色温度線の表（Wyszecki & Stiles。逆色温度 MK⁻¹, CIE 1960 の u, v, 線の傾き）を
+/// 補間して求め、tint / 3000 だけ線に沿って動かす
+fn white_point(temperature: f32, tint: f32) -> [f64; 3] {
+    const T: [[f64; 4]; 31] = [
+        [0.0, 0.18006, 0.26352, -0.24341], [10.0, 0.18066, 0.26589, -0.25479], [20.0, 0.18133, 0.26846, -0.26876],
+        [30.0, 0.18208, 0.27119, -0.28539], [40.0, 0.18293, 0.27407, -0.30470], [50.0, 0.18388, 0.27709, -0.32675],
+        [60.0, 0.18494, 0.28021, -0.35156], [70.0, 0.18611, 0.28342, -0.37915], [80.0, 0.18740, 0.28668, -0.40955],
+        [90.0, 0.18880, 0.28997, -0.44278], [100.0, 0.19032, 0.29326, -0.47888], [125.0, 0.19462, 0.30141, -0.58204],
+        [150.0, 0.19962, 0.30921, -0.70471], [175.0, 0.20525, 0.31647, -0.84901], [200.0, 0.21142, 0.32312, -1.0182],
+        [225.0, 0.21807, 0.32909, -1.2168], [250.0, 0.22511, 0.33439, -1.4512], [275.0, 0.23247, 0.33904, -1.7298],
+        [300.0, 0.24010, 0.34308, -2.0637], [325.0, 0.24792, 0.34655, -2.4681], [350.0, 0.25591, 0.34951, -2.9641],
+        [375.0, 0.26400, 0.35200, -3.5814], [400.0, 0.27218, 0.35407, -4.3633], [425.0, 0.28039, 0.35577, -5.3762],
+        [450.0, 0.28863, 0.35714, -6.7262], [475.0, 0.29685, 0.35823, -8.5955], [500.0, 0.30505, 0.35907, -11.324],
+        [525.0, 0.31320, 0.35968, -15.628], [550.0, 0.32129, 0.36011, -23.325], [575.0, 0.32931, 0.36038, -40.770],
+        [600.0, 0.33724, 0.36051, -116.45],
+    ];
+    let m = (1e6 / temperature.max(1.0) as f64).clamp(0.0, 600.0);
+    let i = (1..T.len()).find(|&i| T[i][0] >= m).unwrap_or(T.len() - 1);
+    let (a, b) = (T[i - 1], T[i]);
+    let f = (m - a[0]) / (b[0] - a[0]);
+    let unit = |v: [f64; 2]| v.map(|x| x / v[0].hypot(v[1]));
+    let (da, db) = (unit([1.0, a[3]]), unit([1.0, b[3]]));
+    let d = unit([da[0] + (db[0] - da[0]) * f, da[1] + (db[1] - da[1]) * f]);
+    let u = a[1] + (b[1] - a[1]) * f - d[0] * tint as f64 / 3000.0;
+    let v = a[2] + (b[2] - a[2]) * f - d[1] * tint as f64 / 3000.0;
+    let (x, y) = (3.0 * u / (2.0 * u - 8.0 * v + 4.0), 2.0 * v / (2.0 * u - 8.0 * v + 4.0));
+    mul3(&inv3(&RGB_TO_XYZ), [x / y, 1.0, (1.0 - x - y) / y])
+}
+
+const RGB_TO_XYZ: [[f64; 3]; 3] = [[0.4123908, 0.3575843, 0.1804808], [0.2126390, 0.7151687, 0.0721923], [0.0193308, 0.1191948, 0.9505322]];
+
+fn mul3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+}
+
+fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c = |i: usize, j: usize| {
+        let (a, b, p, q) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
+        m[a][p] * m[b][q] - m[a][q] * m[b][p]
+    };
+    let det = m[0][0] * c(0, 0) + m[0][1] * c(0, 1) + m[0][2] * c(0, 2);
+    std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
+}
+
+/// ホワイトバランスの色の変換（線形 sRGB どうし。列ごとの並び）: 白色点を D65 の白へ移す、Bradford の色順応
+fn white_balance_matrix(temperature: f32, tint: f32) -> [[f32; 3]; 3] {
+    const BRADFORD: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+    let to_lms = |c: [f64; 3]| mul3(&BRADFORD, mul3(&RGB_TO_XYZ, c));
+    let (from, to) = (to_lms(white_point(temperature, tint)), to_lms([1.0; 3]));
+    // 列ごとに、基底の色を変換する
+    let (ib, ix) = (inv3(&BRADFORD), inv3(&RGB_TO_XYZ));
+    let cols: [[f64; 3]; 3] = std::array::from_fn(|j| {
+        let mut e = [0.0; 3];
+        e[j] = 1.0;
+        let l = to_lms(e);
+        mul3(&ix, mul3(&ib, std::array::from_fn(|k| l[k] * to[k] / from[k])))
+    });
+    cols.map(|c| c.map(|v| v as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blender 5.3 の view_settings.white_balance_whitepoint の値と比べる
+    #[test]
+    fn white_point_matches_blender() {
+        for (t, n, w) in [
+            (6500.0, 10.0, [0.999305, 1.000349, 0.998578]),
+            (3000.0, 5.0, [1.758918, 0.850264, 0.247990]),
+            (2000.0, 0.0, [2.520311, 0.646860, 0.020352]),
+            (2600.0, 10.0, [1.977555, 0.798586, 0.115941]),
+            (4500.0, -30.0, [1.411897, 0.898622, 0.791062]),
+            (9000.0, 40.0, [0.707731, 1.064551, 1.221384]),
+            (15000.0, 10.0, [0.729822, 1.011591, 1.680955]),
+        ] {
+            let p = white_point(t, n);
+            for k in 0..3 {
+                assert!((p[k] - w[k]).abs() < 2e-4, "{t} K, {n}: {p:?} {w:?}");
+            }
+            let m = white_balance_matrix(t, n);
+            let o = mat3_mul(&m, p.map(|v| v as f32));
+            assert!(o.iter().all(|v| (v - 1.0).abs() < 1e-4), "{o:?}");
+        }
+    }
+}
+
 pub fn to_display(px: &[[f32; 4]], s: &Settings) -> Vec<u8> {
     let vt = s.view_transform.as_str();
     let ex = 2f32.powf(s.exposure);
@@ -212,9 +300,11 @@ pub fn to_display(px: &[[f32; 4]], s: &Settings) -> Vec<u8> {
     if !s.look.is_empty() && s.look != "None" && !(agx_lut.is_none() && punchy) {
         eprintln!("ルック「{}」は未対応です", s.look);
     }
+    let wb = s.white_balance.map(|[t, n]| white_balance_matrix(t, n));
     let mut out = Vec::with_capacity(px.len() * 3);
     for p in px {
-        let c = [p[0] * ex, p[1] * ex, p[2] * ex];
+        let c = wb.map_or([p[0], p[1], p[2]], |m| mat3_mul(&m, [p[0], p[1], p[2]]));
+        let c = c.map(|v| v * ex);
         let d = match vt {
             "Standard" | "Display Native" => [srgb_oetf(c[0]), srgb_oetf(c[1]), srgb_oetf(c[2])],
             "Raw" => [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)],

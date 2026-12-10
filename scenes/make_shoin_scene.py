@@ -17,12 +17,15 @@
 # 「月夜」で計算し、出たばかりの月と行灯を同じ絵に入れる。既定の出力は shoin_yugure.blend
 # 段階 40: hiroen を付けると、同じ夕暮れの広縁に座って、板の木目に沿って北を見る。広縁の板・柱・障子の枠を blendrt の
 # 「磨いた板」、壁を「土壁」にし、行灯を奥の土壁のそばに置く。既定の出力は shoin_hiroen.blend（ほかの場面の素材は変えない）
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen]]
+# 段階 41: kinbyobu を付けると、行灯の夜に、西の土壁の前へ六曲の金屏風を立て、南の襖に金の砂子を霞の形に撒く（どちらも
+# blendrt の「箔」）。木と土壁は段階 40 の素材にする。既定の出力は shoin_kinbyobu.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
-#   noita: 磨いた板と土壁の設定を入れない（hiroen で、段階 39 までの素材と比べる）
+#   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
+#   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -30,13 +33,16 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 karakami = "karakami" in args
 hiroen = "hiroen" in args
+kinbyobu = "kinbyobu" in args
 yugure = "yugure" in args or hiroen
-yoru, tsukimi = "yoru" in args or karakami, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen")]
-out_path = args[0] if args else os.path.join(here, "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
+yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu")]
+out_path = args[0] if args else os.path.join(here, "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
-use_ita = hiroen and "noita" not in args[1:]
+sozai = hiroen or kinbyobu      # 段階 40 からの素材を使う場面
+use_ita = sozai and "noita" not in args[1:]
+use_haku = kinbyobu and "nohaku" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
@@ -136,6 +142,9 @@ M_FUSUMA = principled("Fusuma", (0.74, 0.71, 0.62), 0.7)            # 襖紙
 if karakami:
     blendrt(M_FUSUMA, use_karakami=True, karakami_pattern=1, karakami_size=0.135, karakami_pitch=0.191, karakami_amount=4.0,
             karakami_spread=math.radians(8.0), karakami_flake=0.0001, karakami_mura=0.3)
+if use_haku:
+    # 金の砂子: 霞の形に、粉・8 mm 角の切箔・野毛を撒く
+    blendrt(M_FUSUMA, use_haku=True, haku_metal=0, haku_pattern=1, haku_amount=0.3, haku_piece=0.008, haku_noge=0.08, haku_kasumi=1.0)
 M_EN = principled("Engawa", (0.42, 0.30, 0.19), 0.3)                # 広縁の板（磨いた床）
 M_NOKI = principled("Noki", (0.30, 0.22, 0.15), 0.6)                # 軒裏
 M_GROUND = principled("Niwa", (0.16, 0.20, 0.09), 0.9)              # 庭（苔）
@@ -178,7 +187,7 @@ def box(name, x0, x1, y0, y1, z0, z1, mat):
     me.update()
     ob = bpy.data.objects.new(name, me)
     sc.collection.objects.link(ob)
-    if hiroen:
+    if sozai:
         # 材の真ん中を原点にし（木目と、磨かれる通り道の基準）、木目を長い辺に沿わせる
         c = Vector(((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
         me.transform(Matrix.Translation(-c))
@@ -211,7 +220,7 @@ for ix in range(2):
         box(f"Heri{k}a", x0 + 0.002, x1 - 0.002, y0 + 0.002, y0 + HERI, 0.0, 0.054, M_HERI)
         box(f"Heri{k}b", x0 + 0.002, x1 - 0.002, y1 - HERI, y1 - 0.002, 0.0, 0.054, M_HERI)
         k += 1
-if hiroen:
+if sozai:
     box("YukaHeya", -0.2, W, -0.2, L + 0.2, -0.3, 0.0, M_WOOD)
     box("Yuka", W, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
 else:
@@ -456,6 +465,39 @@ def andon(x, y, z0):
     sc.collection.objects.link(o)
 
 
+
+
+def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
+    """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
+    おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
+    urushi = principled("UrushiByobu", (0.015, 0.010, 0.009), 0.22)
+    if use_haku:
+        gold = principled("Kinpaku", (0.42, 0.20, 0.09), 0.8)
+        blendrt(gold, use_haku=True, haku_metal=0, haku_pattern=0, haku_size=0.109, haku_ashi=0.003, haku_spread=math.radians(7.0),
+                haku_wrinkle=math.radians(2.2), haku_mura=1.0, haku_wear=0.05)
+    else:
+        gold = principled("Kinpaku", (1.0, 0.728, 0.365), 0.47, Metallic=1.0)
+    F, D = 0.016, 0.018     # 縁の幅と、屏風の厚さ
+    for i in range(n):
+        a = rot + (fold if i % 2 == 0 else -fold)
+        m = Matrix.Translation((x, y, 0.055)) @ Matrix.Rotation(a, 4, "Z")
+        def part(name, x0, x1, y0, y1, z0, z1, mat):
+            v = [(p, q, r) for r in (z0, z1) for q in (y0, y1) for p in (x0, x1)]
+            me = bpy.data.meshes.new(name)
+            me.from_pydata(v, [], [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)])
+            me.materials.append(mat)
+            o = bpy.data.objects.new(name, me)
+            o.matrix_world = m
+            sc.collection.objects.link(o)
+        e = 0.0008          # 隣の扇とのすき間
+        part(f"ByobuKin{i}", F, pw - F, -0.5 * D + 0.002, 0.5 * D - 0.002, F, ph - F, gold)
+        part(f"ByobuFuchi{i}L", e, F, -0.5 * D, 0.5 * D, 0.0, ph, urushi)
+        part(f"ByobuFuchi{i}R", pw - F, pw - e, -0.5 * D, 0.5 * D, 0.0, ph, urushi)
+        part(f"ByobuFuchi{i}B", F, pw - F, -0.5 * D, 0.5 * D, 0.0, F, urushi)
+        part(f"ByobuFuchi{i}T", F, pw - F, -0.5 * D, 0.5 * D, ph - F, ph, urushi)
+        x, y = x + pw * math.cos(a), y + pw * math.sin(a)
+
+
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
 if hiroen:
     andon(W + 0.62, L - 0.22, 0.0)
@@ -465,6 +507,9 @@ elif yoru:
     nt.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
     if karakami:
         andon(AX, AY, 0.055)
+    elif kinbyobu:
+        byobu(0.42, 0.75, math.radians(90.0))
+        andon(1.35, 1.65, 0.055)
     else:
         andon(2.35, 2.75, 0.055)
     # 月: 朝の太陽と同じ向きから
@@ -499,8 +544,18 @@ if karakami:
     cam.lens = 26.0
     co.location = (2.0, 2.75, 0.95)
     look = Vector((2.80, 0.0, 0.80))
+if kinbyobu:
+    # 部屋の東の奥に座って、南西の隅の金屏風と襖を見る
+    cam.lens = 24.0
+    co.location = (3.35, 3.95, 0.80)
+    look = Vector((0.55, 1.55, 0.72))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
-sc.view_settings.exposure = 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+if kinbyobu:
+    # 1850 K の灯に目が半ば慣れた色にする（Blender のホワイトバランス）。値は、金が金に見えるように選んだ
+    sc.view_settings.use_white_balance = True
+    sc.view_settings.white_balance_temperature = 3000.0
+    sc.view_settings.white_balance_tint = -40.0
+sc.view_settings.exposure = 11.0 if kinbyobu else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)
