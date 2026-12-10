@@ -1,4 +1,6 @@
-"""blendrt を Blender のレンダーエンジンとして使うアドオン（段階 3）。
+"""Utsuroi（中の名前は blendrt）を Blender のレンダーエンジンとして使うアドオン（段階 3）。
+
+画面に出る名前は Utsuroi。エンジンの ID・設定の保存先・モジュールの名前は、今までの .blend を開けるように blendrt のまま。
 
 Rust で書いた blendrt を Python モジュール（blendrt_core）として Blender の中で動かす。
 形状・ライト・カメラは Blender が評価した後のもの（モディファイア・ジオメトリノード・
@@ -62,7 +64,7 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         items=[
             ("auto", "自動", "OIDN があれば OIDN、無ければ À-Trous"),
             ("oidn", "OIDN", "Intel Open Image Denoise（Blender 同梱のものを使う）"),
-            ("atrous", "À-Trous", "blendrt 内蔵の簡易デノイザー"),
+            ("atrous", "À-Trous", "Utsuroi 内蔵の簡易デノイザー"),
             ("off", "なし", "デノイズしない"),
         ],
         default="auto",
@@ -493,7 +495,7 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
 
 class BlendrtRenderEngine(bpy.types.RenderEngine):
     bl_idname = ENGINE_ID
-    bl_label = "blendrt"
+    bl_label = "Utsuroi"
     # マテリアルのプレビュー球は描かない
     bl_use_preview = False
     # マテリアルプレビュー表示は EEVEE で代用する（「レンダー」表示は view_draw で自前に描く）
@@ -505,14 +507,14 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if self.is_preview:
             return
         if core is None:
-            self.report({"ERROR"}, f"blendrt: blendrt_core を読み込めません（{CORE_ERROR}）")
+            self.report({"ERROR"}, f"Utsuroi: blendrt_core を読み込めません（{CORE_ERROR}）")
             return
         scene = depsgraph.scene
         tmpdir = tempfile.mkdtemp(prefix="blendrt_")
         try:
             self._render(depsgraph, scene, tmpdir)
         except Exception as e:
-            self.report({"ERROR"}, f"blendrt: {e}")
+            self.report({"ERROR"}, f"Utsuroi: {e}")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -534,15 +536,15 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         view_layer = depsgraph.view_layer
         spp = final_samples(scene, view_layer)
         t0 = time.perf_counter()
-        self.update_stats("blendrt", "シーンを集めています")
+        self.update_stats("Utsuroi", "シーンを集めています")
         sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=True)
         t1 = time.perf_counter()
-        self.update_stats("blendrt", "GPU に載せています")
+        self.update_stats("Utsuroi", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
         r = core.Renderer(sc, flatten=True)
         t2 = time.perf_counter()
         for msg in r.warnings():
-            self.report({"WARNING"}, "blendrt: " + msg)
+            self.report({"WARNING"}, "Utsuroi: " + msg)
 
         # ボーダー描画: 全体のカメラのまま窓の中だけを描く（描画結果は窓の大きさになる）
         wx, wy, ww, wh = render_window(scene, w, h)
@@ -567,12 +569,12 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 return
             done = r.render(min(16, spp - done))
             self.update_progress(done / spp)
-            self.update_stats("blendrt", f"サンプル {done}/{spp}")
+            self.update_stats("Utsuroi", f"サンプル {done}/{spp}")
         t3 = time.perf_counter()
         if self.test_break():
             return
 
-        self.update_stats("blendrt", "デノイズ中")
+        self.update_stats("Utsuroi", "デノイズ中")
         r.set_post(**post_settings(scene))
         passes = r.read_passes(scene.blendrt.denoise)
         # ライトグループ: RGBA → RGB にして Combined_<名前> に
@@ -594,7 +596,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         finally:
             self.end_result(result)
         t4 = time.perf_counter()
-        print(f"blendrt: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
+        print(f"Utsuroi: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
               f"GPU 準備 {t2 - t1:.2f} 秒, 描画 {t3 - t2:.2f} 秒, デノイズと保存 {t4 - t3:.2f} 秒")
 
     # ---- ビューポート（レンダープレビュー） ----
@@ -615,7 +617,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if w < 1 or h < 1:
             return
         if core is None:
-            self.update_stats("blendrt", "blendrt_core を読み込めません")
+            self.update_stats("Utsuroi", "blendrt_core を読み込めません")
             return
         if vp.failed:
             # 裏のスレッドで失敗した: GPU の中身が分からないので全部送り直す
@@ -666,7 +668,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             vp.start(new_scene, view, rw, rh, settings.viewport_samples, settings.denoise, vp.moving, upgrade, post)
 
         vp.upload()
-        self.update_stats("blendrt", vp.status)
+        self.update_stats("Utsuroi", vp.status)
         if vp.texture is None:
             return
         gpu.state.blend_set("ALPHA_PREMULT")
@@ -1025,7 +1027,7 @@ class MATERIAL_PT_blendrt_settings(BlendrtPanel, bpy.types.Panel):
 
 
 class MATERIAL_PT_blendrt_washi(BlendrtPanel, bpy.types.Panel):
-    bl_label = "和紙（blendrt）"
+    bl_label = "和紙（Utsuroi）"
     bl_context = "material"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1050,7 +1052,7 @@ class MATERIAL_PT_blendrt_washi(BlendrtPanel, bpy.types.Panel):
 
 
 class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
-    bl_label = "い草（blendrt）"
+    bl_label = "い草（Utsuroi）"
     bl_context = "material"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1076,7 +1078,7 @@ class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
 
 
 class MATERIAL_PT_blendrt_karakami(BlendrtPanel, bpy.types.Panel):
-    bl_label = "唐紙（blendrt）"
+    bl_label = "唐紙（Utsuroi）"
     bl_context = "material"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1106,7 +1108,7 @@ class MATERIAL_PT_blendrt_karakami(BlendrtPanel, bpy.types.Panel):
 
 
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
-    bl_label = "スペクトル（blendrt）"
+    bl_label = "スペクトル（Utsuroi）"
     bl_context = "material"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1151,7 +1153,7 @@ class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
 
 
 class WORLD_PT_blendrt_night(BlendrtPanel, bpy.types.Panel):
-    bl_label = "月夜（blendrt）"
+    bl_label = "月夜（Utsuroi）"
     bl_context = "world"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1206,11 +1208,11 @@ class RENDER_PT_blendrt_film(BlendrtPanel, bpy.types.Panel):
 
 
 class RENDER_PT_blendrt_light_fx(BlendrtPanel, bpy.types.Panel):
-    bl_label = "blendrt の光"
+    bl_label = "Utsuroi の光"
     bl_context = "render"
 
     def draw(self, context):
-        self.layout.label(text="blendrt 独自の光の表現（Cycles にはない）", icon="LIGHT_SUN")
+        self.layout.label(text="Utsuroi 独自の光の表現（Cycles にはない）", icon="LIGHT_SUN")
 
 
 class BlendrtFxSubPanel(BlendrtPanel):
@@ -1401,7 +1403,7 @@ class WORLD_PT_blendrt_mist(BlendrtPanel, bpy.types.Panel):
 
 
 class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
-    bl_label = "レンズの設計（blendrt）"
+    bl_label = "レンズの設計（Utsuroi）"
     bl_context = "data"
     bl_options = {"DEFAULT_CLOSED"}
 
