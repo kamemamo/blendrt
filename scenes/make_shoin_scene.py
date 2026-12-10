@@ -8,19 +8,22 @@
 # 段階 35: スペクトルで描く設定を入れ、素材に分光反射率の形（和紙・い草・木・土・苔）を選ぶ（白い光の下の色は同じ）。
 # 段階 36: yoru を付けると夜にする。畳に角行灯（菜種油の灯心の炎 0.5 cd・1850 K を、和紙で囲んだもの）を 1 つ置き、外は
 # 満月に近い月（0.15 lx・4100 K）だけにする。既定の出力は shoin_yoru.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru]]
+# 段階 37: tsukimi を付けると、障子を外して月見をする夜にする。月は 2026 年 9 月 27 日 19 時 15 分の京都の空（中秋の名月の
+# 二晩あとの立待月。高さ 16°）を blendrt の「月夜」で計算し、夜の目をかける。広縁の先に竹の月見台、池、向こう岸の木立を
+# 置く（どれも簡略化したもの）。行灯は部屋に残す。既定の出力は shoin_tsukimi.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru: 夜（出力の名前を省いて、yoru だけを書いてもよい）
-import bpy, os, math, sys
-from mathutils import Vector
+#   yoru・tsukimi: 夜・月見（出力の名前を省いて、これだけを書いてもよい）
+import bpy, os, math, random, sys
+from mathutils import Vector, noise
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-yoru = "yoru" in args
-args = [a for a in args if a != "yoru"]
-out_path = args[0] if args else os.path.join(here, "shoin_yoru.blend" if yoru else "shoin.blend")
+yoru, tsukimi = "yoru" in args, "tsukimi" in args
+args = [a for a in args if a not in ("yoru", "tsukimi")]
+out_path = args[0] if args else os.path.join(here, "shoin_tsukimi.blend" if tsukimi else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -215,6 +218,10 @@ for i in range(6):
     # 2 本の溝に交互に入れ、隣と框の幅だけ重ねる（すき間から日が差し込まない）
     y0 = max(i * KEN / 2 - 0.015, 0.0)
     y1 = min((i + 1) * KEN / 2 + 0.015, L)
+    if tsukimi and i in (2, 3):
+        continue        # 月見: 真ん中の 1 間の 2 枚は外す
+    if tsukimi and i == 1:
+        y0, y1 = 0.015, KEN / 2 + 0.015     # 南の 1 間は、片側に寄せて半分開ける
     shoji(i, y0, y1, W - (0.005 if i % 2 == 0 else 0.04))
 
 # 北: 土壁（内法の上は小壁）。南: 襖 4 枚と小壁。西: 土壁
@@ -231,14 +238,85 @@ box("KokabeS", 0.0, W, -0.02, 0.0, UCHI + 0.06, H, M_TSUCHI)
 
 # 広縁: 板の床は上で敷いた。軒は外へ下がる。広縁の天井は 2.55 m
 quad("EnTenjo", [(W, -0.2, 2.55), (W, L + 0.2, 2.55), (W + EN + 0.1, L + 0.2, 2.55), (W + EN + 0.1, -0.2, 2.55)], M_NOKI)
-quad("Noki", [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + 1.3, L + 1.0, 2.25), (W + EN + 1.3, -1.0, 2.25)], M_NOKI)
-box("Yane", W, W + EN + 1.3, -1.0, L + 1.0, 2.6, 2.7, M_NOKI)
+NOKI = 0.9 if tsukimi else 1.3      # 軒の出（月見では、部屋の中から月が見えるように浅くする）
+quad("Noki", [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + NOKI, L + 1.0, 2.35), (W + EN + NOKI, -1.0, 2.35)] if tsukimi else
+     [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + 1.3, L + 1.0, 2.25), (W + EN + 1.3, -1.0, 2.25)], M_NOKI)
+box("Yane", W, W + EN + NOKI, -1.0, L + 1.0, 2.6, 2.7, M_NOKI)
 box("EnGeta", W + EN - 0.05, W + EN + 0.12, -0.2, L + 0.2, -0.3, -0.18, M_WOOD)
 # 広縁の両端は壁で閉じる
 quad("EnKabeS", [(W, -0.2, 0), (W, -0.2, 2.55), (W + EN + 0.1, -0.2, 2.55), (W + EN + 0.1, -0.2, 0)], M_TSUCHI)
 quad("EnKabeN", [(W, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 2.55), (W, L + 0.2, 2.55)], M_TSUCHI)
 # 庭
-quad("Niwa", [(-30, -30, GROUND), (60, -30, GROUND), (60, 60, GROUND), (-30, 60, GROUND)], M_GROUND)
+if not tsukimi:
+    quad("Niwa", [(-30, -30, GROUND), (60, -30, GROUND), (60, 60, GROUND), (-30, 60, GROUND)], M_GROUND)
+
+
+def tsukimi_niwa():
+    """月見台（竹の簀子）と、池・向こう岸の木立"""
+    rng = random.Random(37)
+    take = principled("Take", (0.50, 0.43, 0.24), 0.35)
+    blendrt(take, spec_shape=IGUSA)
+    # 月見台: 広縁から東へ 2.9 m、幅 3.8 m。直径 6 cm の竹を x の向きに並べる
+    x0, x1, y0, n, r = W + EN + 0.14, W + EN + 3.04, 3.05, 60, 0.030
+    for i in range(n):
+        y = y0 + (i + 0.5) * 3.8 / n
+        bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=r * rng.uniform(0.93, 1.0), depth=x1 - x0, location=((x0 + x1) / 2, y, -0.05), rotation=(0, math.pi / 2, 0))
+        o = bpy.context.object
+        o.name = f"Take{i}"
+        o.data.materials.append(take)
+        for poly in o.data.polygons:
+            poly.use_smooth = len(poly.vertices) == 4
+    for j, x in enumerate((x0 + 0.3, x1 - 0.2)):
+        box(f"DaiGeta{j}", x - 0.04, x + 0.04, y0, y0 + 3.8, -0.16, -0.08, M_WOOD)
+        for k, y in enumerate((y0 + 0.2, y0 + 1.9, y0 + 3.6)):
+            box(f"DaiTsuka{j}{k}", x - 0.05, x + 0.05, y - 0.05, y + 0.05, GROUND - 0.3, -0.16, M_WOOD)
+    # 手前の岸（苔）と向こう岸。間が池
+    box("KishiTemae", -30, 10.4, -40, 60, GROUND - 0.5, GROUND, M_GROUND)
+    box("KishiMukou", 30.0, 160, -120, 140, GROUND - 0.5, GROUND + 0.1, M_GROUND)
+    # 池: 水（屈折率 1.33）。細かい波は Bump
+    m = bpy.data.materials.new("Ike")
+    m.use_nodes = True
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (0.006, 0.010, 0.008, 1)
+    b.inputs["Roughness"].default_value = 0.03
+    b.inputs["IOR"].default_value = 1.33
+    tc, nz, bp = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeTexNoise"), nt.nodes.new("ShaderNodeBump")
+    nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = 1.6, 2.0
+    bp.inputs["Strength"].default_value, bp.inputs["Distance"].default_value = 1.0, 0.018
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    quad("Ike", [(10, -120, GROUND - 0.22), (31, -120, GROUND - 0.22), (31, 140, GROUND - 0.22), (10, 140, GROUND - 0.22)], m)
+    # 木立: でこぼこの球を重ねた木を、向こう岸に並べる
+    ha = principled("Ha", (0.05, 0.075, 0.03), 0.7)
+    blendrt(ha, spec_shape=LEAF)
+    crowns = []
+    for i in range(3):
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=5, radius=1.0, location=(0, 0, -50))
+        o = bpy.context.object
+        o.name = f"Kodachi{i}"
+        o.data.materials.append(ha)
+        for v in o.data.vertices:
+            p = v.co.copy()
+            v.co = p * (1 + 0.30 * noise.noise(p * 2.1 + Vector((i * 9, 0, 0))) + 0.22 * noise.noise(p * 5.0 + Vector((0, i * 7, 0))) + 0.16 * noise.noise(p * 12.0))
+        crowns.append(o.data)
+        bpy.data.objects.remove(o)
+    for i in range(150):
+        y = -55 + 115 * (i + rng.random()) / 150
+        x = rng.uniform(33, 48)
+        h = rng.uniform(1.6, 3.2) + 1.4 * max(0.0, math.sin(y * 0.11 + 1.0)) + (x - 33) * 0.05
+        for k in range(3):
+            o = bpy.data.objects.new(f"Ki{i}_{k}", crowns[(i + k) % 3])
+            s = h * (0.42, 0.36, 0.26)[k]
+            o.scale = (s * rng.uniform(0.9, 1.3), s * rng.uniform(0.9, 1.3), s)
+            o.rotation_euler = (0, 0, rng.uniform(0, 6.28))
+            o.location = (x + rng.uniform(-0.6, 0.6), y + rng.uniform(-0.6, 0.6), GROUND + h * (0.40, 0.72, 0.98)[k])
+            sc.collection.objects.link(o)
+
+
+if tsukimi:
+    tsukimi_niwa()
 
 # ---------------------------------------------------------------------------
 # 空と太陽: 東南東から仰角 22° の朝の太陽（Sky Texture の Multiple Scattering）
@@ -255,6 +333,10 @@ if not yoru:
     sky.sun_rotation = SUN_ROT
     nt.links.new(sky.outputs["Color"], nt.nodes["Background"].inputs["Color"])
     nt.nodes["Background"].inputs["Strength"].default_value = 1.0
+    if tsukimi:
+        # 月夜（段階 37）: Sky Texture の太陽を、日時と場所から求めた月に替える
+        blendrt(w, use_moon=True, moon_auto=True, year=2026, month=9, day=27, hour=19.25, utc_offset=9.0, latitude=34.98, longitude=135.71)
+        blendrt(sc, use_night_eye=True, night_eye=0.5)      # 行灯の明かりの色も残るように半分
 
 # ---------------------------------------------------------------------------
 # 夜（段階 36）: 月と行灯。シーンの値の 1 は輝度 683 cd/m²（照度なら 683 lx）なので、実際の灯火と月の明るさで置く
@@ -311,7 +393,9 @@ def andon(x, y, z0):
     sc.collection.objects.link(o)
 
 
-if yoru:
+if tsukimi:
+    andon(3.30, 3.45, 0.055)
+elif yoru:
     nt.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
     andon(2.35, 2.75, 0.055)
     # 月: 朝の太陽と同じ向きから
@@ -331,8 +415,13 @@ co = bpy.data.objects.new("Cam", cam)
 sc.collection.objects.link(co)
 co.location = (0.45, 0.9, 1.0)
 look = Vector((W, 3.4, 1.15))
+if tsukimi:
+    # 部屋の中で、縁に近い所に座って、東の空を見る
+    cam.lens = 19.0
+    co.location = (1.85, 2.60, 0.85)
+    look = Vector((1.85 + 4, 2.60 + 4 * 0.14, 0.85 + 4 * 0.04))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
-sc.view_settings.exposure = 10.5 if yoru else -2.5
+sc.view_settings.exposure = 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

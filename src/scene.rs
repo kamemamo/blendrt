@@ -18,7 +18,7 @@ mod modifiers;
 mod nodes;
 mod patch;
 pub mod polyfill;
-pub(crate) use nodes::XYZ_TO_REC709;
+pub(crate) use nodes::{cie_color_match, XYZ_TO_REC709};
 mod subdiv;
 pub use links::{resolve as resolve_links, LinkDef, ObjLink};
 pub use nodes::{invert_affine, Prog, INST_WORDS, OPD_NONE, PROG_BUMP, PROG_GABOR, PROG_RT, PROG_SKY};
@@ -1042,12 +1042,19 @@ pub struct LightFx {
     pub caustic_roughness: f32,
     /// スペクトルで描く（段階 32）。RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ
     pub spectral: bool,
+    /// 夜の目（段階 37）の強さ（0 = 使わない）・青み・ぼけの倍率
+    pub night_eye: f32,
+    pub night_blue: f32,
+    pub night_blur: f32,
 }
 
 /// 光子の数の既定（1 サンプルごと）
 pub const CAUSTIC_PHOTONS_DEFAULT: u32 = 1 << 18;
 /// 鏡・ガラスとみなす粗さの既定
 pub const CAUSTIC_ROUGHNESS_DEFAULT: f32 = 0.1;
+
+/// 夜の目の青みの既定: 暗い所の色度が D65 と (0.25, 0.25) の真ん中（Jensen ら 2000 が測った夜の絵 10 枚の平均に近い）
+pub const NIGHT_BLUE_DEFAULT: f32 = 0.5;
 
 pub struct Settings {
     /// blendrt 独自の光の表現
@@ -1391,11 +1398,13 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_i = |k: &str, d: i32| cy.get(k).map(|v| *v as i32).unwrap_or(d);
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
-    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）とスペクトル（段階 32）だけ
+    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）だけ
     let mut light_fx = LightFx::default();
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
         let mut spectral = false;
+        let mut eye_on = false;
+        let mut eye = [1.0, NIGHT_BLUE_DEFAULT, 1.0];
         let (mut n, mut r, mut rough) = (CAUSTIC_PHOTONS_DEFAULT as f64, 1.0, CAUSTIC_ROUGHNESS_DEFAULT as f64);
         for p in idprop_children(&g) {
             let v = idprop_number(&p);
@@ -1405,8 +1414,15 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("caustic_radius"), Some(v)) => r = v,
                 (Some("caustic_roughness"), Some(v)) => rough = v,
                 (Some("use_spectral"), Some(v)) => spectral = v != 0.0,
+                (Some("use_night_eye"), Some(v)) => eye_on = v != 0.0,
+                (Some("night_eye"), Some(v)) => eye[0] = v as f32,
+                (Some("night_blue"), Some(v)) => eye[1] = v as f32,
+                (Some("night_blur"), Some(v)) => eye[2] = v as f32,
                 _ => {}
             }
+        }
+        if eye_on {
+            [light_fx.night_eye, light_fx.night_blue, light_fx.night_blur] = eye;
         }
         light_fx.spectral = spectral;
         if on {
@@ -3840,12 +3856,31 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         Src::Out(sfr, src, _) if node_idname(&src) == "ShaderNodeTexSky" => {
             let linked = matches!(cx.resolve(sfr, &src, "Vector"), Src::Out(..));
             if let Some(st) = src.deref("storage") {
-                let inp = sky_input(&st);
+                let mut inp = sky_input(&st);
+                // 月夜（段階 37）: 太陽を月に替える
+                let mut night_sky = None;
+                if let Some(n) = night_input(w) {
+                    if inp.kind < crate::sky::SKY_SINGLE_SCATTERING {
+                        cx.warn("月夜の空は Single / Multiple Scattering の Sky Texture だけで使えます".into());
+                    } else {
+                        let (s, i) = crate::sky::Sky::night(&inp, &n);
+                        inp = i;
+                        let info = &s.night.as_ref().unwrap().info;
+                        if info.sun_elevation > -18f64.to_radians() {
+                            cx.warn(format!("月夜の空: 太陽の高さが {:.1}° で、まだ暗くなっていません（太陽の光は入れません）", info.sun_elevation.to_degrees()));
+                        }
+                        if info.elevation < 0.0 {
+                            cx.warn(format!("月夜の空: 月は地平線の下にあります（高さ {:.1}°）", info.elevation.to_degrees()));
+                        }
+                        night_sky = Some(s);
+                    }
+                }
+                let moon_up = night_sky.is_none() || inp.sun_elevation > 0.0;
                 // Cycles と同じく、Sun Disc が入っていれば種類によらず、光の 8 割を太陽の円盤の向きから選ぶ
-                if inp.sun_disc && !linked && inp.sun_size > 0.0 {
+                if inp.sun_disc && !linked && inp.sun_size > 0.0 && moon_up {
                     world.sky_sun = crate::sky::sun_guide(&inp);
                 }
-                let sky = crate::sky::Sky::new(&inp);
+                let sky = night_sky.unwrap_or_else(|| crate::sky::Sky::new(&inp));
                 if let Some(t) = sky.lut_texture() {
                     world.sky_tex = cx.ld.textures.len() as i32;
                     cx.ld.textures.push(t);
@@ -3862,6 +3897,35 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         }
     }
     world
+}
+
+/// ワールドの「月夜」の設定（アドオンの IDProperty。段階 37）
+fn night_input(w: &View) -> Option<crate::night::NightInput> {
+    let g = idprop_group(w, "blendrt")?;
+    let mut n = crate::night::NightInput::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let (Some(k), Some(v)) = (p.string("name"), idprop_number(&p)) else { continue };
+        match k.as_str() {
+            "use_moon" => on = v != 0.0,
+            "moon_auto" => n.auto = v != 0.0,
+            "year" => n.year = v as i32,
+            "month" => n.month = v as i32,
+            "day" => n.day = v as i32,
+            "hour" => n.hour = v,
+            "utc_offset" => n.utc_offset = v,
+            "latitude" => n.latitude = v,
+            "longitude" => n.longitude = v,
+            "north" => n.north = v,
+            "moon_age" => n.age = v,
+            "stars" => n.stars = v,
+            "glow" => n.glow = v,
+            "moon_size" => n.size = v,
+            "moon_seen" => n.seen = v,
+            _ => {}
+        }
+    }
+    on.then_some(n)
 }
 
 /// Sky Texture ノードの設定（DNA の NodeTexSky）

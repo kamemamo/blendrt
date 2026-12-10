@@ -56,6 +56,8 @@ pub struct Sky {
     pub lut: Option<Vec<[f32; 4]>>,
     /// 作った設定と、スペクトル（段階 35）の空の表。スペクトルで描くときに初めて作る
     inp: SkyInput,
+    /// 月夜の空（段階 37）。あれば、太陽を月に替え、星と大気光を足す
+    pub night: Option<std::sync::Arc<crate::night::Night>>,
     spec: std::sync::OnceLock<std::sync::Arc<SkySpec>>,
 }
 
@@ -64,6 +66,13 @@ pub const SPEC_N: usize = 18;
 /// 波長の列（nm）
 pub fn spec_lambda(i: usize) -> f32 {
     380.0 + 20.0 * i as f32
+}
+
+/// シェーダーの `spectral.metal` の 10 nm ごとの表（WL_SUN・WL_D65）
+pub fn spectral_table(name: &str) -> Vec<f64> {
+    let t = include_str!("shaders/spectral.metal");
+    let s = t.split(&format!(" {name}[")).nth(1).and_then(|s| s.split("= {").nth(1)).and_then(|s| s.split("};").next()).expect("スペクトルの表");
+    s.split(|c: char| "(), \n".contains(c)).filter_map(|t| t.strip_suffix('f')?.parse().ok()).collect()
 }
 
 /// 波長ごとの空と太陽（段階 35）。どちらも、大気の外の太陽の分光放射照度を 1 としたときの放射輝度（1/sr）。
@@ -82,11 +91,11 @@ impl Sky {
         match inp.kind {
             SKY_PREETHAM => {
                 precompute_preetham(&mut p, normalize3(inp.sun_direction), inp.turbidity);
-                Sky { kind: SKY_PREETHAM, p, lut: None, inp: *inp, spec: Default::default() }
+                Sky { kind: SKY_PREETHAM, p, lut: None, inp: *inp, night: None, spec: Default::default() }
             }
             SKY_HOSEK => {
                 precompute_hosek(&mut p, normalize3(inp.sun_direction), inp.turbidity, inp.ground_albedo);
-                Sky { kind: SKY_HOSEK, p, lut: None, inp: *inp, spec: Default::default() }
+                Sky { kind: SKY_HOSEK, p, lut: None, inp: *inp, night: None, spec: Default::default() }
             }
             k => {
                 let multiple = k != SKY_SINGLE_SCATTERING;
@@ -109,9 +118,26 @@ impl Sky {
                     ss::precompute_texture(elev, inp.altitude, inp.air_density, inp.aerosol_density, inp.ozone_density)
                 };
                 let kind = if multiple { SKY_MULTIPLE_SCATTERING } else { SKY_SINGLE_SCATTERING };
-                Sky { kind, p, lut: Some(lut), inp: *inp, spec: Default::default() }
+                Sky { kind, p, lut: Some(lut), inp: *inp, night: None, spec: Default::default() }
             }
         }
+    }
+
+    /// 月夜の空（段階 37）: 太陽を、場所・日時から求めた月に替える。空気・塵・オゾンと標高は inp のまま
+    pub fn night(inp: &SkyInput, n: &crate::night::NightInput) -> (Sky, SkyInput) {
+        let g = sun_guide(inp);
+        let trans = ms::transmittances(inp.altitude, inp.air_density, inp.aerosol_density, inp.ozone_density);
+        let night = crate::night::build(n, (g[2].clamp(-1.0, 1.0).asin() as f64, g[0].atan2(g[1]) as f64), &trans);
+        let i = &night.info;
+        let inp = SkyInput {
+            sun_elevation: i.elevation as f32,
+            sun_rotation: i.dir[0].atan2(i.dir[1]) as f32,
+            sun_size: 2.0 * i.radius as f32,
+            ..*inp
+        };
+        let mut sky = Sky::new(&inp);
+        sky.night = Some(std::sync::Arc::new(night));
+        (sky, inp)
     }
 
     /// 波長ごとの空（段階 35）。Preetham・Hosek-Wilkie は XYZ の係数しかないので None
@@ -190,7 +216,10 @@ impl Sky {
                 let dir_elevation = FRAC_PI_2 - theta0;
                 if sun && angular >= 0.0 && sun_dir_angle < half && dir_elevation > earth_angle {
                     let y = (dir_elevation - sun_elevation) / angular + 0.5;
-                    let limb = 1.0 - 0.6 * (1.0 - (1.0 - sq(sun_dir_angle / half)).sqrt());
+                    let limb = match &self.night {
+                        Some(n) => n.disc(dir),
+                        None => 1.0 - 0.6 * (1.0 - (1.0 - sq(sun_dir_angle / half)).sqrt()),
+                    };
                     for i in 0..3 {
                         xyz[i] = (p[i] + (p[3 + i] - p[i]) * y) * intensity * limb;
                     }
@@ -203,7 +232,14 @@ impl Sky {
                         xyz[i] += c[i];
                     }
                 }
-                xyz_to_rgb_clamped(xyz)
+                let c = xyz_to_rgb_clamped(xyz);
+                match &self.night {
+                    Some(n) => {
+                        let (k, g) = (n.scale(), n.glow(dir));
+                        std::array::from_fn(|i| c[i] * k[i] + g[i])
+                    }
+                    None => c,
+                }
             }
         }
     }
@@ -1056,6 +1092,13 @@ mod ms {
     pub fn precompute_sun(sun_elevation: f32, angular: f32, altitude: f32, air: f32, aerosol: f32, ozone: f32) -> (F3, F3) {
         let (b, t) = sun_spectra(C4, sun_elevation, angular, altitude, air, aerosol, ozone);
         (spectral_to_xyz(b), spectral_to_xyz(t))
+    }
+
+    /// 高さ（ラジアン）→ 大気の外からの光の、波長ごとの透過率（段階 37。星の光に掛ける）
+    pub fn transmittances(altitude: f32, air: f32, aerosol: f32, ozone: f32) -> impl Fn(f32) -> [f32; SPEC_N] {
+        let sms = Sms::new(coef_spec(), air, aerosol, ozone);
+        let norm_alt = altitude.clamp(1.0, 99999.0) / 1000.0 / ATMOSPHERE_THICKNESS;
+        move |e| sms.transmittance((FRAC_PI_2 - e).cos(), norm_alt)
     }
 
     /// 太陽の円盤の下端・上端の波長ごとの放射輝度

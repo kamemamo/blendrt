@@ -104,6 +104,10 @@ struct Uniforms {
     /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
     /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
     tl: [u32; 4],
+    /// 月夜の空（段階 37）: Night::uniform
+    night: [[f32; 4]; 7],
+    /// 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ
+    eye: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -298,7 +302,7 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 26],
+    ptrs: [u64; 27],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -376,7 +380,9 @@ const FC_TL: u32 = 1 << 18; // 障子越しの光（Translucent の面を光源�
 const FC_SPEC: u32 = 1 << 19; // スペクトルで描く（段階 32）
 const FC_FLAME: u32 = 1 << 20; // 炎の光源（段階 36）
 const FC_PLANCK: u32 = 1 << 21; // 黒体の光（スペクトルで描くときの色温度。段階 36）
-const FC_COUNT: usize = 22;
+const FC_NIGHT: u32 = 1 << 22; // 月夜の空（段階 37）
+const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
+const FC_COUNT: usize = 24;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -648,6 +654,8 @@ pub struct Output {
     pub color: Vec<[f32; 4]>,
     pub albedo: Vec<[f32; 4]>,
     pub normal: Vec<[f32; 4]>,
+    /// 桿体の明るさ（夜の目を使うときだけ。段階 37）
+    pub rod: Vec<f32>,
 }
 
 /// F12 の描画結果のパス（どれも窓の大きさ、上の行から）
@@ -657,6 +665,8 @@ pub struct Passes {
     pub albedo: Vec<[f32; 4]>,
     /// デノイズ用の法線
     pub denoise_normal: Vec<[f32; 4]>,
+    /// 桿体の明るさ（夜の目を使うときだけ）
+    pub rod: Vec<f32>,
     /// 以下はデータパスを有効にしたときだけ（無ければ空）
     pub depth: Vec<f32>,
     pub mist: Vec<f32>,
@@ -713,6 +723,8 @@ pub struct Renderer {
     bsdf_tab: Buf,
     /// 波長ごとの空の表（段階 35）と、その GPU のバッファ
     sky_spec: Option<(std::sync::Arc<crate::sky::SkySpec>, Buf)>,
+    /// 月夜の空の表（段階 37）
+    night: Option<(std::sync::Arc<crate::night::Night>, Buf)>,
     /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
@@ -785,6 +797,21 @@ struct PhotonState {
     r0_2: f32,
     /// サンプルごとの r² / r0²（Knaus-Zwicker の縮め方。使う所まで伸ばす）
     shrink: Vec<f32>,
+}
+
+/// 画面の中央の 1 画素の見込む角（ラジアン）。平行投影では、画面の幅を 50° とみなす
+fn pixel_angle(u: &Uniforms) -> f32 {
+    let w = u.win[2].max(1) as f32;
+    if u.cam_shift[2] != 0.0 {
+        return 50f32.to_radians() / w;
+    }
+    let r = u.cam_right;
+    2.0 * (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() / w
+}
+
+/// 星のぼかし（段階 37）: 画素の半分の σ のガウス（目の点像 0.5 分角より細くはしない）
+fn star_sigma(u: &mut Uniforms) {
+    u.night[3][3] = (0.5 * pixel_angle(u)).clamp(1.5e-4, crate::night::STAR_SIGMA_MAX);
 }
 
 /// カメラを GPU の値（位置・右・上・前・シフト・焦点）にする
@@ -928,6 +955,7 @@ impl Renderer {
             filter,
             bsdf_tab,
             sky_spec: None,
+            night: None,
             scene_bufs: Vec::new(),
             table: SceneTable::default(),
             last: None,
@@ -1018,6 +1046,12 @@ impl Renderer {
         }
         if u.tl[2] & 2 != 0 {
             f |= FC_PLANCK;
+        }
+        if u.skyi[3] != 0 {
+            f |= FC_NIGHT;
+        }
+        if u.eye[0] > 0.0 {
+            f |= FC_ROD;
         }
         f
     }
@@ -1158,6 +1192,17 @@ impl Renderer {
                 Some(s) => {
                     let b = new_buffer(device, &s.lut)?;
                     Some((s, b))
+                }
+                None => None,
+            };
+        }
+
+        let night = sc.world.sky.as_ref().and_then(|s| s.night.clone());
+        if night.as_ref().map(std::sync::Arc::as_ptr) != self.night.as_ref().map(|s| std::sync::Arc::as_ptr(&s.0)) {
+            self.night = match night {
+                Some(n) => {
+                    let b = new_buffer(device, &n.table)?;
+                    Some((n, b))
                 }
                 None => None,
             };
@@ -1377,7 +1422,10 @@ impl Renderer {
                 for i in 0..8 {
                     u.sky[i] = [sky.p[i * 4], sky.p[i * 4 + 1], sky.p[i * 4 + 2], sky.p[i * 4 + 3]];
                 }
-                u.skyi = [sky.kind + 1, w.sky_tex as u32, self.sky_spec.is_some() as u32, 0];
+                u.skyi = [sky.kind + 1, w.sky_tex as u32, self.sky_spec.is_some() as u32, self.night.is_some() as u32];
+                if let Some((n, _)) = &self.night {
+                    u.night = n.uniform;
+                }
                 u.bg_sun = w.sky_sun;
                 if let Some((s, _)) = &self.sky_spec {
                     for (i, v) in s.sun.iter().flatten().enumerate() {
@@ -1403,6 +1451,8 @@ impl Renderer {
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         u.tl[1] = fx.spectral as u32;
+        u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
+        star_sigma(&mut u);
         u.tl[2] = glights.iter().any(|l| l.pos[3] == 4.0) as u32 | (glights.iter().any(|l| l.ext[2] != 0) as u32) << 1;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
@@ -1461,6 +1511,7 @@ impl Renderer {
                 k.cam_focus = [0.0; 4];
                 k.dims[0] = 0;
                 k.dims[1] = 0;
+                k.night[3][3] = 0.0;
                 bytes_of(std::slice::from_ref(&k)).to_vec()
             },
         };
@@ -1764,6 +1815,7 @@ impl Renderer {
             new_buffer(device, &tl.cdf)?,
             new_buffer(device, &tl.tri)?,
             self.sky_spec.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
+            self.night.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -1905,6 +1957,7 @@ impl Renderer {
         let (width, height) = (width.max(1), height.max(1));
         let mut u = self.uniforms;
         camera_uniforms(&mut u, cam, width, height);
+        star_sigma(&mut u);
         let same_size = width as usize == self.width && height as usize == self.height;
         if same_size && bytes_of(std::slice::from_ref(&u)) == bytes_of(std::slice::from_ref(&self.uniforms)) {
             return Ok(false);
@@ -2293,6 +2346,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// 夜の目（段階 37）の設定。使わなければ None
+    pub fn night_eye(&self) -> Option<crate::effects::NightEye> {
+        let e = &self.uniforms.eye;
+        (e[0] > 0.0).then(|| crate::effects::NightEye {
+            strength: e[0],
+            blue: e[1],
+            blur: e[2],
+            px_per_deg: 1f32.to_radians() / pixel_angle(&self.uniforms),
+        })
+    }
+
     /// 今の累積の平均（色・アルベド・法線）を読む
     pub fn read(&self) -> Output {
         let npx = self.width * self.height;
@@ -2307,6 +2371,12 @@ impl Renderer {
                 .collect()
         };
         let mut color = read(&self.acc[0]);
+        let mut rod = Vec::new();
+        if self.uniforms.eye[0] > 0.0 {
+            let aux = unsafe { std::slice::from_raw_parts(self.acc[3].contents().as_ptr() as *const [f32; 4], npx) };
+            let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
+            rod = aux.iter().zip(cnt).map(|(a, n)| a[2] / n[3].max(1.0)).collect();
+        }
         // レンズのゴースト（段階 23）は別に足してあるので、同じサンプルの数で割って足す
         if let Some(g) = self.ghost.as_ref().and_then(|g| g.acc.as_ref()) {
             let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
@@ -2317,8 +2387,11 @@ impl Renderer {
                     c[k] += v[k] * inv;
                 }
             }
+            for (r, (v, n)) in rod.iter_mut().zip(gh.iter().zip(cnt)) {
+                *r += (0..3).map(|k| v[k] * crate::effects::ROD_RGB[k]).sum::<f32>() / n[3].max(1.0);
+            }
         }
-        Output { color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
+        Output { rod, color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
     }
 
     /// 今の累積から F12 用のパスを読む
@@ -2336,6 +2409,7 @@ impl Renderer {
             combined,
             albedo: out.albedo,
             denoise_normal: out.normal,
+            rod: out.rod,
             depth: Vec::new(),
             mist: Vec::new(),
             position: Vec::new(),
@@ -2654,9 +2728,9 @@ impl DispKit<'_> {
         // シェーダーの Scene の順（変位が読まないものは空のバッファ）
         let d = self.dummy;
         let tex = self.tex;
-        let order: [&Buf; 26] = [
+        let order: [&Buf; 27] = [
             &meshes, &insts, d, d, &tex.texs, &tex.ldr, &tex.hdr, d, d, d, d, &tex.marg, &tex.cond, &tex.env_pdf, self.filter, &code, &consts, &objs,
-            self.bsdf_tab, d, d, d, d, d, d, d,
+            self.bsdf_tab, d, d, d, d, d, d, d, d,
         ];
         let mut st = SceneTable::default();
         for (i, b) in order.iter().enumerate() {

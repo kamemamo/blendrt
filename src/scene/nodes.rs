@@ -1410,6 +1410,11 @@ pub(super) const CIE_COLOR_MATCH: [[f32; 3]; 81] = [
     [0.0, 0.0, 0.0],
 ];
 
+/// 380 + 5 i nm の等色関数
+pub(crate) fn cie_color_match(i: usize) -> [f32; 3] {
+    CIE_COLOR_MATCH[i]
+}
+
 /// Blender の XYZ → シーンリニア（Linear Rec.709）。Cycles 5.3 と同じく、OCIO の aces_interchange → scene_linear に
 /// ACES AP0 → CIE XYZ D65（Bradford）の逆を掛けたもの
 pub(crate) const XYZ_TO_REC709: [[f32; 3]; 3] = [

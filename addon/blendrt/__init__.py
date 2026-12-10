@@ -145,6 +145,18 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         "反射するときや、照り返しを何度も繰り返すときの色が物理的になる。色のノイズが少し増える",
         default=False)
 
+    # ---- 夜の目（段階 37） ----
+    use_night_eye: BoolProperty(
+        name="夜の目", description="暗い所で人の目に見えるように描く。実際の明るさ（cd/m²）が低い所ほど、色が薄れて青へ寄り、青や緑が"
+        "赤より明るく見え（プルキンエ現象）、細かい所が見えなくなる。空（Sky Texture・月夜）や炎など、実際の明るさで置いた光で使う",
+        default=False)
+    night_eye: FloatProperty(name="強さ", description="1 で計算どおり、0 でかけない", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    night_blue: FloatProperty(
+        name="青み", description="暗い所の色。0 で灰色、1 で青（x, y = 0.25, 0.25）。0.5 は夜の絵の平均に近い", default=0.5, min=0.0, max=1.0, subtype="FACTOR")
+    night_blur: FloatProperty(
+        name="ぼけ", description="細かい所の見えにくさの倍率。1 で目の分解能（絵を、カメラの画角どおりの大きさに見たとき）",
+        default=1.0, min=0.0, soft_max=5.0, max=50.0)
+
     # ---- コースティクスの光子（段階 22） ----
     use_caustics: BoolProperty(
         name="コースティクス", description="ガラスや鏡で集まった光（コースティクス）を光子で描く。"
@@ -353,6 +365,33 @@ class BlendrtLightSettings(bpy.types.PropertyGroup):
     )
 
 
+class BlendrtWorldSettings(bpy.types.PropertyGroup):
+    """ワールドの blendrt の設定（段階 37: 月夜）。名前と既定の値は CLI の scene.rs の night_input・night.rs と同じ"""
+
+    use_moon: BoolProperty(
+        name="月夜", description="Sky Texture（Single / Multiple Scattering）の太陽を月に替え、星と大気光を足す（Cycles にはない）。"
+        "明るさは実際の月・星と同じで、昼の空と同じ単位（1 = 683 cd/m²）", default=False)
+    moon_auto: BoolProperty(
+        name="日時から求める", description="月の向きと欠け方を、日時と場所から計算する。切ると、向きは Sky Texture の太陽の向き、欠け方は月齢で決める",
+        default=True)
+    year: IntProperty(name="年", default=2026, min=1600, max=2400)
+    month: IntProperty(name="月", default=9, min=1, max=12)
+    day: IntProperty(name="日", default=25, min=1, max=31)
+    hour: FloatProperty(name="時刻", description="時（19.5 = 19 時 30 分）", default=20.0, min=0.0, max=24.0, step=25, precision=2)
+    utc_offset: FloatProperty(name="時差", description="世界時との差（時。日本は 9）", default=9.0, min=-12.0, max=14.0, step=50, precision=1)
+    latitude: FloatProperty(name="緯度", description="度。北が正", default=35.0, min=-90.0, max=90.0, precision=2)
+    longitude: FloatProperty(name="経度", description="度。東が正", default=135.7, min=-180.0, max=180.0, precision=2)
+    north: FloatProperty(name="北の向き", description="シーンの北。0 で +Y、上から見て時計回り", default=0.0, subtype="ANGLE")
+    moon_age: FloatProperty(
+        name="月齢", description="新月からの日数（0 新月、7.4 上弦、14.8 満月、22.1 下弦）", default=14.8, min=0.0, max=29.53, precision=1)
+    stars: FloatProperty(name="星", description="星の明るさの倍率（1 で実際の明るさ、0 で描かない）", default=1.0, min=0.0, soft_max=10.0)
+    glow: FloatProperty(name="大気光", description="月のない夜の空の明るさの倍率（1 で暗い場所の空）", default=1.0, min=0.0, soft_max=10.0, max=1000.0)
+    moon_size: FloatProperty(name="月の大きさ", description="見かけの大きさの倍率（1 で実際の 0.5°）。届く光の量は変わらない", default=1.0, min=0.1, max=20.0)
+    moon_seen: FloatProperty(
+        name="月の見え方", description="カメラから直接見える月の明るさの倍率。まわりを照らす光は変えない。小さくすると月の模様が見えてくる",
+        default=1.0, min=0.0, max=1.0, precision=4, step=0.1)
+
+
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
 
@@ -556,6 +595,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         post = post_settings(scene)
         key = (view, rw, rh, settings.viewport_samples, settings.denoise, tuple(sorted(post.items())))
 
+        # blendrt の光の設定は、スクリプトで変えると更新が届かないので、ここでも見る
+        fx = str(export.light_fx_settings(scene))
+        if fx != vp.fx:
+            vp.scene_dirty = vp.scene_dirty or vp.fx is not None
+            vp.fx = fx
         new_scene = None
         if vp.scene_dirty:
             vp.scene_dirty = False
@@ -635,6 +679,7 @@ class ViewportSession:
         self.cache = export.SceneCache()
         self.scene_dirty = True
         self.key = None
+        self.fx = None  # 最後に見た blendrt の光の設定
         self.renderer = None
         self.thread = None
         self.gen = 0
@@ -1030,6 +1075,49 @@ class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
         draw_node_view(self.layout, context.world, "ShaderNodeOutputWorld", "Surface")
 
 
+class WORLD_PT_blendrt_night(BlendrtPanel, bpy.types.Panel):
+    bl_label = "月夜（blendrt）"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.world.blendrt, "use_moon", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        b = context.world.blendrt
+        layout.active = b.use_moon
+        nt = context.world.node_tree
+        sky = [n for n in nt.nodes if n.bl_idname == "ShaderNodeTexSky"] if nt else []
+        if not any(n.sky_type in {"SINGLE_SCATTERING", "MULTIPLE_SCATTERING"} for n in sky):
+            layout.label(text="Sky Texture をつなぐと使えます", icon="INFO")
+        col = layout.column()
+        col.prop(b, "moon_auto")
+        if not b.moon_auto:
+            col.prop(b, "moon_age")
+        sub = layout.column(align=True)
+        sub.prop(b, "year")
+        sub.prop(b, "month")
+        sub.prop(b, "day")
+        sub.prop(b, "hour")
+        sub.prop(b, "utc_offset")
+        sub = layout.column(align=True)
+        sub.prop(b, "latitude")
+        sub.prop(b, "longitude")
+        layout.prop(b, "north")
+        col = layout.column()
+        col.prop(b, "stars")
+        col.prop(b, "glow")
+        col.prop(b, "moon_size")
+        col.prop(b, "moon_seen")
+
+
 class RENDER_PT_blendrt_film(BlendrtPanel, bpy.types.Panel):
     bl_label = "フィルム"
     bl_context = "render"
@@ -1134,6 +1222,16 @@ class RENDER_PT_blendrt_spectral(BlendrtFxSubPanel, bpy.types.Panel):
 
     def draw_props(self, col, b):
         col.label(text="ボリューム・霧・コースティクスの光子のある場面では RGB で描きます", icon="INFO")
+
+
+class RENDER_PT_blendrt_night_eye(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "夜の目"
+    toggle = "use_night_eye"
+
+    def draw_props(self, col, b):
+        col.prop(b, "night_eye")
+        col.prop(b, "night_blue")
+        col.prop(b, "night_blur")
 
 
 class RENDER_PT_blendrt_caustics(BlendrtFxSubPanel, bpy.types.Panel):
@@ -1374,6 +1472,7 @@ classes = (
     BlendrtSceneSettings,
     BlendrtMaterialSettings,
     BlendrtLightSettings,
+    BlendrtWorldSettings,
     BlendrtCameraSettings,
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
@@ -1386,6 +1485,7 @@ classes = (
     RENDER_PT_blendrt_diffraction,
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_spectral,
+    RENDER_PT_blendrt_night_eye,
     RENDER_PT_blendrt_caustics,
     VIEWLAYER_PT_blendrt_passes,
     VIEWLAYER_PT_blendrt_lightgroups,
@@ -1397,6 +1497,7 @@ classes = (
     MATERIAL_PT_blendrt_igusa,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
+    WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
     DATA_PT_blendrt_camera_lens,
@@ -1411,6 +1512,7 @@ def register():
     bpy.types.Camera.blendrt = PointerProperty(type=BlendrtCameraSettings)
     bpy.types.Material.blendrt = PointerProperty(type=BlendrtMaterialSettings)
     bpy.types.Light.blendrt = PointerProperty(type=BlendrtLightSettings)
+    bpy.types.World.blendrt = PointerProperty(type=BlendrtWorldSettings)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -1426,5 +1528,6 @@ def unregister():
     del bpy.types.Camera.blendrt
     del bpy.types.Material.blendrt
     del bpy.types.Light.blendrt
+    del bpy.types.World.blendrt
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

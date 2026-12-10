@@ -343,9 +343,11 @@ impl PyScene {
     }
 
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
-    /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）
+    /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）・
+    /// 夜の目（段階 37。強さ・青み・ぼけ）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
-                        caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false))]
+                        caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
+                        night_eye=0.0, night_blue=0.5, night_blur=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -359,6 +361,9 @@ impl PyScene {
         caustic_radius: f32,
         caustic_roughness: f32,
         spectral: bool,
+        night_eye: f32,
+        night_blue: f32,
+        night_blur: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -372,6 +377,9 @@ impl PyScene {
                 caustic_radius,
                 caustic_roughness,
                 spectral,
+                night_eye,
+                night_blue,
+                night_blur,
             };
             Ok(())
         })
@@ -645,10 +653,10 @@ impl PyRenderer {
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let p = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, w, h, post) = {
+                let (mut p, w, h, post, eye) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
-                    (g.r.read_passes(), w, h, g.post_fx())
+                    (g.r.read_passes(), w, h, g.post_fx(), g.r.night_eye())
                 };
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
@@ -658,7 +666,9 @@ impl PyRenderer {
                         c[3] = a;
                     }
                 }
-                blendrt::effects::apply(w, h, &mut p.combined, &post);
+                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, eye, |c| {
+                    blendrt::effects::apply(w, h, c, &post)
+                })?;
                 Ok(p)
             })
             .map_err(err)?;
@@ -735,16 +745,16 @@ impl PyRenderer {
 
 impl PyRenderer {
     fn read_color(&self, mode: &str) -> anyhow::Result<Vec<[f32; 4]>> {
-        let (out, w, h, post) = {
+        let (out, w, h, post, eye) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
-            (g.r.read(), w, h, g.post_fx())
+            (g.r.read(), w, h, g.post_fx(), g.r.night_eye())
         };
         let mut color = out.color;
         if mode != "off" {
             denoise::run(mode, w, h, &mut color, &out.albedo, &out.normal)?;
         }
-        blendrt::effects::apply(w, h, &mut color, &post);
+        blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
         Ok(color)
     }
 }

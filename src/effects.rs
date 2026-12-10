@@ -5,6 +5,7 @@
 //! - ブルーム: 明るい所を縮小の段（ミップの山）でぼかして足す
 //! - 光芒: 明るい所を何本かの向きに伸ばして星形の光の筋を足す
 //! - 絞りの回折（段階 24）: 絞りの形から求めた点像で絵全体をたたみ込む（diffraction.rs）。ほかの効果より先にかける
+//! - 夜の目（段階 37）: 暗い所で色が薄れて青へ寄り、細かい所が見えなくなる。ほかの効果より後にかける
 //!
 //! どれもデノイズの後、色管理（表示変換）の前のリニアの値にかける。アルファは変えない。
 
@@ -63,6 +64,182 @@ impl PostFx {
     fn diffracts(&self) -> bool {
         self.diffraction > 0.0 && self.aperture.is_some()
     }
+}
+
+/// 夜の目（段階 37）の設定
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NightEye {
+    /// 0〜1
+    pub strength: f32,
+    /// 暗い所の色: 0 = 灰色（D65）, 1 = (x, y) = (0.25, 0.25)（Jensen ら 2000）
+    pub blue: f32,
+    /// ぼけの倍率（1 = 目の分解能）
+    pub blur: f32,
+    /// 画面の中央の、1° あたりの画素の数
+    pub px_per_deg: f32,
+}
+
+/// 線形 sRGB → 桿体の明るさ（シェーダーの ROD_RGB と同じ）
+pub const ROD_RGB: [f32; 3] = [0.036868, 1.468291, 0.959888];
+/// D65 の白の桿体の明るさ
+const ROD_WHITE: f32 = 2.465047;
+
+/// 明るさ（cd/m²）→ 錐体の働く割合（Jensen ら 2000 の s。0.01 cd/m² 以下で 0、4 cd/m² 以上で 1）
+pub fn cone_share(y: f32) -> f32 {
+    let t = ((y.max(1e-12).log10() + 2.0) / 2.6).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 慣れている明るさ（cd/m²）→ 見分けられる一番細かい縞（周期/度。Ward Larson ら 1997）
+pub fn acuity(la: f32) -> f32 {
+    (17.25 * (1.4 * la.max(1e-12).log10() + 0.35).atan() + 25.72).max(1.0)
+}
+
+/// 絵をぼかす（σ 画素。縦横に分けたガウス）
+fn gauss(w: usize, h: usize, px: &[[f32; 3]], sigma: f32) -> Vec<[f32; 3]> {
+    let line = |src: &[[f32; 3]], dst: &mut [[f32; 3]]| {
+        let n = src.len() as i64;
+        let at = |i: i64| src[i.clamp(0, n - 1) as usize];
+        let r = (3.0 * sigma).ceil() as i64;
+        let k: Vec<f32> = (-r..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+        let inv = 1.0 / k.iter().sum::<f32>();
+        for (i, d) in dst.iter_mut().enumerate() {
+            let mut a = [0.0f32; 3];
+            for (j, k) in k.iter().enumerate() {
+                let v = at(i as i64 + j as i64 - r);
+                for c in 0..3 {
+                    a[c] += v[c] * k;
+                }
+            }
+            *d = a.map(|v| v * inv);
+        }
+    };
+    let transpose = |w: usize, h: usize, s: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        let mut o = vec![[0.0f32; 3]; w * h];
+        o.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
+            for (y, d) in col.iter_mut().enumerate() {
+                *d = s[y * w + x];
+            }
+        });
+        o
+    };
+    let pass = |w: usize, s: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        let mut o = vec![[0.0f32; 3]; s.len()];
+        o.par_chunks_mut(w).zip(s.par_chunks(w)).for_each(|(d, s)| line(s, d));
+        o
+    };
+    let a = transpose(w, h, &pass(w, px));
+    transpose(h, w, &pass(h, &a))
+}
+
+/// 夜の目の仕上げ: 桿体の明るさをデノイズし、between（回折・ブルームなど）で色に足された分も入れてから、夜の目をかける
+#[allow(clippy::too_many_arguments)]
+pub fn with_night_eye(
+    denoise: &str,
+    w: usize,
+    h: usize,
+    color: &mut [[f32; 4]],
+    albedo: &[[f32; 4]],
+    normal: &[[f32; 4]],
+    rod: &[f32],
+    eye: Option<NightEye>,
+    between: impl FnOnce(&mut [[f32; 4]]),
+) -> anyhow::Result<()> {
+    let Some(eye) = eye.filter(|_| rod.len() == color.len()) else {
+        between(color);
+        return Ok(());
+    };
+    let mut r: Vec<[f32; 4]> = rod.iter().map(|&v| [v, v, v, 1.0]).collect();
+    crate::denoise::run(denoise, w, h, &mut r, albedo, normal)?;
+    let sum = |c: &[f32; 4]| c[0] * ROD_RGB[0] + c[1] * ROD_RGB[1] + c[2] * ROD_RGB[2];
+    let before: Vec<f32> = color.iter().map(sum).collect();
+    between(color);
+    let rod: Vec<f32> = r.iter().zip(&before).zip(color.iter()).map(|((r, b), c)| (r[1] + sum(c) - b).max(0.0)).collect();
+    night_eye(w, h, color, &rod, &eye);
+    Ok(())
+}
+
+/// 夜の目をかける。rod は桿体の明るさ（色と同じ単位）
+/// - 色: Jensen ら 2000「Night Rendering」の式。明るさ（cd/m²）で錐体の割合 s を決め、色度を暗い所の色へ、
+///   明るさを桿体の明るさへ、1 − s だけ寄せる。桿体の明るさは D65 の白が同じ明るさになるように割る
+/// - ぼけ: Ward Larson ら 1997 の分解能の縞が 1/e に薄れるガウス
+/// - どちらも、目が慣れている明るさで決める: 中心窩の 1° の対数の平均と、その画素の明るさの大きい方（対数で平均するのは、
+///   月のような小さくとても明るい所が、離れた暗い所の慣れまで変えないように。画素の明るさは、月・星・炎そのものの色のため）
+pub fn night_eye(w: usize, h: usize, color: &mut [[f32; 4]], rod: &[f32], e: &NightEye) {
+    if e.strength <= 0.0 || rod.len() != color.len() || w * h != color.len() {
+        return;
+    }
+    const XYZ: [[f32; 3]; 3] = [[0.412_390_8, 0.357_584_33, 0.180_480_8], [0.212_639, 0.715_168_65, 0.072_192_32], [0.019_330_818, 0.119_194_78, 0.950_532_15]];
+    let m = &crate::scene::XYZ_TO_REC709;
+    let y: Vec<[f32; 3]> = color.iter().map(|c| [luminance([c[0], c[1], c[2]]).max(1e-9) * 683.0; 3]).collect();
+    // 1° の平均（半値幅 1° のガウス）。広いので、縮めた絵でぼかす
+    let ln = y.iter().map(|v| [v[0].ln(); 3]).collect();
+    let la: Vec<f32> = blur_wide(w, h, ln, 0.4247 * e.px_per_deg).into_iter().zip(&y).map(|(v, y)| v[0].exp().max(y[0])).collect();
+    let (xb, yb) = (0.3127 + (0.25 - 0.3127) * e.blue, 0.3290 + (0.25 - 0.3290) * e.blue);
+    let seen: Vec<[f32; 3]> = color
+        .par_iter()
+        .zip(rod)
+        .zip(&la)
+        .map(|((c, r), la)| {
+            let s = cone_share(*la);
+            if s >= 1.0 {
+                return [c[0], c[1], c[2]];
+            }
+            let v: [f32; 3] = std::array::from_fn(|k| (0..3).map(|j| XYZ[k][j] * c[j]).sum());
+            let t = v[0] + v[1] + v[2];
+            let (x0, y0) = if t > 0.0 && v[1] > 0.0 { (v[0] / t, v[1] / t) } else { (xb, yb) };
+            let (x, y) = (xb + (x0 - xb) * s, yb + (y0 - yb) * s);
+            let l = r.max(0.0) / ROD_WHITE * (1.0 - s) + v[1].max(0.0) * s;
+            let q = [x * l / y, l, (1.0 - x - y) * l / y];
+            std::array::from_fn(|k| (0..3).map(|j| m[k][j] * q[j]).sum())
+        })
+        .collect();
+    // 場所ごとの σ（画素）。段ごとにぼかした絵の間を、σ² の比で補う
+    let sig: Vec<f32> = la.iter().map(|&l| e.blur * e.px_per_deg / (std::f32::consts::SQRT_2 * std::f32::consts::PI * acuity(l))).collect();
+    let top = sig.iter().cloned().fold(0.0, f32::max).min(64.0);
+    let mut steps = vec![0.0f32];
+    let mut imgs = vec![seen];
+    let mut s = 0.35f32;
+    while top > 0.35 && *steps.last().unwrap() < top {
+        let next = if s >= 4.0 { blur_wide(w, h, imgs[0].clone(), s) } else { gauss(w, h, &imgs[0], s) };
+        imgs.push(next);
+        steps.push(s);
+        s *= std::f32::consts::SQRT_2;
+    }
+    color.par_iter_mut().enumerate().for_each(|(i, c)| {
+        let s = sig[i].min(*steps.last().unwrap());
+        let k = steps.iter().rposition(|&t| t <= s).unwrap_or(0).min(steps.len().saturating_sub(2));
+        let v = if steps.len() == 1 {
+            imgs[0][i]
+        } else {
+            let (a, b) = (steps[k] * steps[k], steps[k + 1] * steps[k + 1]);
+            let t = ((s * s - a) / (b - a)).clamp(0.0, 1.0);
+            std::array::from_fn(|j| imgs[k][i][j] * (1.0 - t) + imgs[k + 1][i][j] * t)
+        };
+        for j in 0..3 {
+            c[j] += (v[j] - c[j]) * e.strength;
+        }
+    });
+}
+
+/// 広いガウス: 縦横を半分に縮めながら σ を小さくし、ぼかしてから戻す
+fn blur_wide(w: usize, h: usize, px: Vec<[f32; 3]>, sigma: f32) -> Vec<[f32; 3]> {
+    let mut im = Img { w, h, px };
+    let mut var = sigma * sigma;
+    let mut sizes = Vec::new();
+    // down は 4 点の双線形（σ² ≈ 1.25 画素²）、up は 3×3 のテント（縮めた側で 0.5 画素² + 双線形 1/6 ほど）
+    let mut scale = 1.0f32;
+    while var / (scale * scale) > 36.0 && im.w > 8 && im.h > 8 {
+        sizes.push((im.w, im.h));
+        var -= scale * scale * (1.25 + 4.0 * 0.67);
+        im = im.down();
+        scale *= 2.0;
+    }
+    im.px = gauss(im.w, im.h, &im.px, (var / (scale * scale)).max(0.04).sqrt());
+    for &(w, h) in sizes.iter().rev() {
+        im = im.up(w, h);
+    }
+    im.px
 }
 
 /// RGB の絵（下ごしらえ用）
@@ -341,5 +518,56 @@ pub fn apply(w: usize, h: usize, rgba: &mut [[f32; 4]], fx: &PostFx) {
         o[0] = p[0];
         o[1] = p[1];
         o[2] = p[2];
+    }
+}
+
+#[cfg(test)]
+mod night_tests {
+    use super::*;
+
+    /// 見分けられる一番細かい縞は、振幅が 1/e に薄れる。倍の幅の縞は e^(−1/4)
+    #[test]
+    fn blur_fades_the_finest_grating() {
+        let (w, h) = (400usize, 60usize);
+        let la = 0.01f32;
+        for ppd in [40.0f32, 160.0] {
+            for (mult, want) in [(1.0f32, (-1.0f32).exp()), (0.5, (-0.25f32).exp())] {
+                let f = acuity(la) * mult / ppd; // 周期/画素
+                let val = |x: usize| la / 683.0 * (1.0 + 0.5 * (std::f32::consts::TAU * f * (x as f32 + 0.5 - w as f32 * 0.5)).cos());
+                let mut c: Vec<[f32; 4]> = (0..w * h).map(|i| [val(i % w), val(i % w), val(i % w), 1.0]).collect();
+                let rod: Vec<f32> = c.iter().map(|v| v[0] * ROD_WHITE).collect();
+                night_eye(w, h, &mut c, &rod, &NightEye { strength: 1.0, blue: 0.0, blur: 1.0, px_per_deg: ppd });
+                // 中央の 1 周期ぶんより広い所で、縞の成分を取り出す
+                let n = (2.0 / f).round() as i64;
+                let (mut a, mut m) = (0.0f32, 0.0f32);
+                for i in -n..n {
+                    let x = (w as i64 / 2 + i) as usize;
+                    let v = c[(h / 2) * w + x][1] * 683.0 / la;
+                    a += v * (std::f32::consts::TAU * f * (i as f32 + 0.5)).cos() / n as f32;
+                    m += v / (2 * n) as f32;
+                }
+                assert!((a / 0.5 - want).abs() < 0.04, "{ppd} {mult}: {} {want}", a / 0.5);
+                assert!((m - 1.0).abs() < 0.02, "{m}");
+            }
+        }
+    }
+
+    /// 縮めてぼかす方法の広がりが σ のとおりか（点を広げて 2 次のモーメントを見る）
+    #[test]
+    fn wide_blur_has_the_right_width() {
+        let n = 401usize;
+        for s in [3.0f32, 8.0, 20.0, 40.0] {
+            let mut p = vec![[0.0f32; 3]; n * n];
+            p[n * (n / 2) + n / 2] = [1.0; 3];
+            let o = blur_wide(n, n, p, s);
+            let (mut a, mut v) = (0.0f64, 0.0f64);
+            for (i, c) in o.iter().enumerate() {
+                let x = (i % n) as f64 - (n / 2) as f64;
+                a += c[0] as f64;
+                v += c[0] as f64 * x * x;
+            }
+            let got = (v / a).sqrt();
+            assert!((got / s as f64 - 1.0).abs() < 0.06, "σ {s}: {got}（和 {a}）");
+        }
     }
 }

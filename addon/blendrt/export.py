@@ -416,20 +416,28 @@ def set_settings(sc, scene, width, height, samples):
         )
     sc.set_settings(**kw)
     # blendrt 独自の光（描画の中でかけるもの）
-    b = getattr(scene, "blendrt", None)
-    if b is not None:
-        sc.set_light_fx(
-            fog_density=b.fog_density if b.use_fog else 0.0,
-            fog_color=list(b.fog_color),
-            fog_anisotropy=b.fog_anisotropy,
-            fog_radius=b.fog_radius,
-            cat_eye=b.cat_eye,
-            dispersion=b.dispersion,
-            caustic_photons=b.caustic_photons if b.use_caustics else 0,
-            caustic_radius=b.caustic_radius,
-            caustic_roughness=b.caustic_roughness,
-            spectral=b.use_spectral,
-        )
+    if getattr(scene, "blendrt", None) is not None:
+        sc.set_light_fx(**light_fx_settings(scene))
+
+
+def light_fx_settings(scene):
+    """描画の中でかける blendrt 独自の光の設定（Scene.set_light_fx の引数）"""
+    b = scene.blendrt
+    return dict(
+        fog_density=b.fog_density if b.use_fog else 0.0,
+        fog_color=list(b.fog_color),
+        fog_anisotropy=b.fog_anisotropy,
+        fog_radius=b.fog_radius,
+        cat_eye=b.cat_eye,
+        dispersion=b.dispersion,
+        caustic_photons=b.caustic_photons if b.use_caustics else 0,
+        caustic_radius=b.caustic_radius,
+        caustic_roughness=b.caustic_roughness,
+        spectral=b.use_spectral,
+        night_eye=b.night_eye if b.use_night_eye else 0.0,
+        night_blue=b.night_blue,
+        night_blur=b.night_blur,
+    )
 
 
 def write_materials(path, materials, world):

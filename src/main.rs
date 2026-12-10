@@ -27,6 +27,8 @@ struct Args {
     diffraction: Option<f32>,
     spectral: bool,
     rgb: bool,
+    /// 夜の目の強さ
+    night_eye: Option<f32>,
 }
 
 /// --view で渡すビューポートの視点
@@ -77,6 +79,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --diffraction <x>  絞りの回折（光芒）をかける。x は強さ（1 = 物理的な量）。絞りはカメラの F 値と羽根
       --spectral         スペクトルで描く（RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。既定: .blend の設定）
       --rgb              .blend の設定がスペクトルでも RGB で描く
+      --night-eye <x>    夜の目をかける。x は強さ（0〜1。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
@@ -105,6 +108,7 @@ fn parse_args() -> Result<Args> {
         diffraction: None,
         spectral: false,
         rgb: false,
+        night_eye: None,
     };
     let mut have_input = false;
     while let Some(s) = it.next() {
@@ -131,6 +135,7 @@ fn parse_args() -> Result<Args> {
             "--diffraction" => a.diffraction = Some(it.next().context("--diffraction の後に強さ")?.parse()?),
             "--spectral" => a.spectral = true,
             "--rgb" => a.rgb = true,
+            "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -197,6 +202,13 @@ fn run() -> Result<()> {
     if args.spectral || args.rgb {
         sc.settings.light_fx.spectral = args.spectral;
     }
+    if let Some(x) = args.night_eye {
+        let fx = &mut sc.settings.light_fx;
+        if fx.night_eye <= 0.0 {
+            (fx.night_blue, fx.night_blur) = (scene::NIGHT_BLUE_DEFAULT, 1.0);
+        }
+        fx.night_eye = x;
+    }
     if let (Some(n), Some(l)) = (args.ghosts, sc.camera.lens.as_mut()) {
         l.ghost.rays = n;
     }
@@ -242,6 +254,19 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
         s.view_transform,
         if s.look.is_empty() || s.look == "None" { String::new() } else { format!(" / {}", s.look) }
     );
+    if let Some(n) = sc.world.sky.as_ref().and_then(|s| s.night.as_ref()) {
+        let i = &n.info;
+        println!(
+            "月夜: 月の高さ {:.1}°・方位 {:.1}°、位相角 {:.1}°（{}）、大気の外の照度 {:.3} lx、太陽の高さ {:.1}°、星 {} 個",
+            i.elevation.to_degrees(),
+            i.azimuth.to_degrees(),
+            i.phase.to_degrees(),
+            if i.waxing { "満ちていく" } else { "欠けていく" },
+            i.lux,
+            i.sun_elevation.to_degrees(),
+            i.stars
+        );
+    }
     if std::env::var("BLENDRT_VERBOSE").is_ok() {
         for m in &sc.materials {
             println!("  マテリアル {:?}", m);
@@ -309,16 +334,23 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     if let Some(u) = used {
         println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
     }
-    if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
-        let t = Instant::now();
-        match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {
-            Some(ap) => {
-                blendrt::diffraction::apply(w, h, &mut color, &ap, g);
-                let shape = if ap.blades >= 3 { format!("羽根 {} 枚", ap.blades) } else { "円".into() };
-                println!("絞りの回折: F{} {shape}、画素 {:.1} µm（{:.2} 秒）", ap.fstop, ap.pixel_mm * 1e3, t.elapsed().as_secs_f64());
+    let eye = r.night_eye();
+    let t3 = Instant::now();
+    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.rod, eye, |color| {
+        if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
+            let t = Instant::now();
+            match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {
+                Some(ap) => {
+                    blendrt::diffraction::apply(w, h, color, &ap, g);
+                    let shape = if ap.blades >= 3 { format!("羽根 {} 枚", ap.blades) } else { "円".into() };
+                    println!("絞りの回折: F{} {shape}、画素 {:.1} µm（{:.2} 秒）", ap.fstop, ap.pixel_mm * 1e3, t.elapsed().as_secs_f64());
+                }
+                None => eprintln!("警告: 平行投影のカメラには絞りの回折をかけません"),
             }
-            None => eprintln!("警告: 平行投影のカメラには絞りの回折をかけません"),
         }
+    })?;
+    if let Some(e) = eye {
+        println!("夜の目: 強さ {}、青み {}、ぼけ {}、{:.1} 画素/度（{:.2} 秒）", e.strength, e.blue, e.blur, e.px_per_deg, t3.elapsed().as_secs_f64());
     }
     if let Some(p) = &args.exr {
         post::save_exr(p, w, h, &color)?;

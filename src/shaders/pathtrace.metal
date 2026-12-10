@@ -45,6 +45,8 @@ FEATURE(FC_TL, 18)     // 障子越しの光（Translucent の面を光源とし
 FEATURE(FC_SPEC, 19)   // スペクトルで描く（段階 32）
 FEATURE(FC_FLAME, 20)  // 炎の光源（段階 36）
 FEATURE(FC_PLANCK, 21) // 黒体の光（スペクトルで描くときの色温度。段階 36）
+FEATURE(FC_NIGHT, 22)  // 月夜の空（段階 37）
+FEATURE(FC_ROD, 23)    // 桿体の明るさも足し込む（夜の目。段階 37）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -74,7 +76,7 @@ struct Uniforms {
     uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
     uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
     float4 sky[8];       // Sky Texture のワールド: sky.rs の Sky::p
-    uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）, z 1 = 波長ごとの空の表（S.sky_spec）あり
+    uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）, z 1 = 波長ごとの空の表（S.sky_spec）あり, w 1 = 月夜の空（段階 37）
     float4 bg_sun;       // ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
     float4 sky_sun[10];  // 太陽の円盤の下端・上端の波長ごとの値（段階 35。18 個ずつ）
     float4 lens_film;    // レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
@@ -92,6 +94,8 @@ struct Uniforms {
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
     uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
                          // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
+    float4 night[7];     // 月夜の空（段階 37）: night.rs の Night::uniform
+    float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
 };
 
 struct GMaterial {
@@ -249,6 +253,7 @@ struct Scene {
     device const float*         tl_cdf;     // セルを選ぶ確率の累積
     device const uint2*         tl_tri;     // 三角形 → (最初のセル, 1 辺の分け方の数)。GInstance.emit.z から
     device const float*         sky_spec;   // 波長ごとの空の表（段階 35）: [行（0 = 真下）256][列 256（左半分）][波長 18]
+    device const float*         night;      // 月夜の空（段階 37）: 大気光 69 | 月の模様 512² | 星の升目の始まり | 星（向き・RGB）
 };
 
 // ---------------------------------------------------------------------------
@@ -470,7 +475,7 @@ inline float sky_hosek(P c, float theta, float gamma) {
 }
 // kind: 0 Preetham, 1 Hosek-Wilkie, 2 Single Scattering, 3 Multiple Scattering
 template <typename P>
-inline float3 sky_eval(constant Scene& s, P p, uint kind, int lut, float3 dir) {
+inline float3 sky_eval(constant Scene& s, P p, uint kind, int lut, float3 dir, float moon = -1.0f) {   // moon ≥ 0 なら、太陽の周辺減光の代わりに月の面の重み
     float theta0 = acos(clamp(dir.z, -1.0f, 1.0f));
     float phi0 = atan2(dir.y, dir.x);
     if (kind <= 1u) {
@@ -501,7 +506,7 @@ inline float3 sky_eval(constant Scene& s, P p, uint kind, int lut, float3 dir) {
     if (angular >= 0.0f && sun_dir_angle < half_a && dir_elevation > earth_angle) {
         float y = (dir_elevation - sun_elevation) / angular + 0.5f;
         float r = sun_dir_angle / half_a;
-        float limb = 1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r));
+        float limb = moon >= 0.0f ? moon : 1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r));
         float3 bottom = float3(p[0], p[1], p[2]), top = float3(p[3], p[4], p[5]);
         xyz = (bottom + (top - bottom) * y) * intensity * limb;
     }
@@ -512,7 +517,62 @@ inline float3 sky_eval(constant Scene& s, P p, uint kind, int lut, float3 dir) {
     return sky_xyz_to_rgb(xyz);
 }
 
+// ---------------------------------------------------------------------------
+// 月夜の空（段階 37）。値は night.rs で用意する
+// ---------------------------------------------------------------------------
+#define NIGHT_MOON 69u                     // S.night の月の模様の始まり（512 × 512、上の行が北）
+#define NIGHT_GRID (69u + 512u * 512u)     // 星の升目（180 × 90 + 1 個）
+#define NIGHT_STAR (NIGHT_GRID + 180u * 90u + 1u)
+inline bool night_on(constant Uniforms& U) { return FC_NIGHT && U.skyi.w != 0u; }
+// 月の面の明るさの重み（日の当たる円盤で平均 1。円盤の外は 0）: 模様 × Lommel-Seeliger の式 + 地球照
+inline float night_moon(constant Scene& s, constant Uniforms& U, float3 d) {
+    float3 m = U.night[5].xyz, pole = U.night[0].xyz, sun = U.night[1].xyz;
+    if (dot(d, m) <= 0.0f) return 0.0f;
+    float3 x = (d - dot(d, m) * m) / U.night[0].w;
+    float r2 = dot(x, x);
+    if (r2 >= 1.0f) return 0.0f;
+    float mu = sqrt(1.0f - r2);
+    float3 n = x - mu * m;
+    float lat = asin(clamp(dot(n, pole), -1.0f, 1.0f));
+    float lon = atan2(dot(n, cross(m, pole)), -dot(n, m));
+    float2 uv = float2(lon * INV_PI + 0.5f, 0.5f - lat * INV_PI) * 512.0f - 0.5f;
+    float2 f = fract(uv);
+    int2 i0 = clamp(int2(floor(uv)), 0, 511), i1 = clamp(int2(floor(uv)) + 1, 0, 511);
+    device const float* t = s.night + NIGHT_MOON;
+    float a = mix(mix(t[i0.y * 512 + i0.x], t[i0.y * 512 + i1.x], f.x), mix(t[i1.y * 512 + i0.x], t[i1.y * 512 + i1.x], f.x), f.y);
+    float mu0 = max(dot(n, sun), 0.0f);
+    return a * (mu0 / max(mu0 + mu, 1e-6f) + 0.5f * U.night[2].z) * U.night[1].w;
+}
+// 月のない空の明るさの、天頂との比（Krisciunas & Schaefer 1991）。地平線より下は 0
+inline float night_ratio(constant Uniforms& U, float3 d) {
+    if (d.z <= 0.0f) return 0.0f;
+    float x = 1.0f / sqrt(1.0f - 0.96f * (1.0f - d.z * d.z));
+    return pow(10.0f, -0.4f * U.night[4].w * (x - 1.0f)) * x;
+}
+// カメラから直接（か、なめらかな面に映って）見える空で、ほかの光線の空との違い: 星の光を平均の代わりに 1 つずつ置く
+inline float3 night_stars(constant Scene& s, constant Uniforms& U, float3 d) {
+    if (d.z <= 0.0f) return 0.0f;
+    float3 c = -U.night[6].xyz;
+    uint gx = min(uint((atan2(d.y, d.x) * 0.5f * INV_PI + 0.5f) * 180.0f), 179u);
+    uint gy = min(uint((asin(clamp(d.z, -1.0f, 1.0f)) * INV_PI + 0.5f) * 90.0f), 89u);
+    uint g = NIGHT_GRID + gy * 180u + gx;
+    uint i0 = as_type<uint>(s.night[g]), i1 = as_type<uint>(s.night[g + 1u]);
+    float sg = U.night[3].w, k = 0.5f / (sg * sg);
+    for (uint i = i0; i < i1; i++) {
+        device const float* p = s.night + NIGHT_STAR + i * 6u;
+        float3 e = d - float3(p[0], p[1], p[2]);
+        float t = dot(e, e) * k;
+        if (t < 6.125f) c += float3(p[3], p[4], p[5]) * (exp(-t) * k * INV_PI);   // 3.5 σ まで
+    }
+    return c;
+}
+
 inline float3 env_eval(constant Scene& s, constant Uniforms& U, float3 d) {
+    if (FC_SKY && night_on(U)) {
+        float3 c = sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d, night_moon(s, U, d)) * U.night[3].xyz;
+        if (d.z > 0.0f) c += U.night[4].xyz * night_ratio(U, d) + U.night[6].xyz;
+        return c * U.world.xyz;
+    }
     if (FC_SKY && U.skyi.x != 0u) return sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d) * U.world.xyz;
     if (U.misc.y == 0u) return U.world.xyz;
     float3 dl = rotate_z(d, -U.world.w);
@@ -2443,6 +2503,9 @@ inline float wl_pdf(float lam) {
     float c = cosh(0.0072f * (lam - 538.0f));
     return 0.0072f / (c * c * (WL_T1 - WL_T0));
 }
+// 桿体の明るさ（段階 37。暗所視の輝度を、明所視と同じく 683 で割ったもの。D65 の白は 2.465）の、線形 sRGB からの見積もり
+// （基底のスペクトルの値。tools/spectral_basis.py の WL_ROD と同じ表から）
+constant float3 ROD_RGB = float3(0.036868f, 1.468291f, 0.959888f);
 // パスの 3 つの波長と、RGB → 3 つの波長の値（up）、3 つの波長の値 → このサンプルの RGB の見積もり（dn）
 struct Wl {
     float3x3 up;
@@ -2464,6 +2527,16 @@ inline Wl wl_make(float u) {
     s.dn = float3x3(W[0], W[1], W[2]);
     s.ws = float3(W[0].x + W[0].y + W[0].z, W[1].x + W[1].y + W[1].z, W[2].x + W[2].y + W[2].z);
     return s;
+}
+// 3 つの波長の値 → 桿体の明るさの見積もり
+inline float3 wl_rod(Wl s) {
+    float3 r;
+    for (uint i = 0; i < 3u; i++) {
+        float x = clamp((s.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
+        uint j = min(uint(x), 67u);
+        r[i] = mix(WL_ROD[j], WL_ROD[j + 1u], x - float(j)) * wl_tab10(WL_D65, s.lam[i]) / (3.0f * wl_pdf(s.lam[i]));
+    }
+    return r;
 }
 // デノイズ用のアルベド。導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
 inline float3 surf_albedo(Surf sf) {
@@ -2534,7 +2607,7 @@ inline float3 wl_sky(constant Scene& s, constant Uniforms& U, Wl w, float3 dir) 
     if (angular >= 0.0f && sun_dir_angle < angular * 0.5f && dir_elevation > earth_angle) {
         float r = sun_dir_angle / (angular * 0.5f);
         sy = (dir_elevation - sun_elevation) / angular + 0.5f;
-        disc = p[9] * (1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r)));   // 強さ × 周辺減光
+        disc = p[9] * (night_on(U) ? night_moon(s, U, dir) : 1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r)));   // 強さ × 周辺減光
     }
     float x = (-phi0 - 0.5f * PI + sun_rotation) * 0.1591549430918953f;
     x -= floor(x);
@@ -2563,6 +2636,20 @@ inline float3 wl_sky(constant Scene& s, constant Uniforms& U, Wl w, float3 dir) 
 }
 // 環境の放射輝度（スペクトルなら 3 つの波長の値）
 inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, float3 d) {
+    if (on && FC_SKY && night_on(U) && U.skyi.z != 0u) {
+        // 月夜（段階 37）: 太陽の光の表に、月の反射率の傾きを掛ける。大気光は 5 nm ごとの表
+        float3 v = wl_sky(s, U, w, d) * (U.night[2].x + U.night[2].y * w.lam);
+        if (d.z > 0.0f) {
+            float3 g;
+            for (uint i = 0; i < 3u; i++) {
+                float x = clamp((w.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
+                uint j = min(uint(x), 67u);
+                g[i] = mix(s.night[j], s.night[j + 1u], x - float(j));
+            }
+            v += g * night_ratio(U, d) + w.up * U.night[6].xyz;
+        }
+        return v * U.world.x;
+    }
     if (on && FC_SKY && U.skyi.z != 0u) return wl_sky(s, U, w, d) * U.world.x;
     return wl_c(on, w, env_eval(s, U, d));
 }
@@ -5045,6 +5132,10 @@ inline void render_impl(
             // スペクトルでは、デノイズ用のアルベドにだけ RGB の色を使う
             float3 le = !wl_on || !aov_done ? env_eval(S, U, rd) : float3(0.0f);
             float3 lew = wl_on ? wl_env(S, U, true, wl, rd) : le;
+            if (FC_SKY && night_on(U) && (prev_pdf == 0.0f || (pflags & 16u) != 0u)) {
+                lew += wl_c(wl_on, wl, night_stars(S, U, rd) * U.world.xyz);
+                if (length(rd - U.night[5].xyz) < U.night[0].w) lew *= U.night[2].w;
+            }
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * lew * w;
@@ -5543,10 +5634,12 @@ inline void render_impl(
         rd = wi;
     }
 
+    float rod = 0.0f;   // 桿体の明るさ（段階 37）
+    if (FC_ROD && U.eye.x > 0.0f && all(isfinite(L))) rod = wl_on ? dot(L, wl_rod(wl)) : dot(L, ROD_RGB);
     if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
     if (!all(isfinite(L))) L = 0.0f;
     acc_color[pix] += float4(L, 1.0f);
-    acc_aux[pix] += float4(alpha_out, mist_acc, 0.0f, 0.0f);
+    acc_aux[pix] += float4(alpha_out, mist_acc, rod, 0.0f);
     if (data_on) {
         uint npx = WW * WH;
         acc_data[pix] += d_normal;
