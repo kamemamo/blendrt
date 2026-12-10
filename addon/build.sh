@@ -15,8 +15,16 @@ if [ -n "$PY" ]; then
 fi
 
 cargo build --release            # CLI
-cargo build --release -p blendrt_py
-cp target/release/libblendrt_core.dylib addon/blendrt/blendrt_core.abi3.so
+# 配る .so には、ビルドした人のフォルダ名（エラー表示用に埋め込まれるソースの場所）を残さない。
+# 設定が違うとライブラリを作り直すことになるので、ふだんの target/release とは別の場所に作る
+SEP="$(printf '\037')"
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${SEP}--remap-path-prefix=$PWD=blendrt" \
+    cargo build --release -p blendrt_py --target-dir target/dist
+if LC_ALL=C grep -qF "$HOME" target/dist/release/libblendrt_core.dylib; then
+    echo "エラー: .so に $HOME が残っています" >&2
+    exit 1
+fi
+cp target/dist/release/libblendrt_core.dylib addon/blendrt/blendrt_core.abi3.so
 rm -rf addon/blendrt/bin         # 段階 1 の実行ファイルは使わない
 
 # LICENSE と、借りたコード・データの一覧も zip に入れる（アドオンのフォルダには残さない）
