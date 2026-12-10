@@ -347,7 +347,7 @@ impl PyScene {
     /// 夜の目（段階 37。強さ・青み・ぼけ）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
-                        night_eye=0.0, night_blue=0.5, night_blur=1.0))]
+                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -364,6 +364,7 @@ impl PyScene {
         night_eye: f32,
         night_blue: f32,
         night_blur: f32,
+        time: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -380,6 +381,7 @@ impl PyScene {
                 night_eye,
                 night_blue,
                 night_blur,
+                time,
             };
             Ok(())
         })

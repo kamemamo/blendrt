@@ -182,6 +182,8 @@ pub struct Material {
     pub tsuchi: Option<Tsuchi>,
     /// 箔（段階 41）。板・土壁があれば使わない
     pub haku: Option<Haku>,
+    /// 濡れ（段階 42。アドオンの設定）
+    pub nure: Option<Nure>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -352,6 +354,28 @@ impl Default for Haku {
     }
 }
 
+/// 濡れ（段階 42。アドオンの設定）: 面にしみ込んだ水と、面を覆う水の膜と、水たまり
+#[derive(Clone, Copy, Debug)]
+pub struct Nure {
+    /// 水の膜がある面積の割合と、乾いた所のまだらの大きさ（m）
+    pub amount: f32,
+    pub patch: f32,
+    /// しみ込み: 粒の間のすき間が水で埋まる割合
+    pub soak: f32,
+    /// 膜のなめらかさ（元の面の凹凸を埋める割合）と、膜の粗さ（GGX のラフネス）
+    pub smooth: f32,
+    pub rough: f32,
+    /// 上を向いた面のうち、水たまりになる割合と、その大きさ（m）
+    pub puddle: f32,
+    pub puddle_size: f32,
+}
+
+impl Default for Nure {
+    fn default() -> Self {
+        Nure { amount: 1.0, patch: 0.3, soak: 0.3, smooth: 0.7, rough: 0.2, puddle: 0.0, puddle_size: 0.5 }
+    }
+}
+
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
 #[derive(Clone, Debug)]
 pub struct Leaf {
@@ -407,6 +431,8 @@ pub const BSDF_TSUCHI: u32 = 1 << 19;
 /// 箔（段階 41）。bit 21-22 に金属の種類
 pub const BSDF_HAKU: u32 = 1 << 20;
 pub const BSDF_HAKU_SHIFT: u32 = 21;
+/// 濡れ（段階 42）。フラグは f32 に入れて運ぶので、ここ（bit 23）が最後
+pub const BSDF_NURE: u32 = 1 << 23;
 /// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
 pub const BSDF_SHAPE_SHIFT: u32 = 14;
 /// 分光反射率の形の数
@@ -501,6 +527,7 @@ impl Default for Material {
             ita: None,
             tsuchi: None,
             haku: None,
+            nure: None,
             spec_shape: 0,
         }
     }
@@ -642,6 +669,7 @@ impl Material {
             ita: None,
             tsuchi: None,
             haku: None,
+            nure: None,
             spec_shape: 0,
         }
     }
@@ -865,6 +893,8 @@ pub struct World {
     pub sampling: u32,
     /// Manual のときの重点マップの幅（Map Resolution。高さは半分）
     pub map_resolution: u32,
+    /// 雨（段階 42。アドオンの設定）: 濡れた面の水たまりに波紋を立てる
+    pub rain: Option<crate::ame::Rain>,
 }
 
 /// ワールドが無いときの AO の距離（Cycles と同じく、どこまでも遮るものを探す）
@@ -1196,6 +1226,8 @@ pub struct LightFx {
     pub night_eye: f32,
     pub night_blue: f32,
     pub night_blur: f32,
+    /// アドオンから描くときの、今のフレームの時刻（秒）。雨の波紋に使う（段階 42。CLI では World::rain に入っている）
+    pub time: f32,
 }
 
 /// 光子の数の既定（1 サンプルごと）
@@ -1712,7 +1744,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024 },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None },
     };
 
     if geo.tri_count() == 0 {
@@ -1772,7 +1804,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024 });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -3408,6 +3440,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 箔は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁のない不透明な面だけで使えます（下地だけを描きます）", m.name));
         }
     }
+    // 濡れ（段階 42。アドオンの設定。葉にも同じ値を入れる）
+    m.nure = read_nure(ma);
+    if m.nure.is_some() {
+        for l in &mut m.leaves {
+            l.m.nure = m.nure;
+        }
+        if !nure_ok(&m) && !m.leaves.iter().any(|l| nure_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 濡れは、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔のない不透明な面だけで使えます（乾いた面として描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3469,6 +3511,57 @@ pub fn ita_ok(m: &Material) -> bool {
 /// 箔（段階 41）を押せる BSDF か（磨いた板・土壁と同じ条件で、そのどちらでもないもの）
 pub fn haku_ok(m: &Material) -> bool {
     m.ita.is_none() && m.tsuchi.is_none() && ita_ok(m)
+}
+
+/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔でないもの）
+pub fn nure_ok(m: &Material) -> bool {
+    m.haku.is_none() && haku_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から濡れを読む（段階 42）。use_nure が入っていなければ None
+fn read_nure(ma: &View) -> Option<Nure> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Nure::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_nure") => on = v != 0.0,
+            Some("nure_amount") => w.amount = f,
+            Some("nure_patch") => w.patch = f,
+            Some("nure_soak") => w.soak = f,
+            Some("nure_smooth") => w.smooth = f,
+            Some("nure_rough") => w.rough = f,
+            Some("nure_puddle") => w.puddle = f,
+            Some("nure_puddle_size") => w.puddle_size = f,
+            _ => {}
+        }
+    }
+    for v in [&mut w.amount, &mut w.soak, &mut w.smooth, &mut w.rough, &mut w.puddle] {
+        *v = v.clamp(0.0, 1.0);
+    }
+    w.patch = w.patch.max(1e-4);
+    w.puddle_size = w.puddle_size.max(1e-4);
+    on.then_some(w)
+}
+
+/// ワールドのアドオンの設定から雨を読む（段階 42）。use_rain が入っていなければ None。time は秒
+fn read_rain(w: &View, time: f32) -> Option<crate::ame::Rain> {
+    let g = idprop_group(w, "blendrt")?;
+    let mut r = crate::ame::Rain { time, ..Default::default() };
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        match p.string("name").as_deref() {
+            Some("use_rain") => on = v != 0.0,
+            Some("rain_rate") => r.rate = (v as f32).clamp(0.0, 300.0),
+            Some("rain_drop") => r.drop = (v as f32).clamp(0.2, 8.0),
+            Some("rain_height") => r.height = (v as f32).max(0.0),
+            _ => {}
+        }
+    }
+    on.then_some(r)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から箔を読む（段階 41）。use_haku が入っていなければ None
@@ -4125,6 +4218,7 @@ fn finish_program(cx: Cx, m: &mut Material, name: &str) {
 
 fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     let mut world = World {
+        rain: read_rain(w, ld.frame / ld.fps),
         color: [w.f32_or("horr", 0.05), w.f32_or("horg", 0.05), w.f32_or("horb", 0.05)],
         strength: 1.0,
         env_tex: -1,

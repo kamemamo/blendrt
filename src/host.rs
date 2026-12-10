@@ -380,7 +380,7 @@ impl HostScene {
             materials: vec![Default::default()],
             textures: Vec::new(),
             by_name: Default::default(),
-            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: crate::scene::NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024 },
+            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: crate::scene::NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None },
             warnings: Vec::new(),
         };
         let lib = self.lib.as_ref().unwrap_or(&empty);
@@ -484,7 +484,8 @@ impl HostScene {
             lights: self.lights.clone(),
             camera: self.camera.clone().unwrap_or_else(Camera::default_view),
             has_camera: self.camera.is_some(),
-            world: lib.world.clone(),
+            // 雨の波紋の時刻（マテリアルの .blend にはフレームがないので、アドオンが渡した秒を使う）
+            world: World { rain: lib.world.rain.map(|r| crate::ame::Rain { time: self.settings.light_fx.time, ..r }), ..lib.world.clone() },
             settings: Settings {
                 light_fx: st.light_fx,
                 width: st.width,

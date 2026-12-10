@@ -2,6 +2,7 @@
 //! CLI（main.rs）と Blender アドオン用の Python モジュール（py/）から使う。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+pub mod ame;
 pub mod blend;
 pub mod bsdf_tables;
 pub mod denoise;

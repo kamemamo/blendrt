@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -172,7 +172,9 @@ struct GMaterial {
     /// 人の通る幅の半分（m）, 磨きのむら, うねり, 目やせ（m）。
     /// 土壁（BSDF_TSUCHI のとき）: 砂の粒（m）, ざらつき, こてむら, 色むら | 藁の量, 藁の長さ（m）, 藁の繊維の反射 k, 広がり β。
     /// 箔（段階 41。BSDF_HAKU のとき）: 1 辺, 箔足（m）, GGX の α, 皺 | 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 |
-    /// 切箔の 1 辺（m）, 野毛の割合, 霞
+    /// 切箔の 1 辺（m）, 野毛の割合, 霞。
+    /// 濡れ（段階 42。BSDF_NURE のとき）: 膜のしきい値, まだらの大きさ（m）, しみ込み, 膜のなめらかさ | 膜の GGX の α,
+    /// 水たまりのしきい値, 水たまりの大きさ（m）
     ita: [[f32; 4]; 3],
 }
 
@@ -395,7 +397,8 @@ const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
 const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
 const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
 const FC_HAKU: u32 = 1 << 27; // 箔（段階 41）
-const FC_COUNT: usize = 28;
+const FC_NURE: u32 = 1 << 28; // 濡れ（段階 42）
+const FC_COUNT: usize = 29;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -493,6 +496,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
             }
             if m.aniso[2] as u32 & BSDF_HAKU != 0 {
                 f |= FC_HAKU;
+            }
+            if m.aniso[2] as u32 & BSDF_NURE != 0 {
+                f |= FC_NURE;
             }
         }
     }
@@ -745,6 +751,8 @@ pub struct Renderer {
     bsdf_tab: Buf,
     /// bsdf_tab の後ろに唐紙の表（karakami::table）を足してある
     kara_tab: bool,
+    /// そのさらに後ろに足した、雨の波紋の表（ame::table。段階 42）の雨（None = 足していない）
+    nure_tab: Option<Option<crate::ame::Rain>>,
     /// 波長ごとの空の表（段階 35）と、その GPU のバッファ
     sky_spec: Option<(std::sync::Arc<crate::sky::SkySpec>, Buf)>,
     /// 月夜の空の表（段階 37）
@@ -979,6 +987,7 @@ impl Renderer {
             filter,
             bsdf_tab,
             kara_tab: false,
+            nure_tab: None,
             sky_spec: None,
             night: None,
             scene_bufs: Vec::new(),
@@ -1226,8 +1235,16 @@ impl Renderer {
         }
 
         // 唐紙（段階 38）: 使うマテリアルが初めて出てきたら、BSDF の表の後ろに唐紙の表を足す
-        if !self.kara_tab && sc.materials.iter().any(|m| m.karakami.is_some()) {
-            self.bsdf_tab = new_buffer(device, &[crate::bsdf_tables::all(), crate::karakami::table()].concat())?;
+        // 濡れ（段階 42）: 使うマテリアルがあれば、さらに後ろに雨の波紋の表を足す（雨が変わったら作り直す）
+        let nure = sc.materials.iter().any(|m| m.nure.is_some());
+        let rain = if nure { sc.world.rain } else { None };
+        if (!self.kara_tab && (nure || sc.materials.iter().any(|m| m.karakami.is_some()))) || (nure && self.nure_tab != Some(rain)) {
+            let mut t = [crate::bsdf_tables::all(), crate::karakami::table()].concat();
+            if nure {
+                t.extend(crate::ame::table(rain));
+                self.nure_tab = Some(rain);
+            }
+            self.bsdf_tab = new_buffer(device, &t)?;
             self.kara_tab = true;
         }
 
@@ -3344,6 +3361,17 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         let alpha = (std::f32::consts::SQRT_2 * g.spread.tan()).clamp(1e-3, 1.0);
         let thr = if g.wear > 0.0 { crate::karakami::quantile(1.0 - g.wear as f64) as f32 } else { 1e9 };
         ita = [[g.size, g.ashi, alpha, g.wrinkle.tan()], [thr, g.mura, g.pattern as f32, g.amount], [g.piece, g.noge, g.kasumi, 0.0]];
+    }
+    // 濡れ（段階 42）: 割合は、標準正規分布に近い雑音のしきい値にする
+    if let Some(g) = m.nure.filter(|_| nure_ok(m)) {
+        bsdf_flags |= BSDF_NURE;
+        flags |= 4;
+        let thr = |p: f32| match p {
+            p if p <= 0.0 => -1e9,
+            p if p >= 1.0 => 1e9,
+            p => crate::karakami::quantile(p as f64) as f32,
+        };
+        ita = [[thr(g.amount), g.patch, g.soak, g.smooth], [(g.rough * g.rough).max(1e-4), thr(g.puddle), g.puddle_size, 0.0], [0.0; 4]];
     }
     // 分光反射率の形（段階 35）
     if m.spec_shape != 0 {

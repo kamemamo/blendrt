@@ -259,7 +259,7 @@ def render_window(scene, w, h):
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
     段階 40: 磨いた板と土壁、段階 41: 箔）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku と同じ"""
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -479,6 +479,35 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         subtype="DISTANCE", default=0.02, min=0.0001, soft_max=0.1, precision=3,
     )
 
+    # 濡れ（段階 42）。名前は CLI の scene.rs の read_nure と同じ
+    use_nure: BoolProperty(
+        name="濡れ",
+        description="面を雨に濡れた状態にする（Cycles にはない）。しみ込んだ水で色が深くなり、水の膜が空や灯を映す。"
+        "上を向いた面には水たまりを作れる",
+        default=False,
+    )
+    nure_amount: FloatProperty(
+        name="濡れた割合", description="水の膜がある面積の割合。1 で全体。下げると、まだらに乾く（膜が先になくなり、しみた暗さが残る）",
+        default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    nure_patch: FloatProperty(
+        name="まだらの大きさ", description="乾いた所と濡れた所のまだらの大きさ（オブジェクトの座標での長さ）",
+        default=0.3, min=0.0001, soft_max=2.0, subtype="DISTANCE", unit="LENGTH")
+    nure_soak: FloatProperty(
+        name="しみ込み", description="粒の間のすき間が水で埋まる割合。多いほど色が深くなる。土や砂は 0.4、すき間の少ない石は 0.1〜0.3 ほど",
+        default=0.3, min=0.0, max=1.0, subtype="FACTOR")
+    nure_smooth: FloatProperty(
+        name="膜のなめらかさ", description="水の膜が、元の面の凹凸（Bump）を埋める割合",
+        default=0.7, min=0.0, max=1.0, subtype="FACTOR")
+    nure_rough: FloatProperty(
+        name="膜の粗さ", description="水の膜の面のラフネス。膜が薄いほど、下の面の細かい凹凸が出て粗くなる",
+        default=0.2, min=0.0, max=1.0, subtype="FACTOR")
+    nure_puddle: FloatProperty(
+        name="水たまり", description="上を向いた面（傾き 20° まで）のうち、水たまりになる割合。1 で全部が水面（池）になる",
+        default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    nure_puddle_size: FloatProperty(
+        name="水たまりの大きさ", description="水たまりのおよその大きさ（オブジェクトの座標での長さ）",
+        default=0.5, min=0.0001, soft_max=5.0, subtype="DISTANCE", unit="LENGTH")
+
     use_haku: BoolProperty(
         name="箔",
         description="面に金箔・銀箔・銅箔を押す。または、細かく切った箔（砂子）を撒く（Cycles にはない）。金属の色は屈折率の"
@@ -629,6 +658,17 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         name="成層圏の塵", description="高さ 20 km の薄い塵の層の量。1 で噴火のない年、40〜60 で 1991 年のピナトゥボ山の噴火の後。"
         "多いと、日没の後の赤い光が空の高い所まで広がる", default=1.0, min=0.0, soft_max=60.0, max=1000.0)
 
+    # 雨（段階 42）。名前は CLI の scene.rs の read_rain と同じ
+    use_rain: BoolProperty(
+        name="雨", description="「濡れ」のマテリアルの水たまりに、雨粒の波紋を立てる（Cycles にはない）。波の形は、表面張力と重力の波の式から"
+        "計算し、フレームに合わせて動く。落ちてくる雨粒は描かない", default=False)
+    rain_rate: FloatProperty(
+        name="雨の強さ", description="1 時間に降る量（mm/h）。弱い雨で 1〜2、本降りで 10〜20", default=1.0, min=0.0, soft_max=50.0, max=300.0)
+    rain_drop: FloatProperty(
+        name="雨粒の直径", description="雨粒の平均の直径（mm）。小さいほど、同じ強さでも数が増える。軒のしずくは 4〜5",
+        default=2.0, min=0.2, soft_min=0.5, max=8.0)
+    rain_height: FloatProperty(
+        name="落ちる高さ", description="しずくが落ちる高さ。0 なら空から（終端速度で当たる）", default=0.0, min=0.0, soft_max=10.0, unit="LENGTH")
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
@@ -1408,6 +1448,41 @@ class MATERIAL_PT_blendrt_haku(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
+    bl_label = "濡れ（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_nure", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku)
+        col = layout.column(align=True)
+        col.prop(b, "nure_amount")
+        sub = col.column(align=True)
+        sub.active = b.nure_amount < 1.0
+        sub.prop(b, "nure_patch")
+        col = layout.column(align=True)
+        col.prop(b, "nure_soak")
+        col.prop(b, "nure_smooth")
+        col.prop(b, "nure_rough")
+        col = layout.column(align=True)
+        col.prop(b, "nure_puddle")
+        sub = col.column(align=True)
+        sub.active = b.nure_puddle < 1.0
+        sub.prop(b, "nure_puddle_size")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
     bl_label = "スペクトル（Utsuroi）"
     bl_context = "material"
@@ -1703,6 +1778,29 @@ class VIEWLAYER_PT_blendrt_lightgroups(BlendrtPanel, bpy.types.Panel):
         col.menu("VIEWLAYER_MT_lightgroup_sync", icon="DOWNARROW_HLT", text="")
 
 
+class WORLD_PT_blendrt_rain(BlendrtPanel, bpy.types.Panel):
+    bl_label = "雨（Utsuroi）"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.world.blendrt, "use_rain", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.world.blendrt
+        layout.active = b.use_rain
+        layout.prop(b, "rain_rate")
+        layout.prop(b, "rain_drop")
+        layout.prop(b, "rain_height")
+        layout.label(text="「濡れ」のマテリアルの水たまりに波紋が立ちます", icon="INFO")
+
+
 class WORLD_PT_blendrt_lightgroup(BlendrtPanel, bpy.types.Panel):
     bl_label = "ライトグループ"
     bl_context = "world"
@@ -1913,9 +2011,11 @@ classes = (
     MATERIAL_PT_blendrt_ita,
     MATERIAL_PT_blendrt_tsuchi,
     MATERIAL_PT_blendrt_haku,
+    MATERIAL_PT_blendrt_nure,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,
+    WORLD_PT_blendrt_rain,
     WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

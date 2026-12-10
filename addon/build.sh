@@ -16,10 +16,11 @@ fi
 
 cargo build --release            # CLI
 # 配る .so には、ビルドした人のフォルダ名（エラー表示用に埋め込まれるソースの場所）を残さない。
+# リンカーが書き込む .so 自身の置き場所（install name）も、フォルダ名のないものにする。
 # 設定が違うとライブラリを作り直すことになるので、ふだんの target/release とは別の場所に作る
 SEP="$(printf '\037')"
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${SEP}--remap-path-prefix=$PWD=blendrt" \
-    cargo build --release -p blendrt_py --target-dir target/dist
+    cargo rustc --release -p blendrt_py --target-dir target/dist -- -C link-arg=-Wl,-install_name,@rpath/blendrt_core.abi3.so
 if LC_ALL=C grep -qF "$HOME" target/dist/release/libblendrt_core.dylib; then
     echo "エラー: .so に $HOME が残っています" >&2
     exit 1

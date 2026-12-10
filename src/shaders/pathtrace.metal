@@ -55,6 +55,7 @@ FEATURE(FC_KARA, 24)   // 唐紙の雲母（段階 38）
 FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
 FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
 FEATURE(FC_HAKU, 27)   // 箔（段階 41）
+FEATURE(FC_NURE, 28)   // 濡れ（段階 42）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -730,6 +731,8 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 #define SF_ITA 262144u
 #define SF_TSUCHI 524288u    // Surf.flags: 土壁（段階 40）。面の値は eval_surface で決め、藁の上だけ SF_ITA を付ける
 #define SF_HAKU 1048576u     // Surf.flags: 箔（段階 41）。eval_surface のあとは、箔のある所だけに残る
+// Surf.flags: 濡れ（段階 42）。eval_surface で、film_t に水の膜のある割合、film_ior にしみ込みの強さ、T に膜の法線（ワールド）を入れる
+#define SF_NURE 8388608u
 #define SF_HAKU_SHIFT 21u    // Surf.flags: bit 21-22 に箔の金属（0 金, 1 銀, 2 銅）
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
@@ -1499,6 +1502,26 @@ inline bool ita_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul, t
     return true;
 }
 
+// --- 濡れ（段階 42）---
+#define NURE_IOR 1.333f
+#define NURE_K 0.209f      // 粒（屈折率 1.5）のまわりが空気から水に変わったときの、1 − g の比（幾何光学。g 0.650 → 0.927）
+#define NURE_P 0.4745f     // 水の中からの拡散光が水面で返される割合 1 − (1 − R̄(n)) / n²（Lekner & Dorf 1988）
+#define NURE_Q 1.0676f     // 面（屈折率 1.5）に入る光の、空気中に対する水中の比 (1 − R̄(1.5/n)) / (1 − R̄(1.5))
+// しみ込んだ水: 粒のすき間が割合 s だけ水で埋まると、光が前へ散るようになり、外へ出るまでに長く進んで吸われる
+// （Twomey ほか 1986）。半無限の層の反射を、クベルカ・ムンクの K/S = (1 − R)² / 2R を 1 / (1 − s (1 − k)) 倍にして求める
+inline float3 nure_soak(float3 R, float s) {
+    if (s <= 0.0f) return R;
+    R = clamp(R, 1e-4f, 0.9999f);
+    float3 x = (1.0f - R) * (1.0f - R) / (2.0f * R) / (1.0f - s * (1.0f - NURE_K));
+    return 1.0f / (1.0f + x + sqrt(x * (x + 2.0f)));
+}
+// 水の膜の下の面: 水中の反射率 ρ（吸収 a は、弱い吸収では Q 倍、強い吸収では同じ）と、水面の裏での往復 ρ / (1 − p ρ)
+inline float3 nure_under(float3 R) {
+    R = saturate(R);
+    float3 a = 1.0f - R, r = saturate(1.0f - a * (R * NURE_Q + a));
+    return r / (1.0f - NURE_P * r);
+}
+
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
@@ -1515,6 +1538,13 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     float3 n = front ? ns : -ns;
     float3 n_bsdf = n;
     c.nd = n;
+    // 濡れ（段階 42）: 光沢は水の膜の面、拡散は下の面の法線で計算する
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
+        if (sf.film_t > 0.0f) { n = front ? sf.T : -sf.T; n_bsdf = n; }
+        sf.base = nure_soak(sf.base, sf.film_ior);
+        c.mg = float4(sf.base, 0.0f);
+        sf.coat_w = sf.film_t;
+    }
     // 反射が面の下に潜らないよう曲げる（Cycles の maybe_ensure_valid_specular_reflection。Bump Map Correction を
     // 切ったマテリアルでは曲げない）
     if (corr) n = ensure_valid_reflection(c.ng, wo, n);
@@ -1598,6 +1628,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         }
     }
     if (FC_ITA && (sf.flags & SF_ITA) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -1715,8 +1746,20 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     c.w[L_COAT] = coat_f * sheen_rem;
     c.w[L_SSS] = wdt * sf.sss_w * sheen_rem;
     c.w[L_SHEEN] = max3(c.sheen_w) > 0.0f ? 1.0f : 0.0f;
+    float3 wet = 0.0f;
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
+        // 濡れ: 膜のない所（1 − wf）は、しみ込んだ色のふつうの面。膜のある所は、水面の反射と、水の中の面の拡散（wet。
+        // 水に入る光の割合は bsdf_eval で光の向きごとに掛ける）。水の中の面のスペキュラーは、屈折率が近い（F0 0.4%）ので数えない
+        float wf = sf.film_t, Fo = fresnel_dielectric(nov, NURE_IOR);
+        c.w[L_DIFFUSE] = wd * (1.0f - fs) * (1.0f - wf) * sheen_rem;
+        c.w[L_SPEC] *= (1.0f - wf) / max(under, 1e-6f);
+        c.w[L_COAT] = wf * Fo;
+        wet = wd * wf * sheen_rem * (1.0f - Fo) / (NURE_IOR * NURE_IOR) * nure_under(sf.base);
+        c.mT = wet;
+    }
 
     float pd = c.w[L_DIFFUSE] * max(luminance(sf.base) + lum_dt, 0.05f);
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u && sf.film_t > 0.0f) pd += max(luminance(wet), 0.02f * sf.film_t);
     float ps = c.w[L_SPEC] * max(fs, 0.02f);
     float pm = c.w[L_METAL] * max(luminance(metal_alb * metal_ms), 0.1f);
     float pg = c.w[L_GLASS];
@@ -1997,6 +2040,8 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_eval(c, sf, wo_w, wi_w, pdf);
     float3 f = 0.0f;
     pdf = 0.0f;
+    bool nure = FC_NURE && (sf.flags & SF_NURE) != 0u;
+    if (nure) { sf.base = c.mg.xyz; sf.coat_w = sf.film_t; sf.coat_tint = 1.0f; }
     // Cycles と同じく、評価では幾何法線を見ない（なめらかな法線の側だけで決め、幾何の面の裏へ光が漏れるのを許す。
     // 影の境目の近くの光は、影の光線と Shadow Terminator の Geometry Offset で決まる）。幾何法線との整合は
     // サンプリングの側でだけ確かめる（bsdf_microfacet.h の注釈と同じ。段階 29）
@@ -2041,6 +2086,7 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             } else {
                 f += gd * nl * c.w[L_DIFFUSE] * sf.base * INV_PI;
             }
+            if (nure && sf.film_t > 0.0f) f += gd * nl * INV_PI * c.mT * (1.0f - fresnel_dielectric(max(dot(c.n, wi_w), 0.0f), NURE_IOR));
             pdf += c.p[L_DIFFUSE] * (1.0f - c.dt_p) * nl * INV_PI;
         } else if (nl < 0.0f && c.dt_p > 0.0f) {
             if (c.wd > 0.0f) {
@@ -2844,6 +2890,72 @@ inline float2 haku_sunago(thread Surf& sf, float2 p, uint seed, uint metal, floa
     return 0.0f;
 }
 
+// 雨の波紋（段階 42）: ワールドの xy での水面の傾き。波のタイル（ame.rs）を、向きと場所を変えて 2 枚重ねる
+#define TAB_NURE (TAB_KARA_KIRI + 262144)
+#define NURE_N 1024
+inline float2 nure_tile(device const float* T, float2 p) {
+    float2 g = fract(p / T[0]) * float(NURE_N);
+    uint2 i = min(uint2(g), uint2(NURE_N - 1)), j = (i + 1u) % NURE_N;
+    float2 f = g - float2(i);
+    device const float2* D = (device const float2*)(T + 4);
+    return mix(mix(D[i.y * NURE_N + i.x], D[i.y * NURE_N + j.x], f.x), mix(D[j.y * NURE_N + i.x], D[j.y * NURE_N + j.x], f.x), f.y);
+}
+inline float2 nure_ripple(device const float* T, float2 p) {
+    if (!(T[0] > 0.0f)) return 0.0f;
+    const float ct = 0.7986355f, st = 0.6018150f;      // 37°
+    float2 a = nure_tile(T, p), b = nure_tile(T, float2(ct * p.x + st * p.y, ct * p.y - st * p.x) + 0.37f);
+    a += float2(ct * b.x - st * b.y, st * b.x + ct * b.y);
+    // 落ちた直後の中心は線形の式の外（水柱やしぶき）。傾きが 0.6 を超えないようになだらかに抑える
+    return a / sqrt(1.0f + dot(a, a) / 0.36f);
+}
+
+// 濡れた面: p は面の座標（m）、w はワールドの点。膜としみ込みの割合と、膜の法線を決める
+inline void nure_surface(thread Surf& sf, thread Hit& h, device const float* tab, float2 p, uint seed, float4 g1, float4 g2) {
+    p += float2(float(seed & 1023u), float((seed >> 10) & 1023u)) * 0.37f;
+    // 膜: 乾くときは水の膜が先になくなり、しみ込んだ水の暗さが広めに残る
+    float wf = 1.0f, damp = 1.0f;
+    if (g1.x < 1e8f) {
+        float d = g1.x - haku_noise(p, 1.0f / g1.y);
+        wf = smoothstep(-0.06f, 0.06f, d);
+        damp = smoothstep(-0.9f, 0.0f, d) * float(g1.x > -1e8f);
+    }
+    float3 nf = normalize(mix(h.ns, h.nsm, g1.w));
+    float al = g2.x;
+    // 水たまり: 上を向いた面の、雑音が低い所にたまる。水面は水平
+    float up = h.nsm.z;
+    if (g2.y > -1e8f && up > 0.94f) {
+        float tilt = 0.0f, pd = 1.0f;
+        float2 ew = 0.0f;
+        if (g2.y < 1e8f) {
+            float a = 1.0f / g2.z, n = haku_noise(p, a);
+            const float e = 0.002f;
+            float2 g = float2(haku_noise(p + float2(e, 0.0f), a) - n, haku_noise(p + float2(0.0f, e), a) - n) / e;
+            float l = max(length(g), 1e-3f), x = (g2.y - n) / l;     // 縁までのおよその距離（m）
+            pd = smoothstep(0.0f, 0.0006f, x);
+            // 縁の水面は、濡れた地面へ這い上がる（毛管長 2.7 mm）
+            tilt = 0.45f * exp(-max(x, 0.0f) / 0.0027f);
+            ew = g / l;
+        }
+        if (pd > 0.0f) {
+            float2 s = nure_ripple(tab + TAB_NURE, h.p.xy);
+            // p の軸はオブジェクトの軸だが、縁の傾きの向きにだけ使うので、面が水平なら回転の分だけずれてもよい
+            float3 nw = normalize(float3(-s - tilt * ew, 1.0f));
+            nf = normalize(mix(nf, nw, pd));
+            al = mix(al, 1e-4f, pd);
+            wf = max(wf, pd);
+            damp = max(damp, pd);
+        }
+    }
+    sf.film_t = wf;
+    sf.film_ior = g1.z * damp;
+    sf.T = nf;
+    sf.aniso = 0.0f; sf.aniso_rot = 0.0f;
+    sf.flags &= ~SF_GLOSSY_ANISO;
+    sf.coat_alpha = max(al, ALPHA_MIN);
+    sf.coat_ior = NURE_IOR;
+    sf.coat_tint = 1.0f;
+}
+
 // 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
 // 反射が増え、反射と透過の和は変えない）。まっすぐ抜ける割合も厚さの分だけ減らす（d^m）
 template <bool Inst, typename TR>
@@ -2973,6 +3085,15 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         sf.flags &= ~SF_HAKU;       // 箔のない所は、下地のまま
         float2 sl = m.ita2.z > 0.5f ? haku_sunago(sf, p, seed, metal, m.ita, m.ita2, m.ita3) : haku_leaf(sf, p, seed, metal, m.ita, m.ita2);
         if ((sf.flags & SF_HAKU) != 0u) h.ns = normalize(h.ns - normalize(obj_dir(O, eu)) * sl.x - normalize(obj_dir(O, ev)) * sl.y);
+    }
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng));
+        float2 p = an.x >= an.y && an.x >= an.z ? q.yz : an.z > an.y ? q.xy : q.xz;
+        nure_surface(sf, h, s.bsdf_tab, p, hash_u(as_type<uint>(O.gmul.w)), m.ita, m.ita2);
     }
     return sf;
 }
@@ -3149,6 +3270,10 @@ inline float3 surf_albedo(Surf sf) {
         // 紙との差がはっきり出る値にする
         float e = 0.0963f * sf.film_t / (1.0f + 0.0963f * sf.film_t);
         return (sf.base * (1.0f - sf.metallic) + malb * sf.metallic) * sqr(1.0f - e) / (1.0f - saturate(sf.base) * e);
+    }
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
+        float3 b = nure_soak(sf.base, sf.film_ior);
+        return mix(b, (1.0f - NURE_P) * nure_under(b), sf.film_t) * (1.0f - sf.metallic) + malb * sf.metallic;
     }
     return (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
 }
@@ -6000,6 +6125,7 @@ inline void render_impl(
             float3 alb = wl_on ? alb_rgb : surf_albedo(sf);
             aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
+            if (FC_NURE && (sf.flags & SF_NURE) != 0u) aov_normal = normalize(mix(bc.nd, bc.n, sf.film_t));
             // 箔（段階 41）: 1 枚・1 片ごとの傾きは数度しかなく、デノイザーが境目をならしてしまうので、この手がかりだけ 6 倍に傾ける
             if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) aov_normal = normalize(bc.ng + 6.0f * (bc.n - bc.ng));
             aov_done = true;
