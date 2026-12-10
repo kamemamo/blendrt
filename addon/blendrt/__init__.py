@@ -255,8 +255,8 @@ def render_window(scene, w, h):
 
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
-    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率）。名前は CLI の
-    scene.rs の read_washi・read_igusa・read_spec_shape と同じ"""
+    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -318,6 +318,51 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="色のばらつき",
         description="莖ごとの明るさと緑みのばらつき（と莖の向きのわずかなゆがみ）。0 でなし",
         default=0.2, min=0.0, max=1.0,
+    )
+
+    use_karakami: BoolProperty(
+        name="唐紙",
+        description="面の上に、雲母（きら）の薄片の層で文様を摺る。光を鏡のように返す向きでは紙より明るく光り、はずれると沈む"
+        "（Cycles にはない）。下の紙には、マテリアルの BSDF をそのまま使う",
+        default=False,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_karakami と同じ）
+    karakami_pattern: EnumProperty(
+        name="文様",
+        description="オブジェクトの座標から、面の向きに一番近い軸を落とした平面に並べる（壁や襖では上が Z）",
+        items=[("PLAIN", "無地", "全面に雲母を引く（雲母引き）", 0), ("KIRI", "桐紋", "五七の桐を 1 段ごとに半分ずらして並べる", 1)],
+        default="KIRI",
+    )
+    karakami_size: FloatProperty(
+        name="紋の大きさ",
+        description="紋の差し渡し（オブジェクトの座標で）",
+        subtype="DISTANCE", default=0.12, min=0.0001, soft_max=0.5, precision=3,
+    )
+    karakami_pitch: FloatProperty(
+        name="間隔",
+        description="紋と紋の間隔（横・段とも。紋の大きさより小さくはならない）",
+        subtype="DISTANCE", default=0.16, min=0.0001, soft_max=1.0, precision=3,
+    )
+    karakami_amount: FloatProperty(
+        name="雲母の量",
+        description="薄片の重なり（真上から見た薄片の面積の和 / 紙の面積）。多いほど、光る向きで明るく、はずれた向きで暗い",
+        default=4.0, min=0.0, max=16.0,
+    )
+    karakami_spread: FloatProperty(
+        name="傾きのばらつき",
+        description="薄片の傾きの標準偏差。小さいほど鏡に近く、光る向きの範囲が狭い",
+        subtype="ANGLE", default=math.radians(8.0), min=0.02, max=0.5,
+    )
+    karakami_flake: FloatProperty(
+        name="薄片の大きさ",
+        description="薄片の差し渡し（オブジェクトの座標で）。大きいほど、1 枚ずつのきらめきが粗く強い。0 できらめきなし"
+        "（カメラから直接見える面だけに出る）",
+        subtype="DISTANCE", default=0.0001, min=0.0, soft_max=0.001, precision=5,
+    )
+    karakami_mura: FloatProperty(
+        name="摺りむら",
+        description="手で摺ったような、雲母の量のむら。0 でなし",
+        default=0.3, min=0.0, max=1.0,
     )
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
@@ -1030,6 +1075,36 @@ class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
         layout.label(text="拡散と誘電体のスペキュラーだけを使います（金属・ガラス・コート・シーンは使わない）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_karakami(BlendrtPanel, bpy.types.Panel):
+    bl_label = "唐紙（blendrt）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_karakami", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_karakami
+        layout.prop(b, "karakami_pattern")
+        col = layout.column()
+        col.active = b.karakami_pattern != "PLAIN"
+        col.prop(b, "karakami_size")
+        col.prop(b, "karakami_pitch")
+        layout.prop(b, "karakami_amount")
+        layout.prop(b, "karakami_spread")
+        layout.prop(b, "karakami_flake")
+        layout.prop(b, "karakami_mura")
+        layout.label(text="不透明な面だけに効きます", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
     bl_label = "スペクトル（blendrt）"
     bl_context = "material"
@@ -1495,6 +1570,7 @@ classes = (
     MATERIAL_PT_blendrt_settings,
     MATERIAL_PT_blendrt_washi,
     MATERIAL_PT_blendrt_igusa,
+    MATERIAL_PT_blendrt_karakami,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_night,

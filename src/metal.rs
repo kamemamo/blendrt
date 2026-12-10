@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_KARAKAMI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -165,6 +165,9 @@ struct GMaterial {
     washi: [f32; 4],
     /// い草（段階 34。BSDF_IGUSA のとき）: x 莖の太さ（m）, y 目の幅（m）, z 目のくぼみ, w 色のばらつき
     igusa: [f32; 4],
+    /// 唐紙（段階 38。BSDF_KARAKAMI のとき）: x 雲母の重なり τ, y 傾きの σ, z 薄片の差し渡し（m）, w 摺りむら | x 文様, y 紋の大きさ, z 間隔
+    kara: [f32; 4],
+    kara2: [f32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -382,7 +385,8 @@ const FC_FLAME: u32 = 1 << 20; // 炎の光源（段階 36）
 const FC_PLANCK: u32 = 1 << 21; // 黒体の光（スペクトルで描くときの色温度。段階 36）
 const FC_NIGHT: u32 = 1 << 22; // 月夜の空（段階 37）
 const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
-const FC_COUNT: usize = 24;
+const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
+const FC_COUNT: usize = 25;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -472,6 +476,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
         }
         if m.tex1[3] & 4 != 0 {
             f |= FC_EXT;
+            if m.aniso[2] as u32 & BSDF_KARAKAMI != 0 {
+                f |= FC_KARA;
+            }
         }
     }
     f
@@ -721,6 +728,8 @@ pub struct Renderer {
     filter: Buf,
     /// Cycles のマイクロファセットのアルベド表（bsdf_tables）
     bsdf_tab: Buf,
+    /// bsdf_tab の後ろに唐紙の表（karakami::table）を足してある
+    kara_tab: bool,
     /// 波長ごとの空の表（段階 35）と、その GPU のバッファ
     sky_spec: Option<(std::sync::Arc<crate::sky::SkySpec>, Buf)>,
     /// 月夜の空の表（段階 37）
@@ -954,6 +963,7 @@ impl Renderer {
             tex: None,
             filter,
             bsdf_tab,
+            kara_tab: false,
             sky_spec: None,
             night: None,
             scene_bufs: Vec::new(),
@@ -1195,6 +1205,12 @@ impl Renderer {
                 }
                 None => None,
             };
+        }
+
+        // 唐紙（段階 38）: 使うマテリアルが初めて出てきたら、BSDF の表の後ろに唐紙の表を足す
+        if !self.kara_tab && sc.materials.iter().any(|m| m.karakami.is_some()) {
+            self.bsdf_tab = new_buffer(device, &[crate::bsdf_tables::all(), crate::karakami::table()].concat())?;
+            self.kara_tab = true;
         }
 
         let night = sc.world.sky.as_ref().and_then(|s| s.night.clone());
@@ -3281,6 +3297,14 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         flags |= 4;
         igusa = [g.diameter, g.me, g.depth, g.var];
     }
+    // 唐紙（段階 38）: 拡散透過・透過・サブサーフェス・コートのない、不透明な BSDF だけ（薄膜の場所に値を入れるので、薄膜は使わない）
+    let (mut kara, mut kara2) = ([0.0f32; 4], [0.0f32; 4]);
+    if let Some(k) = m.karakami.filter(|_| karakami_ok(m)) {
+        bsdf_flags |= BSDF_KARAKAMI;
+        flags |= 4;
+        kara = [k.amount, k.spread, k.flake, k.mura];
+        kara2 = [k.pattern as f32, k.size, k.pitch, 0.0];
+    }
     // 分光反射率の形（段階 35）
     if m.spec_shape != 0 {
         bsdf_flags |= m.spec_shape << BSDF_SHAPE_SHIFT;
@@ -3329,6 +3353,8 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         ],
         washi,
         igusa,
+        kara,
+        kara2,
         ..Default::default()
     }
 }

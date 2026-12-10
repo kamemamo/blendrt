@@ -174,6 +174,8 @@ pub struct Material {
     pub washi: Option<Washi>,
     /// い草（blendrt 独自、段階 34）: 面を、並んだい草の莖（細い円柱）の層として描く。拡散と誘電体のスペキュラーだけの BSDF に効く
     pub igusa: Option<Igusa>,
+    /// 唐紙（blendrt 独自、段階 38）: 面の上に、雲母の薄片の層で文様を摺る。不透明な BSDF だけに効く
+    pub karakami: Option<Karakami>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -216,6 +218,30 @@ pub struct Igusa {
 impl Default for Igusa {
     fn default() -> Self {
         Igusa { dir: 1, diameter: 0.0013, me: 0.015, depth: 0.5, var: 0.2 }
+    }
+}
+
+/// 唐紙の設定（段階 38。マテリアルのアドオンの設定 "blendrt" から読む）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Karakami {
+    /// 文様（0 全面に引く, 1 桐紋）
+    pub pattern: u32,
+    /// 紋の大きさと、横に並ぶ紋の間隔（m。オブジェクトの座標で）。段の間隔は横の間隔と同じで、1 段ごとに半分ずらす
+    pub size: f32,
+    pub pitch: f32,
+    /// 雲母の重なり τ（真上から見た薄片の面積の和 / 紙の面積）
+    pub amount: f32,
+    /// 薄片の傾きのばらつき（ラジアン。1 方向の標準偏差）
+    pub spread: f32,
+    /// 薄片の差し渡し（m）。0 なら 1 枚ずつのきらめきを出さない
+    pub flake: f32,
+    /// 摺りむら（雲母の量の変わり方。0 = なし）
+    pub mura: f32,
+}
+
+impl Default for Karakami {
+    fn default() -> Self {
+        Karakami { pattern: 1, size: 0.12, pitch: 0.16, amount: 4.0, spread: 8f32.to_radians(), flake: 1e-4, mura: 0.3 }
     }
 }
 
@@ -265,6 +291,8 @@ pub const BSDF_WASHI: u32 = 1 << 10;
 /// い草（段階 34）: 面を莖（円柱）の層として描く。bit 12-13 に莖の向きの軸。値は GPU のマテリアルの igusa に入れる
 pub const BSDF_IGUSA: u32 = 1 << 11;
 pub const BSDF_IGUSA_DIR_SHIFT: u32 = 12;
+/// 唐紙（段階 38）: 上に雲母の薄片の層を載せる。値は GPU のマテリアルの kara・kara2 に入れる
+pub const BSDF_KARAKAMI: u32 = 1 << 17;
 /// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
 pub const BSDF_SHAPE_SHIFT: u32 = 14;
 /// 分光反射率の形の数
@@ -355,6 +383,7 @@ impl Default for Material {
             bump_correction: true,
             washi: None,
             igusa: None,
+            karakami: None,
             spec_shape: 0,
         }
     }
@@ -492,6 +521,7 @@ impl Material {
             bump_correction: true,
             washi: None,
             igusa: None,
+            karakami: None,
             spec_shape: 0,
         }
     }
@@ -3222,6 +3252,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             l.m.igusa = Some(g);
         }
     }
+    // 唐紙（段階 38。アドオンの設定。葉にも同じ値を入れる）
+    if let Some(g) = read_karakami(ma) {
+        m.karakami = Some(g);
+        for l in &mut m.leaves {
+            l.m.karakami = Some(g);
+        }
+        if !karakami_ok(&m) && !m.leaves.iter().any(|l| karakami_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 唐紙は、透過・サブサーフェス・コート・い草のない不透明な面だけで使えます（雲母を載せずに描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3261,6 +3301,45 @@ fn read_igusa(ma: &View) -> Option<Igusa> {
     w.me = w.me.max(1e-4);
     w.depth = w.depth.clamp(0.0, 1.0);
     w.var = w.var.clamp(0.0, 1.0);
+    on.then_some(w)
+}
+
+/// 唐紙（段階 38）の雲母を載せられる BSDF か
+pub fn karakami_ok(m: &Material) -> bool {
+    m.igusa.is_none()
+        && m.bsdf_flags & (BSDF_TRANSLUCENT | BSDF_REFR_ONLY) == 0
+        && m.diffuse_transmission.iter().all(|&v| v <= 0.0)
+        && matches!(m.transmission, Input::Const(_))
+        && m.transmission.scalar() <= 0.0
+        && (m.sss.method == 0 || m.sss.weight <= 0.0)
+        && m.coat_weight <= 0.0
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から唐紙を読む（段階 38）。use_karakami が入っていなければ None
+fn read_karakami(ma: &View) -> Option<Karakami> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Karakami::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        match p.string("name").as_deref() {
+            Some("use_karakami") => on = v != 0.0,
+            Some("karakami_pattern") => w.pattern = (v as i64).clamp(0, 1) as u32,
+            Some("karakami_size") => w.size = v as f32,
+            Some("karakami_pitch") => w.pitch = v as f32,
+            Some("karakami_amount") => w.amount = v as f32,
+            Some("karakami_spread") => w.spread = v as f32,
+            Some("karakami_flake") => w.flake = v as f32,
+            Some("karakami_mura") => w.mura = v as f32,
+            _ => {}
+        }
+    }
+    w.size = w.size.max(1e-4);
+    w.pitch = w.pitch.max(w.size);
+    w.amount = w.amount.clamp(0.0, 16.0);
+    w.spread = w.spread.clamp(0.02, 0.5);
+    w.flake = if w.flake > 0.0 { w.flake.max(1e-6) } else { 0.0 };
+    w.mura = w.mura.clamp(0.0, 1.0);
     on.then_some(w)
 }
 

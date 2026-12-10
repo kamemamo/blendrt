@@ -47,6 +47,7 @@ FEATURE(FC_FLAME, 20)  // 炎の光源（段階 36）
 FEATURE(FC_PLANCK, 21) // 黒体の光（スペクトルで描くときの色温度。段階 36）
 FEATURE(FC_NIGHT, 22)  // 月夜の空（段階 37）
 FEATURE(FC_ROD, 23)    // 桿体の明るさも足し込む（夜の目。段階 37）
+FEATURE(FC_KARA, 24)   // 唐紙の雲母（段階 38）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -128,6 +129,8 @@ struct GMaterial {
                         // z 発光の黒体の温度（float。0 = 黒体でない）, w 発光の赤の値に掛けて明るさにする倍率（float。段階 36）
     float4 washi;       // 和紙（段階 33、SF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ, z 繊維のむらの強さ, w 繊維の長さ（m）
     float4 igusa;       // い草（段階 34、SF_IGUSA のとき）: x 莖の太さ（m）, y 目の幅（m）, z 目のくぼみ, w 色のばらつき
+    float4 kara;        // 唐紙（段階 38、SF_KARA のとき）: x 雲母の重なり τ, y 傾きの σ, z 薄片の差し渡し（m）, w 摺りむら
+    float4 kara2;       // x 文様（0 全面, 1 桐紋）, y 紋の大きさ（m）, z 間隔（m）
 };
 
 struct GTexture {
@@ -682,6 +685,9 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 #define SF_DTRANS 512u       // Surf.flags: 拡散透過（段階 31）。裏へ通す色はスペキュラーティントの場所にある
 #define SF_WASHI 1024u       // Surf.flags: 和紙（段階 33）。まっすぐ抜ける割合を film_t、広がりの κ を film_ior の場所に入れる
 #define SF_IGUSA 2048u       // Surf.flags: い草（段階 34）。bit 12-13 に莖の向きの軸（オブジェクト）。莖の軸（ワールド）は T に入れる
+// Surf.flags: 唐紙（段階 38）。film_t にその場所の雲母の重なり τ、film_ior に傾きの σ、T にきらめきの升目（xy 番号, z 段）、
+// aniso_rot に τ = 1 のときの升目あたりの薄片の数を入れる（0 = きらめきなし）
+#define SF_KARA 131072u
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -1116,6 +1122,10 @@ struct BsdfCtx {
     // 拡散（Oren-Nayar。on_b = 0 ならランバート）
     float  on_a, on_b;
     float3 on_ms;
+    // 唐紙（段階 38）: 雲母の重なり τ（0 = なし）, σ, 選ぶ確率, 下の面に掛ける T(wo) / (1 − ρ Ē), きらめき（升目の番号 xyz, w 薄片の数）
+    float  mt, ms, mp;
+    float3 mT;
+    float4 mg;
     // シーン（LTC）
     float3 sheen_w;
     float  sheen_a, sheen_b;
@@ -1319,6 +1329,81 @@ inline void igusa_layer(thread const BsdfCtx& c, Surf sf, float nov, thread floa
     wdf = max(1.0f - luminance(spec_ms / (1.0f + m) * max3(alb)), 0.0f);
 }
 
+// ---------------------------------------------------------------------------
+// 唐紙の雲母（段階 38）: 傾きがガウス分布の薄い板が、でたらめな高さに重なった層。板は割合 F で反射し、残りはそのまま抜ける。
+// 1 回の反射（傾きの σ のまま）と 3 回以上の反射（傾きが足し合わさって √3 σ）を分けて足し、残り 1 − E が下の面へ届く
+// （式と表は karakami.rs）
+// ---------------------------------------------------------------------------
+#define TAB_KARA_E 140320                         // 反射の和: √cosθ 32 × τ 16 × σ 16
+#define TAB_KARA_EAVG (TAB_KARA_E + 8192)         // 余弦の平均: τ 16 × σ 16
+#define TAB_KARA_KIRI (TAB_KARA_EAVG + 256)       // 桐紋: 縁までの符号つきの距離 512 × 512（上の行が +y）
+#define MICA_SLOPE 0.025f                         // 薄片 1 枚の反射の広がり（傾きの升目の幅。1.4°）
+inline float mica_tc(float t) { return min(t / (t + 4.0f) * 1.25f, 1.0f); }
+inline float mica_sc(float s) { return saturate(log(s * 50.0f) * 0.31066747f); }
+inline float mica_E(device const float* tab, float mu, float t, float s) {
+    return lut3(tab + TAB_KARA_E, sqrt(saturate(mu)), mica_tc(t), mica_sc(s), 32, 16, 16);
+}
+inline float mica_Eavg(device const float* tab, float t, float s) { return lut2(tab + TAB_KARA_EAVG, mica_tc(t), mica_sc(s), 16, 16); }
+// 薄い板の反射率（表と裏で行き来した光も足す。屈折率 1.58。厚さがばらばらなので干渉は平均する）
+inline float mica_slab(float c) {
+    c = clamp(c, 1e-4f, 1.0f);
+    const float n = 1.58f;
+    float ct = sqrt(1.0f - (1.0f - c * c) / (n * n));
+    float rs = sqr((c - n * ct) / (c + n * ct)), rp = sqr((n * c - ct) / (n * c + ct));
+    return rs / (1.0f + rs) + rp / (1.0f + rp);
+}
+inline float mica_area(float mu, float s) {
+    float a = mu / (1.41421356f * s * sqrt(max(1.0f - mu * mu, 1e-12f)));
+    return a >= 1.6f ? 1.0f : 1.0f + 2.0f * (1.0f - 1.259f * a + 0.396f * a * a) / (3.535f * a + 2.181f * a * a);
+}
+// 平均 n のポアソン分布の数 / n（乱数はハッシュから。n が大きければ正規分布で近似）
+inline float mica_count(uint h, float n) {
+    float u = float(h >> 8) * (1.0f / 16777216.0f);
+    if (n > 16.0f) {
+        float v = (float(hash_u(h ^ 0x5bd1e995u) >> 8) + 0.5f) * (1.0f / 16777216.0f);
+        return max(1.0f + sqrt(-2.0f * log(max(u, 1e-7f)) / n) * cos(2.0f * PI * v), 0.0f);
+    }
+    if (n < 1e-6f) return 1.0f;
+    float p = exp(-n), acc = p;
+    int k = 0;
+    while (u >= acc && k < 60) { k++; p *= n / float(k); acc += p; }
+    return float(k) / n;
+}
+// f·cosθi（wo・wi は層の座標）と、半ベクトルを傾きの分布から選ぶときの pdf
+inline float mica_eval(thread const BsdfCtx& c, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    if (wo.z <= 1e-4f || wi.z <= 1e-6f) return 0.0f;
+    float3 h = normalize(wo + wi);
+    float co = max(dot(h, wo), 1e-6f), hz2 = h.z * h.z;
+    float a = 0.5f * (mica_area(wo.z, c.ms) + mica_area(wi.z, c.ms));
+    float x = c.mt * a * mica_slab(co);
+    float k1 = x < 1e-3f ? x - x * x : 0.5f * (1.0f - exp(-2.0f * x));
+    float k3 = max(x / (1.0f + x) - k1, 0.0f);
+    float s2 = c.ms * c.ms, t2 = (1.0f - hz2) / hz2;
+    float p1 = exp(-0.5f * t2 / s2) / (2.0f * PI * s2), p3 = exp(-t2 / (6.0f * s2)) / (6.0f * PI * s2);   // 傾きの密度
+    float hz4 = hz2 * hz2;
+    const float W3 = 0.15f;   // 広い方の山を選ぶ割合
+    pdf = (p1 * (1.0f - W3) + p3 * W3) / (4.0f * co * hz2 * h.z);
+    // 薄片 1 枚ずつのきらめき: この場所の升目に、この傾きの薄片が何枚あるかを数える（平均は 1）
+    if (c.mg.w > 0.0f) {
+        uint hs = hash_u(uint(int(c.mg.x)) * 0x8da6b343u ^ uint(int(c.mg.y)) * 0xd8163841u ^ uint(int(c.mg.z)) * 0xcb1ab31fu);
+        // 傾きの升目の切れ目は場所ごとにずらす（どこも同じだと、向きが切れ目に掛かった所で一斉に均されてしまう）
+        float2 off = float2(hs & 0xffffu, hs >> 16) * (1.0f / 65536.0f);
+        float2 sl = floor(h.xy / (h.z * MICA_SLOPE) + off);
+        float2 sc = (sl + 0.5f - off) * MICA_SLOPE;
+        float n = c.mg.w * c.mt * exp(-0.5f * dot(sc, sc) / s2) / (2.0f * PI * s2) * (MICA_SLOPE * MICA_SLOPE);
+        hs = hash_u(hs ^ uint(int(sl.x)) * 0x9e3779b9u ^ uint(int(sl.y)) * 0x7f4a7c15u);
+        k1 *= mica_count(hs, n);
+    }
+    return (p1 * k1 + p3 * k3) / (hz4 * 4.0f * wo.z * a);
+}
+inline float3 mica_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul) {
+    float r = sqrt(-2.0f * log(max(1.0f - u.x, 1e-12f))) * c.ms * (ul < 0.15f ? 1.73205081f : 1.0f);
+    float ph = 2.0f * PI * u.y;
+    float3 h = normalize(float3(-r * cos(ph), -r * sin(ph), 1.0f));
+    return reflect(-wo, h);
+}
+
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
@@ -1399,6 +1484,23 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         float co = max(abs(dot(wo, c.ng)), 0.05f);
         c.wd = sf.film_t > 0.0f ? pow(saturate(sf.film_t), 1.0f / co) : 0.0f;
         c.wk = sf.film_ior;
+    }
+
+    c.mt = 0.0f; c.mp = 0.0f;
+    if (FC_KARA && (sf.flags & SF_KARA) != 0u) {
+        c.film_t = 0.0f; c.film_ior = 0.0f;
+        float co = dot(c.n, wo);
+        if (sf.film_t > 1e-4f && co > 1e-4f) {
+            c.mt = sf.film_t;
+            // Filter Glossy のぼかし（GGX の α ≒ √2 σ）。表も広げた σ で引く
+            c.ms = clamp(max(sf.film_ior, sf.blur * 0.7071f), 0.02f, 0.5f);
+            c.mg = float4(sf.T, sf.aniso_rot);
+            float e = mica_E(tab, co, c.mt, c.ms), ea = mica_Eavg(tab, c.mt, c.ms);
+            float3 rho = saturate(sf.base);
+            c.mT = (1.0f - e) / (1.0f - rho * ea);
+            float pd = (1.0f - e) * max(luminance(rho), 0.05f);
+            c.mp = clamp(e / max(e + pd, 1e-6f), 0.1f, 0.9f);
+        }
     }
 
     float nov = max(dot(c.n, wo), 1e-4f);
@@ -1920,6 +2022,14 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             }
         }
     }
+    // 唐紙（段階 38）: 下の面に雲母の層の行きと帰りの透過を掛け、層の反射を足す
+    if (FC_KARA && c.mt > 0.0f) {
+        float3 ko = to_local(wo_w, c.t, c.b, c.n), ki = to_local(wi_w, c.t, c.b, c.n);
+        f *= c.mT * (1.0f - mica_E(c.tab, max(ki.z, 0.0f), c.mt, c.ms));
+        float pm;
+        f += sh_n * mica_eval(c, ko, ki, pm);
+        pdf = mix(pdf, pm, c.mp);
+    }
     return f;
 }
 
@@ -1927,6 +2037,19 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
 inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u, float ul,
                         thread float3& wi_w, thread float3& f, thread float& pdf, thread int& lobe) {
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_sample(c, sf, wo_w, u, ul, wi_w, f, pdf, lobe);
+    // 唐紙（段階 38）: 雲母の層の反射を確率 mp で選ぶ。残りは乱数を伸ばして下の面のローブを選ぶ
+    if (FC_KARA && c.mt > 0.0f) {
+        if (ul < c.mp) {
+            float3 ki = mica_sample(c, to_local(wo_w, c.t, c.b, c.n), u, ul / c.mp);
+            if (ki.z <= 0.0f) return false;
+            wi_w = normalize(to_world(ki, c.t, c.b, c.n));
+            if (dot(wi_w, c.ng) <= 0.0f) return false;
+            lobe = L_SPEC;
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            return pdf > 0.0f && max3(f) > 0.0f;
+        }
+        ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
+    }
     // ローブ選択
     float acc = 0.0f;
     lobe = L_DIFFUSE;
@@ -2370,6 +2493,49 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             sf.T = normalize(obj_dir(O, et * cos(tilt) + en * sin(tilt) + eu * yaw));
         }
     }
+    if (FC_KARA && (sf.flags & SF_KARA) != 0u) {
+        // 唐紙（段階 38）: オブジェクトの座標から幾何法線に一番近い軸を落とした面の上で、文様・摺りむら・薄片の升目を決める
+        float4 kp = s.mats[h.leaf].kara, kq = s.mats[h.leaf].kara2;
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p);
+        float3 an = abs(obj_inv_dir(O, h.ng));
+        float2 p = an.x >= an.y && an.x >= an.z ? q.yz : an.y >= an.z ? q.xz : q.xy;
+        float t = kp.x;
+        if (kq.x > 0.5f) {
+            // 桐紋: 間隔 kq.z の段。1 段ごとに半分ずらす
+            float row = floor(p.y / kq.z + 0.5f);
+            float2 d = float2(p.x / kq.z - 0.5f * fmod(abs(row), 2.0f), p.y / kq.z - row);
+            d.x -= floor(d.x + 0.5f);
+            float2 v = d * (2.0f * kq.z / kq.y);   // 紋の幅の半分を 1 とした座標
+            float dist = -0.06f;
+            if (abs(v.x) < 1.0f && abs(v.y) < 1.0f) {
+                float2 g = clamp(float2(v.x + 1.0f, 1.0f - v.y) * 256.0f - 0.5f, 0.0f, 510.999f);
+                uint2 i = uint2(g);
+                float2 fr = g - float2(i);
+                device const float* K = s.bsdf_tab + TAB_KARA_KIRI + i.y * 512u + i.x;
+                dist = mix(mix(K[0], K[1], fr.x), mix(K[512], K[513], fr.x), fr.y);
+            }
+            t *= saturate(dist * 0.5f * kq.y / 0.0003f + 0.5f);   // 縁は 0.3 mm でにじむ
+        }
+        if (t > 0.0f && kp.w > 0.0f) {
+            // 摺りむら: ばれんを使わず手のひらで押すので、雲母の量は 2 cm ほどと 3 mm ほどの大きさで変わる
+            float n = 0.8f * perlin_2d(p.x * 45.0f, p.y * 45.0f) + 0.5f * perlin_2d(p.x * 310.0f + 7.7f, p.y * 310.0f - 3.1f);
+            t *= max(1.0f + kp.w * 1.5f * n, 0.0f);
+        }
+        sf.film_t = t;
+        sf.film_ior = kp.y;
+        sf.aniso = 0.0f; sf.aniso_rot = 0.0f;
+        sf.T = 0.0f;
+        if (kp.z > 0.0f && pi.foot > 0.0f && pi.depth.x == 0u) {
+            // カメラから直接見えるときだけ、薄片を数える。升目は画素ほどの大きさ（2 のべき）か、薄片 1 枚の大きさ
+            float lv = floor(log2(max(pi.foot, 1e-7f)));
+            float cell = max(exp2(lv), kp.z);
+            sf.T = float3(floor(p / cell), cell > kp.z ? lv : 64.0f);
+            sf.aniso_rot = cell * cell / (0.25f * PI * kp.z * kp.z);
+        }
+    }
     return sf;
 }
 
@@ -2541,6 +2707,12 @@ inline float3 wl_rod(Wl s) {
 // デノイズ用のアルベド。導体（Physical Conductor）はベースカラーの場所に n が入っているので、半球で平均したフレネルを使う
 inline float3 surf_albedo(Surf sf) {
     float3 malb = ((sf.flags >> SF_METAL_SHIFT) & 3u) == 2u ? saturate(fresnel_conductor_Fss(max(sf.base, 0.0f), max(sf.spec_tint, 0.0f))) : sf.base;
+    if (FC_KARA && (sf.flags & SF_KARA) != 0u) {
+        // 唐紙: 光を返す向きからはずれた所の明るさ（雲母の層を行きと帰りに抜けた分）。デノイザーが文様の縁を残せるように、
+        // 紙との差がはっきり出る値にする
+        float e = 0.0963f * sf.film_t / (1.0f + 0.0963f * sf.film_t);
+        return (sf.base * (1.0f - sf.metallic) + malb * sf.metallic) * sqr(1.0f - e) / (1.0f - saturate(sf.base) * e);
+    }
     return (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
 }
 // 面の色を 3 つの波長の値にする（導体の n・k、拡散透過の色も同じく基底の和で波長の間を埋める）

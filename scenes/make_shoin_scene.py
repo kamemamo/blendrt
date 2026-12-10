@@ -11,19 +11,22 @@
 # 段階 37: tsukimi を付けると、障子を外して月見をする夜にする。月は 2026 年 9 月 27 日 19 時 15 分の京都の空（中秋の名月の
 # 二晩あとの立待月。高さ 16°）を blendrt の「月夜」で計算し、夜の目をかける。広縁の先に竹の月見台、池、向こう岸の木立を
 # 置く（どれも簡略化したもの）。行灯は部屋に残す。既定の出力は shoin_tsukimi.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi]]
+# 段階 38: karakami を付けると、行灯の夜に、カメラを南の襖へ向ける。襖紙は、胡粉を引いた紙に桐紋を雲母で摺った唐紙（blendrt の
+# 「唐紙」）にする。行灯の光を鏡のように返す所の桐は紙より明るく光り、ほかの所の桐は沈む。既定の出力は shoin_karakami.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi | karakami]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi: 夜・月見（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・karakami: 夜・月見・夜の襖（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Vector, noise
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-yoru, tsukimi = "yoru" in args, "tsukimi" in args
-args = [a for a in args if a not in ("yoru", "tsukimi")]
-out_path = args[0] if args else os.path.join(here, "shoin_tsukimi.blend" if tsukimi else "shoin_yoru.blend" if yoru else "shoin.blend")
+karakami = "karakami" in args
+yoru, tsukimi = "yoru" in args or karakami, "tsukimi" in args
+args = [a for a in args if a not in ("yoru", "tsukimi", "karakami")]
+out_path = args[0] if args else os.path.join(here, "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -122,6 +125,9 @@ M_KUMIKO = principled("Kumiko", (0.62, 0.50, 0.36), 0.5)            # 組子（�
 M_CEIL = principled("Tenjo", (0.36, 0.26, 0.17), 0.5)               # 竿縁天井の板
 M_TSUCHI = principled("Tsuchikabe", (0.60, 0.50, 0.36), 1.0)        # 土壁
 M_FUSUMA = principled("Fusuma", (0.74, 0.71, 0.62), 0.7)            # 襖紙
+if karakami:
+    blendrt(M_FUSUMA, use_karakami=True, karakami_pattern=1, karakami_size=0.135, karakami_pitch=0.191, karakami_amount=4.0,
+            karakami_spread=math.radians(8.0), karakami_flake=0.0001, karakami_mura=0.3)
 M_EN = principled("Engawa", (0.42, 0.30, 0.19), 0.3)                # 広縁の板（磨いた床）
 M_NOKI = principled("Noki", (0.30, 0.22, 0.15), 0.6)                # 軒裏
 M_GROUND = principled("Niwa", (0.16, 0.20, 0.09), 0.9)              # 庭（苔）
@@ -393,11 +399,15 @@ def andon(x, y, z0):
     sc.collection.objects.link(o)
 
 
+AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
 if tsukimi:
     andon(3.30, 3.45, 0.055)
 elif yoru:
     nt.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
-    andon(2.35, 2.75, 0.055)
+    if karakami:
+        andon(AX, AY, 0.055)
+    else:
+        andon(2.35, 2.75, 0.055)
     # 月: 朝の太陽と同じ向きから
     l = bpy.data.lights.new("Tsuki", "SUN")
     l.energy, l.angle, l.use_temperature, l.temperature = 0.15 / LM, math.radians(0.52), True, 4100.0
@@ -420,6 +430,11 @@ if tsukimi:
     cam.lens = 19.0
     co.location = (1.85, 2.60, 0.85)
     look = Vector((1.85 + 4, 2.60 + 4 * 0.14, 0.85 + 4 * 0.04))
+if karakami:
+    # 部屋の中ほどに座って、南の襖を斜めに見る
+    cam.lens = 26.0
+    co.location = (2.0, 2.75, 0.95)
+    look = Vector((2.80, 0.0, 0.80))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
 sc.view_settings.exposure = 12.5 if tsukimi else 10.5 if yoru else -2.5
