@@ -26,6 +26,7 @@ struct Args {
     ghosts: Option<u32>,
     diffraction: Option<f32>,
     spectral: bool,
+    rgb: bool,
 }
 
 /// --view で渡すビューポートの視点
@@ -75,6 +76,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
                          （0 = 描かない。既定: .blend の設定）
       --diffraction <x>  絞りの回折（光芒）をかける。x は強さ（1 = 物理的な量）。絞りはカメラの F 値と羽根
       --spectral         スペクトルで描く（RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。既定: .blend の設定）
+      --rgb              .blend の設定がスペクトルでも RGB で描く
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
@@ -102,6 +104,7 @@ fn parse_args() -> Result<Args> {
         ghosts: None,
         diffraction: None,
         spectral: false,
+        rgb: false,
     };
     let mut have_input = false;
     while let Some(s) = it.next() {
@@ -127,6 +130,7 @@ fn parse_args() -> Result<Args> {
             "--ghosts" => a.ghosts = Some(it.next().context("--ghosts の後に光線の数")?.parse()?),
             "--diffraction" => a.diffraction = Some(it.next().context("--diffraction の後に強さ")?.parse()?),
             "--spectral" => a.spectral = true,
+            "--rgb" => a.rgb = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -190,8 +194,8 @@ fn run() -> Result<()> {
     if let Some(r) = args.caustic_radius {
         sc.settings.light_fx.caustic_radius = r;
     }
-    if args.spectral {
-        sc.settings.light_fx.spectral = true;
+    if args.spectral || args.rgb {
+        sc.settings.light_fx.spectral = args.spectral;
     }
     if let (Some(n), Some(l)) = (args.ghosts, sc.camera.lens.as_mut()) {
         l.ghost.rays = n;

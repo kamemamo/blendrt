@@ -172,6 +172,9 @@ pub struct Material {
     pub washi: Option<Washi>,
     /// い草（blendrt 独自、段階 34）: 面を、並んだい草の莖（細い円柱）の層として描く。拡散と誘電体のスペキュラーだけの BSDF に効く
     pub igusa: Option<Igusa>,
+    /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
+    /// shapes() の順（和紙・い草・木・土・苔と葉）
+    pub spec_shape: u32,
 }
 
 /// 和紙の設定（段階 33。マテリアルのアドオンの設定 "blendrt" から読む）
@@ -260,6 +263,10 @@ pub const BSDF_WASHI: u32 = 1 << 10;
 /// い草（段階 34）: 面を莖（円柱）の層として描く。bit 12-13 に莖の向きの軸。値は GPU のマテリアルの igusa に入れる
 pub const BSDF_IGUSA: u32 = 1 << 11;
 pub const BSDF_IGUSA_DIR_SHIFT: u32 = 12;
+/// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
+pub const BSDF_SHAPE_SHIFT: u32 = 14;
+/// 分光反射率の形の数
+pub const SPEC_SHAPES: u32 = 5;
 
 /// サブサーフェス散乱（Cycles のランダムウォーク）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,6 +352,7 @@ impl Default for Material {
             bump_correction: true,
             washi: None,
             igusa: None,
+            spec_shape: 0,
         }
     }
 }
@@ -480,6 +488,7 @@ impl Material {
             bump_correction: true,
             washi: None,
             igusa: None,
+            spec_shape: 0,
         }
     }
 }
@@ -1089,6 +1098,19 @@ impl Scene {
 
     /// スペクトルで描けるか確かめる（段階 32）。ボリューム・霧・コースティクスの光子とは一緒に使えないので、警告して RGB で描く
     pub fn prepare_spectral(&mut self) {
+        self.check_spectral();
+        // RGB で描くときは素材の分光反射率（段階 35）を外す（絵もパイプラインも、設定がないときと同じにする）
+        if !self.settings.light_fx.spectral {
+            for m in &mut self.materials {
+                m.spec_shape = 0;
+                for l in &mut m.leaves {
+                    l.m.spec_shape = 0;
+                }
+            }
+        }
+    }
+
+    fn check_spectral(&mut self) {
         let fx = &mut self.settings.light_fx;
         if !fx.spectral {
             return;
@@ -3088,7 +3110,22 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             l.m.igusa = Some(g);
         }
     }
+    // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
+    m.spec_shape = read_spec_shape(ma);
+    for l in &mut m.leaves {
+        l.m.spec_shape = m.spec_shape;
+    }
     m
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から分光反射率の形を読む（段階 35）。なければ 0
+fn read_spec_shape(ma: &View) -> u32 {
+    let Some(g) = idprop_group(ma, "blendrt") else { return 0 };
+    idprop_children(&g)
+        .iter()
+        .find(|p| p.string("name").as_deref() == Some("spec_shape"))
+        .and_then(idprop_number)
+        .map_or(0, |v| (v as i64).clamp(0, SPEC_SHAPES as i64) as u32)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）からい草を読む（段階 34）。use_igusa が入っていなければ None

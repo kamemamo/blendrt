@@ -5,9 +5,11 @@
 # 段階 33: 障子紙の反射と透過を市販の障子紙の測定値（可視光で反射 57%・透過 42% ほど）に合わせ、blendrt の「和紙」
 # （まっすぐ抜ける成分と繊維のむら）を入れる。
 # 段階 34: 畳を blendrt の「い草」（並んだい草の莖の層。莖の丸みと隣の莖の影・照り返しの艶、目のくぼみ、莖ごとの色）にする。
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa]]
+# 段階 35: スペクトルで描く設定を入れ、素材に分光反射率の形（和紙・い草・木・土・苔）を選ぶ（白い光の下の色は同じ）。
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
+#   rgb: スペクトルの設定を入れず、RGB で描く
 import bpy, os, math, sys
 from mathutils import Vector
 
@@ -39,6 +41,13 @@ GROUND = -1.2       # 庭の地面（床は高い）
 # ---------------------------------------------------------------------------
 # マテリアル
 # ---------------------------------------------------------------------------
+def blendrt(idb, **kw):
+    """blendrt のアドオンの設定を書く。Blender 5 ではアドオンの設定はカスタムプロパティ（idb["…"]）とは別の所に保存される
+    ので、そこへ書く（アドオンのパネルにも出る。CLI はどちらも読む）"""
+    g = idb.bl_system_properties_get(do_create=True)
+    g["blendrt"] = {**(g["blendrt"].to_dict() if "blendrt" in g else {}), **kw}
+
+
 def principled(name, color, rough, **kw):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
@@ -68,8 +77,7 @@ def washi(name):
     nt.links.new(mx.outputs[0], nt.nodes["Material Output"].inputs["Surface"])
     if use_washi:
         # blendrt の和紙（段階 33）: 透過の 5% がまっすぐ抜け（広がり 5°）、楮の繊維（長さ 1 cm）のむら
-        m["blendrt"] = {"use_washi": 1, "washi_direct": 0.05, "washi_spread": math.radians(5.0),
-                        "washi_fiber": 0.5, "washi_fiber_size": 0.01}
+        blendrt(m, use_washi=True, washi_direct=0.05, washi_spread=math.radians(5.0), washi_fiber=0.5, washi_fiber_size=0.01)
     return m
 
 
@@ -79,8 +87,7 @@ def tatami(name):
     noigusa: 段階 33 までの、い草の目（Wave の縞）で色を少し変えたラフネス 0.55 の Principled"""
     if use_igusa:
         m = principled(name, (0.52, 0.47, 0.28), 0.35)
-        m["blendrt"] = {"use_igusa": 1, "igusa_dir": 1, "igusa_diameter": 0.0013, "igusa_me": 0.015,
-                        "igusa_depth": 0.5, "igusa_var": 0.2}
+        blendrt(m, use_igusa=True, igusa_dir=1, igusa_diameter=0.0013, igusa_me=0.015, igusa_depth=0.5, igusa_var=0.2)
         return m
     m = principled(name, (0.52, 0.47, 0.28), 0.55)
     nt = m.node_tree
@@ -111,6 +118,14 @@ M_EN = principled("Engawa", (0.42, 0.30, 0.19), 0.3)                # 広縁の�
 M_NOKI = principled("Noki", (0.30, 0.22, 0.15), 0.6)                # 軒裏
 M_GROUND = principled("Niwa", (0.16, 0.20, 0.09), 0.9)              # 庭（苔）
 M_WASHI = washi("Washi")
+
+# 分光反射率の形（段階 35。スペクトルで描くときだけ効く。番号はアドオンの spec_shape と同じ）
+WASHI, IGUSA, WOOD, EARTH, LEAF = 1, 2, 3, 4, 5
+for m, shape in ((M_WASHI, WASHI), (M_FUSUMA, WASHI), (M_TATAMI, IGUSA), (M_WOOD, WOOD), (M_KUMIKO, WOOD), (M_CEIL, WOOD),
+                 (M_EN, WOOD), (M_NOKI, WOOD), (M_TSUCHI, EARTH), (M_GROUND, LEAF)):
+    blendrt(m, spec_shape=shape)
+if "rgb" not in args[1:]:
+    blendrt(sc, use_spectral=True)
 
 
 # ---------------------------------------------------------------------------

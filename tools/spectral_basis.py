@@ -1,79 +1,156 @@
-# スペクトルレンダリング（段階 32）の基底のスペクトルを求める。
-# RGB (r, g, b) → スペクトル r·B_r(λ) + g·B_g(λ) + b·B_b(λ)（Mallett & Yuksel 2019 の形）。基底は
-#   - 0 ≤ B_c(λ) ≤ 1、B_r + B_g + B_b = 1（白 (1, 1, 1) は平らな 1、どの色も反射率が 1 を超えない）
-#   - B_c をシェーダーと同じ色の重み w(λ)（CIE 1931 の Wyman ほか 2013 の近似 → 線形 sRGB、平らなスペクトルで
-#     (1, 1, 1) になるよう各チャンネルを割る）で RGB に戻すと、ちょうど c の単位ベクトル
+# スペクトルレンダリング（段階 32・35）の表 src/shaders/spectral.metal を作る。
+#
+# シェーダーが運ぶのは「D65 の白を 1 とした、波長ごとの相対の放射輝度」v(λ) = L(λ) / d(λ)（d は、∫ ȳ d dλ = 1 の D65）。
+# 平らな v = 1 は D65 の白で、ちょうど RGB (1, 1, 1) になる。v を線形 sRGB に戻すのは
+#   RGB = (1/340) ∫ v(λ) w(λ) dλ、 w(λ) = 340 · k · d(λ) · (XYZ → 線形 sRGB) · (x̄, ȳ, z̄)(λ)
+# （等色関数は CIE 1931 の 5 nm の表。380〜720 nm で切る分と丸めの分を k ≈ 1 で直し、白をちょうど (1, 1, 1) にする）。
+#
+# RGB (r, g, b) → スペクトルは r·B_r(λ) + g·B_g(λ) + b·B_b(λ)（Mallett & Yuksel 2019 の形）。基底は
+#   - 0 ≤ B_c(λ) ≤ 1、B_r + B_g + B_b = 1（白は平らな 1、どの色も反射率が 1 を超えない）
+#   - B_c を上の w で RGB に戻すと、ちょうど c の単位ベクトル
 # を満たし、波長について一番なめらかなもの（隣り合う値の差の 2 乗の和が最小）を ADMM で求める。
-# 使い方: Blender の Python（numpy が要る）で  python3 tools/spectral_basis.py
+#
+# 素材の分光反射率（段階 35）は、下の shapes() の曲線 s(λ)（素材の特徴から作った形。測定値ではない）に、基底の和を掛けて
+#   ρ(λ) = s(λ) Σ_j B_j(λ) (N c)_j、 N = [ (1/340) ∫ w_i s B_j dλ ]⁻¹
+# とする。D65 の下で見ると、どの色 c でもちょうど RGB c になる。
+#
+# 使い方: Blender の Python（numpy が要る）で  python3 tools/spectral_basis.py > src/shaders/spectral.metal
+import os
+import re
+import sys
+
 import numpy as np
 
+here = os.path.dirname(os.path.abspath(__file__))
 L0, L1, STEP = 380.0, 720.0, 5.0
 N = int((L1 - L0) / STEP) + 1          # 表の点の数（69）
 nodes = L0 + STEP * np.arange(N)
+nodes10 = L0 + 10.0 * np.arange(35)
+
+# CIE 1931 の等色関数（5 nm。nodes.rs の表）
+src = open(os.path.join(here, "../src/scene/nodes.rs")).read().split("CIE_COLOR_MATCH: [[f32; 3]; 81] = [")[1].split("];")[0]
+CMF = np.array([float(v) for v in re.findall(r"\d+\.\d+|\d+\.", src)]).reshape(-1, 3)[:N]
+# CIE 標準イルミナント D65（380〜720 nm、10 nm。間は直線で補間する）
+D65 = np.array([
+    49.9755, 54.6482, 82.7549, 91.486, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861, 115.923, 108.811,
+    109.354, 107.802, 104.79, 107.689, 104.405, 104.046, 100.0, 96.3342, 95.788, 88.6856, 90.0062, 89.5991,
+    87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778, 78.2842, 69.7213, 71.6091, 74.349, 61.604])
+# 大気の外の太陽の分光放射照度（W/m²/µm、10 nm）。Thekaekara 1971 の表の細かい形に、Multiple Scattering の空の
+# モデル（Blender）が持つ 490・560・630 nm の値との比（間は直線、外は端の値）を掛けて、緑〜赤の低さを直す。
+# 照度は 135 klx、相関色温度は 6030 K（いまの測定値は 133 klx・5900〜6000 K ほど）
+SUN = np.array([
+    1120, 1098, 1429, 1751, 1747, 1639, 1810, 2006, 2066, 2033, 2074, 1950, 1942, 1882, 1833, 1842, 1783, 1725, 1695,
+    1712, 1715, 1700, 1666, 1635, 1602, 1570, 1544, 1511, 1486, 1456, 1427, 1402, 1369, 1344, 1314], float)
+SUN *= np.interp(nodes10, [490, 560, 630], np.array([1986, 1828, 1679]) / np.interp([490, 560, 630], nodes10, SUN)) * 1e-3
+M = np.array([[3.2409699, -1.5373832, -0.49861076], [-0.96924364, 1.8759675, 0.04155506], [0.05563008, -0.20397696, 1.0569715]])
 
 
-def lobe(x, m, s1, s2):
-    t = (x - m) / np.where(x < m, s1, s2)
-    return np.exp(-0.5 * t * t)
+def sig(l, m, s):
+    return 1.0 / (1.0 + np.exp(-(l - m) / s))
 
 
-def cmf(lam):
-    X = 1.056 * lobe(lam, 599.8, 37.9, 31.0) + 0.362 * lobe(lam, 442.0, 16.0, 26.7) - 0.065 * lobe(lam, 501.1, 20.4, 26.2)
-    Y = 0.821 * lobe(lam, 568.8, 46.9, 40.5) + 0.286 * lobe(lam, 530.9, 16.3, 31.1)
-    Z = 1.217 * lobe(lam, 437.0, 11.8, 36.0) + 0.681 * lobe(lam, 459.0, 26.0, 13.8)
-    return np.stack([X, Y, Z], -1)
+def gau(l, m, s):
+    return np.exp(-0.5 * ((l - m) / s) ** 2)
 
 
-M = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
+def shapes(l):
+    """素材の分光反射率の形（測定値ではない。素材に共通する特徴から作った曲線）"""
+    return [
+        ("和紙", 0.88 - 0.38 * np.exp(-(l - 380) / 70)),        # 楮の紙: 長い波長では平ら、リグニンなどで青と紫が下がる
+        ("い草", 0.19 + 0.36 * sig(l, 505, 24) + 0.02 * gau(l, 550, 22) - 0.07 * gau(l, 676, 14)),
+        # 干した草: 青で低く赤へ上がり、残った葉緑素で 550 nm の小さな山と 676 nm の谷
+        ("木", 0.10 + 0.52 * sig(l, 545, 70)),                   # 杉・檜: 青から赤へなだらかに上がる
+        ("土", 0.30 + 0.27 * sig(l, 530, 22) + 0.08 * np.clip((l - 560) / 160, 0, None) + 0.03 * gau(l, 450, 20) - 0.02 * gau(l, 660, 30)),
+        # 黄土・土壁: 鉄の酸化物（針鉄鉱）で 500〜580 nm に急な上がり、450 nm の肩、660 nm の浅い谷
+        ("苔・葉", 0.075 + 0.12 * gau(l, 555, 30) + 0.08 * sig(l, 585, 12) - 0.07 * gau(l, 676, 16) + 0.35 * sig(l, 712, 9)),
+        # 生の葉: 葉緑素で 553 nm の山と 676 nm の谷、700 nm からの急な上がり（レッドエッジ）
+    ]
+
+
 fine = np.linspace(L0, L1, 34001)       # 0.01 nm 刻みで積分する
 dl = fine[1] - fine[0]
 tw = np.full(fine.size, dl); tw[0] = tw[-1] = dl / 2   # 台形則の重み
-w_raw = cmf(fine) @ M.T                 # (fine, 3) 線形 sRGB（負もそのまま）
-kw = 1.0 / ((w_raw * tw[:, None]).sum(0) / (L1 - L0))  # 平らなスペクトル（1）→ (1, 1, 1)
+SPAN = L1 - L0
+
+
+def lerp(nd, v):
+    return np.stack([np.interp(fine, nd, v[:, k]) for k in range(v.shape[1])], -1) if v.ndim == 2 else np.interp(fine, nd, v)
+
+
+cmf_rgb = CMF @ M.T                      # 表の点での線形 sRGB の等色関数（負もそのまま）
+d65 = D65 / ((np.interp(fine, nodes10, D65) * lerp(nodes, CMF[:, 1]) * tw).sum())   # ∫ ȳ d = 1
+d = lerp(nodes10, d65)
+w_raw = lerp(nodes, cmf_rgb) * d[:, None] * SPAN
+kw = 1.0 / ((w_raw * tw[:, None]).sum(0) / SPAN)       # 平らな 1 → (1, 1, 1)
 w = w_raw * kw
 
-# 折れ線の基底 hat_j（表の点 j で 1）と w_k の積分 / (L1 − L0)
-hat = np.clip(1.0 - np.abs((fine[:, None] - nodes[None, :]) / STEP), 0.0, None)   # (fine, N)
-A = (hat * tw[:, None]).T @ w / (L1 - L0)   # (N, 3): A[j, k] = ∫ hat_j w_k / 340
 
-# 変数 x = [B_r(0..N), B_g, B_b]
-nv = 3 * N
-rows, rhs = [], []
-for j in range(N):                       # 和が 1
-    r = np.zeros(nv); r[j] = r[N + j] = r[2 * N + j] = 1.0
-    rows.append(r); rhs.append(1.0)
-for c in range(2):                       # B_r, B_g を RGB に戻すと単位ベクトル（B_b は和から決まる）
-    for k in range(3):
-        r = np.zeros(nv); r[c * N:(c + 1) * N] = A[:, k]
-        rows.append(r); rhs.append(1.0 if c == k else 0.0)
-E = np.array(rows); e = np.array(rhs)
+def to_rgb(v):
+    return (v[:, None] * w * tw[:, None]).sum(0) / SPAN
 
-D = np.diff(np.eye(N), axis=0)
-Q = np.kron(np.eye(3), D.T @ D) + 1e-9 * np.eye(nv)
-rho = 1.0
-K = np.block([[Q + rho * np.eye(nv), E.T], [E, np.zeros((E.shape[0], E.shape[0]))]])
-Kinv = np.linalg.inv(K)
-x = np.full(nv, 1.0 / 3.0); z = x.copy(); u = np.zeros(nv)
-for it in range(200000):
-    sol = Kinv @ np.concatenate([rho * (z - u), e])
-    x = sol[:nv]
-    z_old = z
-    z = np.clip(x + u, 0.0, 1.0)
-    u += x - z
-    if it % 1000 == 0:
-        pr, du = np.abs(x - z).max(), rho * np.abs(z - z_old).max()
-        if pr < 1e-10 and du < 1e-10:
+
+def basis():
+    # 折れ線の基底 hat_j（表の点 j で 1）と w_k の積分 / (L1 − L0)
+    hat = np.clip(1.0 - np.abs((fine[:, None] - nodes[None, :]) / STEP), 0.0, None)   # (fine, N)
+    A = (hat * tw[:, None]).T @ w / SPAN     # (N, 3): A[j, k] = ∫ hat_j w_k / 340
+    nv = 3 * N                               # 変数 x = [B_r(0..N), B_g, B_b]
+    rows, rhs = [], []
+    for j in range(N):                       # 和が 1
+        r = np.zeros(nv); r[j] = r[N + j] = r[2 * N + j] = 1.0
+        rows.append(r); rhs.append(1.0)
+    for c in range(2):                       # B_r, B_g を RGB に戻すと単位ベクトル（B_b は和から決まる）
+        for k in range(3):
+            r = np.zeros(nv); r[c * N:(c + 1) * N] = A[:, k]
+            rows.append(r); rhs.append(1.0 if c == k else 0.0)
+    E = np.array(rows); e = np.array(rhs)
+    D = np.diff(np.eye(N), axis=0)
+    Q = np.kron(np.eye(3), D.T @ D) + 1e-9 * np.eye(nv)
+    rho = 1.0
+    K = np.block([[Q + rho * np.eye(nv), E.T], [E, np.zeros((E.shape[0], E.shape[0]))]])
+    Kinv = np.linalg.inv(K)
+    x = np.full(nv, 1.0 / 3.0); z = x.copy(); u = np.zeros(nv)
+    for it in range(200000):
+        x = (Kinv @ np.concatenate([rho * (z - u), e]))[:nv]
+        z_old = z
+        z = np.clip(x + u, 0.0, 1.0)
+        u += x - z
+        if it % 1000 == 0 and np.abs(x - z).max() < 1e-10 and rho * np.abs(z - z_old).max() < 1e-10:
             break
-B = z.reshape(3, N).T                    # (N, 3) 表の点ごとの (B_r, B_g, B_b)
+    print("反復", it, file=sys.stderr)
+    return z.reshape(3, N).T                 # (N, 3) 表の点ごとの (B_r, B_g, B_b)
 
-# 確かめる: 各基底を RGB に戻す（細かい格子で、折れ線の補間のまま）
-Bf = hat @ B                             # (fine, 3)
-back = (Bf[:, :, None] * w[:, None, :] * tw[:, None, None]).sum(0) / (L1 - L0)   # back[c, k]
-print("# 反復", it, " 最小", B.min(), " 最大", B.max(), " 和の誤差", np.abs(B.sum(1) - 1).max())
-print("# 基底を RGB に戻した値（行 = 基底）\n#", np.array2string(back, precision=6).replace("\n", "\n# "))
-print("# w の正規化", ", ".join(f"{v:.8f}" for v in kw))
-print(f"// {L0:.0f}〜{L1:.0f} nm を {STEP:.0f} nm ごと（{N} 点）。tools/spectral_basis.py で作った")
-print(f"constant float3 SPEC_BASIS[{N}] = {{")
-for j in range(N):
-    print("    float3(" + ", ".join(f"{v:.6f}f" for v in B[j]) + "),")
-print("};")
+
+B = np.round(basis(), 6)
+Bf = lerp(nodes, B)                          # (fine, 3)
+print("基底の最小・最大・和の誤差", B.min(), B.max(), np.abs(B.sum(1) - 1).max(), file=sys.stderr)
+print("基底を RGB に戻した値（行 = 基底）\n", np.array([to_rgb(Bf[:, c]) for c in range(3)]).round(6), file=sys.stderr)
+print("w の正規化 k", kw, file=sys.stderr)
+S = shapes(nodes)
+inv = []
+for name, s in S:
+    sf = lerp(nodes, s)
+    inv.append(np.linalg.inv(np.array([to_rgb(sf * Bf[:, j]) for j in range(3)]).T))   # N[i][j]
+    print(name, "そのままの RGB", to_rgb(sf).round(4), file=sys.stderr)
+
+
+def f3(v, n=6):
+    return "float3(" + ", ".join(f"{x:.{n}f}f" for x in v) + ")"
+
+
+def f1(v, n=7):
+    return ",\n    ".join(", ".join(f"{x:.{n}f}f" for x in v[i:i + 8]) for i in range(0, len(v), 8))
+
+
+print("// スペクトルレンダリングの表。tools/spectral_basis.py で作ったもの（手で直さない）。380〜720 nm")
+print("// RGB → スペクトルの基底 (B_r, B_g, B_b)。5 nm ごと")
+print(f"constant float3 WL_BASIS[{N}] = {{\n    " + ",\n    ".join(f3(v) for v in B) + "\n};")
+print("// CIE 1931 の等色関数を線形 sRGB にしたもの × 340 × k（負もそのまま）。5 nm ごと")
+print(f"constant float3 WL_CMF[{N}] = {{\n    " + ",\n    ".join(f3(v, 5) for v in cmf_rgb * kw * SPAN) + "\n};")
+print("// D65（∫ ȳ d dλ = 1）と、大気の外の太陽の分光放射照度（W/m²/nm）。10 nm ごと")
+print(f"constant float WL_D65[35] = {{\n    {f1(d65, 9)}\n}};")
+print(f"constant float WL_SUN[35] = {{\n    {f1(SUN, 6)}\n}};")
+print("// 素材の分光反射率の形 s(λ)（" + "・".join(n for n, _ in S) + "）。5 nm ごと")
+print(f"#define WL_NSHAPE {len(S)}")
+print(f"constant float WL_SHAPE[{len(S) * N}] = {{\n    " + ",\n    ".join(f1(s) for _, s in S) + "\n};")
+print("// D65 の下で RGB がそのままの値になるように、基底に掛ける行列 N（列ごと）")
+print(f"constant float3x3 WL_SHAPE_INV[{len(S)}] = {{\n    " + ",\n    ".join("float3x3(" + ", ".join(f3(m[:, j]) for j in range(3)) + ")" for m in inv) + "\n};")

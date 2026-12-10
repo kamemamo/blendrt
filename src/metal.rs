@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const SHADER: &str = include_str!("shaders/pathtrace.metal");
 /// ノードプログラムの実行器（pathtrace.metal の `// @NODES@` の所に入れる）
 const NODES: &str = include_str!("shaders/nodes.metal");
+/// スペクトルの表（`tools/spectral_basis.py` で作る。pathtrace.metal の `// @SPECTRAL@` の所に入れる）
+const SPECTRAL: &str = include_str!("shaders/spectral.metal");
 
 type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -70,6 +72,8 @@ struct Uniforms {
     skyi: [u32; 4],
     /// ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
     bg_sun: [f32; 4],
+    /// 太陽の円盤の下端・上端の波長ごとの値（段階 35。SkySpec::sun。18 個ずつ + 余り 2 つ）
+    sky_sun: [[f32; 4]; 10],
     /// レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
     lens_film: [f32; 4],
     /// x 面の数（0 = レンズなし）, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化
@@ -292,7 +296,7 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 25],
+    ptrs: [u64; 26],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -700,6 +704,8 @@ pub struct Renderer {
     filter: Buf,
     /// Cycles のマイクロファセットのアルベド表（bsdf_tables）
     bsdf_tab: Buf,
+    /// 波長ごとの空の表（段階 35）と、その GPU のバッファ
+    sky_spec: Option<(std::sync::Arc<crate::sky::SkySpec>, Buf)>,
     /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
@@ -889,7 +895,7 @@ impl Renderer {
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
         opts.setMathMode(if std::env::var("BLENDRT_FASTMATH").is_ok() { MTLMathMode::Fast } else { MTLMathMode::Safe });
         let lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES)), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL)), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
         let filter = new_buffer(&device, &filter_table())?;
@@ -914,6 +920,7 @@ impl Renderer {
             tex: None,
             filter,
             bsdf_tab,
+            sky_spec: None,
             scene_bufs: Vec::new(),
             table: SceneTable::default(),
             last: None,
@@ -1131,6 +1138,18 @@ impl Renderer {
             (None, None) => bail!("テクスチャがまだ GPU にありません"),
         };
 
+        // --- 波長ごとの空（段階 35）: スペクトルで描く Single / Multiple Scattering の空だけ ---
+        let spec = if sc.settings.light_fx.spectral { sc.world.sky.as_ref().and_then(|s| s.spectral()) } else { None };
+        if spec.as_ref().map(std::sync::Arc::as_ptr) != self.sky_spec.as_ref().map(|s| std::sync::Arc::as_ptr(&s.0)) {
+            self.sky_spec = match spec {
+                Some(s) => {
+                    let b = new_buffer(device, &s.lut)?;
+                    Some((s, b))
+                }
+                None => None,
+            };
+        }
+
         // --- 形状（新しいものだけ GPU に載せて BLAS を作る） ---
         enum Src {
             Old(usize),
@@ -1345,8 +1364,13 @@ impl Renderer {
                 for i in 0..8 {
                     u.sky[i] = [sky.p[i * 4], sky.p[i * 4 + 1], sky.p[i * 4 + 2], sky.p[i * 4 + 3]];
                 }
-                u.skyi = [sky.kind + 1, w.sky_tex as u32, 0, 0];
+                u.skyi = [sky.kind + 1, w.sky_tex as u32, self.sky_spec.is_some() as u32, 0];
                 u.bg_sun = w.sky_sun;
+                if let Some((s, _)) = &self.sky_spec {
+                    for (i, v) in s.sun.iter().flatten().enumerate() {
+                        u.sky_sun[i / 4][i % 4] = *v;
+                    }
+                }
             }
             None => {
                 u.skyi = [0; 4];
@@ -1725,6 +1749,7 @@ impl Renderer {
             new_buffer(device, &tl.cells)?,
             new_buffer(device, &tl.cdf)?,
             new_buffer(device, &tl.tri)?,
+            self.sky_spec.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -2615,9 +2640,9 @@ impl DispKit<'_> {
         // シェーダーの Scene の順（変位が読まないものは空のバッファ）
         let d = self.dummy;
         let tex = self.tex;
-        let order: [&Buf; 25] = [
+        let order: [&Buf; 26] = [
             &meshes, &insts, d, d, &tex.texs, &tex.ldr, &tex.hdr, d, d, d, d, &tex.marg, &tex.cond, &tex.env_pdf, self.filter, &code, &consts, &objs,
-            self.bsdf_tab, d, d, d, d, d, d,
+            self.bsdf_tab, d, d, d, d, d, d, d,
         ];
         let mut st = SceneTable::default();
         for (i, b) in order.iter().enumerate() {
@@ -3160,6 +3185,11 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         bsdf_flags |= BSDF_IGUSA | (g.dir << BSDF_IGUSA_DIR_SHIFT);
         flags |= 4;
         igusa = [g.diameter, g.me, g.depth, g.var];
+    }
+    // 分光反射率の形（段階 35）
+    if m.spec_shape != 0 {
+        bsdf_flags |= m.spec_shape << BSDF_SHAPE_SHIFT;
+        flags |= 4;
     }
     let conductor = bsdf_flags & BSDF_METAL_MASK == BSDF_METAL_CONDUCTOR;
     let conductor = conductor && matches!(m.metallic, Input::Const(v) if v[0] >= 1.0);
@@ -3787,67 +3817,56 @@ fn photon_r0_2(pos: &[[f32; 3]], bound: [f32; 4], scale: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::SHADER;
+    use super::SPECTRAL;
 
-    /// シェーダーの等色関数（spectral_weight と同じ近似）を、負を切らずに線形 sRGB にしたもの
-    fn wl_w(lam: f64) -> [f64; 3] {
-        let lobe = |x: f64, m: f64, s1: f64, s2: f64| {
-            let t = (x - m) / if x < m { s1 } else { s2 };
-            (-0.5 * t * t).exp()
-        };
-        let x = 1.056 * lobe(lam, 599.8, 37.9, 31.0) + 0.362 * lobe(lam, 442.0, 16.0, 26.7) - 0.065 * lobe(lam, 501.1, 20.4, 26.2);
-        let y = 0.821 * lobe(lam, 568.8, 46.9, 40.5) + 0.286 * lobe(lam, 530.9, 16.3, 31.1);
-        let z = 1.217 * lobe(lam, 437.0, 11.8, 36.0) + 0.681 * lobe(lam, 459.0, 26.0, 13.8);
-        [
-            (3.2406 * x - 1.5372 * y - 0.4986 * z) * 2.64878491,
-            (-0.9689 * x + 1.8758 * y + 0.0415 * z) * 3.34849758,
-            (0.0557 * x - 0.2040 * y + 1.0570 * z) * 3.50331561,
-        ]
-    }
-
-    /// スペクトル（段階 32）の基底の表: 0〜1、和が 1、RGB に戻すとちょうど単位ベクトル。平らなスペクトルは白
+    /// スペクトルの表（段階 32・35）: 基底は 0〜1 で和が 1。重みで RGB に戻すと、平らなスペクトルは白、基底は単位ベクトル、
+    /// 素材の形をつけた反射率は元の RGB になる（D65 の下）
     #[test]
     fn spectral_basis() {
-        let s = SHADER.split("WL_BASIS[69] = {").nth(1).unwrap().split("};").next().unwrap();
-        let b: Vec<[f64; 3]> = s
-            .lines()
-            .filter(|l| l.contains("float3("))
-            .map(|l| {
-                let v: Vec<f64> = l.split(['(', ')', ',']).filter_map(|t| t.trim().trim_end_matches('f').parse().ok()).collect();
-                [v[0], v[1], v[2]]
-            })
-            .collect();
-        assert_eq!(b.len(), 69);
-        for r in &b {
+        let tab = |name: &str| -> Vec<f64> {
+            let s = SPECTRAL.split(&format!(" {name}[")).nth(1).unwrap().split("= {").nth(1).unwrap().split("};").next().unwrap();
+            s.split(|c: char| "(), \n".contains(c)).filter_map(|t| t.strip_suffix('f')?.parse().ok()).collect()
+        };
+        let (b, cmf, d65, shape, inv) = (tab("WL_BASIS"), tab("WL_CMF"), tab("WL_D65"), tab("WL_SHAPE"), tab("WL_SHAPE_INV"));
+        let ns = crate::scene::SPEC_SHAPES as usize;
+        assert_eq!([b.len(), cmf.len(), d65.len(), tab("WL_SUN").len(), shape.len(), inv.len()], [207, 207, 35, 35, 69 * ns, 9 * ns]);
+        for r in b.chunks(3) {
             assert!(r.iter().all(|&v| (0.0..=1.0).contains(&v)));
             assert!((r.iter().sum::<f64>() - 1.0).abs() < 1e-5);
         }
-        // 0.01 nm 刻みの中点則で (1/340) ∫ B_c(λ) w_k(λ) dλ
-        let n = 34000;
-        let mut back = [[0.0f64; 3]; 3];
-        let mut white = [0.0f64; 3];
-        for i in 0..n {
-            let lam = 380.0 + 340.0 * (i as f64 + 0.5) / n as f64;
-            let x = (lam - 380.0) / 5.0;
-            let j = (x as usize).min(67);
-            let t = x - j as f64;
-            let w = wl_w(lam);
-            for c in 0..3 {
-                let bc = b[j][c] * (1.0 - t) + b[j + 1][c] * t;
-                for k in 0..3 {
-                    back[c][k] += bc * w[k] / n as f64;
+        let lerp = |t: &[f64], stride: usize, c: usize, x: f64| {
+            let j = (x as usize).min(t.len() / stride - 2);
+            let f = x - j as f64;
+            t[j * stride + c] * (1.0 - f) + t[(j + 1) * stride + c] * f
+        };
+        // 0.01 nm 刻みの中点則で (1/340) ∫ v(λ) w_k(λ) dλ
+        let back = |v: &dyn Fn(f64) -> f64| -> [f64; 3] {
+            let n = 34000;
+            let mut o = [0.0f64; 3];
+            for i in 0..n {
+                let nm = 340.0 * (i as f64 + 0.5) / n as f64;
+                let y = v(nm) * lerp(&d65, 1, 0, nm / 10.0) / n as f64;
+                for (k, o) in o.iter_mut().enumerate() {
+                    *o += y * lerp(&cmf, 3, k, nm / 5.0);
                 }
             }
-            for k in 0..3 {
-                white[k] += w[k] / n as f64;
-            }
-        }
+            o
+        };
+        let near = |got: [f64; 3], want: [f64; 3], what: &str| {
+            assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-4), "{what}: {got:?}（答え {want:?}）");
+        };
+        near(back(&|_| 1.0), [1.0; 3], "白");
         for c in 0..3 {
-            assert!((white[c] - 1.0).abs() < 1e-4, "白 {white:?}");
-            for k in 0..3 {
-                let want = if c == k { 1.0 } else { 0.0 };
-                assert!((back[c][k] - want).abs() < 1e-4, "基底 {c} → {:?}", back[c]);
-            }
+            let mut unit = [0.0; 3];
+            unit[c] = 1.0;
+            near(back(&|nm| lerp(&b, 3, c, nm / 5.0)), unit, "基底");
+        }
+        let rgb = [0.4, 0.3, 0.2];
+        for i in 0..ns {
+            let m = &inv[9 * i..9 * i + 9];
+            let v: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| m[3 * c + r] * rgb[c]).sum());
+            let s = &shape[69 * i..69 * i + 69];
+            near(back(&|nm| lerp(s, 1, 0, nm / 5.0) * (0..3).map(|c| lerp(&b, 3, c, nm / 5.0) * v[c]).sum::<f64>()), rgb, "素材の形");
         }
     }
 }

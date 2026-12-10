@@ -72,8 +72,9 @@ struct Uniforms {
     uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
     uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
     float4 sky[8];       // Sky Texture のワールド: sky.rs の Sky::p
-    uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）
+    uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）, z 1 = 波長ごとの空の表（S.sky_spec）あり
     float4 bg_sun;       // ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
+    float4 sky_sun[10];  // 太陽の円盤の下端・上端の波長ごとの値（段階 35。18 個ずつ）
     float4 lens_film;    // レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
     float4 lens_info;    // x 面の数（0 = レンズなし）, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化
     float4 lens_info2;   // x 入射瞳の z（カメラの位置）, y 1 = 波長を選ぶ（色収差）
@@ -241,6 +242,7 @@ struct Scene {
     device const GTlCell*       tl_cells;   // 障子越しの光（段階 31）: Translucent の面のセル
     device const float*         tl_cdf;     // セルを選ぶ確率の累積
     device const uint2*         tl_tri;     // 三角形 → (最初のセル, 1 辺の分け方の数)。GInstance.emit.z から
+    device const float*         sky_spec;   // 波長ごとの空の表（段階 35）: [行（0 = 真下）256][列 256（左半分）][波長 18]
 };
 
 // ---------------------------------------------------------------------------
@@ -613,6 +615,7 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 #define SF_DTRANS 512u       // Surf.flags: 拡散透過（段階 31）。裏へ通す色はスペキュラーティントの場所にある
 #define SF_WASHI 1024u       // Surf.flags: 和紙（段階 33）。まっすぐ抜ける割合を film_t、広がりの κ を film_ior の場所に入れる
 #define SF_IGUSA 2048u       // Surf.flags: い草（段階 34）。bit 12-13 に莖の向きの軸（オブジェクト）。莖の軸（ワールド）は T に入れる
+#define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
     float  metallic;
@@ -2347,82 +2350,12 @@ inline float3 spectral_weight(float lam) {
 // ---------------------------------------------------------------------------
 // スペクトルレンダリング（段階 32）。パスごとに 380〜720 nm から波長を 3 つ選び（エルミートの 1 本目 + 等間隔にずらした
 // 2 本）、thr・L などの float3 の 3 つの成分を「3 つの波長での値」として運ぶ（RGB のときと同じ式がそのまま通る）。
+// 値は D65 の白を 1 とした相対の放射輝度 v(λ) = L(λ) / d(λ)（段階 35。d は ∫ ȳ d dλ = 1 の D65）なので、平らな 1 が白。
 // RGB の色 c は c.r·B_r(λ) + c.g·B_g(λ) + c.b·B_b(λ) のスペクトルにする（Mallett & Yuksel 2019 の形。基底は
-// tools/spectral_basis.py で求めた、0〜1 で和が 1、下の spec_w で RGB に戻すとちょうど単位ベクトルになるもの）。
+// tools/spectral_basis.py で求めた、0〜1 で和が 1、下の wl_w で RGB に戻すとちょうど単位ベクトルになるもの）。
 // 線形なので、反射率にも光源の色にも同じ変換を使える
 // ---------------------------------------------------------------------------
-// 380〜720 nm を 5 nm ごと（69 点）。tools/spectral_basis.py で作った
-constant float3 WL_BASIS[69] = {
-    float3(0.065040f, 0.000262f, 0.934698f),
-    float3(0.065205f, 0.000222f, 0.934573f),
-    float3(0.065783f, 0.000109f, 0.934108f),
-    float3(0.066843f, 0.000000f, 0.933157f),
-    float3(0.068323f, 0.000000f, 0.931677f),
-    float3(0.069999f, 0.000000f, 0.930001f),
-    float3(0.071192f, 0.000000f, 0.928808f),
-    float3(0.070920f, 0.000000f, 0.929080f),
-    float3(0.068341f, 0.000000f, 0.931659f),
-    float3(0.063352f, 0.000000f, 0.936648f),
-    float3(0.056711f, 0.000000f, 0.943289f),
-    float3(0.049157f, 0.000000f, 0.950843f),
-    float3(0.040087f, 0.000000f, 0.959913f),
-    float3(0.028730f, 0.000000f, 0.971270f),
-    float3(0.017674f, 0.000000f, 0.982326f),
-    float3(0.009281f, 0.004692f, 0.986027f),
-    float3(0.000000f, 0.033145f, 0.966855f),
-    float3(0.000000f, 0.078373f, 0.921627f),
-    float3(0.000000f, 0.142131f, 0.857869f),
-    float3(0.000000f, 0.220628f, 0.779372f),
-    float3(0.000000f, 0.309663f, 0.690337f),
-    float3(0.000000f, 0.405098f, 0.594902f),
-    float3(0.000000f, 0.503131f, 0.496869f),
-    float3(0.000000f, 0.600351f, 0.399649f),
-    float3(0.000000f, 0.693621f, 0.306379f),
-    float3(0.000000f, 0.779920f, 0.220080f),
-    float3(0.000000f, 0.856192f, 0.143808f),
-    float3(0.000000f, 0.919296f, 0.080704f),
-    float3(0.000000f, 0.966107f, 0.033893f),
-    float3(0.000000f, 0.993766f, 0.006234f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 1.000000f, 0.000000f),
-    float3(0.000000f, 0.984740f, 0.015260f),
-    float3(0.000000f, 0.952799f, 0.047201f),
-    float3(0.057786f, 0.877582f, 0.064632f),
-    float3(0.192671f, 0.751916f, 0.055413f),
-    float3(0.372656f, 0.594404f, 0.032940f),
-    float3(0.566226f, 0.423429f, 0.010345f),
-    float3(0.743538f, 0.256462f, 0.000000f),
-    float3(0.884024f, 0.115976f, 0.000000f),
-    float3(0.974268f, 0.025732f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(1.000000f, 0.000000f, 0.000000f),
-    float3(0.999731f, 0.000229f, 0.000040f),
-    float3(0.999380f, 0.000476f, 0.000145f),
-    float3(0.999091f, 0.000666f, 0.000243f),
-    float3(0.998918f, 0.000776f, 0.000306f),
-    float3(0.998863f, 0.000811f, 0.000326f),
-};
+// @SPECTRAL@
 
 // 波長 λ の基底の値 (B_r, B_g, B_b)
 inline float3 wl_basis(float lam) {
@@ -2430,17 +2363,17 @@ inline float3 wl_basis(float lam) {
     uint i = min(uint(x), 67u);
     return mix(WL_BASIS[i], WL_BASIS[i + 1u], x - float(i));
 }
-// 波長 λ のスペクトルを線形 sRGB に戻す重み。spectral_weight と同じ等色関数を、負を切らずに使い、
-// 平らなスペクトル（1）を 380〜720 nm で平均すると (1, 1, 1) になるよう割ってある
+// 10 nm ごとの表（D65・太陽）
+inline float wl_tab10(constant float* t, float lam) {
+    float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 34.0f);
+    uint i = min(uint(x), 33u);
+    return mix(t[i], t[i + 1u], x - float(i));
+}
+// 波長 λ の値を線形 sRGB に戻す重み: 340 k d(λ) (線形 sRGB の等色関数)。平らな 1 を 380〜720 nm で平均すると (1, 1, 1)
 inline float3 wl_w(float lam) {
-    float X = 1.056f * cie_lobe(lam, 599.8f, 37.9f, 31.0f) + 0.362f * cie_lobe(lam, 442.0f, 16.0f, 26.7f)
-            - 0.065f * cie_lobe(lam, 501.1f, 20.4f, 26.2f);
-    float Y = 0.821f * cie_lobe(lam, 568.8f, 46.9f, 40.5f) + 0.286f * cie_lobe(lam, 530.9f, 16.3f, 31.1f);
-    float Z = 1.217f * cie_lobe(lam, 437.0f, 11.8f, 36.0f) + 0.681f * cie_lobe(lam, 459.0f, 26.0f, 13.8f);
-    float3 c = float3(3.2406f * X - 1.5372f * Y - 0.4986f * Z,
-                      -0.9689f * X + 1.8758f * Y + 0.0415f * Z,
-                      0.0557f * X - 0.2040f * Y + 1.0570f * Z);
-    return c * float3(2.64878491f, 3.34849758f, 3.50331561f);
+    float x = clamp((lam - 380.0f) * 0.2f, 0.0f, 68.0f);
+    uint i = min(uint(x), 67u);
+    return mix(WL_CMF[i], WL_CMF[i + 1u], x - float(i)) * wl_tab10(WL_D65, lam);
 }
 // 波長の選び方: pdf ∝ 1 / cosh²(0.0072 (λ − 538))（PBRT 第 4 版の SampleVisibleWavelengths を 380〜720 nm に切ったもの）
 constant float WL_T0 = -0.81360436f;   // tanh(0.0072 × (380 − 538))
@@ -2478,15 +2411,80 @@ inline float3 surf_albedo(Surf sf) {
     return (sf.base + surf_dtrans(sf)) * ((1.0f - sf.metallic) * (1.0f - sf.trans)) + malb * sf.metallic + float3(sf.trans * (1.0f - sf.metallic));
 }
 // 面の色を 3 つの波長の値にする（導体の n・k、拡散透過の色も同じく基底の和で波長の間を埋める）
-inline void wl_surf(thread Surf& sf, float3x3 up) {
-    sf.base = up * sf.base;
-    sf.spec_tint = up * sf.spec_tint;
+// 素材の分光反射率の形（段階 35。flags の bit 14-16）があれば、拡散の色は s(λ) Σ B_j(λ) (N c)_j にする（D65 の下で RGB は
+// c のまま）
+inline float3 wl_shape(Wl w, uint k, float3 c) {
+    float3 s;
+    for (uint i = 0; i < 3u; i++) {
+        float x = clamp((w.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
+        uint j = min(uint(x), 67u);
+        s[i] = mix(WL_SHAPE[k * 69u + j], WL_SHAPE[k * 69u + j + 1u], x - float(j));
+    }
+    return clamp(s * (w.up * (WL_SHAPE_INV[k] * c)), 0.0f, 1.0f);
+}
+inline void wl_surf(thread Surf& sf, Wl w) {
+    float3x3 up = w.up;
+    uint k = FC_EXT ? (sf.flags >> SF_SHAPE_SHIFT) & 7u : 0u;
+    if (k != 0u && ((sf.flags >> SF_METAL_SHIFT) & 3u) != 2u) {
+        sf.base = wl_shape(w, k - 1u, sf.base);
+        sf.spec_tint = (sf.flags & SF_DTRANS) != 0u ? wl_shape(w, k - 1u, sf.spec_tint) : up * sf.spec_tint;
+    } else {
+        sf.base = up * sf.base;
+        sf.spec_tint = up * sf.spec_tint;
+    }
     sf.coat_tint = up * sf.coat_tint;
     sf.emission = up * sf.emission;
     sf.sheen = up * sf.sheen;
 }
 inline float3 wl_c(bool on, Wl w, float3 c) { return on ? w.up * c : c; }   // RGB → 3 つの波長の値
 inline float3 wl_o(bool on, Wl w, float3 v) { return on ? w.dn * v : v; }   // 3 つの波長の値 → RGB
+// 波長ごとの空（段階 35。Single / Multiple Scattering）。sky_eval と同じ向きの計算で、XYZ の表の代わりに波長ごとの表を
+// 3 つの波長で引く。表は太陽の放射照度を 1 とした放射輝度なので、太陽のスペクトルを掛け、D65 で割って相対の値にする
+inline float3 wl_sky(constant Scene& s, constant Uniforms& U, Wl w, float3 dir) {
+    constant float* p = (constant float*)&U.sky[0];
+    constant float* sun = (constant float*)&U.sky_sun[0];
+    float dir_elevation = 0.5f * PI - acos(clamp(dir.z, -1.0f, 1.0f));
+    float phi0 = atan2(dir.y, dir.x);
+    float sun_elevation = p[6], sun_rotation = p[7], angular = p[8], earth_angle = p[10];
+    float st = sun_elevation - 0.5f * PI, sp = sun_rotation - 0.5f * PI;
+    float3 sun_dir = float3(sin(st) * cos(sp), sin(st) * sin(sp), cos(st));
+    float sun_dir_angle = 2.0f * atan2(length(dir - sun_dir), length(dir + sun_dir));
+    float disc = 0.0f, sy = 0.0f;
+    if (angular >= 0.0f && sun_dir_angle < angular * 0.5f && dir_elevation > earth_angle) {
+        float r = sun_dir_angle / (angular * 0.5f);
+        sy = (dir_elevation - sun_elevation) / angular + 0.5f;
+        disc = p[9] * (1.0f - 0.6f * (1.0f - sqrt(1.0f - r * r)));   // 強さ × 周辺減光
+    }
+    float x = (-phi0 - 0.5f * PI + sun_rotation) * 0.1591549430918953f;
+    x -= floor(x);
+    float y = copysign(sqrt(abs(dir_elevation) * (2.0f / PI)), dir_elevation) * 0.5f + 0.5f;
+    float fx = x * 512.0f - 0.5f, fy = y * 256.0f - 0.5f;
+    float x0f = floor(fx), y0f = floor(fy);
+    int x0 = clamp(int(x0f), 0, 511), x1 = clamp(int(x0f) + 1, 0, 511);
+    uint y0 = uint(clamp(int(y0f), 0, 255)), y1 = uint(clamp(int(y0f) + 1, 0, 255));
+    uint u0 = uint(x0 < 256 ? x0 : 511 - x0), u1 = uint(x1 < 256 ? x1 : 511 - x1);   // 左右は鏡写し
+    float ax = fx - x0f, ay = fy - y0f;
+    device const float* c00 = s.sky_spec + (y0 * 256u + u0) * 18u;
+    device const float* c10 = s.sky_spec + (y0 * 256u + u1) * 18u;
+    device const float* c01 = s.sky_spec + (y1 * 256u + u0) * 18u;
+    device const float* c11 = s.sky_spec + (y1 * 256u + u1) * 18u;
+    float3 r;
+    for (uint i = 0; i < 3u; i++) {
+        float l = clamp((w.lam[i] - 380.0f) * 0.05f, 0.0f, 17.0f);
+        uint k = min(uint(l), 16u);
+        float t = l - float(k);
+        float v = mix(mix(mix(c00[k], c00[k + 1u], t), mix(c10[k], c10[k + 1u], t), ax),
+                      mix(mix(c01[k], c01[k + 1u], t), mix(c11[k], c11[k + 1u], t), ax), ay);
+        if (disc > 0.0f) v += disc * mix(mix(sun[k], sun[k + 1u], t), mix(sun[18u + k], sun[19u + k], t), sy);
+        r[i] = v * wl_tab10(WL_SUN, w.lam[i]) / wl_tab10(WL_D65, w.lam[i]);
+    }
+    return r;
+}
+// 環境の放射輝度（スペクトルなら 3 つの波長の値）
+inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, float3 d) {
+    if (on && FC_SKY && U.skyi.z != 0u) return wl_sky(s, U, w, d) * U.world.x;
+    return wl_c(on, w, env_eval(s, U, d));
+}
 inline Wl wl_none() {
     Wl s;
     s.up = float3x3(1.0f);
@@ -4411,7 +4409,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     float uly = FC_MIX && S.mats[hy.mat].mix.y > 0u ? ul2.x : 0.5f;
     NoTrace ntr_y;
     Surf sy = eval_surface<Inst>(S, U, hy, -yw, piy, uly, ntr_y);
-    if (wl_on) wl_surf(sy, wl.up);
+    if (wl_on) wl_surf(sy, wl);
     apply_normal_map(S, hy);
     BsdfCtx by = bsdf_setup(sy, hy.ns, hy.nsm, hy.ng, -yw, S.bsdf_tab, wl.lam);
     float2 ty = float2(S.objects[obj_of(S, yi, yt)].pass.w, S.objects[obj_of(S, yi, yt)].gsub.w);
@@ -4430,7 +4428,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
         float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
-        if (max3(vis2) > 0.0f) ly += fy * wl_c(wl_on, wl, env_eval(S, U, wi2)) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+        if (max3(vis2) > 0.0f) ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
     }
     // サン（Sun ランプ）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた pdf と BSDF の pdf）で、
     // すべてのサンを数える
@@ -4839,10 +4837,12 @@ inline void render_impl(
                 term = 7;
                 break;
             }
-            float3 le = env_eval(S, U, rd);
+            // スペクトルでは、デノイズ用のアルベドにだけ RGB の色を使う
+            float3 le = !wl_on || !aov_done ? env_eval(S, U, rd) : float3(0.0f);
+            float3 lew = wl_on ? wl_env(S, U, true, wl, rd) : le;
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
-            float3 c = thr * wl_c(wl_on, wl, le) * w;
+            float3 c = thr * lew * w;
             if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
@@ -4888,7 +4888,7 @@ inline void render_impl(
         float3 alb_rgb = 0.0f;
         if (wl_on) {
             if (!aov_done) alb_rgb = surf_albedo(sf);
-            wl_surf(sf, wl.up);
+            wl_surf(sf, wl);
         }
         GMaterial gm = S.mats[h.mat];
         device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
@@ -5126,7 +5126,7 @@ inline void render_impl(
                             float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
-                                float3 le = wl_c(wl_on, wl, env_eval(S, U, wi));
+                                float3 le = wl_env(S, U, wl_on, wl, wi);
                                 float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl);
                                 L += ce;
                                 if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));

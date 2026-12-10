@@ -243,7 +243,8 @@ def render_window(scene, w, h):
 
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
-    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草）。名前は CLI の scene.rs の read_washi・read_igusa と同じ"""
+    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率）。名前は CLI の
+    scene.rs の read_washi・read_igusa・read_spec_shape と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -305,6 +306,20 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="色のばらつき",
         description="莖ごとの明るさと緑みのばらつき（と莖の向きのわずかなゆがみ）。0 でなし",
         default=0.2, min=0.0, max=1.0,
+    )
+
+    # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
+    spec_shape: EnumProperty(
+        name="分光反射率",
+        description="スペクトルで描くときの、波長ごとの反射率の形。白い光（D65）の下の色はベースカラーのままで、色のついた光や、"
+        "何度も跳ね返った光の色が変わる。素材の特徴から作った曲線で、測定値ではない",
+        items=[("NONE", "なし", "RGB から作ったなめらかなスペクトル", 0),
+               ("WASHI", "和紙", "長い波長では平らで、青と紫が少し下がる", 1),
+               ("IGUSA", "い草", "干した草。青で低く、残った葉緑素の浅い谷が 676 nm にある", 2),
+               ("WOOD", "木（杉・檜）", "青から赤へなだらかに上がる", 3),
+               ("EARTH", "土・土壁", "鉄の酸化物で 500〜580 nm に急に上がる", 4),
+               ("LEAF", "苔・葉", "葉緑素で 553 nm に山、676 nm に谷。700 nm から急に上がる", 5)],
+        default="NONE",
     )
 
 
@@ -940,6 +955,24 @@ class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
         layout.label(text="拡散と誘電体のスペキュラーだけを使います（金属・ガラス・コート・シーンは使わない）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
+    bl_label = "スペクトル（blendrt）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(context.material.blendrt, "spec_shape")
+        if not context.scene.blendrt.use_spectral:
+            layout.label(text="レンダー設定の「スペクトル」を入れたときだけ効きます", icon="INFO")
+
+
 class WORLD_PT_blendrt_volume(BlendrtPanel, bpy.types.Panel):
     bl_label = "ボリューム"
     bl_context = "world"
@@ -1310,6 +1343,7 @@ classes = (
     MATERIAL_PT_blendrt_settings,
     MATERIAL_PT_blendrt_washi,
     MATERIAL_PT_blendrt_igusa,
+    MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
