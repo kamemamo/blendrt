@@ -6,16 +6,21 @@
 # （まっすぐ抜ける成分と繊維のむら）を入れる。
 # 段階 34: 畳を blendrt の「い草」（並んだい草の莖の層。莖の丸みと隣の莖の影・照り返しの艶、目のくぼみ、莖ごとの色）にする。
 # 段階 35: スペクトルで描く設定を入れ、素材に分光反射率の形（和紙・い草・木・土・苔）を選ぶ（白い光の下の色は同じ）。
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb]]
+# 段階 36: yoru を付けると夜にする。畳に角行灯（菜種油の灯心の炎 0.5 cd・1850 K を、和紙で囲んだもの）を 1 つ置き、外は
+# 満月に近い月（0.15 lx・4100 K）だけにする。既定の出力は shoin_yoru.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   rgb: スペクトルの設定を入れず、RGB で描く
+#   yoru: 夜（出力の名前を省いて、yoru だけを書いてもよい）
 import bpy, os, math, sys
 from mathutils import Vector
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-out_path = args[0] if args else os.path.join(here, "shoin.blend")
+yoru = "yoru" in args
+args = [a for a in args if a != "yoru"]
+out_path = args[0] if args else os.path.join(here, "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -59,7 +64,7 @@ def principled(name, color, rough, **kw):
     return m
 
 
-def washi(name):
+def washi(name, refl=(0.99, 0.98, 0.95), trans=(1.0, 0.98, 0.92), fac=0.42):
     """障子紙: 拡散の反射と Translucent（裏へ通す拡散）の Mix。反射 0.57・透過 0.41 ほど（市販の障子紙の可視光の
     測定値。島津のアプリケーションニュース A507）で、吸収は少ない。わずかに黄みがかった白"""
     m = bpy.data.materials.new(name)
@@ -67,11 +72,11 @@ def washi(name):
     nt = m.node_tree
     nt.nodes.remove(nt.nodes["Principled BSDF"])
     d = nt.nodes.new("ShaderNodeBsdfDiffuse")
-    d.inputs["Color"].default_value = (0.99, 0.98, 0.95, 1)
+    d.inputs["Color"].default_value = (*refl, 1)
     t = nt.nodes.new("ShaderNodeBsdfTranslucent")
-    t.inputs["Color"].default_value = (1.0, 0.98, 0.92, 1)
+    t.inputs["Color"].default_value = (*trans, 1)
     mx = nt.nodes.new("ShaderNodeMixShader")
-    mx.inputs["Fac"].default_value = 0.42
+    mx.inputs["Fac"].default_value = fac
     nt.links.new(d.outputs[0], mx.inputs[1])
     nt.links.new(t.outputs[0], mx.inputs[2])
     nt.links.new(mx.outputs[0], nt.nodes["Material Output"].inputs["Surface"])
@@ -242,12 +247,80 @@ w = bpy.data.worlds.new("Sora")
 sc.world = w
 w.use_nodes = True
 nt = w.node_tree
-sky = nt.nodes.new("ShaderNodeTexSky")
-sky.sky_type = "MULTIPLE_SCATTERING"
-sky.sun_elevation = math.radians(22.0)
-sky.sun_rotation = math.radians(70.0)    # 東（+x）から少し南（Cycles で影の向きを確かめた）
-nt.links.new(sky.outputs["Color"], nt.nodes["Background"].inputs["Color"])
-nt.nodes["Background"].inputs["Strength"].default_value = 1.0
+SUN_EL, SUN_ROT = math.radians(22.0), math.radians(70.0)     # 東（+x）から少し南（Cycles で影の向きを確かめた）
+if not yoru:
+    sky = nt.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "MULTIPLE_SCATTERING"
+    sky.sun_elevation = SUN_EL
+    sky.sun_rotation = SUN_ROT
+    nt.links.new(sky.outputs["Color"], nt.nodes["Background"].inputs["Color"])
+    nt.nodes["Background"].inputs["Strength"].default_value = 1.0
+
+# ---------------------------------------------------------------------------
+# 夜（段階 36）: 月と行灯。シーンの値の 1 は輝度 683 cd/m²（照度なら 683 lx）なので、実際の灯火と月の明るさで置く
+# ---------------------------------------------------------------------------
+LM = 683.0
+
+
+def andon(x, y, z0):
+    """角行灯: 黒漆の枠の四方に和紙を貼り、上は開いている。中の油皿の灯心に炎（blendrt の炎の光源）を灯す"""
+    S, T, HT, ZP = 0.13, 0.012, 0.80, 0.24     # 幅の半分, 枠の太さ, 高さ, 紙の下の端
+    m = principled("Urushi", (0.018, 0.012, 0.010), 0.25)
+    # 行灯の紙: 障子紙より厚く、少し吸う（反射 0.52・透過 0.30 ほど）。行灯にすると照度が約 50% に下がるという測定
+    # （Yamasaki & Nagai 1997）に、枠と紙を合わせた減り方が揃うように決めた
+    paper = washi("WashiAndon", (0.82, 0.80, 0.74), (0.82, 0.79, 0.71), 0.37)
+    blendrt(paper, spec_shape=WASHI)
+    dish = principled("Hizara", (0.30, 0.22, 0.15), 0.4)
+    blendrt(dish, spec_shape=EARTH)
+    wick = principled("Toshin", (0.05, 0.04, 0.03), 0.9)
+
+    def b(name, x0, x1, y0, y1, z_0, z_1, mat=m):
+        box(f"Andon{name}", x + x0, x + x1, y + y0, y + y1, z0 + z_0, z0 + z_1, mat)
+
+    for i, (sx, sy) in enumerate(((-1, -1), (1, -1), (1, 1), (-1, 1))):
+        cx, cy = sx * (S - T / 2), sy * (S - T / 2)
+        b(f"Post{i}", cx - T / 2, cx + T / 2, cy - T / 2, cy + T / 2, 0.0, HT)
+    b("Dai", -S - 0.01, S + 0.01, -S - 0.01, S + 0.01, 0.03, 0.13)     # 台（引き出しの箱）
+    R = 0.004
+    for j, z in enumerate((ZP, (ZP + HT) / 2, HT - 0.006)):
+        for k, sgn in enumerate((-1, 1)):
+            c = sgn * (S - T / 2)
+            b(f"RailX{j}{k}", -S + T, S - T, c - R, c + R, z - R, z + R)
+            b(f"RailY{j}{k}", c - R, c + R, -S + T, S - T, z - R, z + R)
+    # 和紙: 枠の内側。下の端から上の端まで
+    a, lo, hi = S - T - 0.0005, z0 + ZP, z0 + HT - 0.006
+    for i, (p, q) in enumerate((((-a, -a), (a, -a)), ((a, -a), (a, a)), ((a, a), (-a, a)), ((-a, a), (-a, -a)))):
+        quad(f"AndonWashi{i}", [(x + p[0], y + p[1], lo), (x + q[0], y + q[1], lo), (x + q[0], y + q[1], hi), (x + p[0], y + p[1], hi)], paper)
+    # 蜘蛛手（油皿を載せる横木）と油皿、皿の縁から出る灯心
+    ZD = 0.40
+    b("KumodeX", -S + T, S - T, -0.005, 0.005, ZD - 0.01, ZD)
+    b("KumodeY", -0.005, 0.005, -S + T, S - T, ZD - 0.01, ZD)
+    for name, mat, r1, r2, d, z in (("Hizara", dish, 0.030, 0.045, 0.012, ZD + 0.006), ("Toshin", wick, 0.0015, 0.001, 0.016, ZD + 0.018)):
+        bpy.ops.mesh.primitive_cone_add(vertices=48, radius1=r1, radius2=r2, depth=d, location=(x, y, z0 + z))
+        o = bpy.context.object
+        o.name = f"Andon{name}"
+        o.data.materials.append(mat)
+        for poly in o.data.polygons:
+            poly.use_smooth = len(poly.vertices) == 4
+    # 炎: 植物油の灯の照度は 1 m で 0.30〜0.62 lx（同じ論文）なので、光度は 0.5 cd にする。根元はライトの原点
+    l = bpy.data.lights.new("Honoo", "POINT")
+    l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 0.5 / LM, (1.0, 0.68, 0.35), 0.01     # blendrt 以外で描くときの値
+    blendrt(l, use_flame=True, flame_height=0.032, flame_width=0.010, flame_candela=0.5, flame_temperature=1850.0)
+    o = bpy.data.objects.new("Honoo", l)
+    o.location = (x, y, z0 + ZD + 0.022)
+    sc.collection.objects.link(o)
+
+
+if yoru:
+    nt.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
+    andon(2.35, 2.75, 0.055)
+    # 月: 朝の太陽と同じ向きから
+    l = bpy.data.lights.new("Tsuki", "SUN")
+    l.energy, l.angle, l.use_temperature, l.temperature = 0.15 / LM, math.radians(0.52), True, 4100.0
+    o = bpy.data.objects.new("Tsuki", l)
+    d = Vector((math.cos(SUN_EL) * math.sin(SUN_ROT), math.cos(SUN_EL) * math.cos(SUN_ROT), math.sin(SUN_EL)))
+    o.rotation_euler = d.to_track_quat("Z", "Y").to_euler()
+    sc.collection.objects.link(o)
 
 # ---------------------------------------------------------------------------
 # カメラ: 座った目の高さで、西の側から障子を見る
@@ -260,6 +333,6 @@ co.location = (0.45, 0.9, 1.0)
 look = Vector((W, 3.4, 1.15))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
-sc.view_settings.exposure = -2.5
+sc.view_settings.exposure = 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

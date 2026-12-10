@@ -316,6 +316,11 @@ def add_light(sc, ob, matrix, lightgroup=0):
     if la.type in {"POINT", "SPOT"}:
         kw["radius"] = la.shadow_soft_size
         kw["soft_falloff"] = la.use_soft_falloff
+    if la.use_temperature:
+        kw["temperature"] = la.temperature
+    st = getattr(la, "blendrt", None)
+    if la.type == "POINT" and st is not None and st.use_flame:
+        kw["flame"] = [st.flame_height, st.flame_width, st.flame_candela, st.flame_temperature]
     if la.type == "SPOT":
         kw["spot_size"] = la.spot_size
         kw["spot_blend"] = la.spot_blend

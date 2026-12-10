@@ -259,8 +259,9 @@ impl PyScene {
         })
     }
 
-    /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）
-    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0))]
+    /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）、temperature は色温度（K。0 = 使わない）。
+    /// flame（高さ m, 太さ m, 光度 cd, 色温度 K）を渡すと、点のライトを炎にする（段階 36）
+    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0, temperature=0.0, flame=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_light(
         &self,
@@ -277,6 +278,8 @@ impl PyScene {
         ellipse: bool,
         soft_falloff: bool,
         lightgroup: u32,
+        temperature: f32,
+        flame: Option<[f32; 4]>,
     ) -> PyResult<()> {
         let kind = match kind {
             "POINT" => LightKind::Point,
@@ -286,7 +289,8 @@ impl PyScene {
             k => return Err(PyValueError::new_err(format!("ライトの種類 {k} は未対応です"))),
         };
         let m = mat16(matrix, "matrix")?;
-        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff };
+        let flame = flame.map(|f| blendrt::scene::Flame { height: f[0], width: f[1], candela: f[2], temperature: f[3] });
+        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff, temperature, flame };
         self.with(|h| {
             h.add_light(name, kind, &m, shape, lightgroup);
             Ok(())

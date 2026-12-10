@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    invert_affine, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -101,7 +101,8 @@ struct Uniforms {
     gh_i: [u32; 4],
     /// x センサーの反射率（段階 24）
     gh2: [f32; 4],
-    /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）
+    /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
+    /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
     tl: [u32; 4],
 }
 
@@ -152,7 +153,8 @@ struct GMaterial {
     sheen: [f32; 4],
     /// ノードプログラムのレジスタ: 接線, 異方性, 回転, 葉の重み
     reg2: [u32; 4],
-    /// 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）
+    /// 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。z 発光の黒体の温度（float。0 = 黒体でない）,
+    /// w 発光の赤の値に掛けて明るさにする倍率（float。段階 36）
     mix: [u32; 4],
     /// 和紙（段階 33。BSDF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ（von Mises-Fisher）, z 繊維のむらの強さ,
     /// w 繊維の長さ（m）
@@ -372,7 +374,9 @@ const FC_LENS: u32 = 1 << 16; // レンズの設計データで描くカメラ
 const FC_PHOTON: u32 = 1 << 17; // コースティクスの光子を集める
 const FC_TL: u32 = 1 << 18; // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
 const FC_SPEC: u32 = 1 << 19; // スペクトルで描く（段階 32）
-const FC_COUNT: usize = 20;
+const FC_FLAME: u32 = 1 << 20; // 炎の光源（段階 36）
+const FC_PLANCK: u32 = 1 << 21; // 黒体の光（スペクトルで描くときの色温度。段階 36）
+const FC_COUNT: usize = 22;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -453,6 +457,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
         }
         if m.mix[1] > 0 {
             f |= FC_MIX;
+        }
+        if m.mix[2] != 0 {
+            f |= FC_PLANCK;
         }
         if m.sss[3] > 0.0 {
             f |= FC_SSS;
@@ -1006,6 +1013,12 @@ impl Renderer {
         if u.tl[1] != 0 {
             f |= FC_SPEC;
         }
+        if u.tl[2] & 1 != 0 {
+            f |= FC_FLAME;
+        }
+        if u.tl[2] & 2 != 0 {
+            f |= FC_PLANCK;
+        }
         f
     }
 
@@ -1390,6 +1403,7 @@ impl Renderer {
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         u.tl[1] = fx.spectral as u32;
+        u.tl[2] = glights.iter().any(|l| l.pos[3] == 4.0) as u32 | (glights.iter().any(|l| l.ext[2] != 0) as u32) << 1;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
@@ -2938,6 +2952,12 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         let mut g = pack_bsdf(m, prog, flags);
         g.reg1[3] = m.caustic_specular(tau) as u32;
         g.emission = [emission[0], emission[1], emission[2], m.dispersion.max(0.0)];
+        // 発光が黒体（段階 36）: 発光の赤の値 → 明るさ → プランクの式の倍率
+        if m.emission_temp > 0.0 && m.emission_strength > 0.0 {
+            let k = planck_scale(m.emission_temp) / blackbody_rec709(m.emission_temp)[0];
+            g.mix[2] = m.emission_temp.to_bits();
+            g.mix[3] = k.to_bits();
+        }
         g.tex1[0] = emit_tex;
         if prog[1] > 0 {
             g.reg1[0] = m.emission_color.reg();
@@ -3001,7 +3021,8 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
     }
     // 葉はマテリアルの後ろに並べる（三角形からは指さない）。プログラムは親のものを使う
     for (parent, prog, leaves) in leaf_jobs {
-        gmats[parent].mix = [gmats.len() as u32, leaves.len() as u32, 0, 0];
+        gmats[parent].mix[0] = gmats.len() as u32;
+        gmats[parent].mix[1] = leaves.len() as u32;
         for l in &leaves {
             let mut g = pack_bsdf(&l.m, prog, 0);
             g.reg1[3] = l.m.caustic_specular(tau) as u32;
@@ -3249,12 +3270,13 @@ fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
     let avg = (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
     let mask = l.link[0] as u64 | (l.link[1] as u64) << 32;
     match l.pos[3] as i32 {
-        0 | 2 => {
+        // 炎（4）は高さの半分を半径とする球として扱う
+        0 | 2 | 4 => {
             // 放射強度 I（半径ありは放射輝度 × πr²）
             let r = l.dir[3];
             let energy = if r > 0.0 { avg * PI * r * r } else { avg };
             let pts = [sub(pos, [r; 3]), add(pos, [r; 3])];
-            let c = if l.pos[3] == 0.0 {
+            let c = if l.pos[3] != 2.0 {
                 lighttree::cone([0.0, 0.0, 1.0], PI, FRAC_PI_2)
             } else {
                 lighttree::cone(dir, 0.0, l.spot[0].clamp(-1.0, 1.0).acos())
@@ -3281,7 +3303,17 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
     let mut glights = Vec::new();
     for l in &sc.lights {
         let mut gl = GLight { ext: [u32::MAX, l.link.lightgroup, 0, 0], link: mask_words(&l.link), ..Default::default() };
-        let s = l.strength;
+        // 色温度（段階 36）: スペクトルで描くときは温度を渡してシェーダーがプランクの式で求める。RGB なら温度の色を掛ける
+        let mut s = l.strength;
+        if l.temperature > 0.0 {
+            if sc.settings.light_fx.spectral {
+                gl.ext[2] = l.temperature.to_bits();
+                gl.ext[3] = planck_scale(l.temperature).to_bits();
+            } else {
+                let c = blackbody_rec709(l.temperature);
+                s = std::array::from_fn(|i| s[i] * c[i].max(0.0));
+            }
+        }
         gl.pos = [l.pos[0], l.pos[1], l.pos[2], 0.0];
         gl.dir = [l.dir[0], l.dir[1], l.dir[2], 0.0];
         match l.kind {
@@ -3325,6 +3357,15 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
                 gl.v = [v[0], v[1], v[2], area];
                 // 放射輝度 L = P / (π A)
                 let k = 1.0 / (std::f32::consts::PI * area);
+                gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
+            }
+            LightKind::Flame(f) => {
+                // ライトの原点が根元、ローカルの +Z（dir の逆）が上。位置は炎の真ん中にして、高さの半分を半径とする球の形で渡す
+                let half = 0.5 * f.height;
+                gl.pos = [l.pos[0] - l.dir[0] * half, l.pos[1] - l.dir[1] * half, l.pos[2] - l.dir[2] * half, 4.0];
+                gl.dir[3] = half;
+                gl.u = [0.5 * f.width, 0.0, 0.0, 0.0];
+                let k = 1.0 / (std::f32::consts::PI * half * half);
                 gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
             }
         }
@@ -3867,6 +3908,16 @@ mod tests {
             let v: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| m[3 * c + r] * rgb[c]).sum());
             let s = &shape[69 * i..69 * i + 69];
             near(back(&|nm| lerp(s, 1, 0, nm / 5.0) * (0..3).map(|c| lerp(&b, 3, c, nm / 5.0) * v[c]).sum::<f64>()), rgb, "素材の形");
+        }
+        // 黒体の光（段階 36）: プランクの式 × planck_scale / D65 を RGB に戻すと、明るさ 1 の黒体の色（Blender の近似式）になる
+        use crate::scene::{blackbody_rec709, planck_scale};
+        for t in [1500.0f32, 1900.0, 2700.0, 6500.0, 10000.0] {
+            let c = |nm: f64| (560.0 / nm).powi(5) * (14387768.8 / (560.0 * t as f64)).exp_m1() / (14387768.8 / (nm * t as f64)).exp_m1();
+            let got = back(&|nm| planck_scale(t) as f64 * c(380.0 + nm) / lerp(&d65, 1, 0, nm / 10.0));
+            let want = blackbody_rec709(t);
+            let y = 0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
+            assert!((y - 1.0).abs() < 2e-3, "{t} K の明るさ {y}");
+            assert!((0..3).all(|k| (got[k] - want[k] as f64).abs() < 0.02), "{t} K: {got:?}（近似式 {want:?}）");
         }
     }
 }

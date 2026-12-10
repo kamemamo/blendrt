@@ -122,6 +122,8 @@ pub struct Material {
     pub sheen_tint: V3,
     pub emission_color: Input,
     pub emission_strength: f32,
+    /// 発光の色が Blackbody ノード（温度が一定）そのものなら、その温度（K）。0 = 違う。スペクトルで描くときだけ使う（段階 36）
+    pub emission_temp: f32,
     /// ノーマルマップ（Normal Map ノード経由のテクスチャ）
     pub normal_map: i32,
     pub normal_strength: f32,
@@ -325,6 +327,7 @@ impl Default for Material {
             sheen_tint: [1.0; 3],
             emission_color: Input::rgb([0.0; 3]),
             emission_strength: 0.0,
+            emission_temp: 0.0,
             normal_map: -1,
             normal_strength: 1.0,
             normal: None,
@@ -448,6 +451,7 @@ impl Material {
             sheen_tint: lv(a.sheen_tint, b.sheen_tint),
             emission_color,
             emission_strength,
+            emission_temp: mixed_temp(a, b),
             normal_map: if t < 0.5 { a.normal_map } else { b.normal_map },
             normal_strength: l(a.normal_strength, b.normal_strength),
             normal: if t < 0.5 { a.normal } else { b.normal },
@@ -493,6 +497,16 @@ impl Material {
     }
 }
 
+/// 混ぜた発光の黒体の温度: 片方だけが光るか、どちらも同じ温度のときだけ残る
+fn mixed_temp(a: &Material, b: &Material) -> f32 {
+    match (a.emission_strength > 0.0, b.emission_strength > 0.0) {
+        (true, false) => a.emission_temp,
+        (false, true) => b.emission_temp,
+        _ if a.emission_temp == b.emission_temp => a.emission_temp,
+        _ => 0.0,
+    }
+}
+
 /// 混ぜた BSDF の方式: 金属のフレネルは金属の多い方、ほかは混ぜる割合の多い方のもの
 fn mix_bsdf_flags(a: &Material, b: &Material, t: f32) -> u32 {
     let main = if t < 0.5 { a.bsdf_flags } else { b.bsdf_flags };
@@ -526,7 +540,31 @@ pub enum LightKind {
     Sun,
     Spot,
     Area,
+    /// 炎（段階 36。blendrt 独自）: 点のライトに炎の設定を入れたもの
+    Flame(Flame),
 }
+
+/// 炎の光源（段階 36）。しずく形の中が場所ごとに光り、向こうが透ける。ライトの原点が根元、ローカルの +Z が上
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flame {
+    /// 高さ・一番太い所の太さ（m）
+    pub height: f32,
+    pub width: f32,
+    /// 光度（cd）
+    pub candela: f32,
+    /// 色温度（K）
+    pub temperature: f32,
+}
+
+impl Default for Flame {
+    /// 和ろうそくの炎（光度は 1 m で 1.12 lx という測定値から。形と色温度は、ろうそくのおよその値）
+    fn default() -> Self {
+        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0 }
+    }
+}
+
+/// 最大の視感効果度（lm/W）。シーンの値の 1 は「∫ L ȳ dλ = 1 W」の白で、輝度にすると 683 cd/m²（Sky Texture の空と同じ単位）
+pub const LUMINOUS_EFFICACY: f32 = 683.0;
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -550,6 +588,8 @@ pub struct Light {
     pub sun_angle: f32,
     /// Soft Falloff（点・スポット）: 半径の球ではなく、受ける点の方を向いた円盤として光る（Cycles の既定）
     pub soft_falloff: bool,
+    /// 色温度（K。0 = 使わない。段階 36）。strength には温度の色を掛けていない
+    pub temperature: f32,
     /// ライトリンク・シャドウリンク（照らすセット・影を落とすセット）とライトグループ
     pub link: ObjLink,
 }
@@ -1099,10 +1139,11 @@ impl Scene {
     /// スペクトルで描けるか確かめる（段階 32）。ボリューム・霧・コースティクスの光子とは一緒に使えないので、警告して RGB で描く
     pub fn prepare_spectral(&mut self) {
         self.check_spectral();
-        // RGB で描くときは素材の分光反射率（段階 35）を外す（絵もパイプラインも、設定がないときと同じにする）
+        // RGB で描くときは素材の分光反射率（段階 35）と発光の黒体の温度（段階 36）を外す（絵もパイプラインも、設定がないときと同じにする）
         if !self.settings.light_fx.spectral {
             for m in &mut self.materials {
                 m.spec_shape = 0;
+                m.emission_temp = 0.0;
                 for l in &mut m.leaves {
                     l.m.spec_shape = 0;
                 }
@@ -1883,8 +1924,30 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
             ellipse: shape == 2 || shape == 3,
             // Light::mode の LA_USE_SOFT_FALLOFF（1 << 21）
             soft_falloff: la.i32_or("mode", 1 << 21) & (1 << 21) != 0,
+            // LA_USE_TEMPERATURE（1 << 24）
+            temperature: if la.i32_or("mode", 0) & (1 << 24) != 0 { la.f32_or("temperature", 6500.0) } else { 0.0 },
+            flame: if kind == LightKind::Point { read_flame(&la) } else { None },
         },
     ))
+}
+
+/// 炎の設定（段階 36）を読む。名前はアドオンの BlendrtLightSettings と同じ
+fn read_flame(la: &View) -> Option<Flame> {
+    let g = idprop_group(la, "blendrt")?;
+    let mut f = Flame::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        match p.string("name").as_deref() {
+            Some("use_flame") => on = v != 0.0,
+            Some("flame_height") => f.height = v as f32,
+            Some("flame_width") => f.width = v as f32,
+            Some("flame_candela") => f.candela = v as f32,
+            Some("flame_temperature") => f.temperature = v as f32,
+            _ => {}
+        }
+    }
+    on.then_some(f)
 }
 
 /// ライトの形と強さ（Blender の UI の値）
@@ -1899,10 +1962,25 @@ pub struct LightShape {
     pub size_y: f32,
     pub ellipse: bool,
     pub soft_falloff: bool,
+    /// 色温度（K。0 = 使わない）
+    pub temperature: f32,
+    /// 炎にする（点のライトだけ）。強さ・色・半径・色温度の代わりに、炎の値を使う
+    pub flame: Option<Flame>,
 }
 
 /// ワールド行列 m（列ごと）とライトの値から Light を作る
-pub fn make_light(name: String, kind: LightKind, m: &M4, s: LightShape) -> Light {
+pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) -> Light {
+    if let (LightKind::Point, Some(f)) = (kind, s.flame) {
+        let f = Flame {
+            height: f.height.max(1e-4),
+            width: f.width.max(1e-5),
+            candela: f.candela.max(0.0),
+            temperature: f.temperature.max(800.0),
+        };
+        kind = LightKind::Flame(f);
+        s.strength = [f.candela / LUMINOUS_EFFICACY; 3]; // 光度（W/sr）
+        s.temperature = f.temperature;
+    }
     let pos = [m[3][0], m[3][1], m[3][2]];
     let xa = xform_dir(m, [1.0, 0.0, 0.0]);
     let ya = xform_dir(m, [0.0, 1.0, 0.0]);
@@ -1923,6 +2001,7 @@ pub fn make_light(name: String, kind: LightKind, m: &M4, s: LightShape) -> Light
         spot_blend: s.spot_blend,
         sun_angle: s.sun_angle,
         soft_falloff: s.soft_falloff,
+        temperature: if s.temperature > 0.0 { s.temperature.max(800.0) } else { 0.0 },
         link: ObjLink::default(),
     }
 }
@@ -2416,6 +2495,18 @@ fn eval_input<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, d
     }
 }
 
+/// 色の入力に、温度が一定の Blackbody ノードが直接つながっていれば、その温度（K）。なければ 0（段階 36）
+fn blackbody_temp<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str) -> f32 {
+    let Src::Out(f, n, _) = cx.resolve(fr, node, sock) else { return 0.0 };
+    if node_idname(&n) != "ShaderNodeBlackbody" {
+        return 0.0;
+    }
+    match eval_input(cx, f, &n, "Temperature", [1500.0; 4]) {
+        Input::Const(t) => t[0].max(800.0),
+        _ => 0.0,
+    }
+}
+
 /// 定数で読みたい入力。場所で変わる値がつながっていたら警告して既定値
 fn eval_float<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, sock: &str, default: f32) -> f32 {
     match eval_input(cx, fr, node, sock, [default; 4]) {
@@ -2538,6 +2629,7 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                 cx.warn("Principled BSDF の Thin Wall は未対応です（厚みのある面として描きます）".into());
             }
             m.emission_color = eval_input(cx, fr, node, "Emission Color", [1.0; 4]);
+            m.emission_temp = blackbody_temp(cx, fr, node, "Emission Color");
             match eval_input(cx, fr, node, "Emission Strength", [0.0; 4]) {
                 Input::Const(v) => m.emission_strength = v[0],
                 es => {
@@ -2668,6 +2760,7 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
         "ShaderNodeEmission" => {
             m.black_diffuse_off();
             m.emission_color = eval_input(cx, fr, node, "Color", [1.0; 4]);
+            m.emission_temp = blackbody_temp(cx, fr, node, "Color");
             match eval_input(cx, fr, node, "Strength", [1.0; 4]) {
                 Input::Const(v) => m.emission_strength = v[0],
                 es => {
@@ -2772,7 +2865,9 @@ fn eval_shader<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                     let both = !is_black_bsdf(&a) && !is_black_bsdf(&b);
                     // よくある「BSDF + 発光」は発光を足す
                     let (base, emit) = if a.emission_strength > 0.0 && is_black(&a) { (b, a) } else { (a, b) };
+                    let temp = mixed_temp(&base, &emit);
                     let mut r = base;
+                    r.emission_temp = temp;
                     if both {
                         if leaves.len() <= MAX_LEAVES {
                             strip_bsdf(&mut r);
@@ -2947,6 +3042,7 @@ fn lerp_prog(cx: &mut Cx, a: &Material, b: &Material, f: u32) -> Material {
         let eb = emission_opd(cx, b);
         r.emission_color = Input::Reg(cx.lerp(f, ea, eb));
         r.emission_strength = 1.0;
+        r.emission_temp = mixed_temp(a, b);
     }
     if a.normal.is_some() || b.normal.is_some() || a.normal_map >= 0 || b.normal_map >= 0 {
         let na = normal_opd(cx, a);
@@ -3335,8 +3431,25 @@ fn vol_weight(cx: &Cx, s: u32) -> f32 {
     }
 }
 
-/// Cycles の svm_math_blackbody_color_rec709
-fn blackbody_rec709(t: f32) -> V3 {
+/// 黒体の光の明るさを 1（∫ L ȳ dλ = 1）にする倍率。L は 560 nm の値を 1 としたプランクの式で、シェーダーの wl_planck に渡す
+/// （段階 36）。`blackbody_rec709` も明るさがほぼ 1 なので、RGB で描いた絵と明るさが揃う
+pub fn planck_scale(t: f32) -> f32 {
+    const C2: f64 = 14387768.8; // hc/k（nm·K）
+    let t = t as f64;
+    let e0 = (C2 / (560.0 * t)).exp_m1();
+    // 380〜720 nm の台形則（5 nm。シェーダーの等色関数の表と同じ範囲と刻み）
+    let y: f64 = (0..69)
+        .map(|i| {
+            let l = 380.0 + 5.0 * i as f64;
+            let w = if i == 0 || i == 68 { 2.5 } else { 5.0 };
+            w * nodes::CIE_COLOR_MATCH[i][1] as f64 * (560.0 / l).powi(5) * e0 / (C2 / (l * t)).exp_m1()
+        })
+        .sum();
+    (1.0 / y) as f32
+}
+
+/// Cycles の svm_math_blackbody_color_rec709（明るさは 1。Blender のライトの色温度も同じ式で、負は 0 にする）
+pub fn blackbody_rec709(t: f32) -> V3 {
     const R: [[f32; 3]; 7] = [
         [1.61919106e+03, -2.05010916e-03, 5.02995757e+00],
         [2.48845471e+03, -1.11330907e-03, 3.22621544e+00],

@@ -323,6 +323,36 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     )
 
 
+class BlendrtLightSettings(bpy.types.PropertyGroup):
+    """ライトデータの blendrt の設定（段階 36: 炎）。名前は CLI の scene.rs の read_flame と同じ"""
+
+    use_flame: BoolProperty(
+        name="炎",
+        description="ポイントライトを、ろうそくや油の灯の炎にする（Cycles にはない）。しずく形の中が場所ごとに光り、向こうが"
+        "透けて、影を落とさない。カメラからも見える。ライトの原点が根元で、ローカルの +Z が上",
+        default=False,
+    )
+    flame_height: FloatProperty(
+        name="高さ", description="炎の高さ。和ろうそくでおよそ 4〜6 cm、油の灯心で 2〜3 cm",
+        subtype="DISTANCE", default=0.045, min=0.0001, soft_min=0.005, soft_max=0.2,
+    )
+    flame_width: FloatProperty(
+        name="太さ", description="炎の一番太い所の直径",
+        subtype="DISTANCE", default=0.012, min=0.00001, soft_min=0.002, soft_max=0.1,
+    )
+    flame_candela: FloatProperty(
+        name="光度 (cd)",
+        description="炎の明るさ（カンデラ）。1 m 離れた所の照度（lx）と同じ値。和ろうそく 1.1、植物油の灯 0.3〜0.6、"
+        "動物の脂 0.05 ほど。空（Sky Texture）と同じ単位なので、昼の光との比も実際と同じになる",
+        default=1.1, min=0.0, soft_max=20.0,
+    )
+    flame_temperature: FloatProperty(
+        name="色温度",
+        description="炎の光の色温度。ろうそくと油の灯は 1800〜1950 K ほど。スペクトルで描くときはプランクの式で波長ごとに求める",
+        subtype="COLOR_TEMPERATURE", default=1900.0, min=800.0, max=20000.0, soft_min=1000.0, soft_max=4000.0,
+    )
+
+
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
 
@@ -1232,6 +1262,17 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
                 col.label(text="ビューポートは薄いレンズのまま（F12 で反映）")
 
 
+def draw_flame(layout, context, st):
+    """炎の設定（段階 36）。ライトの強さ・色・半径は使わない"""
+    col = layout.column()
+    col.prop(st, "flame_candela")
+    col.prop(st, "flame_temperature")
+    sub = col.column(align=True)
+    sub.prop(st, "flame_height")
+    sub.prop(st, "flame_width")
+    col.label(text="暗いときは色管理の露出を上げる", icon="INFO")
+
+
 class DATA_PT_blendrt_light(BlendrtPanel, bpy.types.Panel):
     bl_label = "ライト"
     bl_context = "data"
@@ -1247,8 +1288,18 @@ class DATA_PT_blendrt_light(BlendrtPanel, bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
+        if light.type == "POINT":
+            layout.prop(light.blendrt, "use_flame")
+            if light.blendrt.use_flame:
+                draw_flame(layout, context, light.blendrt)
+                return
         col = layout.column()
         col.prop(light, "color")
+        row = col.row(heading="色温度")
+        row.prop(light, "use_temperature", text="")
+        sub = row.row()
+        sub.active = light.use_temperature
+        sub.prop(light, "temperature", text="")
         col.prop(light, "energy")
         if light.type in {"POINT", "SPOT"}:
             col.prop(light, "shadow_soft_size", text="半径")
@@ -1322,6 +1373,7 @@ classes = (
     BlendrtPreferences,
     BlendrtSceneSettings,
     BlendrtMaterialSettings,
+    BlendrtLightSettings,
     BlendrtCameraSettings,
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
@@ -1358,6 +1410,7 @@ def register():
     bpy.types.Scene.blendrt = PointerProperty(type=BlendrtSceneSettings)
     bpy.types.Camera.blendrt = PointerProperty(type=BlendrtCameraSettings)
     bpy.types.Material.blendrt = PointerProperty(type=BlendrtMaterialSettings)
+    bpy.types.Light.blendrt = PointerProperty(type=BlendrtLightSettings)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -1372,5 +1425,6 @@ def unregister():
     del bpy.types.Scene.blendrt
     del bpy.types.Camera.blendrt
     del bpy.types.Material.blendrt
+    del bpy.types.Light.blendrt
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

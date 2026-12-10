@@ -43,6 +43,8 @@ FEATURE(FC_LENS, 16)   // レンズの設計データで描くカメラ
 FEATURE(FC_PHOTON, 17) // コースティクスの光子を集める
 FEATURE(FC_TL, 18)     // 障子越しの光（Translucent の面を光源として選ぶ。段階 31）
 FEATURE(FC_SPEC, 19)   // スペクトルで描く（段階 32）
+FEATURE(FC_FLAME, 20)  // 炎の光源（段階 36）
+FEATURE(FC_PLANCK, 21) // 黒体の光（スペクトルで描くときの色温度。段階 36）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -88,7 +90,8 @@ struct Uniforms {
     float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
-    uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）
+    uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
+                         // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
 };
 
 struct GMaterial {
@@ -117,7 +120,8 @@ struct GMaterial {
     float4 film;        // x 薄膜の厚さ（nm）, y 薄膜の IOR, z シーンの粗さ
     float4 sheen;       // rgb シーン（重み × ティント）
     uint4  reg2;        // ノードプログラムの値: 接線, 異方性, 回転, 葉の重み
-    uint4  mix;         // 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。葉の重みは film.w か reg2.w
+    uint4  mix;         // 足し合わせる BSDF（葉）: x 最初の葉のマテリアル番号, y 葉の数（0 = なし）。葉の重みは film.w か reg2.w。
+                        // z 発光の黒体の温度（float。0 = 黒体でない）, w 発光の赤の値に掛けて明るさにする倍率（float。段階 36）
     float4 washi;       // 和紙（段階 33、SF_WASHI のとき）: x まっすぐ抜ける割合, y 広がりの κ, z 繊維のむらの強さ, w 繊維の長さ（m）
     float4 igusa;       // い草（段階 34、SF_IGUSA のとき）: x 莖の太さ（m）, y 目の幅（m）, z 目のくぼみ, w 色のばらつき
 };
@@ -127,13 +131,14 @@ struct GTexture {
 };
 
 struct GLight {
-    float4 pos;         // xyz 位置, w 種類 (0 点, 1 サン, 2 スポット, 3 エリア)
+    float4 pos;         // xyz 位置, w 種類 (0 点, 1 サン, 2 スポット, 3 エリア, 4 炎)
     float4 dir;         // xyz 照射方向, w 半径
     float4 u;           // xyz U 軸（全長）, w 楕円フラグ
     float4 v;           // xyz V 軸（全長）, w 面積
     float4 strength;    // rgb 放射輝度（球・エリア・サン）または放射強度（半径 0 の点）
     float4 spot;        // x cos(スポット半角), y スポットのぼかし幅, z cos(サン半角), w Soft Falloff（1 = 受ける点を向いた円盤）。サンでは w = 1 − cos(半角)（0 = 角度なし）
-    uint4  ext;         // x ライトツリーの光源番号（0xffffffff = 入っていない）, y ライトグループ（0 = なし）
+    uint4  ext;         // x ライトツリーの光源番号（0xffffffff = 入っていない）, y ライトグループ（0 = なし）,
+                        // z 黒体の温度（float。0 = 黒体でない。スペクトルで描くときだけ入れる）, w その明るさの倍率（float。段階 36）
     uint4  link;        // xy 照らすライトセット（64 bit）, zw 影を落とすシャドウセット（64 bit）
 };
 
@@ -2477,7 +2482,7 @@ inline float3 wl_shape(Wl w, uint k, float3 c) {
     }
     return clamp(s * (w.up * (WL_SHAPE_INV[k] * c)), 0.0f, 1.0f);
 }
-inline void wl_surf(thread Surf& sf, Wl w) {
+inline void wl_surf(thread Surf& sf, Wl w) {   // 発光は wl_emit で別に変える
     float3x3 up = w.up;
     uint k = FC_EXT ? (sf.flags >> SF_SHAPE_SHIFT) & 7u : 0u;
     if (k != 0u && ((sf.flags >> SF_METAL_SHIFT) & 3u) != 2u) {
@@ -2488,10 +2493,31 @@ inline void wl_surf(thread Surf& sf, Wl w) {
         sf.spec_tint = up * sf.spec_tint;
     }
     sf.coat_tint = up * sf.coat_tint;
-    sf.emission = up * sf.emission;
     sf.sheen = up * sf.sheen;
 }
 inline float3 wl_c(bool on, Wl w, float3 c) { return on ? w.up * c : c; }   // RGB → 3 つの波長の値
+// 黒体の光（段階 36）: プランクの式の放射輝度 / D65。k は明るさ（Y）が 1 になる倍率（scene.rs の planck_scale）で、
+// 560 nm の値を 1 とした式に掛ける
+inline float3 wl_planck(Wl w, float T, float k) {
+    float3 v;
+    float e0 = exp(14387768.8f / (560.0f * T)) - 1.0f;
+    for (uint i = 0; i < 3u; i++) {
+        float x = 560.0f / w.lam[i], x2 = x * x;
+        v[i] = k * x2 * x2 * x * e0 / ((exp(14387768.8f / (w.lam[i] * T)) - 1.0f) * wl_tab10(WL_D65, w.lam[i]));
+    }
+    return v;
+}
+// ライトの光 c（RGB）を 3 つの波長の値にする。黒体のライトでは c は温度の色を掛ける前の値。bb は GLight の ext.zw
+inline float3 wl_light(bool on, Wl w, uint2 bb, float3 c) {
+    c = wl_c(on, w, c);
+    if (FC_PLANCK && on && bb.x != 0u) c *= wl_planck(w, as_type<float>(bb.x), as_type<float>(bb.y));
+    return c;
+}
+// 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る）
+inline float3 wl_emit(bool on, Wl w, uint2 bb, float3 e) {
+    if (FC_PLANCK && on && bb.x != 0u) return wl_planck(w, as_type<float>(bb.x), e.x * as_type<float>(bb.y));
+    return wl_c(on, w, e);
+}
 inline float3 wl_o(bool on, Wl w, float3 v) { return on ? w.dn * v : v; }   // 3 つの波長の値 → RGB
 // 波長ごとの空（段階 35。Single / Multiple Scattering）。sky_eval と同じ向きの計算で、XYZ の表の代わりに波長ごとの表を
 // 3 つの波長で引く。表は太陽の放射照度を 1 とした放射輝度なので、太陽のスペクトルを掛け、D65 で割って相対の値にする
@@ -3065,6 +3091,72 @@ inline float spot_atten(GLight L, float3 to_point) {
     return smoothstep(0.0f, 1.0f, (c - cs) / sm);
 }
 
+// 炎の光源（段階 36）: しずく形の中が場所ごとに光り、光を遮らない（すすの薄い炎）。GLight の値は
+//   pos 炎の真ん中, dir 炎の軸（上）の逆, dir.w 高さの半分, u.x 半径（一番太い所）,
+//   strength 高さの半分を半径とする球とみなしたときの放射輝度（光度 I / (π (高さ/2)²)。ライトツリー・光子は球として扱う）
+// 高さ h（0 = 根元, 1 = 先）での半径は R √r2(h)、r2 = c h (1 − h)^2.4。光の量は高さでは P(h) = a b h^(a−1) (1 − h^a)^(b−1)
+// （a = 2.5, b = 3.4。累積が式で解ける Kumaraswamy 分布）、断面では 2 (1 − s)（s = (軸からの距離 / 半径)²）に分ける。
+// 根元は暗く、高さの 6〜7 割の所が一番明るい。体積での密度 p（積分すると 1）に光度を掛けたものが、場所ごとの発光になる
+inline float flame_r2(float h) { return 7.8435f * h * pow(max(1.0f - h, 0.0f), 2.4f); }
+// 体積の中の点を、光の量に比例して選ぶ
+inline float3 flame_point(GLight L, float2 u) {
+    // 3 つ目の乱数は 2 つの乱数のビットをかき混ぜて作る（hash_combine だけでは偏る）
+    float u3 = float(hash_u(hash_combine(hash_u(as_type<uint>(u.x)), as_type<uint>(u.y))) >> 8) * 0x1p-24f;
+    float h = pow(1.0f - pow(1.0f - u.x, 1.0f / 3.4f), 0.4f);
+    float s = 1.0f - sqrt(1.0f - u.y);
+    float r = L.u.x * sqrt(flame_r2(h) * s), ph = 2.0f * PI * u3;
+    float3 up = -L.dir.xyz, t, b;
+    make_frame(up, t, b);
+    return L.pos.xyz + up * ((2.0f * h - 1.0f) * L.dir.w) + t * (r * cos(ph)) + b * (r * sin(ph));
+}
+// 点 o から d の向きの直線に沿った積分: x = 区間 t0〜t1 の ∫ p dt（× 光度で放射輝度）, y = o から先すべての ∫ p t² dt
+// （flame_point で点を選んだときの、向きの立体角の pdf）。求積は 16 点の中点則（総量の誤差は 0.2% 以内）
+inline float2 flame_line(GLight L, float3 o, float3 d, float t0, float t1) {
+    float H = 2.0f * L.dir.w, R2 = L.u.x * L.u.x;
+    float3 up = -L.dir.xyz;
+    // 炎に一番近い点を基準にする（遠くから見たときに float の桁が落ちないように）
+    float tc = dot(L.pos.xyz - o, d);
+    float3 q = (o - L.pos.xyz) + tc * d;
+    if (dot(q, q) > L.dir.w * L.dir.w + R2) return 0.0f;
+    float qz = dot(q, up) + L.dir.w, dz = dot(d, up);
+    float3 qp = q - (qz - L.dir.w) * up, dp = d - dz * up;
+    float A = max(dot(dp, dp), 1e-12f), B = dot(qp, dp), C = dot(qp, qp);
+    // 高さの範囲と円柱で区間を切り、その高さの範囲で一番太い半径に縮めてもう 2 回切る
+    float iz = 1.0f / (abs(dz) < 1e-9f ? 1e-9f : dz);
+    float za = -qz * iz, zb = (H - qz) * iz;
+    float lo = min(za, zb), hi = max(za, zb), rm = R2;
+    for (uint k = 0; k < 3u; k++) {
+        float disc = B * B - A * (C - rm);
+        if (disc <= 0.0f) return 0.0f;
+        float sq = sqrt(disc);
+        lo = max(lo, (-B - sq) / A);
+        hi = min(hi, (-B + sq) / A);
+        if (hi <= lo) return 0.0f;
+        float h1 = saturate((qz + lo * dz) / H), h2 = saturate((qz + hi * dz) / H);
+        rm = R2 * flame_r2(clamp(0.294118f, min(h1, h2), max(h1, h2))) * 1.0001f;
+    }
+    lo = max(lo, -tc);
+    if (hi <= lo) return 0.0f;
+    float dt = (hi - lo) / 16.0f;
+    float2 sum = 0.0f;
+    for (uint i = 0; i < 16u; i++) {
+        float t = lo + (float(i) + 0.5f) * dt;
+        float h = (qz + t * dz) / H;
+        if (h <= 0.0f || h >= 1.0f) continue;
+        float r2 = flame_r2(h);
+        float s = (C + t * (2.0f * B + t * A)) / (R2 * r2);
+        if (s >= 1.0f) continue;
+        float h15 = h * sqrt(h);
+        float p = 8.5f * h15 * pow(max(1.0f - h15 * h, 0.0f), 2.4f) * (1.0f - s) / r2;
+        float tw = t + tc;
+        float part = saturate((min(tw + 0.5f * dt, t1) - max(tw - 0.5f * dt, t0)) / dt);   // 区間に入る割合
+        sum += p * float2(part, tw * tw);
+    }
+    return sum * (dt * 2.0f / (PI * R2 * H));
+}
+// 炎の光度（向きによらない）
+inline float3 flame_intensity(GLight L) { return L.strength.xyz * (PI * L.dir.w * L.dir.w); }
+
 // n: 受ける点の法線（0 = 向きを問わない。ボリュームと透過のある面）。球の光源の中にいるときだけ使う
 inline bool sample_light(GLight L, float3 x, float3 n, float2 u, thread LightSample& ls) {
     int type = int(L.pos.w);
@@ -3097,6 +3189,19 @@ inline bool sample_light(GLight L, float3 x, float3 n, float2 u, thread LightSam
         ls.dist = dist;
         ls.pdf = d2 / (L.v.w * cl);
         ls.Li = L.strength.xyz;
+        return true;
+    }
+    if (FC_FLAME && type == 4) {
+        // 炎: 体積の中の点を選ぶ。1 回の見積もりは 光度 / 距離²（pdf は MIS のために、その向きの直線で積分したもの）
+        float3 dv = flame_point(L, u) - x;
+        float d2 = dot(dv, dv);
+        if (d2 <= 1e-12f) return false;
+        ls.dist = sqrt(d2);
+        ls.wi = dv / ls.dist;
+        ls.pdf = flame_line(L, x, ls.wi, 0.0f, INFINITY).y;
+        ls.Li = flame_intensity(L) / d2;
+        // 縁をかすめて求積が 0 になる向きは、反射で当たる側も 0 なので、pdf = 0（重み 1）のままこちらだけで数える
+        if (ls.pdf > 0.0f) ls.Li *= ls.pdf;
         return true;
     }
     // 点・スポット
@@ -3379,7 +3484,7 @@ inline void lt_emit_imp(constant Scene& S, uint ei, float3 P, float3 N, bool tra
                 cos_u = -1.0f;
                 dist = float2(r / M_SQRT2_F);
             }
-            if (type == 0) {
+            if (type != 2) {
                 axis = md > 0.0f ? -ptc : float3(0.0f, 0.0f, 1.0f);
             } else {
                 // スポットのぼかしの分だけ強さを下げる（Cycles と同じ）
@@ -3697,6 +3802,16 @@ inline float3 emit_tri_le(constant Scene& S, constant Uniforms& U, thread const 
     return eval_material(S, emi, ts.uvl).emission;
 }
 
+// emit_tri_le を、スペクトルで描くときは 3 つの波長の値にしたもの
+template <bool Inst>
+inline float3 emit_tri_wl(constant Scene& S, constant Uniforms& U, thread const TriSample& ts, PathInfo pi, bool wl_on, Wl wl) {
+    float3 e = emit_tri_le<Inst>(S, U, ts, pi);
+    if (!wl_on) return e;
+    if (!FC_PLANCK) return wl_c(true, wl, e);
+    device const GInstance& EI = S.insts[ts.inst];
+    return wl_emit(true, wl, S.mats[tri_material(S, EI, S.meshes[EI.info.x], ts.tri)].mix.zw, e);
+}
+
 // ライトグループのパス（段階 9）: 光源のグループごとに、その光源から届いた光を足す。
 // グループ g（1 から）は buf[(g - 1)·npx + pix]。scale・limit は medium_inscatter の中の寄与に掛ける倍率と上限
 struct LgOut {
@@ -3724,6 +3839,7 @@ struct EmitPick {
     uint2  sm;      // 影を落とさせるシャドウセット（シャドウリンク）
     uint2  tgt;     // 影の光線で無視する光源の三角形（インスタンス, 三角形。無ければ全ビット 1）
     uint   lg;      // ライトグループ（0 = なし）
+    uint2  bb;      // 黒体の温度と倍率（GLight の ext.zw。段階 36）
     TriSample ts;
 };
 template <bool Inst>
@@ -3744,6 +3860,7 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
         ep.sm = S.lights[E.info.y].link.zw;
         ep.tgt = uint2(0xffffffffu);
         ep.lg = S.lights[E.info.y].ext.y;
+        ep.bb = S.lights[E.info.y].ext.zw;
         return true;
     }
     if (!emit_tri_point<Inst>(S, E.info.y, P, ul, ep.ts)) return false;
@@ -4484,19 +4601,19 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
         if (max3(vis2) > 0.0f) ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
     }
-    // サン（Sun ランプ）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた pdf と BSDF の pdf）で、
-    // すべてのサンを数える
+    // サン（Sun ランプ）と炎（段階 36。行灯の紙越しの光）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた
+    // pdf と BSDF の pdf）で、すべて数える。ライトツリーで選ぶときは、炎は本体の側だけで数える
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
     float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
     uint count = lt_l ? U.lt.z : nlights;
     for (uint k = 0; k < count; k++) {
         GLight Lt = S.lights[k];
-        if (Lt.pos.w != 1.0f) continue;
+        if (Lt.pos.w != 1.0f && !(FC_FLAME && Lt.pos.w == 4.0f)) continue;
         LightSample ls;
         float2 ul = float2(fract(ue2.x + 0.6180340f * float(k + 1u)), fract(ue2.y + 0.7548777f * float(k + 1u)));
         if (!sample_light(Lt, hy.p, float3(0.0f), ul, ls)) continue;
-        ls.Li = wl_c(wl_on, wl, ls.Li);
+        ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
         if (max3(f) <= 0.0f) continue;
@@ -4653,6 +4770,7 @@ inline void render_impl(
     float prev_pdf = 0.0f;      // 直前の BSDF pdf（0 = カメラレイ）
     float3 prev_n = 0.0f;       // 直前に反射した面の法線（透過のある面・ボリュームでは 0）
     float3 prev_p = 0.0f;       // 直前に反射した点（ライトツリーの MIS 用）
+    bool prev_nee = true;       // 直前の点で光源サンプリングをした（鏡に近い面ではしない。段階 36 の炎だけが見る）
     bool prev_tl = false;       // 直前の点で障子越しの光を選んだ（段階 31。ここで当たった障子の環境光の MIS の相手）
     uint prev_recv = 64u;       // 直前に反射した面の受け手のライトセット（ライトリンク。64 = 絞らない）
     float min_pdf = 1e30f;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
@@ -4716,6 +4834,7 @@ inline void render_impl(
                     uint4 lk = S.lights[i].link;
                     if (!mask_has(lk.xy, prev_recv) || !all(lk.zw == 0xffffffffu)) continue;
                 }
+                if (FC_FLAME && S.lights[i].pos.w == 4.0f) continue;   // 炎は下で（光線を止めない）
                 if (hit_light(S.lights[i], ro, rd, best, prev_n, th, le, pl)) {
                     best = th; le_best = le; pdf_best = pl * n_light_inv; best_i = i;
                 }
@@ -4729,6 +4848,35 @@ inline void render_impl(
         // 霧・ボリュームの中で散乱してから面で反射していなければ、この区間の先で光源・環境・発光面に当たっても足さない
         // （媒質の中の直接光は散乱点からの光源サンプリングだけで数える）
         float direct_w = after_scatter ? 0.0f : 1.0f;
+
+        // 炎（段階 36）: 次の面（か光源）までの区間で炎を抜けた分の光を足す。光線は止めない（向こうが透ける）。ほかのライトと
+        // 違って、カメラからも見える
+        if (FC_FLAME && (U.tl.z & 1u) != 0u && direct_w > 0.0f && !ph_drop) {
+            bool mis = prev_pdf > 0.0f;
+            for (uint i = 0; i < nlights; i++) {
+                GLight Lt = S.lights[i];
+                if (Lt.pos.w != 4.0f) continue;
+                if (links && mis && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
+                // 光源サンプリングの pdf は直前に反射した点から見たもの（途中で透明な面を抜けていてもよいように、そこから測る）
+                float off = mis ? max(dot(ro - prev_p, rd), 0.0f) : 0.0f;
+                float2 fl = flame_line(Lt, mis ? prev_p : ro, rd, off + t_start, off + best);
+                if (fl.x <= 0.0f) continue;
+                float w = 1.0f;
+                if (mis && prev_nee) {
+                    float pl = fl.y * n_light_inv;
+                    if (lt_l) pl = Lt.ext.x != 0xffffffffu ? fl.y * lt_pdf(S, Lt.ext.x, prev_p, prev_n, prev_recv) : 0.0f;
+                    w = power_heuristic(prev_pdf, pl);
+                }
+                float3 c = thr * wl_light(wl_on, wl, Lt.ext.zw, flame_intensity(Lt)) * (fl.x * w);
+                // 炎までの霧・ボリュームで減る分
+                float tf = clamp(dot(Lt.pos.xyz - ro, rd), 0.0f, best);
+                if (FC_FOG && U.fog.x > 0.0f) c *= fog_tr(U, ro, rd, tf);
+                if (FC_VOL && (U.vol_wa.w > 0.0f || vs.n > 0u)) c *= vol_tr(S, U, vs, ro, rd, tf, 0.5f);
+                c = clamp_wl(c, limit_hit, wl_on, wl);
+                L += c;
+                if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, c));
+            }
+        }
 
         // ボリューム（ワールド・オブジェクト）: 次の面（か光源）までの区間で
         //  (1) 区間の中の発光を足す
@@ -4878,7 +5026,7 @@ inline void render_impl(
 
         if (best < t_surf) {
             float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);
-            float3 cb = clamp_wl(thr * wl_c(wl_on, wl, le_best) * w, limit_hit, wl_on, wl);
+            float3 cb = clamp_wl(thr * wl_light(wl_on, wl, S.lights[best_i].ext.zw, le_best) * w, limit_hit, wl_on, wl);
             L += cb;
             if (lg_on) lgo.add(S.lights[best_i].ext.y, wl_o(wl_on, wl, cb));
             if (!aov_done) { aov_albedo = 1.0f; aov_normal = -rd; aov_done = true; }
@@ -4909,7 +5057,7 @@ inline void render_impl(
                 float3 ls; float pl;
                 if (hit_sun(Lt, rd, ls, pl) && !ph_drop) {
                     float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
-                    ls = wl_c(wl_on, wl, ls);
+                    ls = wl_light(wl_on, wl, Lt.ext.zw, ls);
                     c += thr * ls * ws;
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, clamp_wl(thr * ls * ws, limit_hit, wl_on, wl)));
                 }
@@ -4948,6 +5096,7 @@ inline void render_impl(
         if (wl_on) {
             if (!aov_done) alb_rgb = surf_albedo(sf);
             wl_surf(sf, wl);
+            sf.emission = wl_emit(true, wl, S.mats[h.mat].mix.zw, sf.emission);
         }
         GMaterial gm = S.mats[h.mat];
         device const GMaterial& lm = S.mats[h.leaf];   // BSDF の値（分散・SSS）は選んだ葉のもの
@@ -5153,7 +5302,7 @@ inline void render_impl(
                     float2 ulg = sp.next();
                     if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
                     if (!sample_light(Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
-                    ls.Li = wl_c(wl_on, wl, ls.Li);
+                    ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
@@ -5169,7 +5318,7 @@ inline void render_impl(
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                         c = f * ls.Li * vis * mw / pl;
                     }
-                    float3 cc = clamp_wl(thr * c * (Lt.pos.w == 1.0f && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl);
+                    float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w == 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl);
                     L += cc;
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, cc));
                 }
@@ -5209,7 +5358,7 @@ inline void render_impl(
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
-                                float3 le = wl_c(wl_on, wl, ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le);
+                                float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
                                 float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
                                 float3 c = f * le * vis * mw / ep.pdf;
                                 float3 cc = clamp_wl(thr * c, limit, wl_on, wl);
@@ -5237,7 +5386,7 @@ inline void render_impl(
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
-                                float3 le = wl_c(wl_on, wl, emit_tri_le<Inst>(S, U, ts, pi));
+                                float3 le = emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl);
                                 float mw = all(em_mask.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                                 float3 cc = clamp_wl(thr * f * le * vis * mw / pl, limit, wl_on, wl);
                                 L += cc;
@@ -5384,6 +5533,7 @@ inline void render_impl(
         prev_n = two_sided ? float3(0.0f) : bc.n;
         prev_p = h.p;
         prev_tl = tl_here;
+        prev_nee = !smooth_only;
         prev_recv = recv;
         min_pdf = min(min_pdf, pdf);
         RayOrg no = p_out;
@@ -5610,6 +5760,12 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             if (c <= 0.0f) return;
             flux = L.strength.xyz * (c * L.v.w / pd);
             o = offset_ray(y, L.dir.xyz);
+        } else if (FC_FLAME && type == 4) {
+            // 炎: 体積の中の点から、的を囲む向きへ
+            float pd;
+            if (!ph_sample_dir(U, tg, L.pos.xyz, L.dir.w, u1, d, pd)) return;
+            flux = flame_intensity(L) / pd;
+            o = flame_point(L, u2);
         } else {
             // 点・スポット: 放射強度（半径ありは放射輝度 × πr²）/ 向きの pdf。半径ありは向きに垂直な円盤から出す
             float r = max(L.dir.w, 0.0f);
@@ -5766,11 +5922,23 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
         float su = sqrt(probe_u(h)), bu = probe_u(h ^ 0x68e31da4u) * su, bv = su - bu;
         float3 p = C.v0.xyz * (1.0f - bu - bv) + C.v1.xyz * bu + C.v2.xyz * bv;
         float pe = 0.0f;
-        float3 wi = env_sample(S, U, float2(probe_u(h ^ 0xb5297a4du), probe_u(h ^ 0x1b56c4e9u)), pe);
-        if (!(pe > 0.0f)) continue;
-        float c = dot(N, wi);
-        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, wi, INFINITY, vs);
-        if (max3(vis) > 0.0f) sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
+        float3 wi = 0.0f;
+        if (env_light_on(U)) wi = env_sample(S, U, float2(probe_u(h ^ 0xb5297a4du), probe_u(h ^ 0x1b56c4e9u)), pe);
+        if (pe > 0.0f) {
+            float c = dot(N, wi);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, wi, INFINITY, vs);
+            if (max3(vis) > 0.0f) sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
+        }
+        // 炎（段階 36）。ライトツリーで選ぶときは tl_far が数えないので、ここでも見ない
+        if (!FC_FLAME || (U.tl.z & 1u) == 0u || (U.lt.y & 1u) != 0u) continue;
+        for (uint i = 0; i < U.dims.w; i++) {
+            GLight Lt = S.lights[i];
+            LightSample ls;
+            if (Lt.pos.w != 4.0f || !sample_light(Lt, p, float3(0.0f), float2(probe_u(h ^ 0x9e3779b9u), probe_u(h ^ 0x7f4a7c15u)), ls)) continue;
+            float c = dot(N, ls.wi);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, ls.wi, ls.dist * 0.9999f, vs);
+            if (max3(vis) > 0.0f) sum += luminance(ls.Li * vis) * abs(c) / (ls.pdf > 0.0f ? ls.pdf : 1.0f);
+        }
     }
     out[id] = isfinite(sum) ? sum / float(K) : 0.0f;
 }
@@ -5940,6 +6108,7 @@ inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scen
     float4 sk = src[lo];
     GLight L = S.lights[uint(sk.x)];
     int type = sk.w == 1.0f ? -1 : int(L.pos.w);   // -1 = ワールド
+    if (FC_PLANCK && L.ext.z != 0u) L.strength.xyz *= max(blackbody_rec709(as_type<float>(L.ext.z)), 0.0f);   // ここは RGB のまま
     float2 u1 = sp.next(), u2 = sp.next(), u3 = sp.next();
     float lam = 380.0f + 340.0f * u3.x;
 
