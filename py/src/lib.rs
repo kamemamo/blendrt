@@ -344,10 +344,10 @@ impl PyScene {
 
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
     /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）・
-    /// 夜の目（段階 37。強さ・青み・ぼけ）
+    /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋の時刻・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
-                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0))]
+                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -365,6 +365,7 @@ impl PyScene {
         night_blue: f32,
         night_blur: f32,
         time: f32,
+        guide: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -382,6 +383,7 @@ impl PyScene {
                 night_blue,
                 night_blur,
                 time,
+                guide,
             };
             Ok(())
         })

@@ -1228,8 +1228,12 @@ pub struct LightFx {
     pub night_blur: f32,
     /// アドオンから描くときの、今のフレームの時刻（秒）。雨の波紋に使う（段階 42。CLI では World::rain に入っている）
     pub time: f32,
+    /// 向きの学習（段階 43）: 学習した向きを選ぶ確率（0 = 使わない）
+    pub guide: f32,
 }
 
+/// 向きの学習で、学習した向きを選ぶ確率の既定
+pub const GUIDE_DEFAULT: f32 = 0.75;
 /// 光子の数の既定（1 サンプルごと）
 pub const CAUSTIC_PHOTONS_DEFAULT: u32 = 1 << 18;
 /// 鏡・ガラスとみなす粗さの既定
@@ -1582,11 +1586,12 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_i = |k: &str, d: i32| cy.get(k).map(|v| *v as i32).unwrap_or(d);
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
-    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）だけ
+    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）・向きの学習（段階 43）だけ
     let mut light_fx = LightFx::default();
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
         let mut spectral = false;
+        let (mut guide_on, mut guide) = (false, GUIDE_DEFAULT);
         let mut eye_on = false;
         let mut eye = [1.0, NIGHT_BLUE_DEFAULT, 1.0];
         let (mut n, mut r, mut rough) = (CAUSTIC_PHOTONS_DEFAULT as f64, 1.0, CAUSTIC_ROUGHNESS_DEFAULT as f64);
@@ -1597,6 +1602,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("caustic_photons"), Some(v)) => n = v,
                 (Some("caustic_radius"), Some(v)) => r = v,
                 (Some("caustic_roughness"), Some(v)) => rough = v,
+                (Some("use_guide"), Some(v)) => guide_on = v != 0.0,
+                (Some("guide"), Some(v)) => guide = v as f32,
                 (Some("use_spectral"), Some(v)) => spectral = v != 0.0,
                 (Some("use_night_eye"), Some(v)) => eye_on = v != 0.0,
                 (Some("night_eye"), Some(v)) => eye[0] = v as f32,
@@ -1609,6 +1616,9 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
             [light_fx.night_eye, light_fx.night_blue, light_fx.night_blur] = eye;
         }
         light_fx.spectral = spectral;
+        if guide_on {
+            light_fx.guide = guide;
+        }
         if on {
             light_fx.caustic_photons = n.max(1.0) as u32;
             light_fx.caustic_radius = r as f32;

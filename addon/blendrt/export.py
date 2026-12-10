@@ -437,6 +437,7 @@ def light_fx_settings(scene):
         night_eye=b.night_eye if b.use_night_eye else 0.0,
         night_blue=b.night_blue,
         night_blur=b.night_blur,
+        guide=b.guide if b.use_guide else 0.0,   # 光の来る向きの学習（段階 43）
         time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋
     )
 

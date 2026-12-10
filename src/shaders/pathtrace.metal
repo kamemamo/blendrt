@@ -56,6 +56,7 @@ FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
 FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
 FEATURE(FC_HAKU, 27)   // 箔（段階 41）
 FEATURE(FC_NURE, 28)   // 濡れ（段階 42）
+FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -105,6 +106,8 @@ struct Uniforms {
                          // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
     float4 night[8];     // 月夜の空（段階 37）: night.rs の Night::uniform
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
+    float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ
+    uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
 };
 
 struct GMaterial {
@@ -5408,13 +5411,142 @@ inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device c
     return sum * U.ph.z;
 }
 
+// ---------------------------------------------------------------------------
+// 光の来る向きの学習（段階 43）
+// ---------------------------------------------------------------------------
+// 空間を升目（と面の向き 6 通り）に分け、升目ごとに、全部の向きを同じ立体角の 16 × 16 の枠に分けた表を持つ。表には、
+// その向きへ進んだパスが持ち帰った光（BSDF・余弦・MIS の重みを含む）の 2 乗を積み、平方根に比例した確率で次の向きを選ぶ
+constant uint GD_N = 16u;
+constant uint GD_B = GD_N * GD_N;
+constant uint GD_STRIDE = GD_B + 4u;   // 積む表: [枠 256][向きの数][着いた数][光の和][光の 2 乗の和]、選ぶ表: [確からしさ][累積 256][光の平均][2 乗平均の平方根]
+constant uint GD_NONE = 0xffffffffu;
+
+// 反射した点の覚え書き: 升目・選んだ向きの枠（GD_NONE = 向きは選ばなかった）・面に着いたときの重みとそれまでの光（打ち切り用）・
+// 向きを選ぶ前の重みとそれまでの光・選んだ pdf
+struct GdRec { uint slot, bin; float thr0, L0, thr1, L1, pdf; };
+
+// 全部の向き → 単位正方形（面積の割合が立体角の割合になる、正八面体の展開）
+inline float2 gd_square(float3 d) {
+    float3 a = abs(d);
+    float r = sqrt(max(1.0f - a.z, 0.0f));
+    float ph = a.x + a.y > 0.0f ? atan2(a.y, a.x) * (2.0f * INV_PI) : 0.0f;
+    float2 q = float2(r - ph * r, ph * r);
+    if (d.z < 0.0f) q = 1.0f - q.yx;
+    q = float2(d.x < 0.0f ? -q.x : q.x, d.y < 0.0f ? -q.y : q.y);
+    return clamp(q * 0.5f + 0.5f, 0.0f, 0.9999999f);
+}
+inline float3 gd_dir(float2 s) {
+    float2 q = s * 2.0f - 1.0f, a = abs(q);
+    float sd = 1.0f - (a.x + a.y);
+    float r = 1.0f - abs(sd);
+    float ph = r > 0.0f ? ((a.y - a.x) / r + 1.0f) * (0.25f * PI) : 0.0f;
+    float z = 1.0f - r * r, k = r * sqrt(max(2.0f - r * r, 0.0f));
+    float2 c = float2(cos(ph), sin(ph)) * k;
+    return normalize(float3(q.x < 0.0f ? -c.x : c.x, q.y < 0.0f ? -c.y : c.y, sd < 0.0f ? -z : z));
+}
+inline uint gd_bin(float3 d) {
+    uint2 b = min(uint2(gd_square(d) * float(GD_N)), GD_N - 1u);
+    return b.y * GD_N + b.x;
+}
+
+// 点 p（面の法線 n）の升目の表の番号。升目の大きさはカメラからの距離に比例する 2 の累乗で、境目が見えないよう、点を
+// 升目の半分までずらして引く。なければ（学習中なら）場所を取る
+inline uint gd_slot(constant Uniforms& U, device atomic_uint* keys, float3 p, float3 n, float2 u) {
+    int lv = int(floor(log2(max(length(p - U.cam_pos.xyz) * U.gd.y, 1e-4f))));
+    float s = exp2(float(lv));
+    float3 t, b;
+    make_frame(n, t, b);
+    int3 c = int3(floor((p + n * (0.3f * s) + t * ((u.x - 0.5f) * s) + b * ((u.y - 0.5f) * s)) / s));
+    float3 a = abs(n);
+    uint ax = a.x >= a.y && a.x >= a.z ? (n.x < 0.0f ? 1u : 0u) : a.y >= a.z ? (n.y < 0.0f ? 3u : 2u) : (n.z < 0.0f ? 5u : 4u);
+    uint h = hash_u(uint(c.x) * 0x9e3779b1u ^ hash_u(uint(c.y) * 0x85ebca6bu ^ hash_u(uint(c.z) * 0xc2b2ae35u ^ (ax + uint(lv + 64) * 8u))));
+    uint key = max(hash_u(h ^ (uint(c.x) + uint(c.y) * 1619u + uint(c.z) * 31337u)), 1u);
+    for (uint i = 0; i < 8u; i++) {
+        uint k = (h + i) & U.gd_i.x;
+        uint v = atomic_load_explicit(&keys[k], memory_order_relaxed);
+        if (v == key) return k;
+        if (v == 0u) {
+            if (U.gd_i.y == 0u) return GD_NONE;
+            uint e = 0u;
+            while (!atomic_compare_exchange_weak_explicit(&keys[k], &e, key, memory_order_relaxed, memory_order_relaxed) && e == 0u) {}
+            if (e == 0u || e == key) return k;
+        }
+    }
+    return GD_NONE;
+}
+// 学習した分布で w を選ぶ pdf（立体角）
+inline float gd_pdf(device const float* cdf, uint slot, float3 w) {
+    uint b = gd_bin(w);
+    device const float* c = cdf + slot * GD_STRIDE;
+    return (c[b + 1u] - (b > 0u ? c[b] : 0.0f)) * (float(GD_B) * 0.25f * INV_PI);
+}
+inline float3 gd_sample(device const float* cdf, uint slot, float2 u) {
+    device const float* c = cdf + slot * GD_STRIDE + 1u;
+    uint lo = 0u, hi = GD_B - 1u;
+    while (lo < hi) {
+        uint m = (lo + hi) >> 1;
+        if (u.x < c[m]) hi = m; else lo = m + 1u;
+    }
+    float c0 = lo > 0u ? c[lo - 1u] : 0.0f;
+    float fx = clamp((u.x - c0) / max(c[lo] - c0, 1e-20f), 0.0f, 0.99999f);
+    return gd_dir((float2(float(lo % GD_N), float(lo / GD_N)) + float2(fx, u.y)) / float(GD_N));
+}
+// BSDF の pdf pb に、学習した分布を割合 g で混ぜた pdf（g = 0 なら pb のまま）
+inline float gd_mix(device const float* cdf, uint slot, float g, float3 w, float pb) {
+    return FC_GUIDE && g > 0.0f ? mix(pb, gd_pdf(cdf, slot, w), g) : pb;
+}
+
+// この面で、学習した分布を混ぜる割合: 拡散の割合が大きい面ほど多く（鏡・サブサーフェスでは使わない）
+inline float gd_frac(constant Uniforms& U, device const float* cdf, uint slot, thread const BsdfCtx& bc, thread const Surf& sf, bool smooth_only) {
+    if (slot == GD_NONE || U.gd_i.z == 0u || smooth_only || bc.p[L_SSS] > 0.0f) return 0.0f;
+    float pd = (sf.flags & SF_IGUSA) != 0u ? 1.0f : (bc.p[L_DIFFUSE] + bc.p[L_SHEEN]) * (1.0f - bc.mp);
+    return pd > 0.05f ? U.gd.x * pd * cdf[slot * GD_STRIDE] : 0.0f;
+}
+
+// 積んだ表から、選ぶ表を作る（サンプルの数が 1, 2, 4, 8… になるたび）。U.gd_i.w = 1 なら全部を空にする
+kernel void guide_build(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                        device uint* keys [[buffer(15)]], device float* acc [[buffer(16)]], device float* cdf [[buffer(17)]]) {
+    device float* a = acc + id * GD_STRIDE;
+    device float* c = cdf + id * GD_STRIDE;
+    if (U.gd_i.w != 0u) {
+        keys[id] = 0u;
+        for (uint i = 0; i < GD_STRIDE; i++) a[i] = 0.0f;
+        c[0] = c[GD_B + 1u] = c[GD_B + 2u] = 0.0f;
+        return;
+    }
+    c[0] = 0.0f;
+    c[GD_B + 1u] = 0.0f;
+    c[GD_B + 2u] = 0.0f;
+    if (keys[id] != 0u && a[GD_B + 1u] >= 16.0f) {
+        c[GD_B + 1u] = a[GD_B + 2u] / a[GD_B + 1u];
+        c[GD_B + 2u] = sqrt(a[GD_B + 3u] / a[GD_B + 1u]);
+    }
+    float n = a[GD_B];
+    if (keys[id] == 0u || n < 8.0f) return;
+    float q[GD_B];
+    float sum = 0.0f;
+    for (uint i = 0; i < GD_B; i++) { q[i] = sqrt(max(a[i], 0.0f)); sum += q[i]; }
+    if (!(sum > 0.0f) || !isfinite(sum)) return;
+    // サンプルの少ない枠のむらを、隣へ少しにじませてならす
+    float acc1 = 0.0f;
+    for (uint i = 0; i < GD_B; i++) {
+        uint x = i % GD_N, y = i / GD_N;
+        float nb = q[x > 0u ? i - 1u : i] + q[x < GD_N - 1u ? i + 1u : i] + q[y > 0u ? i - GD_N : i] + q[y < GD_N - 1u ? i + GD_N : i];
+        acc1 += (0.6f * q[i] + 0.1f * nb) / sum + 0.02f / float(GD_B);
+        c[i + 1u] = acc1;
+    }
+    for (uint i = 1; i <= GD_B; i++) c[i] /= acc1;
+    c[GD_B] = 1.0f;
+    c[0] = n / (n + 128.0f);
+}
+
 // 障子越しの光（段階 31）: セル C の上の点 y（セルの中の重心座標 cu・cv、x から向き yw・距離 yd）から x の向きへ出る、
 // 空・太陽の光の光源サンプリング 1 回ぶんの見積もり（y の面の BSDF の重み・MIS 込み）。
 // （noinline にして本体のカーネルの外に出すと 1 割遅かった）
 template <typename Accel, typename Isect, bool Inst>
 inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCell C, float cu, float cv,
                      float3 yw, float yd, float2 ue2, float2 ul2, uint bounce, uint nd, uint ng, uint ntr, uint nt,
-                     bool wl_on, Wl wl) {
+                     bool wl_on, Wl wl, device atomic_uint* gd_keys, device const float* gd_cdf) {
     uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
     // y の面（障子）: 当たったときと同じように面を作り、x へ向かう向きを wo にする
     device const GInstance& YI = S.insts[yi];
@@ -5435,11 +5567,20 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     BsdfCtx by = bsdf_setup(sy, hy.ns, hy.nsm, hy.ng, -yw, S.bsdf_tab, wl.lam);
     float2 ty = float2(S.objects[obj_of(S, yi, yt)].pass.w, S.objects[obj_of(S, yi, yt)].gsub.w);
     by.term_f = ty.y;
+    // 向きの学習（段階 43）: 当たった側（本体）がこの面で使うのと同じ混ぜ方で、MIS の重みを決める
+    uint gsl = GD_NONE;
+    float ggy = 0.0f;
+    if (FC_GUIDE && U.gd.x > 0.0f) {
+        uint rs = hash_u(as_type<uint>(ue2.x) ^ hash_u(as_type<uint>(ul2.y)));
+        gsl = gd_slot(U, gd_keys, hy.p, by.ng, float2(float(rs >> 16), float(rs & 0xffffu)) * (1.0f / 65536.0f));
+        ggy = gd_frac(U, gd_cdf, gsl, by, sy, false);
+    }
     float pe2 = 0.0f;
     float3 wi2 = float3(0.0f, 0.0f, 1.0f);
     if (env_light_on(U)) wi2 = env_sample(S, U, ue2, pe2);
     float pb2;
     float3 fy = bsdf_eval(by, sy, -yw, wi2, pb2);
+    pb2 = gd_mix(gd_cdf, gsl, ggy, wi2, pb2);
     if (!(sy.bsdf_w > 0.0f)) return 0.0f;
     RayOrg po = org_from(hy, by.ng), pi_ = org_from(hy, -by.ng);
     VolStack vs;
@@ -5466,6 +5607,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
+        pb = gd_mix(gd_cdf, gsl, ggy, ls.wi, pb);
         if (max3(f) <= 0.0f) continue;
         RayOrg o2 = shadow_org<Inst>(S, hy, by, ty.x, ls.wi, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, ls.wi, ls.dist * 0.9999f, vs);
@@ -5488,7 +5630,10 @@ inline void render_impl(
     device float4* acc_data,
     device float4* acc_lg,
     device const Photon* ph_map,
-    device const uint* ph_heads)
+    device const uint* ph_heads,
+    device atomic_uint* gd_keys,
+    device atomic_float* gd_acc,
+    device const float* gd_cdf)
 {
     // dims は描く窓の大きさ。カメラと乱数は全体（win.zw）の画素で決める（ボーダー描画でも同じ絵になる）
     uint WW = U.dims.x, WH = U.dims.y;
@@ -5661,11 +5806,24 @@ inline void render_impl(
     uint ph_cs = 0u;
     bool ph_drop = false;
     uint2 self = NO_TRI;    // 光線が出発した三角形（カメラ・媒質の中からは NO_TRI）
+    // 光源は光線を止めない（Cycles と同じ。影の光線も光源を素通りするので、止めると、光源の向こうの空や発光面を
+    // 選ぶ側と当たる側で数え方が食い違う）。当たったら光を足して、同じ光線をその先から続ける
+    float lit_t = 0.0f;     // この光線で、ここまでの光源はもう数えた（back も入れた距離）
+    float back = 0.0f;      // 直前に反射した点から ro までの距離（途中で透明な面を抜けた分。光源の pdf は反射した点から測る）
+    // 向きの学習（段階 43）: 反射した点ごとに、升目・向きの枠・その前の重みと、そこまでに足した光を覚えておく
+    GdRec grec[8];
+    uint gn = 0u;
+    bool gd_on = FC_GUIDE && U.gd.x > 0.0f;
+    float gd_I = 0.0f;      // カメラから見えた面の升目の、光の平均（打ち切りの目安。0 = まだ分からない）
 
     for (uint guard = 0; guard < 256u; guard++) {
         ray r(ro, rd, tmin, INFINITY);
         float t_start = tmin;
+        float lit0 = lit_t;
+        float seg0 = lit0 > 0.0f ? max(lit0 - back, 0.0f) : 0.0f;   // 霧・ボリューム・炎を数え始める距離（光源を抜けた続きなら、その光源から）
         tmin = 0.0f;
+        lit_t = 0.0f;
+        float th_best = 0.0f;
         auto res = trace_from<Inst>(S, isect, accel, r, self);
         float t_surf = res.type == intersection_type::none ? INFINITY : res.distance;
         // Cycles と同じく「1 回の反射で届いた光」までを直接光としてクランプ
@@ -5685,8 +5843,8 @@ inline void render_impl(
                     if (!mask_has(lk.xy, prev_recv) || !all(lk.zw == 0xffffffffu)) continue;
                 }
                 if (FC_FLAME && S.lights[i].pos.w == 4.0f) continue;   // 炎は下で（光線を止めない）
-                if (hit_light(S.lights[i], ro, rd, best, prev_n, th, le, pl)) {
-                    best = th; le_best = le; pdf_best = pl * n_light_inv; best_i = i;
+                if (hit_light(S.lights[i], ro - rd * back, rd, back + best, prev_n, th, le, pl) && th > lit0 * 1.000002f) {
+                    th_best = th; best = th - back; le_best = le; pdf_best = pl * n_light_inv; best_i = i;
                 }
             }
             if (lt_l && best_i != 0xffffffffu) {
@@ -5709,7 +5867,7 @@ inline void render_impl(
                 if (links && mis && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
                 // 光源サンプリングの pdf は直前に反射した点から見たもの（途中で透明な面を抜けていてもよいように、そこから測る）
                 float off = mis ? max(dot(ro - prev_p, rd), 0.0f) : 0.0f;
-                float2 fl = flame_line(Lt, mis ? prev_p : ro, rd, off + t_start, off + best);
+                float2 fl = flame_line(Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best);
                 if (fl.x <= 0.0f) continue;
                 float w = 1.0f;
                 if (mis && prev_nee) {
@@ -5736,7 +5894,7 @@ inline void render_impl(
             bool inf = !(best < 1e20f);
             VolStack vsg = vs;
             if (inf) vsg.n = 0u;   // 無限に遠くへ抜ける光線はワールドのボリュームだけ（Cycles と同じ）
-            float t0 = inf ? 0.0f : min(t_start, best);
+            float t0 = inf ? seg0 : min(max(t_start, seg0), best);
             float len = inf ? INFINITY : best - t0;
             uint n = vol_steps(S, vsg, len);
             float dt = len / float(n);
@@ -5809,6 +5967,7 @@ inline void render_impl(
                     if (!full) vol_term = true;
                     vs = vsg;
                     ro = p;
+                    back = 0.0f;
                     self = NO_TRI;
                     rd = wi;
                     continue;
@@ -5828,6 +5987,7 @@ inline void render_impl(
         //  (2) 透過率の確率で散乱して、そこから先の間接光を追う（多重散乱。白い霧は光を失わない）
         if (FC_FOG && U.fog.x > 0.0f && !blocked) {
             float2 span = fog_span(U, ro, rd, best);
+            span.x = max(span.x, seg0);
             float len = span.y - span.x;
             if (len > 0.0f && term_after) {
                 thr *= exp(-U.fog.x * len);   // 上限で終える光線は減衰だけ
@@ -5867,6 +6027,7 @@ inline void render_impl(
                     pflags = 4u | 32u;
                     after_scatter = true;
                     ro = p;
+                    back = 0.0f;
                     self = NO_TRI;
                     rd = wi;
                     continue;
@@ -5880,8 +6041,9 @@ inline void render_impl(
             L += cb;
             if (lg_on) lgo.add(S.lights[best_i].ext.y, wl_o(wl_on, wl, cb));
             if (!aov_done) { aov_albedo = 1.0f; aov_normal = -rd; aov_done = true; }
-            term = 8;
-            break;
+            lit_t = th_best;
+            tmin = t_start;
+            continue;
         }
 
         if (res.type == intersection_type::none) {
@@ -5935,6 +6097,7 @@ inline void render_impl(
             if (term_next) { term = 9; break; }
             vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
             RayOrg no = org_through(h, rd);
+            back += res.distance;
             ro = no.p;
             self = no.self;
             continue;
@@ -5996,7 +6159,23 @@ inline void render_impl(
         bool rr_kill = false;
         if (last_transp ? ntr > (U.vol.w >> 16) : bounce > (U.vol.w & 0xffffu)) {
             q_rr = min(sqrt(max3(abs(thr))), 1.0f);
-            if (q_rr < 1.0f) rr_kill = sp.next().x >= q_rr;
+            if (!gd_on && q_rr < 1.0f) rr_kill = sp.next().x >= q_rr;
+        }
+        // 向きの学習（段階 43）: この升目の面に着いたパスが、そこから先で持ち帰る光（重み 1 あたり）の 2 乗平均の平方根を
+        // 知っていれば、重みだけでなく「この先で絵に効く大きさ」で打ち切る（分散 × 時間が最小になる確率）
+        uint gslot = GD_NONE;
+        if (gd_on) {
+            gslot = gd_slot(U, gd_keys, h.p, dot(rd, h.ng) > 0.0f ? -h.ng : h.ng, sp.next());
+            if (gslot != GD_NONE && U.gd_i.z != 0u) {
+                device const float* gc = gd_cdf + gslot * GD_STRIDE + GD_B + 1u;
+                if (bounce == 0u) {
+                    if (gd_I <= 0.0f) gd_I = gc[0];
+                } else if (gd_I > 0.0f && gc[1] > 0.0f && !last_transp && bounce + 1u >= (U.vol.w & 0xffffu)) {
+                    q_rr = clamp(U.gd.z * (thr.x + thr.y + thr.z) / 3.0f * gc[1] / gd_I, 0.05f, 1.0f);
+                }
+            }
+            float ur = sp.next().x;
+            rr_kill = q_rr < 1.0f && ur >= q_rr;
         }
 
         // アルファ（確率的に通り抜ける）
@@ -6011,6 +6190,7 @@ inline void render_impl(
                 vs.thit = U.misc.x > ntr ? U.misc.x - ntr : 0u;
                 if ((vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
                 RayOrg no = org_through(h, rd);
+                back += res.distance;
                 ro = no.p;
                 self = no.self;
                 continue;
@@ -6059,6 +6239,11 @@ inline void render_impl(
         if (rr_kill) { term = 6; break; }
         thr /= q_rr;
         last_transp = false;
+        uint grec_i = GD_NONE;
+        if (gd_on && U.gd_i.y != 0u && gslot != GD_NONE && gn < 8u) {
+            grec_i = gn++;
+            grec[grec_i] = {gslot, GD_NONE, (thr.x + thr.y + thr.z) / 3.0f, (L.x + L.y + L.z) / 3.0f, 0.0f, 0.0f, 0.0f};
+        }
 
         // 足し合わせる BSDF から 1 つ選んだときの重み（発光は足した後に掛ける）
         if (sf.bsdf_w != 1.0f) {
@@ -6139,6 +6324,9 @@ inline void render_impl(
         float pdf;
         int lobe;
         bool dead = false;
+        // 向きの学習: 学習した分布を混ぜる割合
+        float gg = gd_on ? gd_frac(U, gd_cdf, gslot, bc, sf, smooth_only) : 0.0f;
+        float pdf_b = 0.0f;   // BSDF だけの pdf（Filter Glossy 用）
         // 障子越しの光（段階 31）: 直前の点が障子のセルを選べたなら、ここ（障子）からの環境光の光源サンプリングは
         // 直前の点の「障子の点を選ぶ」方と MIS で分ける（tl_wa はこちらの重み）
         float tl_wa = 1.0f;
@@ -6166,6 +6354,7 @@ inline void render_impl(
                     ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
+                    pb = gd_mix(gd_cdf, gslot, gg, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
                     RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
                     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ls.wi, ls.dist * 0.9999f, dot(ls.wi, bc.ng) > 0.0f ? vs : vs_in, Lt.link.zw);
@@ -6193,6 +6382,7 @@ inline void render_impl(
                     if (pe > 0.0f && !ph_drop) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
+                        pb = gd_mix(gd_cdf, gslot, gg, wi, pb);
                         if (max3(f) > 0.0f) {
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
@@ -6215,6 +6405,7 @@ inline void render_impl(
                         !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) && (ep.tri || !ph_drop)) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
+                    pb = gd_mix(gd_cdf, gslot, gg, ep.wi, pb);
                         if (max3(f) > 0.0f) {
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
@@ -6243,6 +6434,7 @@ inline void render_impl(
                         float3 wi = ts.wi;
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
+                        pb = gd_mix(gd_cdf, gslot, gg, wi, pb);
                         if (pl > 0.0f && max3(f) > 0.0f) {
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
@@ -6281,12 +6473,13 @@ inline void render_impl(
                     float pB = C.v2.w * yp_sa;
                     float pa;
                     float3 fx = bsdf_eval(bc, sf, wo, yw, pa);
+                    pa = gd_mix(gd_cdf, gslot, gg, yw, pa);
                     if (max3(fx) > 0.0f && pB > 0.0f && isfinite(pB)) {
                         RayOrg o = shadow_org<Inst>(S, h, bc, term.x, yw, p_out, p_in);
                         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, yw, yd, dot(yw, bc.ng) > 0.0f ? vs : vs_in,
                                                                 uint2(0xffffffffu), uint2(yi, yt));
                         if (max3(vis) > 0.0f) {
-                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl);
+                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl, gd_keys, gd_cdf);
                             if (max3(ly) > 0.0f) {
                                 float3 cc = clamp_wl(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y, wl_on, wl);
                                 L += cc;
@@ -6300,7 +6493,24 @@ inline void render_impl(
             // --- BSDF サンプリングで次の方向 ---
             float2 ub = sp.next();
             float2 ulb = sp.next();
-            if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { dead = true; break; }
+            if (FC_GUIDE && gg > 0.0f && ulb.y < gg) {
+                // 学習した分布から選ぶ。バウンスの数え方（拡散か光沢か）は、BSDF から選んだときと同じ割合になるように決める
+                wi = gd_sample(gd_cdf, gslot, ub);
+                f = bsdf_eval(bc, sf, wo, wi, pdf);
+                float cd = dot(wi, bc.nd);
+                float pl = (sf.flags & SF_IGUSA) != 0u ? bc.p[L_DIFFUSE] * pdf
+                         : cd < 0.0f && bc.dt_p > 0.0f ? pdf   // 拡散透過の裏側（和紙のまっすぐ抜ける成分も拡散に数える）
+                         : bc.p[L_DIFFUSE] * (1.0f - bc.mp) * (1.0f - bc.dt_p) * max(cd, 0.0f) * INV_PI;
+                lobe = ulb.x * pdf <= pl ? L_DIFFUSE : bc.p[L_SHEEN] > 0.0f ? L_SHEEN : bc.p[L_GLASS] > 0.0f ? L_GLASS : L_SPEC;
+                bool refr = lobe == L_DIFFUSE ? cd < 0.0f : lobe == L_GLASS && dot(wi, bc.n_out) * dot(wo, bc.n_out) < 0.0f;
+                if (!(pdf > 0.0f) || max3(f) <= 0.0f || (dot(wi, bc.ng) < 0.0f) != refr) { dead = true; break; }
+            } else if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { dead = true; break; }
+            pdf_b = pdf;
+            if (lobe != L_SSS) {
+                float pm = gd_mix(gd_cdf, gslot, gg, wi, pdf);
+                // い草の面の f は「向きを選んだ重み × pdf」なので、混ぜた pdf で割れば、どちらから選んでも偏らない
+                pdf = pm;
+            }
             if (!FC_SSS || lobe != L_SSS) break;
             if (sss_pass > 0u) { dead = true; break; }
 
@@ -6375,6 +6585,12 @@ inline void render_impl(
             pflags = nf;
         }
         float3 wgt = f / pdf;
+        if (FC_GUIDE && grec_i != GD_NONE && bc.p[L_SSS] == 0.0f) {
+            grec[grec_i].bin = gd_bin(wi);
+            grec[grec_i].thr1 = (thr.x + thr.y + thr.z) / 3.0f;
+            grec[grec_i].L1 = (L.x + L.y + L.z) / 3.0f;
+            grec[grec_i].pdf = pdf;
+        }
         thr *= wgt;
         if (!aov_done && !wl_on) aov_thr *= clamp(wgt, 0.0f, 1.0f);
         if (!all(isfinite(thr))) { term = 2; break; }
@@ -6396,12 +6612,33 @@ inline void render_impl(
         prev_tl = tl_here;
         prev_nee = !smooth_only;
         prev_recv = recv;
-        min_pdf = min(min_pdf, pdf);
+        min_pdf = min(min_pdf, FC_GUIDE ? pdf_b : pdf);
         RayOrg no = p_out;
         if (transmit) no = p_in;
+        back = 0.0f;
         ro = no.p;
         self = no.self;
         rd = wi;
+    }
+
+    // 向きの学習: それぞれの点から先で集めた光を、選んだ向きの枠に積む
+    if (FC_GUIDE && gn > 0u && all(isfinite(L))) {
+        float Le = (L.x + L.y + L.z) / 3.0f;
+        for (uint i = 0; i < gn; i++) {
+            GdRec g = grec[i];
+            device atomic_float* a = gd_acc + g.slot * GD_STRIDE;
+            float y = g.thr0 > 0.0f ? min(max(Le - g.L0, 0.0f) / g.thr0, 1e6f) : 0.0f;
+            atomic_fetch_add_explicit(&a[GD_B + 1u], 1.0f, memory_order_relaxed);
+            if (y > 0.0f) {
+                atomic_fetch_add_explicit(&a[GD_B + 2u], y, memory_order_relaxed);
+                atomic_fetch_add_explicit(&a[GD_B + 3u], y * y, memory_order_relaxed);
+            }
+            if (g.bin == GD_NONE) continue;
+            atomic_fetch_add_explicit(&a[GD_B], 1.0f, memory_order_relaxed);
+            float x = g.thr1 > 0.0f ? max(Le - g.L1, 0.0f) / g.thr1 : 0.0f;
+            float v = min(x * x * g.pdf, 1e12f);
+            if (v > 0.0f && isfinite(v)) atomic_fetch_add_explicit(&a[g.bin], v, memory_order_relaxed);
+        }
     }
 
     float rod = 0.0f;   // 桿体の明るさ（段階 37）
@@ -6443,9 +6680,12 @@ kernel void render_prim(
     device float4* acc_data [[buffer(7)]],
     device float4* acc_lg [[buffer(8)]],
     device const Photon* ph_map [[buffer(9)]],
-    device const uint* ph_heads [[buffer(10)]])
+    device const uint* ph_heads [[buffer(10)]],
+    device atomic_uint* gd_keys [[buffer(15)]],
+    device atomic_float* gd_acc [[buffer(16)]],
+    device const float* gd_cdf [[buffer(17)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
 }
 
 // インスタンス AS をたどる
@@ -6461,9 +6701,12 @@ kernel void render_inst(
     device float4* acc_data [[buffer(7)]],
     device float4* acc_lg [[buffer(8)]],
     device const Photon* ph_map [[buffer(9)]],
-    device const uint* ph_heads [[buffer(10)]])
+    device const uint* ph_heads [[buffer(10)]],
+    device atomic_uint* gd_keys [[buffer(15)]],
+    device atomic_float* gd_acc [[buffer(16)]],
+    device const float* gd_cdf [[buffer(17)]])
 {
-    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
+    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
 }
 
 // 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
@@ -6480,9 +6723,12 @@ kernel void render_merged(
     device float4* acc_data [[buffer(7)]],
     device float4* acc_lg [[buffer(8)]],
     device const Photon* ph_map [[buffer(9)]],
-    device const uint* ph_heads [[buffer(10)]])
+    device const uint* ph_heads [[buffer(10)]],
+    device atomic_uint* gd_keys [[buffer(15)]],
+    device atomic_float* gd_acc [[buffer(16)]],
+    device const float* gd_cdf [[buffer(17)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
 }
 
 // ---------------------------------------------------------------------------

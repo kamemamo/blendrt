@@ -174,6 +174,15 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         name="粗さの上限", description="これ以下の粗さで拡散のないマテリアル（ガラス・金属）を、光子が通り抜ける鏡・ガラスとみなす",
         default=0.1, min=0.0, max=0.5, subtype="FACTOR")
 
+    # ---- 光の来る向きの学習（段階 43） ----
+    use_guide: BoolProperty(
+        name="光の来る向きの学習", description="描きながら、場所ごとに光の来る向きと強さを覚え、明るい所へ届く光線を多く飛ばす。"
+        "障子の奥や行灯の夜など、光が小さな所からしか来ない暗い室内で、同じ時間のノイズが減る。明るさは変わらない",
+        default=False)
+    guide: FloatProperty(
+        name="学習した向きの割合", description="拡散の面で、次の向きを覚えた分布から選ぶ確率。残りは素材の反射のしかたから選ぶ",
+        default=0.75, min=0.05, max=0.9, subtype="FACTOR")
+
 
 def post_settings(scene):
     """描いた後にかける効果（Renderer.set_post の引数）"""
@@ -1734,6 +1743,16 @@ class RENDER_PT_blendrt_caustics(BlendrtFxSubPanel, bpy.types.Panel):
         col.label(text="ボリューム・霧・ライトリンクのある場面では使えません", icon="INFO")
 
 
+class RENDER_PT_blendrt_guide(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "光の来る向きの学習（Utsuroi）"
+    bl_parent_id = "RENDER_PT_blendrt_sampling"
+    toggle = "use_guide"
+
+    def draw_props(self, col, b):
+        col.prop(b, "guide")
+        col.label(text="光が小さな所からしか来ない、暗い室内で使います", icon="INFO")
+
+
 class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
     bl_label = "パス"
     bl_context = "view_layer"
@@ -1988,6 +2007,7 @@ classes = (
     BlendrtCameraSettings,
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
+    RENDER_PT_blendrt_guide,
     RENDER_PT_blendrt_light_paths,
     RENDER_PT_blendrt_film,
     RENDER_PT_blendrt_light_fx,

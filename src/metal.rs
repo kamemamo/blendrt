@@ -108,6 +108,8 @@ struct Uniforms {
     night: [[f32; 4]; 8],
     /// 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ
     eye: [f32; 4],
+    gd: [f32; 4],
+    gd_i: [u32; 4],
 }
 
 impl Default for Uniforms {
@@ -368,6 +370,18 @@ struct InstDesc {
 type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+/// 向きの学習（段階 43）: 升目の表の大きさ（2 の累乗）と、升目 1 つの数の個数（シェーダーの GD_STRIDE）
+const GUIDE_SLOTS: usize = 1 << 16;
+const GUIDE_STRIDE: usize = 260;
+/// 升目の大きさ ÷ カメラからの距離（この大きさ以下の 2 の累乗にする）
+const GUIDE_CELL: f32 = 0.08;
+/// 打ち切りの強さ（大きいほどパスを長く残す）。書院の 5 場面で、誤差 × 時間が小さかった値
+const GUIDE_ROULETTE: f32 = 1.5;
+/// 学習を続けるサンプルの数（2 の累乗）
+const GUIDE_TRAIN: u32 = 1024;
+/// 選ぶ表を作るカーネル（guide_build）の番号
+const GUIDE_MODE: usize = 13;
+
 // シェーダーの関数定数（段階 16）。シーンで使う機能のビット。番号は pathtrace.metal の FEATURE と同じ
 const FC_LT: u32 = 1 << 0; // ライトツリー
 const FC_LINKS: u32 = 1 << 1; // ライトリンク・シャドウリンク
@@ -398,7 +412,8 @@ const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
 const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
 const FC_HAKU: u32 = 1 << 27; // 箔（段階 41）
 const FC_NURE: u32 = 1 << 28; // 濡れ（段階 42）
-const FC_COUNT: usize = 29;
+const FC_GUIDE: u32 = 1 << 29; // 光の来る向きの学習（段階 43）
+const FC_COUNT: usize = 30;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -410,7 +425,7 @@ fn make_pipeline(
     feats: Option<u32>,
 ) -> Result<Pipeline> {
     // 3〜5 はコースティクスの光子を飛ばすカーネル（段階 22）、6〜8 はレンズのゴースト（段階 23）、9 は形を動かす変位（段階 25）、
-    // 10〜12 は障子越しの光の下見（段階 31）
+    // 10〜12 は障子越しの光の下見（段階 31）、13 は向きの学習の表を作る（段階 43）
     let name = NSString::from_str(
         [
             "render_prim",
@@ -426,6 +441,7 @@ fn make_pipeline(
             "tl_probe_prim",
             "tl_probe_inst",
             "tl_probe_merged",
+            "guide_build",
         ][mode],
     );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
@@ -728,7 +744,7 @@ pub struct Renderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// [BLAS を直接たどる版, インスタンス AS 版, 合わせた形状の BLAS を直接たどる版]（使うときに作る）
-    pipelines: [Option<Pipeline>; 3],
+    pipelines: [Option<Pipeline>; 14],
     /// 使わない機能を消したパイプライン（版, 機能のビット, パイプライン）
     spec: Vec<(usize, u32, Pipeline)>,
     /// 裏で作っているもの
@@ -790,6 +806,8 @@ pub struct Renderer {
     photon: Option<PhotonState>,
     /// 光子を使わないときにつなぐ小さなバッファ
     ph_dummy: Buf,
+    /// 向きの学習（段階 43）: 升目の鍵・積む表・選ぶ表（使うときに作る）
+    guide: Option<[Buf; 3]>,
     /// 光子の表を空にするパイプライン
     ph_clear: Option<Pipeline>,
     /// 障子越しの光（段階 31）: セルの面積と、下見で選ぶ確率を直したか
@@ -974,7 +992,7 @@ impl Renderer {
             device,
             queue,
             library: lib,
-            pipelines: [None, None, None],
+            pipelines: [const { None }; 14],
             spec: Vec::new(),
             spec_jobs: Vec::new(),
             spec_failed: Vec::new(),
@@ -1008,6 +1026,7 @@ impl Renderer {
             changed_at: Instant::now(),
             photon: None,
             ph_dummy,
+            guide: None,
             ghost: None,
             ph_clear: None,
             tl_areas: Vec::new(),
@@ -1089,6 +1108,9 @@ impl Renderer {
         }
         if u.eye[0] > 0.0 {
             f |= FC_ROD;
+        }
+        if u.gd[0] > 0.0 {
+            f |= FC_GUIDE;
         }
         f
     }
@@ -1501,6 +1523,8 @@ impl Renderer {
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
+        u.gd = [fx.guide.clamp(0.0, 0.95), GUIDE_CELL, GUIDE_ROULETTE, 0.0];
+        u.gd_i = [GUIDE_SLOTS as u32 - 1, 0, 0, 0];
         u.tl[1] = fx.spectral as u32;
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
         star_sigma(&mut u);
@@ -2319,6 +2343,20 @@ impl Renderer {
             }
             None => None,
         };
+        // 向きの学習（段階 43）
+        let gd_pipe = if self.uniforms.gd[0] > 0.0 {
+            if self.guide.is_none() {
+                let n = GUIDE_SLOTS * GUIDE_STRIDE;
+                self.guide = Some([
+                    new_buffer(&self.device, &vec![0u32; GUIDE_SLOTS])?,
+                    new_buffer(&self.device, &vec![0f32; n])?,
+                    new_buffer(&self.device, &vec![0f32; n])?,
+                ]);
+            }
+            Some(self.pipeline(GUIDE_MODE)?)
+        } else {
+            None
+        };
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
@@ -2335,6 +2373,9 @@ impl Renderer {
                 for (i, b) in self.acc.iter().enumerate() {
                     enc.setBuffer_offset_atIndex(Some(b), 0, 3 + i);
                 }
+                for i in 0..3 {
+                    enc.setBuffer_offset_atIndex(Some(self.guide.as_ref().map_or(&self.ph_dummy, |g| &g[i])), 0, 15 + i);
+                }
                 if let Some((a, src)) = &gh_bufs {
                     enc.setBuffer_offset_atIndex(Some(a), 0, 13);
                     enc.setBuffer_offset_atIndex(Some(src), 0, 14);
@@ -2343,6 +2384,21 @@ impl Renderer {
             for k in 0..n {
                 let mut u = self.uniforms;
                 u.dims[2] = base + s + k;
+                if let Some(gp) = &gd_pipe {
+                    // 最初に表を空にし、サンプルの数が 2 の累乗になるたびに、積んだ分から選ぶ表を作り直す
+                    let i = u.dims[2];
+                    if i == 0 || (i.is_power_of_two() && i <= GUIDE_TRAIN) {
+                        u.gd_i[3] = (i == 0) as u32;
+                        unsafe { enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0) };
+                        enc.setComputePipelineState(gp);
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            MTLSize { width: GUIDE_SLOTS, height: 1, depth: 1 },
+                            MTLSize { width: 32, height: 1, depth: 1 },
+                        );
+                        enc.setComputePipelineState(&pipeline);
+                    }
+                    u.gd_i = [GUIDE_SLOTS as u32 - 1, (i < GUIDE_TRAIN) as u32, (i > 0) as u32, 0];
+                }
                 if let (Some((pp, cp)), Some(ph), Some((_, _, mask))) = (&ph_pipes, &self.photon, &ph_map) {
                     let r2 = ph.r0_2 * ph.shrink[u.dims[2] as usize];
                     let r = r2.sqrt();
@@ -2393,6 +2449,10 @@ impl Renderer {
         if let Some(p) = pending.take() {
             p.waitUntilCompleted();
             check_cb(&p)?;
+        }
+        if let Some(g) = self.guide.as_ref().filter(|_| std::env::var_os("BLENDRT_VERBOSE").is_some()) {
+            let keys = unsafe { std::slice::from_raw_parts(g[0].contents().as_ptr() as *const u32, GUIDE_SLOTS) };
+            eprintln!("向きの学習: 升目 {} / {GUIDE_SLOTS}", keys.iter().filter(|&&k| k != 0).count());
         }
         Ok(())
     }
