@@ -21,6 +21,7 @@ pub mod karakami;
 pub mod night;
 pub mod post;
 pub mod raden;
+pub mod yu;
 pub mod scene;
 pub mod sky;
 mod sky_hosek_data;

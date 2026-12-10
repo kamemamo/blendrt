@@ -188,6 +188,8 @@ pub struct Material {
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
     pub urushi: Option<Urushi>,
+    /// 釉薬（段階 47。アドオンの設定）。螺鈿・透き漆があれば使わない
+    pub yu: Option<Yu>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -380,6 +382,57 @@ impl Default for Nure {
     }
 }
 
+/// 釉薬（段階 47。アドオンの設定）: 素地（元の BSDF の拡散）の上に、光を吸い、散らすガラスの層を掛ける
+#[derive(Clone, Copy, Debug)]
+pub struct Yu {
+    /// 釉の厚さ（mm）、角で薄くなる幅（m。0 = なし）、角に残る割合、流れのむら（厚さの標準偏差の割合）
+    pub thick: f32,
+    pub edge: f32,
+    pub edge_min: f32,
+    pub mura: f32,
+    /// 0 鉄（還元）, 1 銅（酸化）, 2 コバルト, 3 銅（還元。コロイド）と、その濃さ（1/mm）
+    pub metal: u32,
+    pub dense: f32,
+    /// 酸化した鉄の黄み（450 nm での吸収。1/mm）
+    pub yellow: f32,
+    /// 濁り（550 nm での減らした散乱係数。1/mm）と、粒の細かさ（0 泡や結晶〜1 波長よりずっと小さい液滴）
+    pub scatter: f32,
+    pub fine: f32,
+    /// 貫入の間隔（m。0 = なし）、太さ（m）、染まり方
+    pub crack: f32,
+    pub crack_width: f32,
+    pub stain: f32,
+    /// 柚肌（小さなくぼみの深さ。0〜1）
+    pub pit: f32,
+    /// 釉際（オブジェクトの Z。これより下は土見せ。なければ全体に掛ける）、その波の高さ（m）、釉際に溜まる厚さ（割合）
+    pub foot: Option<f32>,
+    pub wave: f32,
+    pub bead: f32,
+}
+
+impl Default for Yu {
+    fn default() -> Self {
+        Yu {
+            thick: 0.6,
+            edge: 0.004,
+            edge_min: 0.35,
+            mura: 0.08,
+            metal: 0,
+            dense: 0.5,
+            yellow: 0.15,
+            scatter: 0.6,
+            fine: 0.0,
+            crack: 0.0,
+            crack_width: 0.00006,
+            stain: 0.7,
+            pit: 0.0,
+            foot: None,
+            wave: 0.001,
+            bead: 0.8,
+        }
+    }
+}
+
 /// 透き漆（段階 46。アドオンの設定）: 下地（元の BSDF の拡散）の上に、飴色に光を吸う漆の層を掛け、その中に金銀の粉を沈める
 #[derive(Clone, Copy, Debug)]
 pub struct Urushi {
@@ -481,7 +534,7 @@ impl Material {
         let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
         let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
         let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
-        self.haku.is_none() && self.raden.is_none() && self.urushi.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+        self.haku.is_none() && self.raden.is_none() && self.urushi.is_none() && self.yu.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
     }
 }
 
@@ -518,7 +571,7 @@ pub const BSDF_TSUCHI: u32 = 1 << 19;
 /// 箔（段階 41）。bit 21-22 に金属の種類
 pub const BSDF_HAKU: u32 = 1 << 20;
 pub const BSDF_HAKU_SHIFT: u32 = 21;
-/// 螺鈿の貝（段階 45）: フラグの空きがないので、箔の金属の種類 3 で表す。透き漆（段階 46）も同じ値で、ita2 の 3 番目が 3 以上なら漆
+/// 螺鈿の貝（段階 45）: フラグの空きがないので、箔の金属の種類 3 で表す。透き漆（段階 46）も同じ値で、ita2 の 3 番目が 3 以上なら漆、6 なら釉薬（段階 47）
 pub const BSDF_RADEN: u32 = BSDF_HAKU | (3 << BSDF_HAKU_SHIFT);
 /// 濡れ（段階 42）。フラグは f32 に入れて運ぶので、ここ（bit 23）が最後
 pub const BSDF_NURE: u32 = 1 << 23;
@@ -619,6 +672,7 @@ impl Default for Material {
             nure: None,
             raden: None,
             urushi: None,
+            yu: None,
             spec_shape: 0,
         }
     }
@@ -763,6 +817,7 @@ impl Material {
             nure: None,
             raden: None,
             urushi: None,
+            yu: None,
             spec_shape: 0,
         }
     }
@@ -3615,6 +3670,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 漆は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿のない不透明な面だけで使えます（下地だけを描きます）", m.name));
         }
     }
+    // 釉薬（段階 47。アドオンの設定。葉にも同じ値を入れる）
+    m.yu = read_yu(ma);
+    if m.yu.is_some() {
+        for l in &mut m.leaves {
+            l.m.yu = m.yu;
+        }
+        if !yu_ok(&m) && !m.leaves.iter().any(|l| yu_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 釉薬は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿・漆のない不透明な面だけで使えます（素地だけを描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3688,9 +3753,62 @@ pub fn urushi_ok(m: &Material) -> bool {
     m.raden.is_none() && raden_ok(m)
 }
 
-/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆でないもの）
-pub fn nure_ok(m: &Material) -> bool {
+/// 釉薬（段階 47）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆でないもの）
+pub fn yu_ok(m: &Material) -> bool {
     m.urushi.is_none() && urushi_ok(m)
+}
+
+/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆・釉薬でないもの）
+pub fn nure_ok(m: &Material) -> bool {
+    m.yu.is_none() && yu_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から釉薬を読む（段階 47）。use_yu が入っていなければ None
+fn read_yu(ma: &View) -> Option<Yu> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Yu::default();
+    let (mut on, mut foot, mut z) = (false, false, 0.01);
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_yu") => on = v != 0.0,
+            Some("yu_thick") => w.thick = f,
+            Some("yu_edge") => w.edge = f,
+            Some("yu_edge_min") => w.edge_min = f,
+            Some("yu_mura") => w.mura = f,
+            Some("yu_metal") => w.metal = (v as i64).clamp(0, 3) as u32,
+            Some("yu_dense") => w.dense = f,
+            Some("yu_yellow") => w.yellow = f,
+            Some("yu_scatter") => w.scatter = f,
+            Some("yu_fine") => w.fine = f,
+            Some("yu_crack") => w.crack = f,
+            Some("yu_crack_width") => w.crack_width = f,
+            Some("yu_stain") => w.stain = f,
+            Some("yu_pit") => w.pit = f,
+            Some("yu_use_foot") => foot = v != 0.0,
+            Some("yu_foot") => z = f,
+            Some("yu_wave") => w.wave = f,
+            Some("yu_bead") => w.bead = f,
+            _ => {}
+        }
+    }
+    w.thick = w.thick.clamp(0.0, 20.0);
+    w.edge = w.edge.max(0.0);
+    w.edge_min = w.edge_min.clamp(0.0, 1.0);
+    w.mura = w.mura.clamp(0.0, 0.5);
+    w.dense = w.dense.clamp(0.0, 100.0);
+    w.yellow = w.yellow.clamp(0.0, 100.0);
+    w.scatter = w.scatter.clamp(0.0, 100.0);
+    w.fine = w.fine.clamp(0.0, 1.0);
+    w.crack = w.crack.max(0.0);
+    w.crack_width = w.crack_width.max(0.0);
+    w.stain = w.stain.clamp(0.0, 1.0);
+    w.pit = w.pit.clamp(0.0, 1.0);
+    w.wave = w.wave.max(0.0);
+    w.bead = w.bead.clamp(0.0, 4.0);
+    w.foot = foot.then_some(z);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から透き漆と蒔絵を読む（段階 46）。use_urushi が入っていなければ None

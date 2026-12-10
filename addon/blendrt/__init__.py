@@ -265,10 +265,28 @@ def render_window(scene, w, h):
 # ---------------------------------------------------------------------------
 
 
+# 釉の調合（釉薬のパネルの「調合」）: 選ぶと下の値をまとめて入れる。値は見た目で合わせたもの
+YU_RECIPE = {
+    "SEIJI": dict(yu_thick=1.1, yu_metal="FE", yu_dense=0.28, yu_yellow=0.15, yu_scatter=1.2, yu_fine=0.0, yu_mura=0.03, yu_edge_min=0.35, yu_pit=0.0, yu_crack=0.011, yu_stain=0.8),
+    "AME": dict(yu_thick=0.5, yu_metal="FE", yu_dense=0.2, yu_yellow=4.0, yu_scatter=0.15, yu_fine=0.0, yu_mura=0.22, yu_edge_min=0.35, yu_pit=0.0, yu_crack=0.0),
+    "TENMOKU": dict(yu_thick=0.8, yu_metal="FE", yu_dense=1.2, yu_yellow=9.0, yu_scatter=0.4, yu_fine=0.0, yu_mura=0.4, yu_edge_min=0.1, yu_pit=0.0, yu_crack=0.0),
+    "ORIBE": dict(yu_thick=0.6, yu_metal="CU", yu_dense=3.0, yu_yellow=1.0, yu_scatter=0.2, yu_fine=0.0, yu_mura=0.25, yu_edge_min=0.35, yu_pit=0.0, yu_crack=0.006, yu_stain=0.5),
+    "RURI": dict(yu_thick=0.5, yu_metal="CO", yu_dense=4.0, yu_yellow=0.1, yu_scatter=0.2, yu_fine=0.0, yu_mura=0.1, yu_edge_min=0.35, yu_pit=0.0, yu_crack=0.0),
+    "SHINSHA": dict(yu_thick=0.9, yu_metal="CU0", yu_dense=5.0, yu_yellow=0.1, yu_scatter=0.15, yu_fine=0.0, yu_mura=0.25, yu_edge_min=0.05, yu_pit=0.0, yu_crack=0.0),
+    "SHINO": dict(yu_thick=1.5, yu_metal="FE", yu_dense=0.0, yu_yellow=0.02, yu_scatter=5.0, yu_fine=0.0, yu_mura=0.22, yu_edge_min=0.06, yu_pit=0.7, yu_crack=0.009, yu_stain=0.5),
+    "KIN": dict(yu_thick=1.4, yu_metal="FE", yu_dense=0.25, yu_yellow=0.15, yu_scatter=1.6, yu_fine=1.0, yu_mura=0.15, yu_edge_min=0.15, yu_pit=0.0, yu_crack=0.0),
+}
+
+
+def _yu_recipe(self, context):
+    for k, v in YU_RECIPE.get(self.yu_recipe, {}).items():
+        setattr(self, k, v)
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -689,6 +707,71 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         default=0.6, min=0.0, max=1.0)
     urushi_kasumi: FloatProperty(
         name="霞", description="粉の濃い所と薄い所を、横に長い雲の形に作る強さ。0 で一様", default=0.0, min=0.0, max=1.0)
+
+    use_yu: BoolProperty(
+        name="釉薬",
+        description="素地（ベースカラー）の上に、光を吸い、散らすガラスの層を掛ける（Cycles にはない）。角で薄く、隅で厚くなって色が変わる。"
+        "面の艶は元のマテリアルのまま。スペクトルで描く設定と一緒に使う",
+        default=False,
+    )
+    yu_recipe: EnumProperty(
+        name="調合",
+        description="選ぶと、よくある釉の値を下の欄に入れる（土見せの設定は変えない）。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("SEIJI", "青磁", "鉄を少し、還元で焼いた青緑。貫入入り"),
+            ("AME", "飴釉", "酸化した鉄の黄褐色"),
+            ("TENMOKU", "天目", "鉄の多い黒い釉。縁と流れの薄い所が茶色に透ける（禾目）"),
+            ("ORIBE", "織部", "酸化した銅の緑"),
+            ("RURI", "瑠璃", "コバルトの青"),
+            ("SHINSHA", "辰砂", "還元した銅の赤。縁で薄くなって白く抜ける"),
+            ("SHINO", "志野", "白く濁った長石の釉。柚肌と、縁に透ける土の色"),
+            ("KIN", "鈞窯", "細かい液滴が青い光を散らす、乳白の青"),
+        ],
+        default="NONE",
+        update=_yu_recipe,
+    )
+    yu_thick: FloatProperty(
+        name="釉の厚さ (mm)", description="平らな所の釉の厚さ。0 でベースカラーのまま", default=0.6, min=0.0, max=20.0, soft_max=3.0, precision=2, step=5)
+    yu_edge: FloatProperty(
+        name="角の幅", description="出っ張った角から、釉が薄くなる範囲（へこんだ隅では厚くなる）。同じオブジェクトの面だけを見る。0 でなし",
+        subtype="DISTANCE", default=0.004, min=0.0, soft_max=0.02, precision=4)
+    yu_edge_min: FloatProperty(name="角に残る釉", description="直角の角の上に残る釉の厚さの割合", default=0.35, min=0.0, max=1.0)
+    yu_mura: FloatProperty(
+        name="流れのむら", description="釉が流れてできる厚さのむら（標準偏差の割合）。オブジェクトの Z に沿って長い", default=0.08, min=0.0, max=0.5)
+    yu_pit: FloatProperty(name="柚肌", description="泡の抜けた跡の、小さな丸いくぼみの深さ", default=0.0, min=0.0, max=1.0)
+    # 番号は .blend に残る値（CLI の scene.rs の read_yu と同じ）
+    yu_metal: EnumProperty(
+        name="色の金属",
+        description="釉に溶けて色を付ける金属。吸収の形は、ガラスの中で測られた図から取った",
+        items=[
+            ("FE", "鉄（還元）", "赤い光を吸う、青緑の色（青磁）", 0),
+            ("CU", "銅（酸化）", "赤い光を吸う、青緑の色。黄みを足すと緑（織部）", 1),
+            ("CO", "コバルト", "黄〜赤の光を強く吸う、青（瑠璃・呉須）", 2),
+            ("CU0", "銅（還元）", "小さな銅の粒が青〜緑の光を吸う、赤（辰砂）", 3),
+        ],
+        default="FE",
+    )
+    yu_dense: FloatProperty(
+        name="色の濃さ (1/mm)", description="厚さ 1 mm あたりの光の吸い方（鉄・銅は波長 700 nm、コバルトは 590 nm、還元した銅は 550 nm での吸収係数）",
+        default=0.5, min=0.0, max=100.0, soft_max=10.0, precision=2)
+    yu_yellow: FloatProperty(
+        name="鉄の黄み (1/mm)", description="酸化した鉄の黄褐色（波長 450 nm での吸収係数）。少しで黄み、4 で飴色、9 で黒に近い茶",
+        default=0.15, min=0.0, max=100.0, soft_max=20.0, precision=2)
+    yu_scatter: FloatProperty(
+        name="濁り (1/mm)", description="泡・結晶・液滴が光を散らす強さ（減らした散乱係数）。0 で透明、3 以上で白く下地が見えにくい",
+        default=0.6, min=0.0, max=100.0, soft_max=10.0, precision=2)
+    yu_fine: FloatProperty(
+        name="粒の細かさ", description="0 は泡や結晶（どの色も同じに散る）、1 は波長よりずっと小さい液滴（青い光ほど強く散る。鈞窯の青）", default=0.0, min=0.0, max=1.0)
+    yu_crack: FloatProperty(
+        name="貫入の間隔", description="釉の面の細かいひびの間隔。0 でなし", subtype="DISTANCE", default=0.0, min=0.0, soft_max=0.03, precision=4)
+    yu_crack_width: FloatProperty(
+        name="貫入の太さ", description="ひびに染み込んだ色の線の太さ", subtype="DISTANCE", default=0.00006, min=0.0, soft_max=0.0005, precision=5)
+    yu_stain: FloatProperty(name="貫入の染まり", description="ひびに茶や墨が染み込んだ濃さ。0 で見えない", default=0.7, min=0.0, max=1.0)
+    yu_use_foot: BoolProperty(name="土見せ", description="下の方に釉を掛けず、素地を見せる", default=False)
+    yu_foot: FloatProperty(name="釉際の高さ", description="釉の終わる高さ（オブジェクトの Z）", subtype="DISTANCE", default=0.01, soft_min=-0.1, soft_max=0.3, precision=4)
+    yu_wave: FloatProperty(name="釉際の波", description="流れた釉の終わりの、高さの揺れ", subtype="DISTANCE", default=0.001, min=0.0, soft_max=0.02, precision=4)
+    yu_bead: FloatProperty(name="釉際の溜まり", description="流れて溜まった釉の厚さ（釉の厚さに対する割合）", default=0.8, min=0.0, max=4.0)
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
     spec_shape: EnumProperty(
@@ -1647,6 +1730,55 @@ class MATERIAL_PT_blendrt_urushi(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_yu(BlendrtPanel, bpy.types.Panel):
+    bl_label = "釉薬（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_yu", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_yu and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi)
+        layout.prop(b, "yu_recipe")
+        col = layout.column(align=True)
+        for k in ("yu_thick", "yu_mura", "yu_pit"):
+            col.prop(b, k)
+        col = layout.column(align=True)
+        col.prop(b, "yu_edge")
+        sub = col.column(align=True)
+        sub.active = b.yu_edge > 0.0
+        sub.prop(b, "yu_edge_min")
+        col = layout.column(align=True)
+        for k in ("yu_metal", "yu_dense", "yu_yellow"):
+            col.prop(b, k)
+        col = layout.column(align=True)
+        col.prop(b, "yu_scatter")
+        col.prop(b, "yu_fine")
+        col = layout.column(align=True)
+        col.prop(b, "yu_crack")
+        sub = col.column(align=True)
+        sub.active = b.yu_crack > 0.0
+        sub.prop(b, "yu_crack_width")
+        sub.prop(b, "yu_stain")
+        layout.prop(b, "yu_use_foot")
+        if b.yu_use_foot:
+            col = layout.column(align=True)
+            for k in ("yu_foot", "yu_wave", "yu_bead"):
+                col.prop(b, k)
+        if not context.scene.blendrt.use_spectral:
+            layout.label(text="「スペクトル」を切っていると、濃い釉の色がずれます", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
     bl_label = "濡れ（Utsuroi）"
     bl_context = "material"
@@ -1664,7 +1796,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         b = context.material.blendrt
-        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi)
+        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi or b.use_yu)
         col = layout.column(align=True)
         col.prop(b, "nure_amount")
         sub = col.column(align=True)
@@ -1679,7 +1811,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         sub = col.column(align=True)
         sub.active = b.nure_puddle < 1.0
         sub.prop(b, "nure_puddle_size")
-        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆とは一緒に使えません）", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆・釉薬とは一緒に使えません）", icon="INFO")
 
 
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
@@ -2228,6 +2360,7 @@ classes = (
     MATERIAL_PT_blendrt_haku,
     MATERIAL_PT_blendrt_raden,
     MATERIAL_PT_blendrt_urushi,
+    MATERIAL_PT_blendrt_yu,
     MATERIAL_PT_blendrt_nure,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,

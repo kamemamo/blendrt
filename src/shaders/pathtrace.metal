@@ -59,6 +59,7 @@ FEATURE(FC_NURE, 28)   // 濡れ（段階 42）
 FEATURE(FC_FLICK, 30)  // 曲がった炎（段階 44）
 FEATURE(FC_RADEN, 31)  // 螺鈿の貝（段階 45）
 FEATURE(FC_URU, 32)    // 透き漆と蒔絵（段階 46）
+FEATURE(FC_YU, 33)     // 釉薬（段階 47）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -755,6 +756,11 @@ inline bool is_raden(uint f) { return FC_RADEN && (f & SF_RADEN) == SF_RADEN; }
 #define SF_URU_METAL 26u
 inline bool is_uru(uint f) { return FC_URU && (f & SF_URU) != 0u; }
 inline bool is_uru_g(uint f) { return FC_URU && (f & SF_URU_G) != 0u; }
+// 釉薬（段階 47）。透き漆と同じく eval_surface で付ける（マテリアルでは ita2.z = 6）。bit 29-30 に色を付ける金属。
+// film_t に釉の厚さ（mm）、film_ior に散乱の波長の指数、T に（金属の濃さ, 濁り, 黄み）（1/mm）を入れる
+#define SF_YU (1u << 28)
+#define SF_YU_METAL 29u
+inline bool is_yu(uint f) { return FC_YU && (f & SF_YU) != 0u; }
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -1659,6 +1665,101 @@ inline float3 uru_eval(thread const BsdfCtx& c, float3 wo, float3 wi, thread flo
     return l > 0.0f ? uru_F(c, hov) * uru_T(c, c.wd * (1.0f / max(to, 1e-3f) + 1.0f / max(ti, 1e-3f))) * l : float3(0.0f);
 }
 
+// ---------------------------------------------------------------------------
+// 釉薬（段階 47）: 光を吸い、散らすガラスの層を、素地（ランバート）の上に掛ける（src/yu.rs）。釉の中の向き μo・μi の間の反射は
+//   π f = R(μo, μi) + T(μo) T(μi) ρ / (1 − ρ S)
+// で、R・T・S を光学的厚さ τ と散乱の割合 ϖ の表で読む。外から見た BSDF は、これに T_F(θo) T_F(θi) / n² を掛ける（T_F は面の透過率）。
+// μi を変えたときの値は、3 つの向きの値の対数を 1/μ の 2 次式で補う（bsdf_setup で 3 つを求めておくので、評価は軽い）
+// ---------------------------------------------------------------------------
+#define TAB_YU (TAB_RADEN_RGB + 49152)            // 値 10 × τ 54 × s 49
+#define YU_N 1.5f
+// 吸収の形（1/mm。380 nm から 10 nm ごと）: 鉄（還元。700 nm で 1）, 鉄（酸化。450 nm で 1）, 銅（700 nm で 1）, コバルト（最大で 1）,
+// 銅のコロイド（550 nm で 1）。ガラスの講義資料の図から読んだ（7 章）
+constant float YU_A[175] = {
+    0.0004f, 4.0552f, 0.0596f, 0.0200f, 3.1695f,
+    0.0007f, 3.3201f, 0.0295f, 0.0112f, 3.0831f,
+    0.0013f, 2.7183f, 0.0351f, 0.0060f, 3.0031f,
+    0.0023f, 2.2255f, 0.0427f, 0.0120f, 2.9387f,
+    0.0039f, 1.8221f, 0.0491f, 0.0240f, 2.8729f,
+    0.0063f, 1.4918f, 0.0544f, 0.0398f, 2.7686f,
+    0.0097f, 1.2214f, 0.0590f, 0.0600f, 2.2315f,
+    0.0145f, 1.0000f, 0.0632f, 0.0840f, 1.8379f,
+    0.0209f, 0.8187f, 0.0665f, 0.1120f, 1.6322f,
+    0.0293f, 0.6703f, 0.0694f, 0.1700f, 1.4756f,
+    0.0401f, 0.5488f, 0.0737f, 0.2500f, 1.3479f,
+    0.0535f, 0.4493f, 0.0823f, 0.3400f, 1.2307f,
+    0.0698f, 0.3679f, 0.0947f, 0.4300f, 1.1416f,
+    0.0894f, 0.3012f, 0.1102f, 0.5200f, 1.0836f,
+    0.1123f, 0.2466f, 0.1298f, 0.6200f, 1.0459f,
+    0.1387f, 0.2019f, 0.1554f, 0.6800f, 1.0271f,
+    0.1687f, 0.1653f, 0.1860f, 0.6400f, 1.0126f,
+    0.2023f, 0.1353f, 0.2211f, 0.5600f, 1.0000f,
+    0.2394f, 0.1108f, 0.2667f, 0.5300f, 0.9575f,
+    0.2800f, 0.0907f, 0.3176f, 0.6100f, 0.8180f,
+    0.3239f, 0.0743f, 0.3719f, 0.8700f, 0.5259f,
+    0.3708f, 0.0608f, 0.4291f, 0.9992f, 0.3117f,
+    0.4205f, 0.0498f, 0.4877f, 0.9800f, 0.2109f,
+    0.4727f, 0.0408f, 0.5458f, 0.9300f, 0.1460f,
+    0.5270f, 0.0334f, 0.6035f, 0.9219f, 0.1054f,
+    0.5833f, 0.0273f, 0.6606f, 0.9400f, 0.0844f,
+    0.6410f, 0.0224f, 0.7158f, 0.9465f, 0.0697f,
+    0.6999f, 0.0183f, 0.7677f, 0.8900f, 0.0591f,
+    0.7596f, 0.0150f, 0.8175f, 0.7700f, 0.0509f,
+    0.8198f, 0.0123f, 0.8658f, 0.5900f, 0.0439f,
+    0.8801f, 0.0101f, 0.9123f, 0.4200f, 0.0381f,
+    0.9403f, 0.0082f, 0.9597f, 0.2600f, 0.0332f,
+    1.0000f, 0.0067f, 1.0000f, 0.1300f, 0.0288f,
+    1.0590f, 0.0055f, 1.0263f, 0.0600f, 0.0253f,
+    1.1171f, 0.0045f, 1.0491f, 0.0400f, 0.0221f};
+// RGB で描くときの、実効の吸収係数
+constant float3 YU_A_RGB[5] = {float3(0.6482f, 0.1747f, 0.0f), float3(0.0f, 0.1460f, 1.0972f), float3(0.7434f, 0.1962f, 0.0413f), float3(1.0174f, 0.6447f, 0.0682f), float3(0.0368f, 0.9372f, 2.0580f)};
+inline float3 yu_abs(float3 lam, uint metal, float dense, float yellow) {
+    uint k = metal == 0u ? 0u : metal + 1u;
+    if (!(FC_SPEC && lam.x > 0.0f)) return dense * YU_A_RGB[k] + yellow * YU_A_RGB[1];
+    float3 a;
+    for (uint i = 0u; i < 3u; i++) {
+        float x = clamp((lam[i] - 380.0f) * 0.1f, 0.0f, 34.0f);
+        uint j = min(uint(x), 33u);
+        a[i] = dense * mix(YU_A[j * 5u + k], YU_A[j * 5u + 5u + k], x - float(j)) + yellow * mix(YU_A[j * 5u + 1u], YU_A[j * 5u + 6u], x - float(j));
+    }
+    return a;
+}
+inline float3 yu_scat(float3 lam, float s, float p) {
+    float3 l = FC_SPEC && lam.x > 0.0f ? lam : float3(610.0f, 545.0f, 455.0f);
+    return p > 0.0f ? s * pow(550.0f / l, p) : float3(s);
+}
+// 1/μ = 1.022851, 1.170820, 1.318790 の 3 点を通る 2 次式の重み
+inline float3 yu_lag(float mu) {
+    float x = 1.0f / max(mu, 0.7f);
+    float3 d = x - float3(1.022851f, 1.170820f, 1.318790f);
+    return float3(d.y * d.z, -2.0f * d.x * d.z, d.x * d.y) * 22.8362f;
+}
+// 3 つの波長について、μi の 3 点での反射（π f。面の透過率を除く）を G[0..2] に入れる。d は厚さ（mm）、rho は素地の、釉の中での反射率
+inline void yu_layer(device const float* tab, float3 sa, float3 ss, float d, float3 rho, float mo, thread float3* G) {
+    float3 L = yu_lag(mo);
+    device const float* T = tab + TAB_YU;
+    for (uint i = 0u; i < 3u; i++) {
+        float st = sa[i] + ss[i], tau = st * d;
+        // 行 0 は τ = 0、行 k は 2^(−6 + (k − 1) / 4)。行の間は τ について線形
+        float k = tau < 0.015625f ? 0.0f : min(floor(4.0f * (log2(tau) + 6.0f)) + 1.0f, 52.0f);
+        float t0 = k < 0.5f ? 0.0f : exp2(-6.0f + 0.25f * (k - 1.0f)), t1 = exp2(-6.0f + 0.25f * k);
+        float fx = saturate((tau - t0) / (t1 - t0));
+        float y = st > 0.0f ? sqrt(saturate(sa[i] / st)) * 48.0f : 0.0f, j = min(floor(y), 47.0f), fy = y - j;
+        device const float* a = T + (uint(j) * 54u + uint(k)) * 10u;
+        float v[10];
+        for (uint q = 0u; q < 10u; q++) v[q] = mix(mix(a[q], a[10u + q], fx), mix(a[540u + q], a[550u + q], fx), fy);
+        float To = exp(L.x * v[6] + L.y * v[7] + L.z * v[8]) * rho[i] / (1.0f - rho[i] * v[9]);
+        G[0][i] = max(L.x * v[0] + L.y * v[1] + L.z * v[2], 0.0f) + To * exp(v[6]);
+        G[1][i] = max(L.x * v[1] + L.y * v[3] + L.z * v[4], 0.0f) + To * exp(v[7]);
+        G[2][i] = max(L.x * v[2] + L.y * v[4] + L.z * v[5], 0.0f) + To * exp(v[8]);
+    }
+}
+// 素地の色（釉のないときに見える色）→ 釉の中での反射率
+inline float3 yu_body(float3 base) {
+    float3 b = saturate(base);
+    return b / (0.4037f + 0.5963f * b);
+}
+
 // --- 濡れ（段階 42）---
 #define NURE_IOR 1.333f
 #define NURE_K 0.209f      // 粒（屈折率 1.5）のまわりが空気から水に変わったときの、1 − g の比（幾何光学。g 0.650 → 0.927）
@@ -1786,7 +1887,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     }
     if (FC_ITA && (sf.flags & SF_ITA) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
     if (FC_NURE && (sf.flags & SF_NURE) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
-    if (is_raden(sf.flags) || is_uru(sf.flags)) { c.film_t = 0.0f; c.film_ior = 0.0f; }
+    if (is_raden(sf.flags) || is_uru(sf.flags) || is_yu(sf.flags)) { c.film_t = 0.0f; c.film_ior = 0.0f; }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -1930,7 +2031,19 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         }
     }
 
+    float3 yG[3];
+    if (is_yu(sf.flags)) {
+        // 釉薬（段階 47）: 素地と釉の中の散乱は yG（光の来る向きの分は bsdf_eval で掛ける）、面の反射は元のスペキュラーのまま
+        float to = sqrt(1.0f - (1.0f - nov * nov) / (YU_N * YU_N));
+        yu_layer(tab, yu_abs(lam, (sf.flags >> SF_YU_METAL) & 3u, sf.T.x, sf.T.z), yu_scat(lam, sf.T.y, sf.film_ior), sf.film_t, yu_body(sf.base), to, yG);
+        float k = wd * (1.0f - fresnel_dielectric(nov, YU_N)) / (YU_N * YU_N);
+        c.w[L_DIFFUSE] = 0.0f;
+        wet = k * yG[1];
+        for (uint i = 0u; i < 3u; i++) yG[i] = log(max(k * yG[i], 1e-12f));
+    }
+
     float pd = c.w[L_DIFFUSE] * max(luminance(sf.base) + lum_dt, 0.05f);
+    if (is_yu(sf.flags)) pd += max(luminance(wet), 0.02f);
     if (is_uru(sf.flags) && !is_uru_g(sf.flags)) pd += max(luminance(wet), 0.02f);
     if (FC_NURE && (sf.flags & SF_NURE) != 0u && sf.film_t > 0.0f) pd += max(luminance(wet), 0.02f * sf.film_t);
     float ps = c.w[L_SPEC] * max(fs, 0.02f);
@@ -1967,6 +2080,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         float pf = (1.0f - fs) * luminance(R);
         c.mp = clamp(pf / (pf + sum), 0.1f, 0.9f);
     }
+    if (is_yu(sf.flags)) { c.mT = yG[0]; c.glass_w = yG[1]; c.on_ms = yG[2]; }   // 不透明な面なので、どれも空いている
     if (is_uru(sf.flags)) {
         c.glass_w = uru_a;          // 不透明な面なので、ガラスの重みの場所が空いている
         c.wd = sf.film_t;
@@ -2289,6 +2403,11 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
                 f += gd * nl * c.w[L_DIFFUSE] * sf.base * INV_PI;
             }
             if (nure && sf.film_t > 0.0f) f += gd * nl * INV_PI * c.mT * (1.0f - fresnel_dielectric(max(dot(c.n, wi_w), 0.0f), NURE_IOR));
+            if (is_yu(sf.flags)) {
+                float ci = max(dot(c.n, wi_w), 0.0f);
+                float3 L = yu_lag(sqrt(1.0f - (1.0f - ci * ci) / (YU_N * YU_N)));
+                f += gd * nl * INV_PI * (1.0f - fresnel_dielectric(ci, YU_N)) * exp(L.x * c.mT + L.y * c.glass_w + L.z * c.on_ms);
+            }
             if (is_uru(sf.flags)) {
                 float ti, ci = max(dot(c.n, wi_w), 0.0f);
                 ita_in(c, wi_w, ci, ti);
@@ -3269,7 +3388,107 @@ inline void uru_surface(thread Surf& sf, thread Hit& h, float2 p, uint seed, flo
     uru_grain(sf, h, metal, bz, bs, eu, ev);
 }
 
-#define TAB_NURE (TAB_RADEN_RGB + 49152)
+// --- 釉薬（段階 47） ---
+inline float yu_noise(float3 p) { return 2.4f * (0.85f * perlin_3d(p.x, p.y, p.z) + 0.5f * perlin_3d(p.x * 2.7f + 3.1f, p.y * 2.7f - 1.7f, p.z * 2.7f + 5.3f)); }
+// 釉際の高さ（オブジェクトの Z）
+inline float yu_line(float3 q, float4 ft, float seed) { return ft.x + ft.y * yu_noise(float3(q.xy * 38.0f, seed)); }
+// 柚肌: 泡の抜けた跡の、小さな丸いくぼみ（径 0.7〜1.8 mm）
+inline float yu_pit(float3 q, uint seed) {
+    float3 a = q / 0.0022f, c = floor(a - 0.5f);
+    float s = 0.0f;
+    for (uint i = 0u; i < 8u; i++) {
+        float3 ci = c + float3(i & 1u, (i >> 1u) & 1u, i >> 2u);
+        float4 r = hash4(hash_u(hash_cell(ci.xy, seed ^ 0x51ed270bu) ^ uint(int(ci.z)) * 0xcb1ab31fu));
+        float3 d = ci + 0.25f + 0.5f * r.xyz - a;
+        float R = r.w < 0.35f ? 0.0f : 0.16f + 0.26f * (r.w - 0.35f) / 0.65f, x = dot(d, d) / max(R * R, 1e-6f);
+        if (x < 1.0f) s = max(s, sqr(1.0f - x) * (R / 0.42f));
+    }
+    return s;
+}
+// 場所ごとの釉の厚さの割合: 縦に長い流れのむらと、柚肌のくぼみと、釉際の溜まり（先は丸く終わる）
+inline float yu_rel(float3 q, float mura, float pit, float4 ft, float seed) {
+    float r = 1.0f;
+    if (mura > 0.0f) r = max(1.0f + mura * yu_noise(float3(q.xy * 130.0f, q.z * 11.0f + seed)), 0.15f);
+    if (pit > 0.0f) r *= 1.0f - 0.8f * pit * yu_pit(q, uint(seed));
+    if (ft.x > -1e29f) {
+        float z = q.z - yu_line(q, ft, seed);
+        if (z <= 0.0f) return 0.0f;
+        r = (r + ft.z * exp(-z / 0.0035f)) * sqrt(saturate(z / 0.0012f) * (2.0f - saturate(z / 0.0012f)));
+    }
+    return r;
+}
+// 貫入の升（3 次元のボロノイ）: a のある升の乱数。edge には、一番近い境目までの距離（面 n の上で測る。升の大きさを 1 とした値）
+inline uint yu_cell(float3 a, uint seed, float3 n, thread float& edge, bool want) {
+    float3 c = floor(a), best = 0.0f;
+    float bd = 1e9f;
+    uint id = 0u;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float3 ci = c + float3(x, y, z);
+        uint h = hash_u(hash_cell(ci.xy, seed) ^ uint(int(ci.z)) * 0xcb1ab31fu);
+        float3 r = ci + 0.1f + 0.8f * hash4(h).xyz - a;
+        float d = dot(r, r);
+        if (d < bd) { bd = d; best = r; id = h; }
+    }
+    if (!want) return id;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float3 ci = c + float3(x, y, z);
+        uint h = hash_u(hash_cell(ci.xy, seed) ^ uint(int(ci.z)) * 0xcb1ab31fu);
+        if (h == id) continue;
+        float3 r = ci + 0.1f + 0.8f * hash4(h).xyz - a, m = normalize(r - best);
+        float s = dot(m, n);
+        edge = min(edge, dot(0.5f * (r + best), m) / sqrt(max(1.0f - s * s, 1e-4f)));
+    }
+    return id;
+}
+// 大きな割れの升と、その中をさらに割る小さな升。小さな割れは大きな割れの所で止まり、丁字に突き当たる
+inline uint yu_crack(float3 q, float size, uint seed, float3 n, thread float& edge, bool want) {
+    float3 a = q / size;
+    a += 0.22f * float3(perlin_3d(a.x * 1.3f, a.y * 1.3f, a.z * 1.3f), perlin_3d(a.x * 1.3f + 7.7f, a.y * 1.3f, a.z * 1.3f), perlin_3d(a.x * 1.3f, a.y * 1.3f + 9.1f, a.z * 1.3f));
+    float e1 = 1e9f, e2 = 1e9f;
+    uint h = yu_cell(a / 2.6f, seed, n, e1, want);
+    uint k = yu_cell(a, h, n, e2, want);
+    edge = min(e1 * 2.6f, e2) * size;
+    return k;
+}
+// q・n はオブジェクトの座標、th は角で薄くなる割合、q2 は視線が素地に届く点（厚さ 1 mm あたりのずれ）
+inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 n, float3 dq, uint seed, float4 g1, float4 g2, float4 g3, float4 ft, float pit, float th) {
+    sf.flags &= ~(SF_RADEN | SF_GLOSSY_ANISO);
+    sf.trans = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
+    sf.aniso = 0.0f; sf.aniso_rot = 0.0f; sf.film_t = 0.0f; sf.film_ior = 0.0f;
+    float sd = float(seed & 255u);
+    float r0 = yu_rel(q, g1.w, pit, ft, sd);
+    if (r0 <= 0.0f) {
+        // 土見せ: 釉のない素地。焼き締まった土の、つやのない面
+        sf.alpha_r = 0.6f;
+        return;
+    }
+    float d = g1.x * th * r0;
+    // 厚さの勾配だけ、釉の面が傾く。溶けた釉は表面張力で平らになるので、流れのむらは 3 割だけ形に出るとみなす（残りは色だけ）
+    if (g1.w > 0.0f || pit > 0.0f || ft.x > -1e29f) {
+        const float e = 0.0002f, mu = 0.3f * g1.w;
+        float3 g = float3(yu_rel(q + float3(e, 0.0f, 0.0f), mu, pit, ft, sd), yu_rel(q + float3(0.0f, e, 0.0f), mu, pit, ft, sd), yu_rel(q + float3(0.0f, 0.0f, e), mu, pit, ft, sd)) - yu_rel(q, mu, pit, ft, sd);
+        g *= g1.x * th * 0.001f / e;
+        g -= n * dot(g, n);
+        float l = length(g);
+        if (l > 0.0f) h.ns = normalize(h.ns - normalize(obj_dir(O, g)) * min(l, 1.2f));
+    }
+    float scat = g2.y;
+    if (g3.x > 0.0f && g3.z > 0.0f) {
+        float edge = 1e9f, e2 = 0.0f;
+        uint a = yu_crack(q, g3.x, seed, n, edge, true);
+        float s = 0.0f;
+        if (edge < 0.5f * g3.y) s = g3.z;                                       // 面の上の割れ目
+        else if (edge < 2.5f * d * 0.001f && yu_crack(q + dq * d, g3.x, seed, n, e2, false) != a) s = 0.35f * g3.z;     // 視線が割れの面を横切る
+        sf.base *= mix(float3(1.0f), float3(0.07f, 0.04f, 0.025f), s);
+        scat *= 1.0f - 0.9f * s;
+    }
+    sf.film_t = d;
+    sf.film_ior = g2.w;
+    sf.T = float3(g2.x, scat, ft.w);
+    sf.flags |= SF_YU | (uint(g3.w) << SF_YU_METAL);
+}
+
+#define TAB_NURE (TAB_YU + 26460)
 #define NURE_N 1024
 inline float2 nure_tile(device const float* T, float2 p) {
     float2 g = fract(p / T[0]) * float(NURE_N);
@@ -3450,7 +3669,19 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             tsuchi_surface(sf, h, p, normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2);
         }
     }
-    if (FC_URU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 2.5f) {
+    if (FC_YU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 5.5f) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 n = dot(wo, h.ng) >= 0.0f ? h.ng : -h.ng, q = obj_point(O, h.p);
+        // 角では釉が流れて薄くなり、へこんだ隅では溜まる（漆と同じ測り方）
+        float th = 1.0f;
+        if (m.ita.y > 0.0f) th = clamp(1.0f - 2.0f * nd_convex(tr, s, h, n, m.ita.y) * (1.0f - m.ita.z), m.ita.z, 2.0f);
+        float3 w = (wo - n * dot(n, wo)) / YU_N;
+        w *= -0.001f / sqrt(max(1.0f - dot(w, w), 0.1f));
+        yu_surface(sf, h, O, q, normalize(obj_normal(O, h.ng)), obj_point(O, h.p + w) - q, hash_u(as_type<uint>(O.gmul.w)), m.ita, m.ita2, m.ita3, m.kara, m.kara2.x, th);
+    } else if (FC_URU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 2.5f) {
         device const GMaterial& m = s.mats[h.leaf];
         device const GInstance& I = s.insts[h.inst];
         device const GMesh& M = s.meshes[I.info.x];
@@ -3680,6 +3911,12 @@ inline float3 surf_albedo(Surf sf) {
         // 螺鈿: 垂直に見たときの層の色のめやす（デノイザーが片の境目と色のむらを残せるように）
         float3 k = cos(2.0f * PI * 3.31f * sf.film_t / float3(610.0f, 545.0f, 455.0f)) * 0.5f + 0.5f;
         return saturate(sf.base + 0.5f * k * k);
+    }
+    if (is_yu(sf.flags)) {
+        // 釉薬: クベルカ・ムンクの式のめやす
+        float3 S = 0.75f * yu_scat(0.0f, sf.T.y, sf.film_ior) + 1e-4f, a = 1.0f + 2.0f * yu_abs(0.0f, (sf.flags >> SF_YU_METAL) & 3u, sf.T.x, sf.T.z) / S;
+        float3 b = sqrt(max(a * a - 1.0f, 1e-6f)), k = b / tanh(min(b * S * sf.film_t, 20.0f) + 1e-5f), r = saturate(sf.base);
+        return saturate((1.0f - r * (a - k)) / (a - r + k));
     }
     if (is_uru(sf.flags)) {
         if (is_uru_g(sf.flags)) return URU_F0[min((sf.flags >> SF_URU_METAL) & 3u, 2u)] * uru_rgb(2.0f * sf.film_t);

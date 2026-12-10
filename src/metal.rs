@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, raden_ok, urushi_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -180,7 +180,9 @@ struct GMaterial {
     /// 螺鈿（段階 45。BSDF_RADEN のとき）: 1 周期の厚さ（nm）, 場所のちがい, うねり, うねりの大きさ（m） | GGX の α, ばらつきの表の番号,
     /// 0 全面 1 割貝 2 微塵貝, 地の白さ | 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ。
     /// 透き漆（段階 46。BSDF_RADEN で ita[1][2] が 3 以上）: 厚さ × 濃さ（µm）, 角の幅（m）, 角に残る割合, むら | 粒の大きさ（m）, 傾き,
-    /// 3 粉なし 4 丸粉 5 梨地粉, 覆う割合 | 研ぎ出し, 霞, 金属, 濃さ
+    /// 3 粉なし 4 丸粉 5 梨地粉, 覆う割合 | 研ぎ出し, 霞, 金属, 濃さ。
+    /// 釉薬（段階 47。ita[1][2] が 6）: 厚さ（mm）, 角の幅（m）, 角に残る割合, むら | 濃さ, 濁り（1/mm）, 6, 散乱の波長の指数 |
+    /// 貫入の間隔（m）, 太さ（m）, 染まり方, 金属。kara = 釉際の Z, 波（m）, 溜まり, 黄み（1/mm）。kara2 = 柚肌
     ita: [[f32; 4]; 3],
 }
 
@@ -420,7 +422,8 @@ const FC_GUIDE: u64 = 1 << 29; // 光の来る向きの学習（段階 43）
 const FC_FLICK: u64 = 1 << 30; // 曲がった炎（段階 44）
 const FC_RADEN: u64 = 1 << 31; // 螺鈿の貝（段階 45）
 const FC_URU: u64 = 1 << 32; // 透き漆と蒔絵（段階 46）
-const FC_COUNT: usize = 33;
+const FC_YU: u64 = 1 << 33; // 釉薬（段階 47）
+const FC_COUNT: usize = 34;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -518,7 +521,9 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
                 f |= FC_ITA;
             }
             if m.aniso[2] as u32 & BSDF_RADEN == BSDF_RADEN {
-                if m.ita[1][2] > 2.5 {
+                if m.ita[1][2] > 5.5 {
+                    f |= FC_YU;
+                } else if m.ita[1][2] > 2.5 {
                     // 研ぎ出した丸粉は箔と同じ金属の面になる
                     f |= FC_URU | if m.ita[1][2] == 4.0 { FC_HAKU } else { 0 };
                 } else {
@@ -1277,9 +1282,9 @@ impl Renderer {
         // 濡れ（段階 42）: 使うマテリアルがあれば、さらに後ろに雨の波紋の表を足す（雨が変わったら作り直す）
         let nure = sc.materials.iter().any(|m| m.nure.is_some());
         let rain = if nure { sc.world.rain } else { None };
-        // 螺鈿の表（段階 45）も、唐紙の表と一緒に足す
-        if (!self.kara_tab && (nure || sc.materials.iter().any(|m| m.raden.is_some() || m.leaves.iter().any(|l| l.m.raden.is_some())) || sc.materials.iter().any(|m| m.karakami.is_some()))) || (nure && self.nure_tab != Some(rain)) {
-            let mut t = [crate::bsdf_tables::all(), crate::karakami::table(), crate::raden::table()].concat();
+        // 螺鈿の表（段階 45）と釉薬の表（段階 47）も、唐紙の表と一緒に足す
+        if (!self.kara_tab && (nure || sc.materials.iter().any(|m| m.raden.is_some() || m.yu.is_some() || m.leaves.iter().any(|l| l.m.raden.is_some() || l.m.yu.is_some())) || sc.materials.iter().any(|m| m.karakami.is_some()))) || (nure && self.nure_tab != Some(rain)) {
+            let mut t = [crate::bsdf_tables::all(), crate::karakami::table(), crate::raden::table(), crate::yu::table()].concat();
             if nure {
                 t.extend(crate::ame::table(rain));
                 self.nure_tab = Some(rain);
@@ -3440,6 +3445,14 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         let alpha = (std::f32::consts::SQRT_2 * g.spread.tan()).clamp(1e-3, 1.0);
         let thr = if g.wear > 0.0 { crate::karakami::quantile(1.0 - g.wear as f64) as f32 } else { 1e9 };
         ita = [[g.size, g.ashi, alpha, g.wrinkle.tan()], [thr, g.mura, g.pattern as f32, g.amount], [g.piece, g.noge, g.kasumi, 0.0]];
+    }
+    // 釉薬（段階 47）
+    if let Some(g) = m.yu.filter(|_| yu_ok(m)) {
+        bsdf_flags |= BSDF_RADEN;
+        flags |= 4;
+        ita = [[g.thick, g.edge, g.edge_min, g.mura], [g.dense, g.scatter, 6.0, 4.0 * g.fine], [g.crack, g.crack_width, g.stain, g.metal as f32]];
+        kara = [g.foot.unwrap_or(-1e30), g.wave, g.bead, g.yellow];
+        kara2 = [g.pit, 0.0, 0.0, 0.0];
     }
     // 透き漆と蒔絵（段階 46）
     if let Some(g) = m.urushi.filter(|_| urushi_ok(m)) {

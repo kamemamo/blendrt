@@ -25,14 +25,15 @@
 # アニメーション用に 24 fps で 96 フレーム（4 秒）にしてある。既定の出力は shoin_shokudai.blend
 # 段階 45: raden を付けると、朝の障子のそばの畳に、桜と流水の螺鈿の手箱（blendrt の「螺鈿」）を置く。既定の出力は shoin_raden.blend
 # 段階 46: makie を付けると、同じ場所に、溜塗の角盆と、芒に月の蒔絵の棗（blendrt の「漆」）を置く。既定の出力は shoin_makie.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie]]
+# 段階 47: chawan を付けると、同じ盆に、棗と、抹茶の入った志野の茶碗（blendrt の「釉薬」）を置く（盆略点前）。既定の出力は shoin_chawan.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -42,13 +43,14 @@ karakami = "karakami" in args
 hiroen = "hiroen" in args
 shokudai = "shokudai" in args
 raden = "raden" in args
-makie = "makie" in args
+chawan = "chawan" in args
+makie = "makie" in args or chawan
 kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie")]
-out_path = args[0] if args else os.path.join(here, "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan")]
+out_path = args[0] if args else os.path.join(here, "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 sozai = hiroen or kinbyobu or amaagari      # 段階 40 からの素材を使う場面
@@ -777,7 +779,7 @@ def tebako(x, y, z0, rot):
             s, j = e, j + 1
 
 
-def makie_natsume(x, y, z0, rot):
+def makie_natsume(x, y, z0, rot, at_xy=(0.004, -0.002), turn=0.0):
     """溜塗の角盆（22 cm 角）と、芒に月の蒔絵の棗（径 6.9 cm、高さ 6.9 cm）。蒔絵の葉 1 枚・穂 1 本ごとに、棗の面に沿う薄い面を貼る"""
     from mathutils.geometry import delaunay_2d_cdt
     rnd = random.Random(46)
@@ -836,7 +838,7 @@ def makie_natsume(x, y, z0, rot):
         d = g(i).lerp(g(i + 1), u)
         return P[i].lerp(P[i + 1], u), Vector((d.y, -d.x)).normalized()
     s_of = lambda z: next(S[i] for i in range(len(P)) if P[i].y >= z and P[i].x > 0.02)
-    MN = M @ Matrix.Translation((0.004, -0.002, 0.0056))
+    MN = M @ Matrix.Translation((*at_xy, 0.0056)) @ Matrix.Rotation(turn, 4, "Z")
     roiro = principled("RoiroNatsume", KURO, 0.08)
     seam, seg = s_of(0.0420), 128
     ss = [s for s in S if abs(s - seam) > 0.0006]
@@ -911,6 +913,78 @@ def makie_natsume(x, y, z0, rot):
         patch(f"Tsuyu{i}", [(u + r * math.cos(2 * math.pi * k / 16), s + r * math.sin(2 * math.pi * k / 16)) for k in range(16)], tsuyu, lift=0.00007, step=0.0005)
 
 
+def shino_chawan(x, y, z0, rot):
+    """志野の茶碗（径 12 cm、高さ 8 cm の半筒形）に抹茶。鉄の多い赤い土に、白く濁った長石の釉を厚く掛けたもの。縁では釉が薄く、土の色が透ける"""
+    m = principled("Shino", (0.62, 0.30, 0.15), 0.10)
+    m.node_tree.nodes["Principled BSDF"].inputs["IOR"].default_value = 1.5
+    blendrt(m, use_yu=True, yu_thick=1.5, yu_metal=0, yu_dense=0.0, yu_yellow=0.02, yu_scatter=5.0, yu_mura=0.22, yu_pit=0.7, yu_edge=0.005, yu_edge_min=0.06,
+            yu_crack=0.009, yu_crack_width=0.00005, yu_stain=0.5, yu_use_foot=True, yu_foot=0.0115, yu_wave=0.0025, yu_bead=0.9)
+    key = [(0.0, 0.005), (0.019, 0.005), (0.0225, 0.0042), (0.0235, 0.0), (0.0278, 0.0), (0.0288, 0.0012), (0.0292, 0.0075), (0.036, 0.0100), (0.0490, 0.0150),
+           (0.0570, 0.0245), (0.0590, 0.0400), (0.0585, 0.0600), (0.0597, 0.0770), (0.0588, 0.0797), (0.0568, 0.0797), (0.0548, 0.0770), (0.0530, 0.0600), (0.0530, 0.0400),
+           (0.0500, 0.0260), (0.0410, 0.0170), (0.0220, 0.0130), (0.0, 0.0120)]
+    P = []
+    for i in range(len(key) - 1):
+        p0, p1, p2, p3 = (Vector(key[min(max(i + j, 0), len(key) - 1)]) for j in (-1, 0, 1, 2))
+        l1 = (p2 - p1).length
+        t1 = (p2 - p0) / max((p2 - p0).length, 1e-9) * min(l1, 1.2 * (p1 - p0).length if i else l1)
+        t2 = (p3 - p1) / max((p3 - p1).length, 1e-9) * min(l1, 1.2 * (p3 - p2).length if i < len(key) - 2 else l1)
+        P += [p1 * (2 * u**3 - 3 * u**2 + 1) + t1 * (u**3 - 2 * u**2 + u) + p2 * (3 * u**2 - 2 * u**3) + t2 * (u**3 - u**2) for u in (k / 8 for k in range(8))]
+    P.append(Vector(key[-1]))
+    rnd, seg = random.Random(47), 192
+    ph = [(rnd.uniform(0, 6.28), rnd.uniform(0, 6.28), k, 0.011 / k) for k in (2, 3, 5, 7)]      # 手で作った歪み
+    def at(px, pz, a):
+        w = pz / 0.08
+        r = px * (1 + w * sum(q * math.cos(n * a + b + c * w) for b, c, n, q in ph))
+        return (r * math.cos(a), r * math.sin(a), pz + 0.0018 * w * w * (math.cos(2 * a + ph[0][1]) + 0.5 * math.cos(3 * a + ph[1][0])))
+    M = Matrix.Translation((x, y, z0)) @ Matrix.Rotation(rot, 4, "Z")
+    def add(name, v, f, mat):
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(v, [], f)
+        me.materials.append(mat)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        o = bpy.data.objects.new(name, me)
+        o.matrix_world = M
+        sc.collection.objects.link(o)
+    A = [2 * math.pi * k / seg for k in range(seg)]
+    n = len(P) - 2
+    v = [at(p.x, p.y, a) for p in P[1:-1] for a in A] + [(0, 0, P[0].y), (0, 0, P[-1].y)]
+    f = [(i * seg + k, i * seg + (k + 1) % seg, (i + 1) * seg + (k + 1) % seg, (i + 1) * seg + k) for i in range(n - 1) for k in range(seg)]
+    f += [(n * seg, (k + 1) % seg, k) for k in range(seg)] + [(n * seg + 1, (n - 1) * seg + k, (n - 1) * seg + (k + 1) % seg) for k in range(seg)]
+    add("ShinoChawan", v, f, m)
+    # 抹茶: 点てた泡の、細かいでこぼこの面。縁は茶碗の中に少しめり込ませる
+    ma = principled("Matcha", (0.26, 0.36, 0.055), 0.55)
+    nt = ma.node_tree
+    tc, no, vo, mx, bu = (nt.nodes.new(k) for k in ("ShaderNodeTexCoord", "ShaderNodeTexNoise", "ShaderNodeTexVoronoi", "ShaderNodeMath", "ShaderNodeBump"))
+    no.inputs["Scale"].default_value, no.inputs["Detail"].default_value = 260.0, 4.0
+    vo.inputs["Scale"].default_value = 900.0
+    mx.operation = "MULTIPLY_ADD"
+    mx.inputs[1].default_value = 0.35
+    bu.inputs["Strength"].default_value, bu.inputs["Distance"].default_value = 0.9, 0.0008
+    nt.links.new(tc.outputs["Object"], no.inputs["Vector"])
+    nt.links.new(tc.outputs["Object"], vo.inputs["Vector"])
+    nt.links.new(vo.outputs["Distance"], mx.inputs[0])
+    nt.links.new(no.outputs[0], mx.inputs[2])
+    nt.links.new(mx.outputs[0], bu.inputs["Height"])
+    nt.links.new(bu.outputs["Normal"], nt.nodes["Principled BSDF"].inputs["Normal"])
+    # 泡の濃淡
+    big, ramp = nt.nodes.new("ShaderNodeTexNoise"), nt.nodes.new("ShaderNodeValToRGB")
+    big.inputs["Scale"].default_value, big.inputs["Detail"].default_value, big.inputs["Distortion"].default_value = 55.0, 8.0, 1.2
+    ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[1].position = 0.38, 0.66
+    ramp.color_ramp.elements[0].color, ramp.color_ramp.elements[1].color = (0.17, 0.27, 0.03, 1), (0.38, 0.47, 0.13, 1)
+    nt.links.new(tc.outputs["Object"], big.inputs["Vector"])
+    nt.links.new(big.outputs[0], ramp.inputs[0])
+    nt.links.new(ramp.outputs[0], nt.nodes["Principled BSDF"].inputs["Base Color"])
+    h = 0.044
+    R = [at(0.0536, h, a) for a in A]
+    v, f = [(0, 0, h)], []
+    for j in range(1, 25):
+        u = j / 24
+        v += [(q[0] * u, q[1] * u, h + 0.0012 * max(u - 0.9, 0) / 0.1 * max(u - 0.9, 0) / 0.1) for q in R]      # 縁は表面張力で少し上がる
+    f = [(0, 1 + k, 1 + (k + 1) % seg) for k in range(seg)]
+    f += [(1 + (j - 1) * seg + k, 1 + j * seg + k, 1 + j * seg + (k + 1) % seg, 1 + (j - 1) * seg + (k + 1) % seg) for j in range(1, 24) for k in range(seg)]
+    add("Matcha", v, f, ma)
+
+
 def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
     """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
     おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
@@ -943,7 +1017,13 @@ def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
 
 
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
-if makie:
+if chawan:
+    # 盆の上に、棗と茶碗（盆略点前）。盆の向きはカメラに少し斜め
+    r = math.radians(28.0)
+    makie_natsume(2.95, 3.05, 0.055, r, (-0.056, 0.052), math.radians(-97.0) - r)
+    d = Matrix.Rotation(r, 4, "Z") @ Vector((0.034, -0.034, 0.0))
+    shino_chawan(2.95 + d.x, 3.05 + d.y, 0.0606, math.radians(40.0))
+elif makie:
     makie_natsume(2.95, 3.05, 0.055, math.radians(-97.0))
 elif raden:
     tebako(2.95, 3.05, 0.055, math.radians(62.0))
@@ -1022,6 +1102,10 @@ if makie:
     cam.lens = 78.0
     co.location = (2.70, 2.56, 0.33)
     look = Vector((2.952, 3.04, 0.084))
+if chawan:
+    cam.lens = 66.0
+    co.location = (2.68, 2.56, 0.40)
+    look = Vector((2.952, 3.035, 0.090))
 if raden:
     # 手箱の前に座って、障子の方を見る
     cam.lens = 47.0
