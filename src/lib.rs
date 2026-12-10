@@ -20,6 +20,7 @@ pub mod mikktspace;
 pub mod karakami;
 pub mod night;
 pub mod post;
+pub mod raden;
 pub mod scene;
 pub mod sky;
 mod sky_hosek_data;

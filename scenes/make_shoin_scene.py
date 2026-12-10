@@ -23,14 +23,15 @@
 # 水たまりに、軒や木から落ちるしずくの波紋を立てる（ワールドの「雨」）。既定の出力は shoin_amaagari.blend
 # 段階 44: shokudai を付けると、金屏風の前に和ろうそくの燭台を 1 本立て、はだかの炎をゆらす（blendrt の炎の「ゆらぎ」）。
 # アニメーション用に 24 fps で 96 フレーム（4 秒）にしてある。既定の出力は shoin_shokudai.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai]]
+# 段階 45: raden を付けると、朝の障子のそばの畳に、桜と流水の螺鈿の手箱（blendrt の「螺鈿」）を置く。既定の出力は shoin_raden.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -39,12 +40,13 @@ args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 karakami = "karakami" in args
 hiroen = "hiroen" in args
 shokudai = "shokudai" in args
+raden = "raden" in args
 kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai")]
-out_path = args[0] if args else os.path.join(here, "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden")]
+out_path = args[0] if args else os.path.join(here, "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 sozai = hiroen or kinbyobu or amaagari      # 段階 40 からの素材を使う場面
@@ -665,6 +667,114 @@ def shokudai_at(x, y, z0):
     sc.collection.objects.link(o)
 
 
+def tebako(x, y, z0, rot):
+    """手箱: 黒漆の箱（26 × 20 × 12 cm、蓋は 8 mm の甲盛り）に、桜と流水の螺鈿。花びら 1 枚・流水の切貝 1 片ごとに別のオブジェクトに
+    するので、貝の向きと色が片ごとに変わる。側面には微塵貝を撒く"""
+    from mathutils.geometry import delaunay_2d_cdt
+    A, B, HB, DOME, RC = 0.13, 0.10, 0.12, 0.008, 0.018       # 半分の幅, 半分の奥行き, 高さ, 甲盛り, 角の丸み
+    rnd = random.Random(45)
+    urushi = principled("Roiro", (0.0045, 0.0035, 0.003), 0.10)
+    mijin = principled("RoiroMijin", (0.0045, 0.0035, 0.003), 0.10)
+    blendrt(mijin, use_raden=True, raden_pattern=2, raden_period=350.0, raden_var=0.07, raden_piece=0.0016, raden_amount=0.10, raden_wave=math.radians(7.0))
+    def kai(name, period, wave=5.0, body=0.12):
+        m = principled(name, (0.0045, 0.0035, 0.003), 0.10)
+        blendrt(m, use_raden=True, raden_pattern=0, raden_period=period, raden_var=0.05, raden_sigma=0.05, raden_wave=math.radians(wave),
+                raden_wave_size=0.006, raden_spread=math.radians(3.5), raden_body=body)
+        return m
+    hana = [kai("YakogaiMomo", 402.0), kai("YakogaiMidori", 380.0), kai("AwabiMurasaki", 428.0)]
+    mizu = [kai("AwabiAo", 340.0), kai("AwabiMidori", 362.0)]
+    M = Matrix.Translation((x, y, z0)) @ Matrix.Rotation(rot, 4, "Z")
+
+    def top(u, v):      # 蓋の上の面の高さと法線（縁で 0、中央で DOME）
+        s, t2 = u / A, v / B
+        z = HB + DOME * (1 - s ** 4) * (1 - t2 ** 4)
+        return z, Vector((DOME * 4 * s ** 3 / A * (1 - t2 ** 4), DOME * 4 * t2 ** 3 / B * (1 - s ** 4), 1.0)).normalized()
+
+    def patch(name, poly, mat, lift, step):
+        """2 次元の輪郭（反時計回り）の中を細かい三角形に分け、蓋の曲面に貼る"""
+        pts = [Vector(p) for p in poly]
+        x0, x1, y0, y1 = (f(p[k] for p in pts) for k in (0, 1) for f in (min, max))
+        n = len(pts)
+        for i in range(int((x1 - x0) / step) + 1):
+            for j in range(int((y1 - y0) / step) + 1):
+                pts.append(Vector((x0 + (i + 0.5 * (j % 2)) * step, y0 + j * step)))
+        v, _, f, *_ = delaunay_2d_cdt(pts, [], [list(range(n))], 1, 1e-7)
+        zs = [top(p[0], p[1]) for p in v]
+        me = bpy.data.meshes.new(name)
+        me.from_pydata([(p[0], p[1], z[0] + lift) for p, z in zip(v, zs)], [], f)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        me.normals_split_custom_set_from_vertices([z[1] for z in zs])
+        me.materials.append(mat)
+        o = bpy.data.objects.new(name, me)
+        o.matrix_world = M
+        sc.collection.objects.link(o)
+
+    def rounded(a, b2, r, n=12):
+        return [(sx * (a - r) + r * math.cos(t), sy * (b2 - r) + r * math.sin(t))
+                for q, (sx, sy) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1))) for t in [math.pi / 2 * (q + k / n) for k in range(n + 1)]]
+
+    # 蓋の上の面と、側面（蓋と身の合わせ目は細い溝）
+    ring = rounded(A - 0.002, B - 0.002, RC - 0.002)
+    patch("TebakoKou", ring, urushi, 0.0, 0.004)
+    side = [(0.0, 0.0), (0.0, 0.082), (-0.0012, 0.0825), (-0.0012, 0.0835), (0.0, 0.084), (0.0, HB - 0.002), (-0.0006, HB - 0.0006), (-0.002, None)]
+    v, f, N = [], [], len(ring)
+    for d, z in side:
+        for p in rounded(A + d, B + d, RC + d):
+            v.append((p[0], p[1], top(*p)[0] if z is None else z))
+    for i in range(len(side) - 1):
+        f += [(i * N + k, i * N + (k + 1) % N, (i + 1) * N + (k + 1) % N, (i + 1) * N + k) for k in range(N)]
+    me = bpy.data.meshes.new("TebakoMi")
+    me.from_pydata(v, [], f)
+    me.materials.append(mijin)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    me.set_sharp_from_angle(angle=math.radians(35.0))
+    o = bpy.data.objects.new("TebakoMi", me)
+    o.matrix_world = M
+    sc.collection.objects.link(o)
+
+    inside = lambda p, m=0.006: abs(p[0]) < A - m and abs(p[1]) < B - m
+
+    def petal(name, cx, cy, r, ang, mat):
+        """桜の花びら 1 枚: 先に切れ込み。根元は (cx, cy) から少し離す"""
+        out = []
+        for k in range(49):
+            q = math.pi * k / 48
+            u = 0.56 - 0.44 * math.cos(q)                              # 根元 0.12 から先 1.0 まで
+            out.append((u * r, 0.345 * r * math.sin(q) ** 0.85 * (0.62 + 0.55 * u)))
+        pts = [(u, -w) for u, w in out] + [(u, w) for u, w in reversed(out[1:-1])]
+        pts = [(u - 0.11 * r * max(0.0, 1 - abs(v2) / (0.10 * r)) if u > 0.85 * r else u, v2) for u, v2 in pts]
+        c, s = math.cos(ang), math.sin(ang)
+        pts = [(cx + c * u - s * v2, cy + s * u + c * v2) for u, v2 in pts]
+        if all(inside(p, 0.003) for p in pts):
+            patch(name, pts, mat, 0.00004, 0.0016)
+
+    flowers = [(-0.062, 0.030, 0.030, 0.3, 0), (-0.012, 0.056, 0.022, 1.0, 1), (-0.093, -0.018, 0.019, 0.7, 2), (-0.026, 0.006, 0.017, 0.1, 0),
+               (0.078, -0.052, 0.024, 0.5, 2), (0.036, -0.066, 0.016, 0.9, 1)]
+    for i, (cx, cy, r, a, m) in enumerate(flowers):
+        for k in range(5):
+            petal(f"Sakura{i}_{k}", cx, cy, r, a + 2 * math.pi * k / 5, hana[m])
+    for i in range(11):     # 散る花びら
+        petal(f"Chiru{i}", rnd.uniform(-0.04, 0.11), rnd.uniform(-0.05, 0.08), rnd.uniform(0.009, 0.013), rnd.uniform(0, 6.28), hana[i % 3])
+    # 流水: 並んだ波の線を、長さ 6〜11 mm の細い切貝でつなぐ
+    near = lambda p: any(math.hypot(p[0] - cx, p[1] - cy) < r * 1.06 for cx, cy, r, _, _ in flowers)
+    for i in range(7):
+        line = lambda s: (s, -0.030 + 0.0052 * i + 0.016 * math.sin(s * 34.0 + 0.10 * i) + 0.35 * s + 0.006 * math.sin(s * 71.0 + 1.0 + 0.2 * i))
+        s = -A
+        j = 0
+        while s < A:
+            e = s + rnd.uniform(0.006, 0.011)
+            ps = [line(s + (e - s - 0.0004) * k / 8) for k in range(9)]
+            if all(inside(p) and not near(p) for p in ps):
+                w = 0.0011 if i % 3 else 0.0018
+                nrm = []
+                for k in range(9):
+                    d = Vector(ps[min(k + 1, 8)]) - Vector(ps[max(k - 1, 0)])
+                    nrm.append(Vector((-d.y, d.x)).normalized() * w * 0.5)
+                patch(f"Ryusui{i}_{j}", [(p[0] - q.x, p[1] - q.y) for p, q in zip(ps, nrm)] + [(p[0] + q.x, p[1] + q.y) for p, q in reversed(list(zip(ps, nrm)))],
+                      mizu[(i + j) % 2], 0.00004, 0.0012)
+            s, j = e, j + 1
+
+
 def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
     """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
     おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
@@ -697,7 +807,9 @@ def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
 
 
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
-if hiroen:
+if raden:
+    tebako(2.95, 3.05, 0.055, math.radians(62.0))
+elif hiroen:
     andon(W + 0.62, L - 0.22, 0.0)
 elif tsukimi:
     andon(3.30, 3.45, 0.055)
@@ -767,6 +879,11 @@ if amaagari:
     cam.lens = 27.0
     co.location = (11.6, 3.85, GROUND + 1.05)
     look = Vector((6.6, 2.62, GROUND + 0.27))
+if raden:
+    # 手箱の前に座って、障子の方を見る
+    cam.lens = 47.0
+    co.location = (2.42, 2.86, 0.74)
+    look = Vector((2.945, 3.045, 0.108))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
 if kinbyobu:
@@ -774,6 +891,6 @@ if kinbyobu:
     sc.view_settings.use_white_balance = True
     sc.view_settings.white_balance_temperature = 3000.0
     sc.view_settings.white_balance_tint = -40.0
-sc.view_settings.exposure = 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

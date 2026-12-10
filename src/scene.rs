@@ -184,6 +184,8 @@ pub struct Material {
     pub haku: Option<Haku>,
     /// 濡れ（段階 42。アドオンの設定）
     pub nure: Option<Nure>,
+    /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
+    pub raden: Option<Raden>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -376,6 +378,47 @@ impl Default for Nure {
     }
 }
 
+/// 螺鈿の貝（段階 45。アドオンの設定）: 漆の面に、研いで平らに埋めた貝の薄片。貝のない所は元の BSDF
+#[derive(Clone, Copy, Debug)]
+pub struct Raden {
+    /// 0 全面, 1 割貝（細かく割って並べる）, 2 微塵貝（細かい片を撒く）
+    pub pattern: u32,
+    /// 真珠層の 1 周期の厚さ（nm）と、場所によるちがい（標準偏差の割合）
+    pub period: f32,
+    pub var: f32,
+    /// 板 1 枚ごとの厚さのばらつき（ln の標準偏差）
+    pub sigma: f32,
+    /// 層のうねり（傾きの標準偏差。ラジアン）と、その大きさ（m）
+    pub wave: f32,
+    pub wave_size: f32,
+    /// 層の細かい傾き（標準偏差。ラジアン）
+    pub spread: f32,
+    /// 貝の地の白さ（層を抜けた光を散らして返す割合）
+    pub body: f32,
+    /// 割貝・微塵貝: 1 片の大きさ（m）、割貝のすき間（m）、微塵貝の覆う割合
+    pub piece: f32,
+    pub gap: f32,
+    pub amount: f32,
+}
+
+impl Default for Raden {
+    fn default() -> Self {
+        Raden {
+            pattern: 0,
+            period: 350.0,
+            var: 0.06,
+            sigma: 0.06,
+            wave: 5f32.to_radians(),
+            wave_size: 0.008,
+            spread: 3f32.to_radians(),
+            body: 0.12,
+            piece: 0.004,
+            gap: 0.0002,
+            amount: 0.3,
+        }
+    }
+}
+
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
 #[derive(Clone, Debug)]
 pub struct Leaf {
@@ -394,7 +437,7 @@ impl Material {
         let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
         let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
         let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
-        self.haku.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+        self.haku.is_none() && self.raden.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
     }
 }
 
@@ -431,6 +474,8 @@ pub const BSDF_TSUCHI: u32 = 1 << 19;
 /// 箔（段階 41）。bit 21-22 に金属の種類
 pub const BSDF_HAKU: u32 = 1 << 20;
 pub const BSDF_HAKU_SHIFT: u32 = 21;
+/// 螺鈿の貝（段階 45）: フラグの空きがないので、箔の金属の種類 3 で表す
+pub const BSDF_RADEN: u32 = BSDF_HAKU | (3 << BSDF_HAKU_SHIFT);
 /// 濡れ（段階 42）。フラグは f32 に入れて運ぶので、ここ（bit 23）が最後
 pub const BSDF_NURE: u32 = 1 << 23;
 /// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
@@ -528,6 +573,7 @@ impl Default for Material {
             tsuchi: None,
             haku: None,
             nure: None,
+            raden: None,
             spec_shape: 0,
         }
     }
@@ -670,6 +716,7 @@ impl Material {
             tsuchi: None,
             haku: None,
             nure: None,
+            raden: None,
             spec_shape: 0,
         }
     }
@@ -3502,6 +3549,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 濡れは、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔のない不透明な面だけで使えます（乾いた面として描きます）", m.name));
         }
     }
+    // 螺鈿の貝（段階 45。アドオンの設定。葉にも同じ値を入れる）
+    m.raden = read_raden(ma);
+    if m.raden.is_some() {
+        for l in &mut m.leaves {
+            l.m.raden = m.raden;
+        }
+        if !raden_ok(&m) && !m.leaves.iter().any(|l| raden_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 螺鈿は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔のない不透明な面だけで使えます（下地だけを描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3565,9 +3622,51 @@ pub fn haku_ok(m: &Material) -> bool {
     m.ita.is_none() && m.tsuchi.is_none() && ita_ok(m)
 }
 
-/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔でないもの）
-pub fn nure_ok(m: &Material) -> bool {
+/// 螺鈿の貝（段階 45）を使える BSDF か（箔と同じ条件で、箔でないもの）
+pub fn raden_ok(m: &Material) -> bool {
     m.haku.is_none() && haku_ok(m)
+}
+
+/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿でないもの）
+pub fn nure_ok(m: &Material) -> bool {
+    m.raden.is_none() && raden_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から螺鈿の貝を読む（段階 45）。use_raden が入っていなければ None
+fn read_raden(ma: &View) -> Option<Raden> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Raden::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_raden") => on = v != 0.0,
+            Some("raden_pattern") => w.pattern = (v as i64).clamp(0, 2) as u32,
+            Some("raden_period") => w.period = f,
+            Some("raden_var") => w.var = f,
+            Some("raden_sigma") => w.sigma = f,
+            Some("raden_wave") => w.wave = f,
+            Some("raden_wave_size") => w.wave_size = f,
+            Some("raden_spread") => w.spread = f,
+            Some("raden_body") => w.body = f,
+            Some("raden_piece") => w.piece = f,
+            Some("raden_gap") => w.gap = f,
+            Some("raden_amount") => w.amount = f,
+            _ => {}
+        }
+    }
+    w.period = w.period.clamp(200.0, 600.0);
+    w.var = w.var.clamp(0.0, 0.5);
+    w.sigma = w.sigma.clamp(0.01, 0.2);
+    w.wave = w.wave.clamp(0.0, 0.4);
+    w.wave_size = w.wave_size.max(1e-5);
+    w.spread = w.spread.clamp(2e-3, 0.4);
+    w.body = w.body.clamp(0.0, 0.95);
+    w.piece = w.piece.max(1e-5);
+    w.gap = w.gap.clamp(0.0, 0.5 * w.piece);
+    w.amount = w.amount.clamp(0.0, 0.6);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から濡れを読む（段階 42）。use_nure が入っていなければ None

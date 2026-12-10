@@ -267,8 +267,8 @@ def render_window(scene, w, h):
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -589,6 +589,57 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         description="横に長い雲の形に、撒く量を濃くしたり薄くしたりする強さ。0 で一様（横はオブジェクトの X か Y）",
         default=1.0, min=0.0, max=1.0,
     )
+
+    use_raden: BoolProperty(
+        name="螺鈿",
+        description="面に、夜光貝や鮑の薄片を埋めて研いだ螺鈿を作る（Cycles にはない）。真珠層の光の干渉を、重なった層の厚さから"
+        "計算する。面の艶と、貝のない所は元のマテリアル（漆）のままになる",
+        default=False,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_raden と同じ）
+    raden_pattern: EnumProperty(
+        name="使い方",
+        description="貝の使い方",
+        items=[
+            ("WHOLE", "全面", "面の全体を 1 枚の貝にする（文様の形に切った面に使う）", 0),
+            ("WARI", "割貝", "細かく割った貝を、すき間をあけて並べる", 1),
+            ("MIJIN", "微塵貝", "細かく砕いた貝を撒く", 2),
+        ],
+        default="WHOLE",
+    )
+    raden_period: FloatProperty(
+        name="層の厚さ (nm)",
+        description="真珠層の 1 周期（アラゴナイトの板と有機質の膜）の厚さ。色を決める。正面から見て 300 で青緑、330 で緑、"
+        "360 で赤、400 で赤紫。斜めから見ると波長の短い色へ移る",
+        default=350.0, min=200.0, max=600.0, soft_min=280.0, soft_max=450.0, precision=0, step=100,
+    )
+    raden_var: FloatProperty(
+        name="色むら", description="層の厚さの、場所と片ごとのちがい（標準偏差の割合）。大きいほど多くの色が混じる",
+        default=0.06, min=0.0, max=0.5, soft_max=0.15)
+    raden_sigma: FloatProperty(
+        name="層の乱れ", description="重なった板 1 枚ごとの厚さのばらつき（標準偏差の割合）。小さいほど色が鮮やかで、大きいほど白っぽい真珠の色になる",
+        default=0.06, min=0.01, max=0.2)
+    raden_wave: FloatProperty(
+        name="うねり", description="研いだ面の下で、貝の層が傾いている角度（標準偏差）。見る向きで照りが動く",
+        subtype="ANGLE", default=math.radians(5.0), min=0.0, max=0.4, soft_max=math.radians(15.0))
+    raden_wave_size: FloatProperty(
+        name="うねりの大きさ", description="うねりと色むらのおよその大きさ。成長線に沿って、この 3 倍ほど長い",
+        subtype="DISTANCE", default=0.008, min=0.00001, soft_max=0.05, precision=4)
+    raden_spread: FloatProperty(
+        name="照りの広がり", description="見えないほど細かい層の傾き（標準偏差）。小さいほど照りが鋭い",
+        subtype="ANGLE", default=math.radians(3.0), min=0.002, max=0.4, soft_max=math.radians(15.0))
+    raden_body: FloatProperty(
+        name="地の白さ", description="層を抜けた光を、貝の地が散らして返す割合。薄い貝ほど下の黒漆が透けて小さくなる",
+        default=0.12, min=0.0, max=0.95)
+    raden_piece: FloatProperty(
+        name="片の大きさ", description="割貝・微塵貝の 1 片のおよその大きさ",
+        subtype="DISTANCE", default=0.004, min=0.00001, soft_max=0.02, precision=4)
+    raden_gap: FloatProperty(
+        name="すき間", description="割貝のすき間の幅。下地の漆が見える",
+        subtype="DISTANCE", default=0.0002, min=0.0, soft_max=0.002, precision=5)
+    raden_amount: FloatProperty(
+        name="撒く量", description="微塵貝が覆う面積の割合",
+        default=0.3, min=0.0, max=0.6)
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
     spec_shape: EnumProperty(
@@ -1472,6 +1523,41 @@ class MATERIAL_PT_blendrt_haku(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_raden(BlendrtPanel, bpy.types.Panel):
+    bl_label = "螺鈿（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_raden", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_raden and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku)
+        layout.prop(b, "raden_pattern")
+        if b.raden_pattern != "WHOLE":
+            col = layout.column(align=True)
+            col.prop(b, "raden_piece")
+            col.prop(b, "raden_gap" if b.raden_pattern == "WARI" else "raden_amount")
+        col = layout.column(align=True)
+        col.prop(b, "raden_period")
+        col.prop(b, "raden_var")
+        col.prop(b, "raden_sigma")
+        col = layout.column(align=True)
+        col.prop(b, "raden_wave")
+        col.prop(b, "raden_wave_size")
+        col.prop(b, "raden_spread")
+        layout.prop(b, "raden_body")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
     bl_label = "濡れ（Utsuroi）"
     bl_context = "material"
@@ -1489,7 +1575,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         b = context.material.blendrt
-        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku)
+        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden)
         col = layout.column(align=True)
         col.prop(b, "nure_amount")
         sub = col.column(align=True)
@@ -1504,7 +1590,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         sub = col.column(align=True)
         sub.active = b.nure_puddle < 1.0
         sub.prop(b, "nure_puddle_size")
-        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔とは一緒に使えません）", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿とは一緒に使えません）", icon="INFO")
 
 
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
@@ -2051,6 +2137,7 @@ classes = (
     MATERIAL_PT_blendrt_ita,
     MATERIAL_PT_blendrt_tsuchi,
     MATERIAL_PT_blendrt_haku,
+    MATERIAL_PT_blendrt_raden,
     MATERIAL_PT_blendrt_nure,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,

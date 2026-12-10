@@ -57,6 +57,7 @@ FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
 FEATURE(FC_HAKU, 27)   // 箔（段階 41）
 FEATURE(FC_NURE, 28)   // 濡れ（段階 42）
 FEATURE(FC_FLICK, 30)  // 曲がった炎（段階 44）
+FEATURE(FC_RADEN, 31)  // 螺鈿の貝（段階 45）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -150,6 +151,8 @@ struct GMaterial {
     float4 ita3;        // 板: x 人の通る幅の半分（m。0 = 全体）, y 磨きのむら, z うねり（傾き）, w 目やせ（m）
                         // 箔（段階 41、SF_HAKU のとき）: ita = 箔の 1 辺（m）, 箔足の幅（m）, GGX の α, 皺（傾き）
                         // ita2 = 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 | ita3 = 切箔の 1 辺（m）, 野毛の割合, 霞
+                        // 螺鈿（段階 45、is_raden のとき）: ita = 1 周期の厚さ（nm）, 場所のちがい, うねり（傾き）, うねりの大きさ（m）
+                        // ita2 = GGX の α, ばらつき（表の番号 0〜1）, 0 全面 1 割貝 2 微塵貝, 地の白さ | ita3 = 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ
 };
 
 struct GTexture {
@@ -738,6 +741,11 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 // Surf.flags: 濡れ（段階 42）。eval_surface で、film_t に水の膜のある割合、film_ior にしみ込みの強さ、T に膜の法線（ワールド）を入れる
 #define SF_NURE 8388608u
 #define SF_HAKU_SHIFT 21u    // Surf.flags: bit 21-22 に箔の金属（0 金, 1 銀, 2 銅）
+// Surf.flags: 螺鈿の貝（段階 45）。箔の金属 3 で表す。eval_surface のあとは、貝のある所だけに残る。film_t に 1 周期の厚さ（nm）、
+// film_ior に厚さのばらつき（表の番号 0〜1）、aniso_rot に層の細かい傾きの GGX の α、T に貝の層の法線（ワールド）を入れる。
+// base は貝の地の色、スペキュラーは研いだ面（下地の漆と同じ艶）
+#define SF_RADEN (SF_HAKU | (3u << SF_HAKU_SHIFT))
+inline bool is_raden(uint f) { return FC_RADEN && (f & SF_RADEN) == SF_RADEN; }
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -1506,6 +1514,60 @@ inline bool ita_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul, t
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 螺鈿の貝（段階 45）: 研いで平らにした面（漆と同じ艶）の下で、うねった真珠層が光を返す。層の反射率 R は、多層膜の式を厚さの
+// ばらつきで平均した表（raden.rs）。面の境目で曲がった向き v'、層の法線 m のまわりの GGX で
+//   f cosθi = T(θo) T(θi) · R(v'·h') D(h') G(v') / (4 v'o·m) · cosθi / (n² cosθ'i)
+// 層を抜けた光 1 − R は、貝の地と下の漆で散って（base の拡散）、もう一度層を抜けて出る
+// ---------------------------------------------------------------------------
+#define TAB_RADEN (TAB_KARA_KIRI + 262144)        // m 1024 × 余弦 8 × σ 16
+#define TAB_RADEN_RGB (TAB_RADEN + 131072)        // P 128 × 余弦 8 × σ 16 × RGB
+// 層の反射率（cv は膜の中の余弦）。スペクトルなら 3 つの波長、でなければ RGB
+inline float3 raden_R(thread const BsdfCtx& c, float cv) {
+    cv = clamp(cv, 0.0f, 1.0f);
+    float3 R;
+    float y = (cv - 0.7f) / 0.3f;
+    if (FC_SPEC && c.lam.x > 0.0f) {
+        float ca = sqrt(1.0f - (1.0f - cv * cv) * (1.53f / 1.67f) * (1.53f / 1.67f));
+        float opt = 2.0f * c.wd * (1.67f * 0.93f * ca + 1.53f * 0.07f * cv);      // 1 周期を往復する光路長（nm）
+        for (uint i = 0; i < 3u; i++) R[i] = lut3(c.tab + TAB_RADEN, opt / (c.lam[i] * 6.0f), y, c.wk, 1024, 8, 16);
+    } else {
+        float x = (c.wd - 150.0f) / 500.0f;
+        for (uint i = 0; i < 3u; i++) R[i] = lut3(c.tab + TAB_RADEN_RGB + i * 16384u, x, y, c.wk, 128, 8, 16);
+    }
+    return R;
+}
+// 層の反射（c.mg = 層の法線, α。c.ms = 面の屈折率）
+inline float3 raden_eval(thread const BsdfCtx& c, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    float co = dot(c.n, wo), ci = dot(c.n, wi);
+    if (co <= 1e-5f || ci <= 1e-6f) return 0.0f;
+    float to, ti;
+    float3 vo = ita_in(c, wo, co, to), vi = ita_in(c, wi, ci, ti), t, b;
+    make_frame(c.mg.xyz, t, b);
+    vo = to_local(vo, t, b, c.mg.xyz); vi = to_local(vi, t, b, c.mg.xyz);
+    if (vo.z <= 1e-4f || vi.z <= 1e-4f) return 0.0f;
+    float3 h = normalize(vo + vi);
+    float hov = max(dot(h, vo), 1e-6f), a = c.mg.w, n2 = c.ms * c.ms;
+    float jac = ci / (n2 * max(ti, 1e-6f));
+    float T = (1.0f - fresnel_dielectric(co, c.ms)) * (1.0f - fresnel_dielectric(ci, c.ms));
+    pdf = ggx_Dv(vo, h, a, a) / (4.0f * hov) * jac;
+    return raden_R(c, hov) * (T * ggx_D(h, a, a) * ggx_G(vo, vi, a, a) / (4.0f * vo.z) * jac);
+}
+inline bool raden_sample(thread const BsdfCtx& c, float3 wo, float2 u, thread float3& wi) {
+    float co = dot(c.n, wo), to;
+    if (co <= 1e-5f) return false;
+    float3 t, b, m = c.mg.xyz;
+    make_frame(m, t, b);
+    float3 vo = to_local(ita_in(c, wo, co, to), t, b, m);
+    if (vo.z <= 1e-4f) return false;
+    float3 vi = to_world(reflect(-vo, ggx_sample_vndf(vo, c.mg.w, u)), t, b, m);
+    float ti = dot(vi, c.n), s2 = c.ms * c.ms * (1.0f - ti * ti);
+    if (ti <= 0.0f || s2 >= 1.0f) return false;       // 面の裏で全反射する（外へ出ない）
+    wi = normalize((vi - c.n * ti) * c.ms + c.n * sqrt(1.0f - s2));
+    return true;
+}
+
 // --- 濡れ（段階 42）---
 #define NURE_IOR 1.333f
 #define NURE_K 0.209f      // 粒（屈折率 1.5）のまわりが空気から水に変わったときの、1 − g の比（幾何光学。g 0.650 → 0.927）
@@ -1633,6 +1695,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     }
     if (FC_ITA && (sf.flags & SF_ITA) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
     if (FC_NURE && (sf.flags & SF_NURE) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
+    if (is_raden(sf.flags)) { c.film_t = 0.0f; c.film_ior = 0.0f; }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -1786,6 +1849,17 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         c.w[L_DIFFUSE] *= 1.0f - ITA_OUT * sf.film_t;
         float pf = ITA_OUT * luminance(c.mT) * (1.0f - fs);
         c.mp = clamp(pf / (pf + sum), 0.05f, 0.9f);
+    }
+    if (is_raden(sf.flags)) {
+        // 螺鈿の貝（段階 45）: 層の反射を、ほかのローブと確率 mp で選び分ける
+        c.ms = max(eta_s, 1.0001f);
+        c.mg = float4(front ? sf.T : -sf.T, max(sf.aniso_rot, sf.blur));
+        c.wd = sf.film_t; c.wk = sf.film_ior;
+        float to;
+        float3 R = raden_R(c, dot(ita_in(c, wo, nov, to), c.mg.xyz));
+        c.mT = 1.0f - R;
+        float pf = (1.0f - fs) * luminance(R);
+        c.mp = clamp(pf / (pf + sum), 0.1f, 0.9f);
     }
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) {
         // い草（段階 34）: 莖の軸 t（Surf.T。目のくぼみで層から傾く）、並ぶ向き b = n × t、層の法線 n' = t × b
@@ -2105,6 +2179,11 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         }
     }
 
+    if (is_raden(sf.flags)) {     // 貝の地: 層を入るときと出るときに抜けた光だけ
+        float ti;
+        f *= c.mT * (1.0f - raden_R(c, dot(ita_in(c, wi_w, max(dot(c.n, wi_w), 0.0f), ti), c.mg.xyz)));
+    }
+
     // 不透明ローブ
     float3 wo = to_local(wo_w, c.t, c.b, c.n);
     float3 wi = to_local(wi_w, c.t, c.b, c.n);
@@ -2192,6 +2271,12 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         f += sh_n * ita_eval(c, wo_w, wi_w, pf);
         pdf = mix(pdf, pf, c.mp);
     }
+    // 螺鈿（段階 45）: 貝の層の反射を足す
+    if (is_raden(sf.flags)) {
+        float pf;
+        f += sh_n * raden_eval(c, wo_w, wi_w, pf);
+        pdf = mix(pdf, pf, c.mp);
+    }
     return f;
 }
 
@@ -2216,6 +2301,16 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
     if (FC_ITA && (sf.flags & SF_ITA) != 0u && c.mp > 0.0f) {
         if (ul < c.mp) {
             if (!ita_sample(c, wo_w, u, ul / c.mp, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
+            lobe = L_SPEC;
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            return pdf > 0.0f && max3(f) > 0.0f;
+        }
+        ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
+    }
+    // 螺鈿（段階 45）: 貝の層の反射も同じように選ぶ
+    if (is_raden(sf.flags)) {
+        if (ul < c.mp) {
+            if (!raden_sample(c, wo_w, u, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
             f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
             return pdf > 0.0f && max3(f) > 0.0f;
@@ -2894,8 +2989,76 @@ inline float2 haku_sunago(thread Surf& sf, float2 p, uint seed, uint metal, floa
     return 0.0f;
 }
 
+// --- 螺鈿の貝（段階 45） ---
+// 1 片の貝の面の値。p は面の座標（m）、h0 は片ごとの乱数の種。貝を切り出す向きは片ごとにばらばらで、層のうねりと厚さのちがいは、
+// 成長の向きに短く、成長線に沿って長い雑音にする。dP・ds は片ごとの厚さと傾きのちがい
+inline void raden_shell(thread Surf& sf, thread Hit& h, float2 p, uint h0, float3 eu, float3 ev, float4 g1, float4 g2, float dP, float2 ds) {
+    float4 r = hash4(h0);
+    float an = 2.0f * PI * r.x, ct = cos(an), st = sin(an);
+    float2 q = float2(ct * p.x + st * p.y, 0.35f * (ct * p.y - st * p.x)) / g1.w + r.yz * 91.0f;
+    float2 s = g1.z * float2(haku_noise(q, 1.0f), 0.5f * haku_noise(q + 17.3f, 1.0f));
+    s = float2(ct * s.x - st * s.y, st * s.x + ct * s.y) + ds;
+    sf.film_t = clamp(g1.x * (1.0f + dP + g1.y * haku_noise(q + 41.7f, 0.6f)), 150.0f, 650.0f);
+    sf.film_ior = g2.y;
+    sf.T = normalize(h.ns - eu * s.x - ev * s.y);
+    sf.aniso = 0.0f; sf.aniso_rot = max(g2.x, ALPHA_MIN);
+    sf.base = g2.w;
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.diff_r = 0.0f;
+    sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
+    sf.flags = (sf.flags & ~((7u << SF_SHAPE_SHIFT) | SF_GLOSSY_ANISO)) | SF_RADEN;
+}
+inline void raden_surface(thread Surf& sf, thread Hit& h, float2 p, uint seed, float3 eu, float3 ev, float4 g1, float4 g2, float4 g3) {
+    sf.flags &= ~SF_RADEN;       // 貝のない所は、下地（漆）のまま
+    if (g2.z < 0.5f) { raden_shell(sf, h, p, seed, eu, ev, g1, g2, 0.0f, 0.0f); return; }
+    if (g2.z < 1.5f) {
+        // 割貝: ボロノイ分割の升を、すき間をあけて並べる。F2 − F1 でなく、境目の直線までの距離を使う
+        float2 a = p / g3.x, c0 = floor(a), x1 = 0.0f;
+        float d1 = 1e9f, e = 1e9f;
+        uint hb = 0u;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            float2 ci = c0 + float2(dx, dy);
+            uint k = hash_cell(ci, seed);
+            float2 x = ci + 0.1f + 0.8f * hash4(k).xy - a;
+            float d = dot(x, x);
+            if (d < d1) { d1 = d; x1 = x; hb = k; }
+        }
+        for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+            float2 ci = c0 + float2(dx, dy);
+            float2 x = ci + 0.1f + 0.8f * hash4(hash_cell(ci, seed)).xy - a, v = x - x1;
+            if (dot(v, v) > 1e-8f) e = min(e, dot(0.5f * (x + x1), normalize(v)));
+        }
+        if (e * g3.x < 0.5f * g3.y) return;
+        float4 r = hash4(hash_u(hb ^ 0x5bd1e995u));
+        raden_shell(sf, h, p, hash_u(hb), eu, ev, g1, g2, g1.y * 3.46f * (r.x - 0.5f), g1.z * 2.0f * (r.zw - 0.5f));
+        return;
+    }
+    // 微塵貝: 大きさのばらばらな細長い片を撒く（砂子と同じ撒き方。1 升に 3 枚まで × 大小 2 種類）
+    for (uint kind = 0u; kind < 2u; kind++) {
+        float cell = g3.x * (kind == 0u ? 1.5f : 0.6f);
+        const float ka = 3.0f * 0.58333f * 0.7f / 2.25f;     // 1 升の候補の面積の和の平均 / 升の面積（長さの 2 乗の平均 7/12 × 幅の平均 0.7）
+        float2 a = p / cell, c0 = floor(a);
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            uint hc = hash_cell(c0 + float2(dx, dy), seed ^ (kind * 0x2545f491u));
+            for (uint i = 0u; i < 3u; i++) {
+                uint k = hash_u(hc + i * 0x9e3779b9u);
+                float4 r = hash4(k), r2 = hash4(hash_u(k ^ 0x5bd1e995u));
+                if (r.w * ka >= 0.5f * g3.z) continue;
+                float2 q = a - c0 - float2(dx, dy) - r.xy;
+                float an = 2.0f * PI * r.z, ct = cos(an), st = sin(an);
+                q = float2(ct * q.x + st * q.y, ct * q.y - st * q.x);
+                // 長さ 0.5〜1、幅はその 0.4〜1 倍。縁は斜めに欠ける
+                float l = (0.5f + 0.5f * r2.x) / 1.5f, w = l * (0.4f + 0.6f * r2.y);
+                if (abs(q.x) >= 0.5f * l || abs(q.y) >= 0.5f * w * (1.0f - 0.6f * (r2.z - 0.5f) * q.x / l)) continue;
+                float4 r3 = hash4(hash_u(k ^ 0x2c1b3c6du));
+                raden_shell(sf, h, p, hash_u(k), eu, ev, g1, g2, g1.y * 3.46f * (r3.x - 0.5f), g1.z * 2.0f * (r3.zw - 0.5f));
+                return;
+            }
+        }
+    }
+}
+
 // 雨の波紋（段階 42）: ワールドの xy での水面の傾き。波のタイル（ame.rs）を、向きと場所を変えて 2 枚重ねる
-#define TAB_NURE (TAB_KARA_KIRI + 262144)
+#define TAB_NURE (TAB_RADEN_RGB + 49152)
 #define NURE_N 1024
 inline float2 nure_tile(device const float* T, float2 p) {
     float2 g = fract(p / T[0]) * float(NURE_N);
@@ -3076,7 +3239,17 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             tsuchi_surface(sf, h, p, normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2);
         }
     }
-    if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) {
+    if (is_raden(sf.flags)) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng)), eu = float3(1.0f, 0.0f, 0.0f), ev = float3(0.0f, 0.0f, 1.0f);
+        float2 p = q.xz;
+        if (an.x >= an.y && an.x >= an.z) { p = q.yz; eu = float3(0.0f, 1.0f, 0.0f); }
+        else if (an.z > an.y) { p = q.xy; ev = float3(0.0f, 1.0f, 0.0f); }
+        raden_surface(sf, h, p, hash_u(as_type<uint>(O.gmul.w)), normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2, m.ita3);
+    } else if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) {
         device const GMaterial& m = s.mats[h.leaf];
         device const GInstance& I = s.insts[h.inst];
         device const GMesh& M = s.meshes[I.info.x];
@@ -3275,6 +3448,11 @@ inline float3 surf_albedo(Surf sf) {
         float e = 0.0963f * sf.film_t / (1.0f + 0.0963f * sf.film_t);
         return (sf.base * (1.0f - sf.metallic) + malb * sf.metallic) * sqr(1.0f - e) / (1.0f - saturate(sf.base) * e);
     }
+    if (is_raden(sf.flags)) {
+        // 螺鈿: 垂直に見たときの層の色のめやす（デノイザーが片の境目と色のむらを残せるように）
+        float3 k = cos(2.0f * PI * 3.31f * sf.film_t / float3(610.0f, 545.0f, 455.0f)) * 0.5f + 0.5f;
+        return saturate(sf.base + 0.5f * k * k);
+    }
     if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
         float3 b = nure_soak(sf.base, sf.film_ior);
         return mix(b, (1.0f - NURE_P) * nure_under(b), sf.film_t) * (1.0f - sf.metallic) + malb * sf.metallic;
@@ -3295,7 +3473,7 @@ inline float3 wl_shape(Wl w, uint k, float3 c) {
 }
 inline void wl_surf(thread Surf& sf, Wl w) {   // 発光は wl_emit で別に変える
     float3x3 up = w.up;
-    if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) {
+    if (FC_HAKU && (sf.flags & SF_HAKU) != 0u && !is_raden(sf.flags)) {
         // 箔（段階 41）: 金属の n・k の測定値を、運んでいる 3 つの波長で読む
         uint mt = min((sf.flags >> SF_HAKU_SHIFT) & 3u, 2u);
         for (uint i = 0; i < 3u; i++) {
@@ -6333,7 +6511,8 @@ inline void render_impl(
             aov_normal = bc.n;
             if (FC_NURE && (sf.flags & SF_NURE) != 0u) aov_normal = normalize(mix(bc.nd, bc.n, sf.film_t));
             // 箔（段階 41）: 1 枚・1 片ごとの傾きは数度しかなく、デノイザーが境目をならしてしまうので、この手がかりだけ 6 倍に傾ける
-            if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) aov_normal = normalize(bc.ng + 6.0f * (bc.n - bc.ng));
+            if (is_raden(sf.flags)) aov_normal = bc.mg.xyz;
+            else if (FC_HAKU && (sf.flags & SF_HAKU) != 0u) aov_normal = normalize(bc.ng + 6.0f * (bc.n - bc.ng));
             aov_done = true;
         }
 
