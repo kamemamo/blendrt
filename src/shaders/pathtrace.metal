@@ -168,6 +168,7 @@ struct Hit {
     uint   mat;
     uint   leaf;    // BSDF を読むマテリアル（足し合わせる BSDF から選んだ葉。なければ mat）
     float2 bary;    // 重心座標（2 番目・3 番目のコーナーの重み）
+    float  eps;     // この三角形から光線を出すときに、幾何法線の向きへ離す距離（tri_eps）
 };
 
 // 1 つの形状（ローカル座標、三角形のコーナーごと）
@@ -306,7 +307,8 @@ inline void make_frame(float3 n, thread float3& t, thread float3& b) {
     b = float3(c, s + n.y * n.y * a, -n.y);
 }
 
-// 自己交差を避けるレイ原点のずらし（Wächter & Binder 2019）
+// 三角形のない所（エリアライトの面）から出る光線の原点のずらし（Wächter & Binder 2019）。
+// 三角形から出る光線は RayOrg（下）を使う
 inline float3 offset_ray(float3 p, float3 n) {
     const float origin = 1.0f / 32.0f;
     const float float_scale = 1.0f / 65536.0f;
@@ -1951,6 +1953,44 @@ inline float3 xf_normal(device const GInstance& I, float3 n) {
     return float3(dot(I.n0.xyz, n), dot(I.n1.xyz, n), dot(I.n2.xyz, n));
 }
 
+// 三角形から出る光線の原点を、幾何法線の向きへ離す距離。
+// 当たった点（重心座標で頂点を混ぜたもの）と交差判定の誤差は、どちらも「三角形の頂点の座標の大きさ × 2^-24」に比例する。
+// M3 Max で測ると、ふつうの形の三角形では 3〜6 倍で自分に当たらなくなるので、8 倍にする。インスタンスでは、光線を形状の座標へ
+// 移すときの誤差も入るので、平行移動と動かす前の大きさも見る。
+// 細長い三角形（長さ L・幅 W）では重心座標の誤差で L²/W × 2^-24 に比例する誤差が加わる（5 m × 1 mm で 0.4 mm）が、これは
+// 自分の三角形に当たるときだけ効くので、離す距離には入れず、自分の三角形を飛ばして防ぐ（trace_from）
+constant float TRI_EPS = 8.0f / 16777216.0f;
+template <bool Inst>
+inline float tri_eps(device const GInstance& I, float3 p0, float3 p1, float3 p2) {
+    float3 m = max(max(abs(p0), abs(p1)), abs(p2));
+    if (Inst) {
+        // 平行移動 T と、動かす前の大きさ |p − T| も途中の計算に出てくる
+        float3 T = float3(I.m0.w, I.m1.w, I.m2.w);
+        m = max(m, max(abs(T), max(max(abs(p0 - T), abs(p1 - T)), abs(p2 - T))));
+    }
+    return TRI_EPS * max3(m);
+}
+template <bool Inst>
+inline float tri_eps(constant Scene& s, uint inst, uint t) {
+    device const GInstance& I = s.insts[inst];
+    device const GMesh& M = s.meshes[I.info.x];
+    return tri_eps<Inst>(I, xf_point<Inst>(I, float3(M.pos[3 * t])), xf_point<Inst>(I, float3(M.pos[3 * t + 1])),
+                         xf_point<Inst>(I, float3(M.pos[3 * t + 2])));
+}
+
+// 光線の出発点と、出発した三角形（インスタンス, 三角形）。平らな三角形から出た光線がその三角形に当たり直すことはないので、
+// 当たったら計算誤差とみなして飛ばす。面から出るのでなければ NO_TRI
+constant uint2 NO_TRI = uint2(0xffffffffu);
+struct RayOrg {
+    float3 p;
+    uint2  self;
+};
+inline RayOrg org_free(float3 p) { return RayOrg{p, NO_TRI}; }
+// 当たった点から、n（幾何法線の表か裏）の側へ出る
+inline RayOrg org_from(thread const Hit& h, float3 n) { return RayOrg{h.p + n * h.eps, uint2(h.inst, h.tri)}; }
+// 当たった点から、向き d へ抜ける
+inline RayOrg org_through(thread const Hit& h, float3 d) { return org_from(h, dot(d, h.ng) > 0.0f ? h.ng : -h.ng); }
+
 // インスタンスの三角形のマテリアル番号
 inline uint tri_material(constant Scene& s, device const GInstance& I, device const GMesh& M, uint t) {
     uint sl = min(M.slot[t], I.info.z - 1u);
@@ -1980,6 +2020,7 @@ inline Hit make_hit(constant Scene& s, uint inst, uint t, float2 b) {
     // 鏡像のインスタンスは三角形の向きが裏返るので戻す
     float3 ng = cross(p1 - p0, p2 - p0);
     if (Inst && (I.info.w & 1u) != 0u) ng = -ng;
+    h.eps = tri_eps<Inst>(I, p0, p1, p2);
     float ln = length(ng);
     h.ng = ln > 0.0f ? ng / ln : float3(0.0f, 0.0f, 1.0f);
     float3 n = xf_normal<Inst>(I, float3(M.nrm[3 * t]) * w0 + float3(M.nrm[3 * t + 1]) * b.x + float3(M.nrm[3 * t + 2]) * b.y);
@@ -2280,6 +2321,20 @@ inline uint2 hit_id(constant Scene& s, intersection_result<triangle_data> r) {
 template <bool Inst>
 inline uint2 hit_id(constant Scene& s, intersection_result<triangle_data, instancing> r) {
     return resolve_hit(s, r.instance_id, r.primitive_id);
+}
+
+// 当たった距離 t より先から調べ直すときの下限（同じ光線なら同じ三角形は同じ t になるので、わずかに先ならよい）
+inline float t_after(float t) { return t * (1.0f + 4.0f / 8388608.0f) + 1e-20f; }
+
+// 光線を飛ばす。出発した三角形 self に当たったら（細長い三角形での交差判定の誤差）、その先から調べ直す
+template <bool Inst, typename Accel, typename Isect>
+inline typename Isect::result_type trace_from(constant Scene& s, thread Isect& isect, Accel accel, ray r, uint2 self) {
+    auto res = isect.intersect(r, accel);
+    if (res.type != intersection_type::none && all(hit_id<Inst>(s, res) == self)) {
+        r.min_distance = t_after(res.distance);
+        res = isect.intersect(r, accel);
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -2663,10 +2718,12 @@ inline float3 term_offset(constant Scene& S, thread const Hit& h, float3 ng) {
     return n * hh;
 }
 
-// 影の光線の出どころ。cut はオブジェクトの Geometry Offset。ずらさないときは今までどおり幾何法線の側へ少し離した点
+// 影の光線の出どころ（p_out・p_in は面の表・裏へ少し離した点）。cut はオブジェクトの Geometry Offset。ずらさないときは今までどおり幾何法線の側へ少し離した点
 template <bool Inst>
-inline float3 shadow_org(constant Scene& S, thread const Hit& h, thread const BsdfCtx& bc, float cut, float3 L, float3 p_out, float3 p_in) {
-    float3 def = dot(L, bc.ng) > 0.0f ? p_out : p_in;
+inline RayOrg shadow_org(constant Scene& S, thread const Hit& h, thread const BsdfCtx& bc, float cut, float3 L,
+                         thread const RayOrg& p_out, thread const RayOrg& p_in) {
+    RayOrg def = p_in;
+    if (dot(L, bc.ng) > 0.0f) def = p_out;
     if (!(cut > 0.0f)) return def;
     float NL = dot(bc.nsm, L);
     bool tr = NL < 0.0f;
@@ -2678,7 +2735,8 @@ inline float3 shadow_org(constant Scene& S, thread const Hit& h, thread const Bs
     if (amt <= 0.0f) return def;
     float3 po = h.p + term_offset<Inst>(S, h, Ng) * amt;
     // 光が幾何法線の表から来るときだけ自分の三角形を飛ばす（Cycles の skip_self）。裏から来るなら自分に当たってよい
-    return NgL > 0.0f ? offset_ray(po, Ng) : po;
+    if (NgL > 0.0f) return RayOrg{po + Ng * h.eps, def.self};
+    return org_free(po);
 }
 
 // 面を越えたときにボリュームに出入りする（Cycles の volume_stack_enter_exit と同じ規則）
@@ -2889,7 +2947,7 @@ inline bool mask_has(uint2 m, uint k) {
 
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
-                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
+                         RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
 
 // sm: 光源の「影を落とさせるシャドウセット」（シャドウリンク。全ビット 1 = リンクなし）
 // tgt: 光源の三角形（インスタンス, 三角形）。指定すると tmax は光源の点までの距離そのままで、その三角形には当たらない
@@ -2897,36 +2955,36 @@ inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
 // 光源の三角形自身に当たって、接地した発光メッシュの近くが暗くなるため
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
-                     float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu),
+                     RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu),
                      uint2 tgt = uint2(0xffffffffu)) {
     float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
-    if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o, d, tmax);
+    if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o.p, d, tmax);
     return v;
 }
 
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniforms& U, Accel accel,
-                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
+                                             RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt);
 
 template <typename Accel, typename Isect, bool Inst>
 inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
-                         float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
+                         RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
     if (tmax <= 0.0f) return 0.0f;
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
     bool has_tgt = tgt.x != 0xffffffffu;
     // 光源の三角形を指定したときは、光源の点の少し先まで調べる（光源の三角形への当たりは計算誤差で前後する）
-    ray r(o, d, 0.0f, has_tgt ? tmax * 1.001f : tmax);
+    ray r(o.p, d, 0.0f, has_tgt ? tmax * 1.001f : tmax);
     if ((!FC_ALPHA || (U.misc.w & 1u) == 0u) && (!FC_LINKS || all(sm == 0xffffffffu))) {
         if (!has_tgt) {
             isect.accept_any_intersection(true);
-            auto res = isect.intersect(r, accel);
+            auto res = trace_from<Inst>(s, isect, accel, r, o.self);
             return res.type == intersection_type::none ? float3(1.0f) : float3(0.0f);
         }
         // 一番近い当たりが光源の三角形自身なら見えている
         isect.accept_any_intersection(false);
-        auto res = isect.intersect(r, accel);
+        auto res = trace_from<Inst>(s, isect, accel, r, o.self);
         if (res.type == intersection_type::none) return 1.0f;
         return all(hit_id<Inst>(s, res) == tgt) ? float3(1.0f) : float3(0.0f);
     }
@@ -2936,19 +2994,20 @@ inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
 // アルファのあるマテリアル・ボリュームだけの面を通り抜け、ボリュームの透過率を掛ける（呼び出し元ごとに展開しない）
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniforms& U, Accel accel,
-                                             float3 o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
+                                             RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm, uint2 tgt) {
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
-    ray r(o, d, 0.0f, tmax);
+    ray r(o.p, d, 0.0f, tmax);
+    uint2 self = o.self;
     isect.accept_any_intersection(false);
     bool vols = FC_VOL && (U.vol_wa.w > 0.0f || U.vol.y != 0u);
     VolStack st = vs;
-    float uj = vols ? ray_jitter(o, d) : 0.0f;
+    float uj = vols ? ray_jitter(o.p, d) : 0.0f;
     float3 tr = 1.0f;
     uint nhit = 0;   // 通り抜けたアルファの面の数
     for (uint i = 0; i < 16u; i++) {
-        auto res = isect.intersect(r, accel);
+        auto res = trace_from<Inst>(s, isect, accel, r, self);
         if (vols) {
             float seg = res.type == intersection_type::none ? tmax : res.distance;
             tr *= vol_tr(s, U, st, r.origin, d, seg, uj);
@@ -2981,10 +3040,11 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
             if (max3(tr) <= 0.0f) return 0.0f;
         }
         if ((vf & 1u) != 0u) vol_cross(st, obj_of(s, id.x, id.y), mi, dot(d, h.ng) < 0.0f);
-        float3 np = offset_ray(h.p, dot(d, h.ng) > 0.0f ? h.ng : -h.ng);
+        RayOrg np = org_through(h, d);
         tmax -= res.distance;
         if (tmax <= 0.0f) return tr;
-        r = ray(np, d, 0.0f, tmax);
+        r = ray(np.p, d, 0.0f, tmax);
+        self = np.self;
     }
     return tr;
 }
@@ -3721,7 +3781,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         LightSample ls;
         float2 ulg = sp.next();
         if (!sample_light(Lt, p, float3(0.0f), ulg, ls)) continue;
-        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
         if (max3(vis) <= 0.0f) continue;
         float ph = hg_phase(dot(rd, ls.wi), g);
         float3 cl = ph * ls.Li * vis / ((ls.pdf == 0.0f ? 1.0f : ls.pdf) * n_light_inv);
@@ -3738,7 +3798,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float3 wi = env_nee ? env_sample(S, U, ue, pe) : float3(0.0f, 0.0f, 1.0f);
         if (pe > 0.0f) {
             float ph = hg_phase(dot(rd, wi), g);
-            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wi, INFINITY, vs);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
             if (max3(vis) > 0.0f) {
                 float3 ce = ph * env_eval(S, U, wi) * vis * power_heuristic(pe, ph) / pe;
                 c += ce;
@@ -3748,7 +3808,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float2 up = sp.next();
         float3 wp = sample_hg(rd, g, up);
         float pp = hg_phase(dot(rd, wp), g);
-        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, wp, INFINITY, vs);
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wp, INFINITY, vs);
         if (max3(vis) > 0.0f) {
             float3 ce = env_eval(S, U, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
             c += ce;
@@ -3761,7 +3821,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float2 ul = sp.next();
         EmitPick ep;
         if (lt_pick<Inst>(S, p, float3(0.0f), true, 64u, us, ul, ep)) {
-            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ep.wi, ep.dist, vs, ep.sm, ep.tgt);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ep.wi, ep.dist, vs, ep.sm, ep.tgt);
             if (max3(vis) > 0.0f) {
                 float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
                 float3 ce = hg_phase(dot(rd, ep.wi), g) * le * vis / ep.pdf;
@@ -3779,7 +3839,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             float pl = emit_pdf_of(S, S.insts[ts.inst], ts.tri) * ts.area * ts.pdf;
             if (pl > 0.0f) {
                 uint eo = obj_of(S, ts.inst, ts.tri);
-                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, p, ts.wi, ts.dist, vs, S.objects[eo].mask.zw, uint2(ts.inst, ts.tri));
+                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ts.wi, ts.dist, vs, S.objects[eo].mask.zw, uint2(ts.inst, ts.tri));
                 if (max3(vis) > 0.0f) {
                     float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_le<Inst>(S, U, ts, pi) * vis / pl;
                     c += ce;
@@ -3842,30 +3902,28 @@ inline void sss_remap_legacy(float albedo, float d, float g, thread float& st, t
     st = (1.0f / max(d, 1e-16f)) / (1.0f - g);
 }
 
-// 同じオブジェクトの面だけと交差する（ほかのオブジェクトは通り抜ける）
+// 同じオブジェクトの面だけと交差する（ほかのオブジェクトと、出発した三角形 self は通り抜ける）
 template <typename Accel, typename Isect, bool Inst>
-inline bool sss_isect(constant Scene& S, Accel accel, uint obj, float3 o, float3 d, float tmax,
+inline bool sss_isect(constant Scene& S, Accel accel, uint obj, float3 o, float3 d, float tmax, uint2 self,
                       thread float& th, thread uint2& id, thread float2& bary) {
     Isect is;
     is.assume_geometry_type(geometry_type::triangle);
     is.force_opacity(forced_opacity::opaque);
     is.accept_any_intersection(false);
-    float base = 0.0f;
+    if (!(tmax > 0.0f)) return false;
+    ray r(o, d, 0.0f, tmax);
     for (uint k = 0; k < 8u; k++) {
-        float rem = tmax - base;
-        if (!(rem > 0.0f)) return false;
-        ray r(o, d, 0.0f, rem);
         auto res = is.intersect(r, accel);
         if (res.type == intersection_type::none) return false;
         uint2 hid = hit_id<Inst>(S, res);
-        if (obj_of(S, hid.x, hid.y) == obj) {
-            th = base + res.distance;
+        if (obj_of(S, hid.x, hid.y) == obj && any(hid != self)) {
+            th = res.distance;
             id = hid;
             bary = res.triangle_barycentric_coord;
             return true;
         }
-        base += res.distance;
-        o = offset_ray(o + d * res.distance, d);
+        r.min_distance = t_after(res.distance);
+        if (!(r.min_distance < tmax)) return false;
     }
     return false;
 }
@@ -3913,17 +3971,17 @@ inline uint2 nd_q_raw(thread intersection_query<triangle_data, instancing>& q) {
     return uint2(q.get_candidate_instance_id(), q.get_candidate_primitive_id());
 }
 template <typename Accel, typename Isect, bool Inst>
-inline bool nd_local_any(constant Scene& S, Accel accel, uint obj, float3 o, float3 d, float tmax) {
+inline bool nd_local_any(constant Scene& S, Accel accel, uint obj, RayOrg o, float3 d, float tmax) {
     intersection_params pr;
     pr.assume_geometry_type(geometry_type::triangle);
     pr.force_opacity(forced_opacity::non_opaque);
     pr.accept_any_intersection(false);
-    typename NdQuery<Isect>::Q q(ray(o, d, 0.0f, tmax), accel, pr);
+    typename NdQuery<Isect>::Q q(ray(o.p, d, 0.0f, tmax), accel, pr);
     while (q.next()) {
         if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
         uint2 raw = nd_q_raw(q);
         uint2 id = Inst ? resolve_hit(S, raw.x, raw.y) : raw;
-        if (obj_of(S, id.x, id.y) == obj) { q.abort(); return true; }
+        if (obj_of(S, id.x, id.y) == obj && any(id != o.self)) { q.abort(); return true; }
     }
     return false;
 }
@@ -3942,18 +4000,19 @@ inline float nd_ao(thread NodeTrace<Accel, Isect, Inst>& tr, constant Scene& S, 
     is.force_opacity(forced_opacity::opaque);
     is.accept_any_intersection(true);
     uint unocc = 0;
+    float eps = tri_eps<Inst>(S, C.inst, C.tri);
     for (uint i = 0; i < ns; i++) {
         // 法線のまわりの余弦分布（Cycles と同じく円盤の点を半球へ上げる）
         float2 d = sample_disk(nd_branch_rng(tr.seed, tr.index, tr.dim, i, ns, 0x9e3779b9u));
         float3 D = T * d.x + B * d.y + N * sqrt(max(1.0f - dot(d, d), 0.0f));
-        // Cycles は当たった三角形自身を除いて点から飛ばす。ここでは向かう側の面へ少しずらす
-        float3 o = offset_ray(P, dot(D, C.Ng) >= 0.0f ? C.Ng : -C.Ng);
+        // Cycles と同じく、当たった三角形自身を除く。向かう側へ少しずらすのは、隣の三角形に計算誤差で当たらないため
+        RayOrg o = RayOrg{P + (dot(D, C.Ng) >= 0.0f ? eps : -eps) * C.Ng, uint2(C.inst, C.tri)};
         bool occ;
         if (local) {
             occ = nd_local_any<Accel, Isect, Inst>(S, tr.accel, C.obj, o, D, dist);
         } else {
             // Cycles と同じく、アルファ・透過に関係なく形状に当たれば遮られたとする
-            occ = is.intersect(ray(o, D, 0.0f, dist), tr.accel).type != intersection_type::none;
+            occ = trace_from<Inst>(S, is, tr.accel, ray(o.p, D, 0.0f, dist), o.self).type != intersection_type::none;
         }
         if (!occ) unocc++;
     }
@@ -4074,10 +4133,10 @@ inline float3 nd_bevel(thread NodeTrace<Accel, Isect, Inst>& tr, constant Scene&
 }
 
 // 中を歩いて同じオブジェクトの面から出るまで追う。P 入口の点, P0 歩き始める点（少し中）, N 入口の法線（外向き）,
-// D 入口で屈折した向き。thr は入口の重みを掛けた値を受け取り、出口までの重みにして返す。
+// self 入口の三角形, D 入口で屈折した向き。thr は入口の重みを掛けた値を受け取り、出口までの重みにして返す。
 // 出口に着いたら true と、その三角形・重心座標・出ていく向き
 template <typename Accel, typename Isect, bool Inst>
-__attribute__((noinline)) bool sss_walk(constant Scene& S, Accel accel, thread Sampler& sp, uint obj, float3 P, float3 P0, float3 N,
+__attribute__((noinline)) bool sss_walk(constant Scene& S, Accel accel, thread Sampler& sp, uint obj, float3 P, RayOrg P0, float3 N,
                      float3 D, float3 albedo, float3 radius, float g, float ior, uint method, thread float3& thr,
                      thread uint2& xid, thread float2& xb, thread float3& xd) {
     // 半径が小さすぎる成分は使わない
@@ -4127,7 +4186,7 @@ __attribute__((noinline)) bool sss_walk(constant Scene& S, Accel accel, thread S
 
     bool hit = false, have_opp = false;
     float opp_d = 0.0f;
-    float3 pos = P0, dir = D;
+    float3 pos = P0.p, dir = D;
     for (uint b = 0; b < 256u; b++) {
         // 10 回より後は異方性を等方に置き換える（similarity relation）
         float gg = g, gf = gf_org;
@@ -4182,7 +4241,7 @@ __attribute__((noinline)) bool sss_walk(constant Scene& S, Accel accel, thread S
         float th;
         uint2 hid;
         float2 hb;
-        hit = sss_isect<Accel, Isect, Inst>(S, accel, obj, pos, dir, tmax, th, hid, hb);
+        hit = sss_isect<Accel, Isect, Inst>(S, accel, obj, pos, dir, tmax, b == 0u ? P0.self : NO_TRI, th, hid, hb);
         if (hit) { tmax = th; xid = hid; xb = hb; }
         if (b == 0u) {
             if (hit) { have_opp = true; opp_d = dot(pos + tmax * dir - P, -N); }
@@ -4289,15 +4348,11 @@ __attribute__((noinline)) bool sss_disk(constant Scene& S, Accel accel, thread S
     float3 ngs[8];
     uint nh = 0;
     float sum = 0.0f;
-    float base = 0.0f;
-    float3 org = o;
-    for (uint k = 0; k < 16u && nh < 8u; k++) {
-        float rem = tmax - base;
-        if (!(rem > 0.0f)) break;
-        auto res = is.intersect(ray(org, d, 0.0f, rem), accel);
+    ray r(o, d, 0.0f, tmax);
+    for (uint k = 0; k < 16u && nh < 8u && r.min_distance < tmax; k++) {
+        auto res = is.intersect(r, accel);
         if (res.type == intersection_type::none) break;
         uint2 hid = hit_id<Inst>(S, res);
-        float3 hp = org + d * res.distance;
         if (obj_of(S, hid.x, hid.y) == obj) {
             Hit hh = make_hit<Inst>(S, hid.x, hid.y, res.triangle_barycentric_coord);
             float3 hn = backfacing ? -hh.ng : hh.ng;
@@ -4308,14 +4363,13 @@ __attribute__((noinline)) bool sss_disk(constant Scene& S, Accel accel, thread S
             sum += (abs(wt.x) + abs(wt.y) + abs(wt.z)) / 3.0f;
             nh++;
         }
-        base += res.distance;
-        org = offset_ray(hp, d);
+        r.min_distance = t_after(res.distance);
     }
     if (nh == 0u || !(sum > 0.0f)) return false;
-    float r = ur * sum, part = 0.0f;
+    float rs = ur * sum, part = 0.0f;
     for (uint i = 0; i < nh; i++) {
         float sw = (abs(ws[i].x) + abs(ws[i].y) + abs(ws[i].z)) / 3.0f;
-        if (r < part + sw || i == nh - 1u) {
+        if (rs < part + sw || i == nh - 1u) {
             if (!(sw > 0.0f)) return false;
             thr *= ws[i] * sum / sw;
             xid = ids[i]; xb = bs[i]; xd = ngs[i];
@@ -4422,13 +4476,13 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     float pb2;
     float3 fy = bsdf_eval(by, sy, -yw, wi2, pb2);
     if (!(sy.bsdf_w > 0.0f)) return 0.0f;
-    float3 po = offset_ray(hy.p, by.ng), pi_ = offset_ray(hy.p, -by.ng);
+    RayOrg po = org_from(hy, by.ng), pi_ = org_from(hy, -by.ng);
     VolStack vs;
     vs.n = 0u;
     vs.thit = U.misc.x;
     float3 ly = 0.0f;
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
-        float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
+        RayOrg o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
         if (max3(vis2) > 0.0f) ly += fy * wl_c(wl_on, wl, env_eval(S, U, wi2)) * vis2 * (power_heuristic(pe2, pb2) / pe2);
     }
@@ -4448,7 +4502,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
         if (max3(f) <= 0.0f) continue;
-        float3 o2 = shadow_org<Inst>(S, hy, by, ty.x, ls.wi, po, pi_);
+        RayOrg o2 = shadow_org<Inst>(S, hy, by, ty.x, ls.wi, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, ls.wi, ls.dist * 0.9999f, vs);
         if (max3(vis2) <= 0.0f) continue;
         ly += ls.pdf == 0.0f ? f * ls.Li * vis2 : f * ls.Li * vis2 * power_heuristic(ls.pdf * n_light_inv, pb) / ls.pdf;
@@ -4573,11 +4627,11 @@ inline void render_impl(
         // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
         uint enc_obj[8], enc_mat[8];
         uint ne = 0;
-        float3 zo = ro;
+        RayOrg zo = org_free(ro);
         const float3 dz = float3(0.0f, 0.0f, 1.0f);
         for (uint k = 0; k < 32u; k++) {
-            ray vr(zo, dz, 0.0f, INFINITY);
-            auto vres = isect.intersect(vr, accel);
+            ray vr(zo.p, dz, 0.0f, INFINITY);
+            auto vres = trace_from<Inst>(S, isect, accel, vr, zo.self);
             if (vres.type == intersection_type::none) break;
             uint2 vid = hit_id<Inst>(S, vres);
             Hit vh = make_hit<Inst>(S, vid.x, vid.y, vres.triangle_barycentric_coord);
@@ -4591,7 +4645,7 @@ inline void render_impl(
                     if (!enc) vol_cross(vs, ob, vh.mat, true);
                 }
             }
-            zo = offset_ray(vh.p, dot(dz, vh.ng) > 0.0f ? vh.ng : -vh.ng);
+            zo = org_through(vh, dz);
         }
     }
     float3 thr = 1.0f;
@@ -4640,12 +4694,13 @@ inline void render_impl(
     bool ph_on = FC_PHOTON && U.ph_i.x > 0u;
     uint ph_cs = 0u;
     bool ph_drop = false;
+    uint2 self = NO_TRI;    // 光線が出発した三角形（カメラ・媒質の中からは NO_TRI）
 
     for (uint guard = 0; guard < 256u; guard++) {
         ray r(ro, rd, tmin, INFINITY);
         float t_start = tmin;
         tmin = 0.0f;
-        auto res = isect.intersect(r, accel);
+        auto res = trace_from<Inst>(S, isect, accel, r, self);
         float t_surf = res.type == intersection_type::none ? INFINITY : res.distance;
         // Cycles と同じく「1 回の反射で届いた光」までを直接光としてクランプ
         float limit_hit = bounce <= 1u ? U.clampv.x : U.clampv.y;   // 光源・環境・発光面に当たった
@@ -4758,6 +4813,7 @@ inline void render_impl(
                     if (!full) vol_term = true;
                     vs = vsg;
                     ro = p;
+                    self = NO_TRI;
                     rd = wi;
                     continue;
                 }
@@ -4815,6 +4871,7 @@ inline void render_impl(
                     pflags = 4u | 32u;
                     after_scatter = true;
                     ro = p;
+                    self = NO_TRI;
                     rd = wi;
                     continue;
                 }
@@ -4871,7 +4928,9 @@ inline void render_impl(
             // ボリュームだけの面: 出入りを記録して通り抜ける（Cycles と同じく透明バウンスには数えない）
             if (term_next) { term = 9; break; }
             vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
-            ro = offset_ray(h.p, dot(rd, h.ng) > 0.0f ? h.ng : -h.ng);
+            RayOrg no = org_through(h, rd);
+            ro = no.p;
+            self = no.self;
             continue;
         }
         PathInfo pi;
@@ -4944,7 +5003,9 @@ inline void render_impl(
                 if (ntr >= U.misc.x) term_next = true;
                 vs.thit = U.misc.x > ntr ? U.misc.x - ntr : 0u;
                 if ((vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
-                ro = offset_ray(h.p, dot(rd, h.ng) > 0.0f ? h.ng : -h.ng);
+                RayOrg no = org_through(h, rd);
+                ro = no.p;
+                self = no.self;
                 continue;
             }
         }
@@ -5037,8 +5098,8 @@ inline void render_impl(
         bc.term_f = term.y;
         // 光が両側から来うる面（透過・Translucent）。光源の選び方で面の裏を捨てない
         bool two_sided = sf.trans > 0.0f || bc.dt_p > 0.0f;
-        float3 p_out = offset_ray(h.p, bc.ng);   // wo 側
-        float3 p_in = offset_ray(h.p, -bc.ng);   // 裏側
+        RayOrg p_out = org_from(h, bc.ng);   // wo 側
+        RayOrg p_in = org_from(h, -bc.ng);   // 裏側
         // 光沢がほぼ鏡面だけなら光源サンプリングは無駄なので省く
         bool smooth_only = (bc.p[L_DIFFUSE] == 0.0f) && (bc.p[L_SSS] == 0.0f) && (bc.p[L_SHEEN] == 0.0f) && bc.ax * bc.ay < 0.002f * 0.002f && (bc.p[L_COAT] == 0.0f || sf.coat_alpha < 0.002f);
 
@@ -5096,7 +5157,7 @@ inline void render_impl(
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
-                    float3 o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
+                    RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
                     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ls.wi, ls.dist * 0.9999f, dot(ls.wi, bc.ng) > 0.0f ? vs : vs_in, Lt.link.zw);
                     if (max3(vis) <= 0.0f) continue;
                     float3 c;
@@ -5123,7 +5184,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         if (max3(f) > 0.0f) {
-                            float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
+                            RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 le = wl_c(wl_on, wl, env_eval(S, U, wi));
@@ -5145,7 +5206,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
                         if (max3(f) > 0.0f) {
-                            float3 o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
+                            RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ep.wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, ep.wi, ep.dist, dot(ep.wi, bc.ng) > 0.0f ? vs : vs_in, ep.sm, ep.tgt);
                             if (max3(vis) > 0.0f) {
                                 float3 le = wl_c(wl_on, wl, ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le);
@@ -5173,7 +5234,7 @@ inline void render_impl(
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
                         if (pl > 0.0f && max3(f) > 0.0f) {
-                            float3 o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
+                            RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, ts.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, em_mask.zw, uint2(et.x, et.y));
                             if (max3(vis) > 0.0f) {
                                 float3 le = wl_c(wl_on, wl, emit_tri_le<Inst>(S, U, ts, pi));
@@ -5211,7 +5272,7 @@ inline void render_impl(
                     float pa;
                     float3 fx = bsdf_eval(bc, sf, wo, yw, pa);
                     if (max3(fx) > 0.0f && pB > 0.0f && isfinite(pB)) {
-                        float3 o = shadow_org<Inst>(S, h, bc, term.x, yw, p_out, p_in);
+                        RayOrg o = shadow_org<Inst>(S, h, bc, term.x, yw, p_out, p_in);
                         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, yw, yd, dot(yw, bc.ng) > 0.0f ? vs : vs_in,
                                                                 uint2(0xffffffffu), uint2(yi, yt));
                         if (max3(vis) > 0.0f) {
@@ -5288,8 +5349,8 @@ inline void render_impl(
             bc.p[L_DIFFUSE] = 1.0f;
             term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
             bc.term_f = term.y;
-            p_out = offset_ray(h.p, bc.ng);
-            p_in = offset_ray(h.p, -bc.ng);
+            p_out = org_from(h, bc.ng);
+            p_in = org_from(h, -bc.ng);
             smooth_only = false;
             vs_in = vs;
         }
@@ -5325,7 +5386,10 @@ inline void render_impl(
         prev_tl = tl_here;
         prev_recv = recv;
         min_pdf = min(min_pdf, pdf);
-        ro = transmit ? p_in : p_out;
+        RayOrg no = p_out;
+        if (transmit) no = p_in;
+        ro = no.p;
+        self = no.self;
         rd = wi;
     }
 
@@ -5575,9 +5639,10 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
     float lambda = 0.0f;
     uint nb = 0, ntr = 0, ngp = 0, ntp = 0;
     uint pflags = 0u;
+    uint2 self = NO_TRI;
     for (uint guard = 0; guard < 128u; guard++) {
         ray r(o, d, 0.0f, INFINITY);
-        auto res = isect.intersect(r, accel);
+        auto res = trace_from<Inst>(S, isect, accel, r, self);
         if (res.type == intersection_type::none) return;
         uint2 hid = hit_id<Inst>(S, res);
         Hit h = make_hit<Inst>(S, hid.x, hid.y, res.triangle_barycentric_coord);
@@ -5593,7 +5658,9 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         // アルファ: 確率的に通り抜ける（反射の回数には数えない）
         if (FC_ALPHA && (S.mats[h.mat].tex1.w & 1) != 0 && sp.next().x >= sf.opacity) {
             if (++ntr > U.misc.x) return;
-            o = offset_ray(h.p, dot(d, h.ng) > 0.0f ? h.ng : -h.ng);
+            RayOrg no = org_through(h, d);
+            o = no.p;
+            self = no.self;
             continue;
         }
         device const GMaterial& lm = S.mats[h.leaf];
@@ -5648,7 +5715,8 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         bool transmit = dot(wi, bc.ng) < 0.0f;
         if (transmit ? ++ntp > U.bounces.w + 1u : ++ngp > U.bounces.z + 1u) return;
         pflags = transmit ? (64u | 16u) : (8u | 32u | 16u);
-        o = offset_ray(h.p, transmit ? -bc.ng : bc.ng);
+        o = h.p + (transmit ? -h.eps : h.eps) * bc.ng;
+        self = uint2(h.inst, h.tri);
         d = wi;
     }
 }
@@ -5691,6 +5759,8 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
     vs.thit = U.misc.x;
     const uint K = 32u;
     float sum = 0.0f;
+    uint2 ct = uint2(as_type<uint>(C.v0.w), as_type<uint>(C.v1.w));   // セルのある三角形
+    float eps = tri_eps<Inst>(S, ct.x, ct.y);
     for (uint k = 0; k < K; k++) {
         uint h = hash_combine(hash_u(id + 0x2545f491u), k);
         float su = sqrt(probe_u(h)), bu = probe_u(h ^ 0x68e31da4u) * su, bv = su - bu;
@@ -5699,7 +5769,7 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
         float3 wi = env_sample(S, U, float2(probe_u(h ^ 0xb5297a4du), probe_u(h ^ 0x1b56c4e9u)), pe);
         if (!(pe > 0.0f)) continue;
         float c = dot(N, wi);
-        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, offset_ray(p, c > 0.0f ? N : -N), wi, INFINITY, vs);
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, wi, INFINITY, vs);
         if (max3(vis) > 0.0f) sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
     }
     out[id] = isfinite(sum) ? sum / float(K) : 0.0f;

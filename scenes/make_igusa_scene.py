@@ -2,7 +2,7 @@
 # 使い方: Blender --background --factory-startup --python scenes/make_igusa_scene.py -- <出力.blend> <形> <場面> [引数...]
 #   形      bsdf: い草の設定（blendrt）を入れた平らな板 / geo: 本当の円柱（半径 r の莖を n 本、接して並べたメッシュ）
 #           flat: い草の設定のない平らな板（ふつうの Principled）
-#           README の表は r=0.01（半径 1 mm では影の光線のずらしが莖に対して大きく、低い光で影の境目が動く）
+#           README の段階 34 の表は r=0.01・pieces=25 で測った
 #   場面    sun θ_光 方位_光 θ_視線 方位_視線  黒い空で、サン（強さ 1、角度 1°）を当て、平行投影のカメラで見る。
 #                 θ は面の法線（+z）からの角度、方位は +x（莖の並ぶ向き）から測る（莖は y の向き）
 #           furnace θ_視線 方位_視線  一様な白い空（1）の中で見る
@@ -10,6 +10,8 @@
 #   残りの引数（key=値）: base=ベースカラー（灰色） rough=ラフネス ior=IOR ms=0/1（多重散乱の GGX）
 #                         bounces=最大の跳ね返り（既定 64。0 = 直接光だけ） seg=円柱の角の数（既定 64）
 #                         r=莖の半径（既定 1 mm。カメラの範囲も合わせる） n=莖の数（既定 250）
+#                         pieces=長さの向きの分け方（既定 25。1 なら長さ 5 m・幅 1 mm（r=0.01）の細長い三角形になり、
+#                         影の光線の出発点のずらしを確かめられる）
 import math
 import sys
 
@@ -104,8 +106,7 @@ b.distribution = "MULTI_GGX" if ms else "GGX"
 R = float(opt.get("r", 0.001))   # 莖の半径
 N = int(opt.get("n", 250))   # 莖の数
 HALF = N * R   # 並べた幅の半分（0.25 m）
-# 長い三角形は、頂点が当たった点から遠いと影の光線の自己交差（計算誤差）で暗くなるので、長さの向きを PIECES に切る
-PIECES = 25
+PIECES = int(opt.get("pieces", 25))   # 長さの向きの分け方
 if shape in ("bsdf", "flat"):
     me = bpy.data.meshes.new("P")
     g = [-HALF + 2 * HALF * j / PIECES for j in range(PIECES + 1)]
