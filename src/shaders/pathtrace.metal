@@ -48,6 +48,7 @@ FEATURE(FC_PLANCK, 21) // 黒体の光（スペクトルで描くときの色温
 FEATURE(FC_NIGHT, 22)  // 月夜の空（段階 37）
 FEATURE(FC_ROD, 23)    // 桿体の明るさも足し込む（夜の目。段階 37）
 FEATURE(FC_KARA, 24)   // 唐紙の雲母（段階 38）
+FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -95,7 +96,7 @@ struct Uniforms {
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
     uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
                          // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
-    float4 night[7];     // 月夜の空（段階 37）: night.rs の Night::uniform
+    float4 night[8];     // 月夜の空（段階 37）: night.rs の Night::uniform
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
 };
 
@@ -570,10 +571,33 @@ inline float3 night_stars(constant Scene& s, constant Uniforms& U, float3 d) {
     return c;
 }
 
+// 沈んだ太陽の空（段階 39）: S.night の後ろの、左半分の表（256 × 256。右半分は鏡写し）。night.rs の Night::dusk と同じ
+inline bool dusk_on(constant Uniforms& U) { return FC_DUSK && U.night[7].z != 0.0f; }
+struct DuskAt { uint4 c; float2 f; };   // 4 つの画素の番号と、横・縦の割合
+inline DuskAt dusk_at(constant Uniforms& U, float3 d) {
+    float e = 0.5f * PI - acos(clamp(d.z, -1.0f, 1.0f));
+    float x = (-atan2(d.y, d.x) - 0.5f * PI + U.night[7].x) * 0.1591549430918953f;
+    float2 p = float2((x - floor(x)) * 512.0f, (copysign(sqrt(abs(e) * (2.0f / PI)), e) * 0.5f + 0.5f) * 256.0f) - 0.5f;
+    float2 b = floor(p);
+    int2 x2 = clamp(int2(int(b.x), int(b.x) + 1), 0, 511), y2 = clamp(int2(int(b.y), int(b.y) + 1), 0, 255);
+    uint2 u = uint2(select(x2, 511 - x2, x2 >= 256)), v = uint2(y2) * 256u;
+    DuskAt a;
+    a.c = uint4(v.x + u.x, v.x + u.y, v.y + u.x, v.y + u.y);
+    a.f = p - b;
+    return a;
+}
+inline float3 dusk_rgb(constant Scene& s, constant Uniforms& U, float3 d) {
+    DuskAt a = dusk_at(U, d);
+    device const float* t = s.night + uint(U.night[7].y);
+    device const packed_float3* q = (device const packed_float3*)t;
+    return mix(mix(float3(q[a.c.x]), float3(q[a.c.y]), a.f.x), mix(float3(q[a.c.z]), float3(q[a.c.w]), a.f.x), a.f.y);
+}
+
 inline float3 env_eval(constant Scene& s, constant Uniforms& U, float3 d) {
     if (FC_SKY && night_on(U)) {
         float3 c = sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d, night_moon(s, U, d)) * U.night[3].xyz;
         if (d.z > 0.0f) c += U.night[4].xyz * night_ratio(U, d) + U.night[6].xyz;
+        if (dusk_on(U)) c += dusk_rgb(s, U, d);
         return c * U.world.xyz;
     }
     if (FC_SKY && U.skyi.x != 0u) return sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d) * U.world.xyz;
@@ -2806,6 +2830,20 @@ inline float3 wl_sky(constant Scene& s, constant Uniforms& U, Wl w, float3 dir) 
     }
     return r;
 }
+// 沈んだ太陽の空（段階 39）の 3 つの波長の値。波長ごとの表は RGB の表の後ろ
+inline float3 dusk_wl(constant Scene& s, constant Uniforms& U, Wl w, float3 d) {
+    DuskAt a = dusk_at(U, d);
+    device const float* t = s.night + uint(U.night[7].y) + 256u * 256u * 3u;
+    float3 r;
+    for (uint i = 0; i < 3u; i++) {
+        float l = clamp((w.lam[i] - 380.0f) * 0.05f, 0.0f, 17.0f);
+        uint k = min(uint(l), 16u);
+        float4 v;
+        for (uint j = 0; j < 4u; j++) v[j] = mix(t[a.c[j] * 18u + k], t[a.c[j] * 18u + k + 1u], l - float(k));
+        r[i] = mix(mix(v.x, v.y, a.f.x), mix(v.z, v.w, a.f.x), a.f.y) * wl_tab10(WL_SUN, w.lam[i]) / wl_tab10(WL_D65, w.lam[i]);
+    }
+    return r;
+}
 // 環境の放射輝度（スペクトルなら 3 つの波長の値）
 inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, float3 d) {
     if (on && FC_SKY && night_on(U) && U.skyi.z != 0u) {
@@ -2820,6 +2858,7 @@ inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, flo
             }
             v += g * night_ratio(U, d) + w.up * U.night[6].xyz;
         }
+        if (dusk_on(U)) v += dusk_wl(s, U, w, d);
         return v * U.world.x;
     }
     if (on && FC_SKY && U.skyi.z != 0u) return wl_sky(s, U, w, d) * U.world.x;
@@ -5306,7 +5345,11 @@ inline void render_impl(
             float3 lew = wl_on ? wl_env(S, U, true, wl, rd) : le;
             if (FC_SKY && night_on(U) && (prev_pdf == 0.0f || (pflags & 16u) != 0u)) {
                 lew += wl_c(wl_on, wl, night_stars(S, U, rd) * U.world.xyz);
-                if (length(rd - U.night[5].xyz) < U.night[0].w) lew *= U.night[2].w;
+                if (length(rd - U.night[5].xyz) < U.night[0].w) {
+                    // 月の前の空の光（薄明）は暗くしない
+                    float3 f = dusk_on(U) ? (wl_on ? dusk_wl(S, U, wl, rd) * U.world.x : dusk_rgb(S, U, rd) * U.world.xyz) : float3(0.0f);
+                    lew = (lew - f) * U.night[2].w + f;
+                }
             }
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));

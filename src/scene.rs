@@ -3936,20 +3936,21 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
             let linked = matches!(cx.resolve(sfr, &src, "Vector"), Src::Out(..));
             if let Some(st) = src.deref("storage") {
                 let mut inp = sky_input(&st);
-                // 月夜（段階 37）: 太陽を月に替える
+                // 月夜（段階 37）: 太陽を月に替える。薄明（段階 39）: 太陽が沈んでも続く空で計算する
                 let mut night_sky = None;
                 if let Some(n) = night_input(w) {
                     if inp.kind < crate::sky::SKY_SINGLE_SCATTERING {
-                        cx.warn("月夜の空は Single / Multiple Scattering の Sky Texture だけで使えます".into());
+                        cx.warn("月夜・薄明の空は Single / Multiple Scattering の Sky Texture だけで使えます".into());
                     } else {
                         let (s, i) = crate::sky::Sky::night(&inp, &n);
                         inp = i;
-                        let info = &s.night.as_ref().unwrap().info;
-                        if info.sun_elevation > -18f64.to_radians() {
-                            cx.warn(format!("月夜の空: 太陽の高さが {:.1}° で、まだ暗くなっていません（太陽の光は入れません）", info.sun_elevation.to_degrees()));
-                        }
-                        if info.elevation < 0.0 {
-                            cx.warn(format!("月夜の空: 月は地平線の下にあります（高さ {:.1}°）", info.elevation.to_degrees()));
+                        if let Some(info) = s.night.as_ref().map(|n| &n.info) {
+                            if n.twilight.is_none() && info.sun_elevation > -18f64.to_radians() {
+                                cx.warn(format!("月夜の空: 太陽の高さが {:.1}° で、まだ暗くなっていません（太陽の光は入れません）", info.sun_elevation.to_degrees()));
+                            }
+                            if info.elevation < 0.0 {
+                                cx.warn(format!("月夜の空: 月は地平線の下にあります（高さ {:.1}°）", info.elevation.to_degrees()));
+                            }
                         }
                         night_sky = Some(s);
                     }
@@ -3960,6 +3961,10 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
                     world.sky_sun = crate::sky::sun_guide(&inp);
                 }
                 let sky = night_sky.unwrap_or_else(|| crate::sky::Sky::new(&inp));
+                // 薄明では、円盤が空より暗い（か、沈んでいる）ことがある。そのときは空と一緒に重点マップから選ぶ
+                if inp.twilight.is_some() && !sky.disc_guided() {
+                    world.sky_sun = [0.0; 4];
+                }
                 if let Some(t) = sky.lut_texture() {
                     world.sky_tex = cx.ld.textures.len() as i32;
                     cx.ld.textures.push(t);
@@ -3978,15 +3983,18 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     world
 }
 
-/// ワールドの「月夜」の設定（アドオンの IDProperty。段階 37）
+/// ワールドの「月夜」（段階 37）と「薄明」（段階 39）の設定（アドオンの IDProperty）
 fn night_input(w: &View) -> Option<crate::night::NightInput> {
     let g = idprop_group(w, "blendrt")?;
     let mut n = crate::night::NightInput::default();
-    let mut on = false;
+    let (mut twilight, mut strat) = (false, 1.0);
+    n.moon = false;
     for p in idprop_children(&g) {
         let (Some(k), Some(v)) = (p.string("name"), idprop_number(&p)) else { continue };
         match k.as_str() {
-            "use_moon" => on = v != 0.0,
+            "use_moon" => n.moon = v != 0.0,
+            "use_twilight" => twilight = v != 0.0,
+            "volcanic" => strat = v.max(0.0),
             "moon_auto" => n.auto = v != 0.0,
             "year" => n.year = v as i32,
             "month" => n.month = v as i32,
@@ -4004,7 +4012,8 @@ fn night_input(w: &View) -> Option<crate::night::NightInput> {
             _ => {}
         }
     }
-    on.then_some(n)
+    n.twilight = twilight.then_some(strat);
+    (n.moon || twilight).then_some(n)
 }
 
 /// Sky Texture ノードの設定（DNA の NodeTexSky）
@@ -4023,6 +4032,7 @@ pub(crate) fn sky_input(st: &View) -> crate::sky::SkyInput {
         air_density: st.f32_or("air_density", 1.0),
         aerosol_density: st.f32_or("dust_density", 1.0),
         ozone_density: st.f32_or("ozone_density", 1.0),
+        twilight: None,
     }
 }
 

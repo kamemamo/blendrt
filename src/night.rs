@@ -32,8 +32,8 @@ pub const STAR_CUT: f32 = 3.5;
 
 const LM: f64 = 683.0;
 /// 大気の外の太陽の照度（lx）: スペクトルの表（`WL_SUN`）と、RGB の 4 波長の空
-const SUN_LUX_SPEC: f64 = 135195.4;
-const SUN_LUX_RGB: f64 = 208.68381 * LM;
+pub const SUN_LUX_SPEC: f64 = 135195.4;
+pub const SUN_LUX_RGB: f64 = 208.68381 * LM;
 /// 月の反射率の傾きを掛けた太陽の光を、明るさを変えずに RGB にしたときの、太陽の RGB との比
 const MOON_TINT_RGB: [f64; 3] = [1.12423, 0.97693, 0.81781];
 /// 月の反射率の傾き（340 nm で 0.70、740 nm で 1.35）の、太陽の光の明るさで重み付けした平均
@@ -42,6 +42,10 @@ const MOON_TINT_MEAN: f64 = 1.0545842;
 /// 場所・日時と、足すものの強さ
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NightInput {
+    /// 月夜（月・星・大気光）を描く
+    pub moon: bool,
+    /// 薄明の空（段階 39）で計算する。値は成層圏の塵の倍率（`twilight.rs`）
+    pub twilight: Option<f64>,
     /// 月の位置と欠け方を日時から求める。切ると、向きは Sky Texture の太陽の向き、欠け方は月齢から
     pub auto: bool,
     pub year: i32,
@@ -70,6 +74,8 @@ impl Default for NightInput {
     /// 2026 年の中秋の名月（9 月 25 日）の京都
     fn default() -> Self {
         NightInput {
+            moon: true,
+            twilight: None,
             auto: true,
             year: 2026,
             month: 9,
@@ -100,8 +106,10 @@ pub struct Night {
     /// 4: 大気光などの天頂の RGB, 減光（等/大気量）
     /// 5: 月の向き
     /// 6: 星の光の平均の RGB（星が見えない、ぼけた光線のとき）
-    pub uniform: [[f32; 4]; 7],
-    /// シェーダーの `S.night`: 大気光のスペクトル | 月の模様 | 星の升目の始まり（u32 のビット）| 星（向き・RGB の 6 個ずつ）
+    /// 7: 沈んだ太陽の空（段階 39）: 太陽の回転（`Sky::p` の 7 と同じ）, 表の始まり, 1 = あり
+    pub uniform: [[f32; 4]; 8],
+    /// シェーダーの `S.night`: 大気光のスペクトル | 月の模様 | 星の升目の始まり（u32 のビット）| 星（向き・RGB の 6 個ずつ）|
+    /// 沈んだ太陽の空の RGB の表（256 × 256 × 3）| 波長ごとの表（256 × 256 × 18）
     pub table: Vec<f32>,
 }
 
@@ -119,8 +127,9 @@ pub struct NightInfo {
     pub waxing: bool,
     /// 大気の外での月の照度（lx）
     pub lux: f64,
-    /// 太陽の高さ（ラジアン。月齢で決めるときは −90°）
+    /// 太陽の高さ（ラジアン。月齢で決めるときは −90°）と、向き（シーンの座標）
     pub sun_elevation: f64,
+    pub sun_dir: [f64; 3],
     /// 地平線より上の星の数
     pub stars: usize,
 }
@@ -313,7 +322,7 @@ pub fn dark_sky_ratio(cos_z: f64) -> f64 {
 }
 
 /// 5 nm ごとの台形則で、スペクトル（W/nm）を XYZ にする（明るさは W。683 を掛けない）
-fn to_xyz(v: impl Fn(usize) -> f64) -> D3 {
+pub fn to_xyz(v: impl Fn(usize) -> f64) -> D3 {
     let mut o = [0.0; 3];
     for i in 0..GLOW_N {
         let w = if i == 0 || i == GLOW_N - 1 { 2.5 } else { 5.0 };
@@ -375,7 +384,7 @@ pub fn build(inp: &NightInput, manual: (f64, f64), trans: &dyn Fn(f32) -> [f32; 
     };
     let ecl_to_eq = |v: D3| -> D3 { [v[0], v[1] * eps.cos() - v[2] * eps.sin(), v[1] * eps.sin() + v[2] * eps.cos()] };
 
-    let mut info = NightInfo { sun_elevation: -PI / 2.0, ..Default::default() };
+    let mut info = NightInfo { sun_elevation: -PI / 2.0, sun_dir: [0.0, 0.0, -1.0], ..Default::default() };
     let (moon, sun_from_moon, pole);
     if inp.auto {
         let (sl, sr) = sun_position(t);
@@ -389,6 +398,7 @@ pub fn build(inp: &NightInput, manual: (f64, f64), trans: &dyn Fn(f32) -> [f32; 
         pole = eq_to_scene(ecl_to_eq([0.0, 0.0, 1.0]));
         info.radius = (1737.4 / d).asin();
         info.waxing = (ml - sl).rem_euclid(2.0 * PI) < PI;
+        info.sun_dir = unit(s);
         info.sun_elevation = unit(s)[2].asin();
         info.phase = dot(sun_from_moon, moon.map(|v| -v)).clamp(-1.0, 1.0).acos();
         info.lux = moon_lux(info.phase.to_degrees()) * (384400.0 / d).powi(2) * (149597870.7 / sr).powi(2);
@@ -521,6 +531,7 @@ pub fn build(inp: &NightInput, manual: (f64, f64), trans: &dyn Fn(f32) -> [f32; 
         f3(glow_rgb, EXTINCTION),
         f3(moon, 0.0),
         f3(mean_star, 0.0),
+        [0.0; 4],
     ];
     Night { info, uniform, table }
 }
@@ -543,6 +554,28 @@ impl Night {
         }
         let r = dark_sky_ratio(dir[2] as f64) as f32;
         std::array::from_fn(|k| self.uniform[4][k] * r + self.uniform[6][k])
+    }
+
+    /// 沈んだ太陽の空（段階 39）を足す。rot は太陽の回転（`Sky::p` の 7）、rgb と spec は表の左半分
+    pub fn add_dusk(&mut self, rot: f32, rgb: &[V3], spec: &[[f32; crate::sky::SPEC_N]]) {
+        self.uniform[7] = [rot, self.table.len() as f32, 1.0, 0.0];
+        self.table.extend(rgb.iter().flatten());
+        self.table.extend(spec.iter().flatten());
+    }
+
+    /// 向き dir の、沈んだ太陽の空の RGB。シェーダーの `dusk_rgb` と同じ
+    pub fn dusk(&self, dir: V3) -> V3 {
+        let [rot, start, on, _] = self.uniform[7];
+        if on == 0.0 {
+            return [0.0; 3];
+        }
+        let (c, ax, ay) = crate::sky::half_lut_at(dir, rot);
+        let at = |i: usize, k: usize| self.table[start as usize + c[i] * 3 + k];
+        std::array::from_fn(|k| {
+            let a = at(0, k) + (at(1, k) - at(0, k)) * ax;
+            let b = at(2, k) + (at(3, k) - at(2, k)) * ax;
+            a + (b - a) * ay
+        })
     }
 
     /// RGB の空（太陽の照度のとき）に掛ける倍率

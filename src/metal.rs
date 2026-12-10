@@ -105,7 +105,7 @@ struct Uniforms {
     /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
     tl: [u32; 4],
     /// 月夜の空（段階 37）: Night::uniform
-    night: [[f32; 4]; 7],
+    night: [[f32; 4]; 8],
     /// 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ
     eye: [f32; 4],
 }
@@ -386,6 +386,7 @@ const FC_PLANCK: u32 = 1 << 21; // 黒体の光（スペクトルで描くとき
 const FC_NIGHT: u32 = 1 << 22; // 月夜の空（段階 37）
 const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
 const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
+const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
 const FC_COUNT: usize = 25;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
@@ -1059,6 +1060,9 @@ impl Renderer {
         }
         if u.skyi[3] != 0 {
             f |= FC_NIGHT;
+            if u.night[7][2] != 0.0 {
+                f |= FC_DUSK;
+            }
         }
         if u.eye[0] > 0.0 {
             f |= FC_ROD;

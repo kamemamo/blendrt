@@ -13,20 +13,23 @@
 # 置く（どれも簡略化したもの）。行灯は部屋に残す。既定の出力は shoin_tsukimi.blend
 # 段階 38: karakami を付けると、行灯の夜に、カメラを南の襖へ向ける。襖紙は、胡粉を引いた紙に桐紋を雲母で摺った唐紙（blendrt の
 # 「唐紙」）にする。行灯の光を鏡のように返す所の桐は紙より明るく光り、ほかの所の桐は沈む。既定の出力は shoin_karakami.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi | karakami]]
+# 段階 39: yugure を付けると、月見の部屋と庭で、その前の晩（2026 年 9 月 26 日）の日没のすぐ後にする。空は blendrt の「薄明」と
+# 「月夜」で計算し、出たばかりの月と行灯を同じ絵に入れる。既定の出力は shoin_yugure.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi | yugure | karakami]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・karakami: 夜・月見・夜の襖（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami: 夜・月見・夕暮れ・夜の襖（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Vector, noise
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 karakami = "karakami" in args
-yoru, tsukimi = "yoru" in args or karakami, "tsukimi" in args
-args = [a for a in args if a not in ("yoru", "tsukimi", "karakami")]
-out_path = args[0] if args else os.path.join(here, "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
+yugure = "yugure" in args
+yoru, tsukimi = "yoru" in args or karakami, "tsukimi" in args or yugure
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami")]
+out_path = args[0] if args else os.path.join(here, "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -278,7 +281,8 @@ def tsukimi_niwa():
             box(f"DaiTsuka{j}{k}", x - 0.05, x + 0.05, y - 0.05, y + 0.05, GROUND - 0.3, -0.16, M_WOOD)
     # 手前の岸（苔）と向こう岸。間が池
     box("KishiTemae", -30, 10.4, -40, 60, GROUND - 0.5, GROUND, M_GROUND)
-    box("KishiMukou", 30.0, 160, -120, 140, GROUND - 0.5, GROUND + 0.1, M_GROUND)
+    # 夕暮れは残照が向こう岸に正面から当たるので、葉の重なりの影の分だけ暗い色にする（でこぼこの球では影が足りない）
+    box("KishiMukou", 30.0, 160, -120, 140, GROUND - 0.5, GROUND + 0.1, principled("Kishi", (0.020, 0.022, 0.012), 0.9) if yugure else M_GROUND)
     # 池: 水（屈折率 1.33）。細かい波は Bump
     m = bpy.data.materials.new("Ike")
     m.use_nodes = True
@@ -295,8 +299,10 @@ def tsukimi_niwa():
     nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
     quad("Ike", [(10, -120, GROUND - 0.22), (31, -120, GROUND - 0.22), (31, 140, GROUND - 0.22), (10, 140, GROUND - 0.22)], m)
     # 木立: でこぼこの球を重ねた木を、向こう岸に並べる
-    ha = principled("Ha", (0.05, 0.075, 0.03), 0.7)
+    ha = principled("Ha", (0.018, 0.028, 0.011) if yugure else (0.05, 0.075, 0.03), 0.7)
     blendrt(ha, spec_shape=LEAF)
+    if yugure:
+        ha.node_tree.nodes["Principled BSDF"].inputs["Specular IOR Level"].default_value = 0.1
     crowns = []
     for i in range(3):
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=5, radius=1.0, location=(0, 0, -50))
@@ -342,6 +348,9 @@ if not yoru:
     if tsukimi:
         # 月夜（段階 37）: Sky Texture の太陽を、日時と場所から求めた月に替える
         blendrt(w, use_moon=True, moon_auto=True, year=2026, month=9, day=27, hour=19.25, utc_offset=9.0, latitude=34.98, longitude=135.71)
+        if yugure:
+            # 薄明（段階 39）: 太陽は 5.6° 沈み、ほぼ満ちた月が向かいの木立の上に出たところ
+            blendrt(w, use_twilight=True, day=26, hour=18.2)
         blendrt(sc, use_night_eye=True, night_eye=0.5)      # 行灯の明かりの色も残るように半分
 
 # ---------------------------------------------------------------------------
@@ -437,6 +446,6 @@ if karakami:
     look = Vector((2.80, 0.0, 0.80))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
-sc.view_settings.exposure = 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

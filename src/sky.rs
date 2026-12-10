@@ -42,6 +42,8 @@ pub struct SkyInput {
     pub air_density: f32,
     pub aerosol_density: f32,
     pub ozone_density: f32,
+    /// 薄明の空（段階 39、`twilight.rs`）で計算する。値は成層圏の塵の倍率
+    pub twilight: Option<f32>,
 }
 
 /// 事前計算した空。p の並び:
@@ -112,6 +114,22 @@ impl Sky {
                 p[8] = if inp.sun_disc { inp.sun_size } else { -1.0 };
                 p[9] = inp.sun_intensity;
                 p[10] = -earth_intersection_angle(inp.altitude);
+                if let Some(strat) = inp.twilight {
+                    let s = twilight(inp, strat, elev, inp.sun_size);
+                    for (i, s) in s.sun.iter().enumerate() {
+                        p[i * 3..i * 3 + 3].copy_from_slice(&spec_xyz(s));
+                    }
+                    let mut lut = vec![[0f32, 0.0, 0.0, 1.0]; LUT_W * LUT_H];
+                    for (row, h) in lut.chunks_mut(LUT_W).zip(s.lut.chunks(LUT_W / 2)) {
+                        for (x, l) in h.iter().enumerate() {
+                            let c = spec_xyz(l);
+                            row[x] = [c[0], c[1], c[2], 1.0];
+                            row[LUT_W - x - 1] = row[x];
+                        }
+                    }
+                    let kind = if multiple { SKY_MULTIPLE_SCATTERING } else { SKY_SINGLE_SCATTERING };
+                    return Sky { kind, p, lut: Some(lut), inp: *inp, night: None, spec: std::sync::Arc::new(s).into() };
+                }
                 let lut = if multiple {
                     ms::precompute_texture(elev, inp.altitude, inp.air_density, inp.aerosol_density, inp.ozone_density)
                 } else {
@@ -123,11 +141,31 @@ impl Sky {
         }
     }
 
-    /// 月夜の空（段階 37）: 太陽を、場所・日時から求めた月に替える。空気・塵・オゾンと標高は inp のまま
+    /// 月夜の空（段階 37）: 太陽を、場所・日時から求めた月に替える。空気・塵・オゾンと標高は inp のまま。
+    /// 薄明の空（段階 39）なら、太陽の円盤が沈みきるまでは太陽の空を、沈んだ後は、月夜の空に沈んだ太陽の空を足したものを作る
     pub fn night(inp: &SkyInput, n: &crate::night::NightInput) -> (Sky, SkyInput) {
         let g = sun_guide(inp);
         let trans = ms::transmittances(inp.altitude, inp.air_density, inp.aerosol_density, inp.ozone_density);
-        let night = crate::night::build(n, (g[2].clamp(-1.0, 1.0).asin() as f64, g[0].atan2(g[1]) as f64), &trans);
+        let inp = &SkyInput { twilight: n.twilight.map(|v| v as f32), ..*inp };
+        if !n.moon && !n.auto {
+            return (Sky::new(inp), *inp);
+        }
+        let mut night = crate::night::build(n, (g[2].clamp(-1.0, 1.0).asin() as f64, g[0].atan2(g[1]) as f64), &trans);
+        let i = &night.info;
+        let (sun_elevation, sun_rotation) = (i.sun_elevation as f32, i.sun_dir[0].atan2(i.sun_dir[1]) as f32);
+        if let Some(strat) = inp.twilight {
+            if !n.moon || sun_elevation + inp.sun_size * 0.5 > -earth_intersection_angle(inp.altitude) {
+                let inp = SkyInput { sun_elevation, sun_rotation, ..*inp };
+                return (Sky::new(&inp), inp);
+            }
+            // −18.5° より下では、どの向きも大気光の 1/1000 より暗い
+            if sun_elevation > -18.5f32.to_radians() {
+                let (elev, rot) = simplify_sun(sun_elevation, sun_rotation);
+                let s = twilight(inp, strat, elev, inp.sun_size);
+                let rgb: Vec<V3> = s.lut.iter().map(|l| xyz_to_rgb_clamped(spec_xyz(l))).collect();
+                night.add_dusk(rot, &rgb, &s.lut);
+            }
+        }
         let i = &night.info;
         let inp = SkyInput {
             sun_elevation: i.elevation as f32,
@@ -138,6 +176,26 @@ impl Sky {
         let mut sky = Sky::new(&inp);
         sky.night = Some(std::sync::Arc::new(night));
         (sky, inp)
+    }
+
+    /// 円盤（太陽か月）の光が空の明るさの半分より明るければ、円盤を別に選ぶ（sun guiding）。薄明の空だけで使う
+    pub fn disc_guided(&self) -> bool {
+        let p = &self.p;
+        if p[8] <= 0.0 || p[6] + 0.5 * p[8] < p[10] {
+            return false;
+        }
+        let sum = |c: V3| c[0] + c[1] + c[2];
+        let (n, m) = (64, 256);
+        let mut sky = 0.0;
+        for i in 0..n * m {
+            let (z, a) = (((i / m) as f32 + 0.5) / n as f32, TAU * ((i % m) as f32 + 0.5) / m as f32);
+            let s = (1.0 - z * z).sqrt();
+            sky += sum(self.eval_ex([s * a.cos(), s * a.sin(), z], false)) * z * TAU / (n * m) as f32;
+        }
+        let xyz: V3 = std::array::from_fn(|i| 0.5 * (p[i] + p[3 + i]) * p[9] * PI * sq(0.5 * p[8]));
+        let k = self.night.as_ref().map_or([1.0; 3], |n| n.scale());
+        let c = xyz_to_rgb_clamped(xyz);
+        sum([c[0] * k[0], c[1] * k[1], c[2] * k[2]]) > 0.5 * sky
     }
 
     /// 波長ごとの空（段階 35）。Preetham・Hosek-Wilkie は XYZ の係数しかないので None
@@ -236,7 +294,8 @@ impl Sky {
                 match &self.night {
                     Some(n) => {
                         let (k, g) = (n.scale(), n.glow(dir));
-                        std::array::from_fn(|i| c[i] * k[i] + g[i])
+                        let d = n.dusk(dir);
+                        std::array::from_fn(|i| c[i] * k[i] + g[i] + d[i])
                     }
                     None => c,
                 }
@@ -311,6 +370,53 @@ fn xyy_to_xyz(x: f32, y: f32, yy: f32) -> V3 {
 fn xyz_to_rgb_clamped(c: V3) -> V3 {
     let m = &XYZ_TO_REC709;
     std::array::from_fn(|k| (m[k][0] * c[0] + m[k][1] * c[1] + m[k][2] * c[2]).max(0.0))
+}
+
+/// 薄明の空（段階 39）の表
+fn twilight(inp: &SkyInput, strat: f32, elev: f32, angular: f32) -> SkySpec {
+    let a = crate::twilight::Air { air: inp.air_density, aerosol: inp.aerosol_density, ozone: inp.ozone_density, strat };
+    crate::twilight::Atmos::get(a).table(elev, angular, inp.altitude)
+}
+
+/// 波長ごとの値（太陽の分光放射照度との比）→ XYZ。RGB の空の太陽の明るさは、ほかの Sky Texture とそろえる
+fn spec_xyz(l: &[f32; SPEC_N]) -> V3 {
+    static W: std::sync::OnceLock<[V3; SPEC_N]> = std::sync::OnceLock::new();
+    let w = W.get_or_init(|| {
+        let sun = spectral_table("WL_SUN");
+        let k = crate::night::SUN_LUX_RGB / crate::night::SUN_LUX_SPEC;
+        // 20 nm ごとの値の間を直線でつないだときの、5 nm ごとの積分の重み
+        std::array::from_fn(|j| {
+            crate::night::to_xyz(|i| {
+                let (x, y) = (i as f64 * 0.5, i as f64 * 0.25);
+                let a = (x as usize).min(33);
+                let s = sun[a] * (1.0 - (x - a as f64)) + sun[a + 1] * (x - a as f64);
+                s * (1.0 - (y - j as f64).abs()).max(0.0) * k
+            })
+            .map(|v| v as f32)
+        })
+    });
+    let mut o = [0f32; 3];
+    for (l, w) in l.iter().zip(w) {
+        for k in 0..3 {
+            o[k] += l * w[k];
+        }
+    }
+    o
+}
+
+/// 左半分の表（256 × 256、右半分は鏡写し）を引く場所: 4 つの画素の番号と、横・縦の割合。rot は `Sky::p` の 7
+pub fn half_lut_at(dir: V3, rot: f32) -> ([usize; 4], f32, f32) {
+    let (theta0, phi0) = direction_to_spherical(dir);
+    let e = FRAC_PI_2 - theta0;
+    let fx = fract((-phi0 - FRAC_PI_2 + rot) * 0.1591549430918953) * LUT_W as f32 - 0.5;
+    let fy = ((e.abs() * std::f32::consts::FRAC_2_PI).sqrt().copysign(e) * 0.5 + 0.5) * LUT_H as f32 - 0.5;
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let cx = |i: f32| {
+        let i = i.clamp(0.0, LUT_W as f32 - 1.0) as usize;
+        if i < LUT_W / 2 { i } else { LUT_W - 1 - i }
+    };
+    let cy = |i: f32| i.clamp(0.0, LUT_H as f32 - 1.0) as usize * (LUT_W / 2);
+    ([cy(y0) + cx(x0), cy(y0) + cx(x0 + 1.0), cy(y0 + 1.0) + cx(x0), cy(y0 + 1.0) + cx(x0 + 1.0)], fx - x0, fy - y0)
 }
 
 /// Cycles の画像の線形補間（端は伸ばす。行 0 が v = 0）
@@ -755,7 +861,7 @@ mod ss {
 // Multiple Scattering（`sky_multiple_scattering.cpp`。単位は km）
 // ---------------------------------------------------------------------------
 
-mod ms {
+pub(crate) mod ms {
     use super::*;
 
     type F4 = [f32; 4];
@@ -834,6 +940,28 @@ mod ms {
             aerosol_sca: fit(&AEROSOL_SCATTERING_CROSS_SECTION),
             multi: std::array::from_fn(|i| (430.0 / spec_lambda(i)).powi(4)),
         }
+    }
+
+    /// 薄明の空（段階 39、`twilight.rs`）に渡す、密度 1 あたりの係数（1/km）
+    pub(crate) struct Scatter {
+        pub air: [f32; SPEC_N],
+        pub aer_sca: [f32; SPEC_N],
+        pub aer_abs: [f32; SPEC_N],
+        pub ozone: [f32; SPEC_N],
+    }
+    pub(crate) fn scatter() -> Scatter {
+        let c = coef_spec();
+        Scatter {
+            air: c.molecular,
+            aer_sca: s4(c.aerosol_sca, AEROSOL_BASE_DENSITY),
+            aer_abs: s4(c.aerosol_abs, AEROSOL_BASE_DENSITY),
+            ozone: molecular_absorption(c.ozone, 25.0),
+        }
+    }
+    /// 高さ h（km）での、`scatter` の係数に掛ける密度: 空気, 塵, オゾン
+    pub(crate) fn densities(h: f32) -> [f32; 3] {
+        let o = molecular_absorption([1.0f32], h)[0] / molecular_absorption([1.0f32], 25.0)[0];
+        [molecular_scattering([1.0f32], h)[0], aerosol_density(h) / AEROSOL_BASE_DENSITY, o]
     }
 
     fn s4<const N: usize>(a: [f32; N], s: f32) -> [f32; N] {

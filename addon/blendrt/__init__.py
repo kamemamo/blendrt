@@ -413,13 +413,13 @@ class BlendrtLightSettings(bpy.types.PropertyGroup):
 
 
 class BlendrtWorldSettings(bpy.types.PropertyGroup):
-    """ワールドの blendrt の設定（段階 37: 月夜）。名前と既定の値は CLI の scene.rs の night_input・night.rs と同じ"""
+    """ワールドの blendrt の設定（段階 37: 月夜、段階 39: 薄明）。名前と既定の値は CLI の scene.rs の night_input・night.rs と同じ"""
 
     use_moon: BoolProperty(
         name="月夜", description="Sky Texture（Single / Multiple Scattering）の太陽を月に替え、星と大気光を足す（Cycles にはない）。"
         "明るさは実際の月・星と同じで、昼の空と同じ単位（1 = 683 cd/m²）", default=False)
     moon_auto: BoolProperty(
-        name="日時から求める", description="月の向きと欠け方を、日時と場所から計算する。切ると、向きは Sky Texture の太陽の向き、欠け方は月齢で決める",
+        name="日時から求める", description="太陽と月の向き・月の欠け方を、日時と場所から計算する。切ると、向きは Sky Texture の太陽の向き、月の欠け方は月齢で決める",
         default=True)
     year: IntProperty(name="年", default=2026, min=1600, max=2400)
     month: IntProperty(name="月", default=9, min=1, max=12)
@@ -437,6 +437,12 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
     moon_seen: FloatProperty(
         name="月の見え方", description="カメラから直接見える月の明るさの倍率。まわりを照らす光は変えない。小さくすると月の模様が見えてくる",
         default=1.0, min=0.0, max=1.0, precision=4, step=0.1)
+    use_twilight: BoolProperty(
+        name="薄明", description="Sky Texture（Single / Multiple Scattering）の空を、太陽が沈んだ後も続く計算にする（Cycles にはない）。"
+        "残照・地球の影・赤紫の帯が大気の計算から出る。月夜も入れると、日没から月夜まで続く", default=False)
+    volcanic: FloatProperty(
+        name="成層圏の塵", description="高さ 20 km の薄い塵の層の量。1 で噴火のない年、40〜60 で 1991 年のピナトゥボ山の噴火の後。"
+        "多いと、日没の後の赤い光が空の高い所まで広がる", default=1.0, min=0.0, soft_max=60.0, max=1000.0)
 
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
@@ -1152,6 +1158,51 @@ class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
         draw_node_view(self.layout, context.world, "ShaderNodeOutputWorld", "Surface")
 
 
+def draw_place(layout, b):
+    """月夜と薄明で使う、日時と場所"""
+    sub = layout.column(align=True)
+    sub.prop(b, "year")
+    sub.prop(b, "month")
+    sub.prop(b, "day")
+    sub.prop(b, "hour")
+    sub.prop(b, "utc_offset")
+    sub = layout.column(align=True)
+    sub.prop(b, "latitude")
+    sub.prop(b, "longitude")
+    layout.prop(b, "north")
+
+
+class WORLD_PT_blendrt_twilight(BlendrtPanel, bpy.types.Panel):
+    bl_label = "薄明（Utsuroi）"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.world.blendrt, "use_twilight", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        b = context.world.blendrt
+        layout.active = b.use_twilight
+        layout.prop(b, "volcanic")
+        if b.use_moon:
+            layout.label(text="日時と場所は「月夜」の設定を使います", icon="INFO")
+            if not b.moon_auto:
+                layout.label(text="「日時から求める」を切ると、太陽の空は入りません", icon="ERROR")
+        else:
+            layout.prop(b, "moon_auto")
+            if b.moon_auto:
+                draw_place(layout, b)
+            else:
+                layout.label(text="Sky Texture の太陽の向きを使います", icon="INFO")
+
+
 class WORLD_PT_blendrt_night(BlendrtPanel, bpy.types.Panel):
     bl_label = "月夜（Utsuroi）"
     bl_context = "world"
@@ -1178,16 +1229,7 @@ class WORLD_PT_blendrt_night(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "moon_auto")
         if not b.moon_auto:
             col.prop(b, "moon_age")
-        sub = layout.column(align=True)
-        sub.prop(b, "year")
-        sub.prop(b, "month")
-        sub.prop(b, "day")
-        sub.prop(b, "hour")
-        sub.prop(b, "utc_offset")
-        sub = layout.column(align=True)
-        sub.prop(b, "latitude")
-        sub.prop(b, "longitude")
-        layout.prop(b, "north")
+        draw_place(layout, b)
         col = layout.column()
         col.prop(b, "stars")
         col.prop(b, "glow")
@@ -1575,6 +1617,7 @@ classes = (
     MATERIAL_PT_blendrt_karakami,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
+    WORLD_PT_blendrt_twilight,
     WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

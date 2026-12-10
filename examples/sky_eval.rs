@@ -20,6 +20,7 @@ fn main() {
         air_density: f(16),
         aerosol_density: f(17),
         ozone_density: f(18),
+        twilight: None,
     };
     let sky = Sky::new(&inp);
     let ss = 4;
