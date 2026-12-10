@@ -176,6 +176,10 @@ pub struct Material {
     pub igusa: Option<Igusa>,
     /// 唐紙（blendrt 独自、段階 38）: 面の上に、雲母の薄片の層で文様を摺る。不透明な BSDF だけに効く
     pub karakami: Option<Karakami>,
+    /// 磨いた板（Utsuroi 独自、段階 40）: 板の割り付け・年輪と、面の下の繊維の反射。不透明な BSDF だけに効く
+    pub ita: Option<Ita>,
+    /// 土壁（Utsuroi 独自、段階 40）: 砂のざらつき・こてむらと、塗り込んだ藁。不透明な BSDF だけに効く
+    pub tsuchi: Option<Tsuchi>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -245,6 +249,76 @@ impl Default for Karakami {
     }
 }
 
+/// 磨いた板の設定（段階 40。マテリアルのアドオンの設定 "blendrt" から読む）。長さはオブジェクトの座標で、傾きはラジアン
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ita {
+    /// 木目の向き（オブジェクトの軸。0 X, 1 Y, 2 Z）
+    pub dir: u32,
+    /// 板の幅（m。0 = 割り付けず、1 本の材とみなす）と長さ（m。0 = 継がない）
+    pub width: f32,
+    pub length: f32,
+    /// 年輪の幅（m）
+    pub ring: f32,
+    /// 木目の濃さ（晩材と早材、板ごとの色の差。0 = なし）
+    pub contrast: f32,
+    /// 繊維の反射の強さ k（0 = なし）と、広がり β（ラジアン）
+    pub fiber: f32,
+    pub spread: f32,
+    /// 杢（繊維の向きの波。ラジアン）
+    pub figure: f32,
+    /// 磨き（0 = マテリアルのラフネスのまま、1 で、よく踏まれた所のラフネスが 1/5 になる）
+    pub polish: f32,
+    /// 人の通る幅の半分（m。オブジェクトの原点を通る木目に沿った線から。0 = 全体が同じように磨かれる）
+    pub path: f32,
+    /// 磨きのむら
+    pub mura: f32,
+    /// うねり（板の反りと、かんなと足でできた波。ラジアン）
+    pub warp: f32,
+    /// 目やせ（晩材が早材より浮く高さ。m）
+    pub yase: f32,
+}
+
+impl Default for Ita {
+    fn default() -> Self {
+        Ita {
+            dir: 1,
+            width: 0.24,
+            length: 0.0,
+            ring: 0.0025,
+            contrast: 0.5,
+            fiber: 0.2,
+            spread: 12f32.to_radians(),
+            figure: 3f32.to_radians(),
+            polish: 0.7,
+            path: 0.0,
+            mura: 0.5,
+            warp: 0.4f32.to_radians(),
+            yase: 5e-6,
+        }
+    }
+}
+
+/// 土壁の設定（段階 40。マテリアルのアドオンの設定 "blendrt" から読む）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tsuchi {
+    /// 砂の粒の大きさ（m）と、ざらつき（粒の傾きの標準偏差。ラジアン）
+    pub grain: f32,
+    pub relief: f32,
+    /// こてむら（ゆるい傾きの標準偏差。ラジアン）
+    pub trowel: f32,
+    /// 色むら（0 = なし）
+    pub mura: f32,
+    /// 藁の量（0 = なし、1 で藁の長さ四方に 4 本）と、藁の長さ（m）
+    pub straw: f32,
+    pub straw_size: f32,
+}
+
+impl Default for Tsuchi {
+    fn default() -> Self {
+        Tsuchi { grain: 0.001, relief: 7f32.to_radians(), trowel: 1.5f32.to_radians(), mura: 0.3, straw: 0.3, straw_size: 0.02 }
+    }
+}
+
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
 #[derive(Clone, Debug)]
 pub struct Leaf {
@@ -293,6 +367,10 @@ pub const BSDF_IGUSA: u32 = 1 << 11;
 pub const BSDF_IGUSA_DIR_SHIFT: u32 = 12;
 /// 唐紙（段階 38）: 上に雲母の薄片の層を載せる。値は GPU のマテリアルの kara・kara2 に入れる
 pub const BSDF_KARAKAMI: u32 = 1 << 17;
+/// 磨いた板（段階 40）: 木目の軸は、い草と同じ bit 12-13。値は GPU のマテリアルの ita に入れる
+pub const BSDF_ITA: u32 = 1 << 18;
+/// 土壁（段階 40）: 値は GPU のマテリアルの ita に入れる
+pub const BSDF_TSUCHI: u32 = 1 << 19;
 /// 分光反射率の形（段階 35）の番号を入れる場所（bit 14〜16）
 pub const BSDF_SHAPE_SHIFT: u32 = 14;
 /// 分光反射率の形の数
@@ -384,6 +462,8 @@ impl Default for Material {
             washi: None,
             igusa: None,
             karakami: None,
+            ita: None,
+            tsuchi: None,
             spec_shape: 0,
         }
     }
@@ -522,6 +602,8 @@ impl Material {
             washi: None,
             igusa: None,
             karakami: None,
+            ita: None,
+            tsuchi: None,
             spec_shape: 0,
         }
     }
@@ -3262,6 +3344,18 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 唐紙は、透過・サブサーフェス・コート・い草のない不透明な面だけで使えます（雲母を載せずに描きます）", m.name));
         }
     }
+    // 磨いた板と土壁（段階 40。アドオンの設定。葉にも同じ値を入れる）
+    (m.ita, m.tsuchi) = (read_ita(ma), read_tsuchi(ma));
+    if m.ita.is_some() || m.tsuchi.is_some() {
+        let (ita, tsuchi) = (m.ita, m.tsuchi);
+        for l in &mut m.leaves {
+            (l.m.ita, l.m.tsuchi) = (ita, tsuchi);
+        }
+        if !ita_ok(&m) && !m.leaves.iter().any(|l| ita_ok(&l.m)) {
+            let name = if ita.is_some() { "磨いた板" } else { "土壁" };
+            ld.warn(format!("マテリアル「{}」: {name}は、透過・サブサーフェス・コート・い草・唐紙のない不透明な面だけで使えます（ふつうの面として描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3313,6 +3407,80 @@ pub fn karakami_ok(m: &Material) -> bool {
         && m.transmission.scalar() <= 0.0
         && (m.sss.method == 0 || m.sss.weight <= 0.0)
         && m.coat_weight <= 0.0
+}
+
+/// 磨いた板・土壁（段階 40）を使える BSDF か（唐紙と同じ条件で、唐紙でないもの）
+pub fn ita_ok(m: &Material) -> bool {
+    m.karakami.is_none() && karakami_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から磨いた板を読む（段階 40）。use_ita が入っていなければ None
+fn read_ita(ma: &View) -> Option<Ita> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Ita::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_ita") => on = v != 0.0,
+            Some("ita_dir") => w.dir = (v as i64).clamp(0, 2) as u32,
+            Some("ita_width") => w.width = f,
+            Some("ita_length") => w.length = f,
+            Some("ita_ring") => w.ring = f,
+            Some("ita_contrast") => w.contrast = f,
+            Some("ita_fiber") => w.fiber = f,
+            Some("ita_spread") => w.spread = f,
+            Some("ita_figure") => w.figure = f,
+            Some("ita_polish") => w.polish = f,
+            Some("ita_path") => w.path = f,
+            Some("ita_mura") => w.mura = f,
+            Some("ita_warp") => w.warp = f,
+            Some("ita_yase") => w.yase = f,
+            _ => {}
+        }
+    }
+    w.width = w.width.max(0.0);
+    w.length = w.length.max(0.0);
+    w.ring = w.ring.max(1e-5);
+    w.contrast = w.contrast.clamp(0.0, 2.0);
+    w.fiber = w.fiber.clamp(0.0, 1.0);
+    w.spread = w.spread.clamp(0.02, 0.6);
+    w.figure = w.figure.clamp(0.0, 0.5);
+    w.polish = w.polish.clamp(0.0, 1.0);
+    w.path = w.path.max(0.0);
+    w.mura = w.mura.clamp(0.0, 1.0);
+    w.warp = w.warp.clamp(0.0, 0.2);
+    w.yase = w.yase.clamp(0.0, 0.001);
+    on.then_some(w)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から土壁を読む（段階 40）。use_tsuchi が入っていなければ None
+fn read_tsuchi(ma: &View) -> Option<Tsuchi> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Tsuchi::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_tsuchi") => on = v != 0.0,
+            Some("tsuchi_grain") => w.grain = f,
+            Some("tsuchi_relief") => w.relief = f,
+            Some("tsuchi_trowel") => w.trowel = f,
+            Some("tsuchi_mura") => w.mura = f,
+            Some("tsuchi_straw") => w.straw = f,
+            Some("tsuchi_straw_size") => w.straw_size = f,
+            _ => {}
+        }
+    }
+    w.grain = w.grain.max(1e-5);
+    w.relief = w.relief.clamp(0.0, 0.8);
+    w.trowel = w.trowel.clamp(0.0, 0.3);
+    w.mura = w.mura.clamp(0.0, 2.0);
+    w.straw = w.straw.clamp(0.0, 1.0);
+    w.straw_size = w.straw_size.max(1e-4);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から唐紙を読む（段階 38）。use_karakami が入っていなければ None

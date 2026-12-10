@@ -257,8 +257,9 @@ def render_window(scene, w, h):
 
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
-    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami と同じ"""
+    """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
+    段階 40: 磨いた板と土壁）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -365,6 +366,117 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="摺りむら",
         description="手で摺ったような、雲母の量のむら。0 でなし",
         default=0.3, min=0.0, max=1.0,
+    )
+
+    use_ita: BoolProperty(
+        name="磨いた板",
+        description="木の板として描く。面の下の繊維が光を円錐の上に返すので、艶が木目の向きと見る向きで変わる（Cycles にはない）。"
+        "板の割り付け・年輪・磨かれ方のむらも作る。色・ラフネス・IOR は Principled の値を使う",
+        default=False,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_ita と同じ）
+    ita_dir: EnumProperty(
+        name="木目の向き",
+        description="木目（繊維）の向き（オブジェクトの軸）。この軸に向いた面は木口になる",
+        items=[("X", "X", "", 0), ("Y", "Y", "", 1), ("Z", "Z", "", 2)],
+        default="Y",
+    )
+    ita_width: FloatProperty(
+        name="板の幅",
+        description="並べる板の幅（オブジェクトの座標で、原点から割り付ける）。板ごとに木目と照りが変わる。0 で 1 本の材とみなす",
+        subtype="DISTANCE", default=0.24, min=0.0, soft_max=1.0, precision=3,
+    )
+    ita_length: FloatProperty(
+        name="板の長さ",
+        description="板の長さ。継ぎ目は列ごとにずれる。0 で継がない",
+        subtype="DISTANCE", default=0.0, min=0.0, soft_max=10.0,
+    )
+    ita_ring: FloatProperty(
+        name="年輪の幅",
+        description="年輪の幅。柾目の所の筋の間隔になる。ゆっくり育った桧で 1〜3 mm",
+        subtype="DISTANCE", default=0.0025, min=0.00001, soft_max=0.02, precision=4,
+    )
+    ita_contrast: FloatProperty(
+        name="木目の濃さ",
+        description="年輪の濃い所と淡い所、板ごとの色の差。0 でなし",
+        default=0.5, min=0.0, max=2.0, soft_max=1.0,
+    )
+    ita_fiber: FloatProperty(
+        name="繊維の艶",
+        description="面の下の繊維が返す光の割合。0 でなし",
+        default=0.2, min=0.0, max=1.0, soft_max=0.5,
+    )
+    ita_spread: FloatProperty(
+        name="艶の広がり",
+        description="繊維の艶の、円錐からの広がり（標準偏差）。木材ではおよそ 10〜15°",
+        subtype="ANGLE", default=math.radians(12.0), min=0.02, max=0.6,
+    )
+    ita_figure: FloatProperty(
+        name="杢",
+        description="繊維の向きのゆれ。大きいほど、見る向きで明るさの入れかわる照りが強い。0 でまっすぐな材",
+        subtype="ANGLE", default=math.radians(3.0), min=0.0, max=0.5, soft_max=math.radians(15.0),
+    )
+    ita_polish: FloatProperty(
+        name="磨き",
+        description="よく踏まれた所・拭き込んだ所のなめらかさ。0 で Principled のラフネスのまま、1 でラフネスが 1/5 になる",
+        default=0.7, min=0.0, max=1.0,
+    )
+    ita_path: FloatProperty(
+        name="通り道の幅",
+        description="人の通る所の幅の半分。オブジェクトの原点を通る木目に沿った線から、この幅まで磨かれる。0 で全体が磨かれる",
+        subtype="DISTANCE", default=0.0, min=0.0, soft_max=2.0,
+    )
+    ita_mura: FloatProperty(
+        name="磨きのむら",
+        description="磨かれ方の場所ごとの違い。堅い晩材ほどよく光る。0 でなし",
+        default=0.5, min=0.0, max=1.0,
+    )
+    ita_warp: FloatProperty(
+        name="うねり",
+        description="板の反りと、かんなや足でできたゆるい波の傾き。映り込みが板ごとにずれ、ゆがむ。0 でまっ平ら",
+        subtype="ANGLE", default=math.radians(0.4), min=0.0, max=0.2, soft_max=math.radians(3.0), precision=2,
+    )
+    ita_yase: FloatProperty(
+        name="目やせ",
+        description="堅い晩材が早材より浮く高さ。映り込みが木目の筋に分かれる。古い板ほど大きい。0 でなし",
+        subtype="DISTANCE", default=5e-6, min=0.0, max=0.001, soft_max=0.0001, precision=6,
+    )
+
+    use_tsuchi: BoolProperty(
+        name="土壁",
+        description="砂のざらつき、こてむら、色むらと、塗り込んだ切り藁（すさ）のある土壁として描く（Cycles にはない）。"
+        "色・拡散の粗さは Principled の値を使う",
+        default=False,
+    )
+    tsuchi_grain: FloatProperty(
+        name="砂の粒",
+        description="砂の粒の大きさ",
+        subtype="DISTANCE", default=0.001, min=0.00001, soft_max=0.005, precision=4,
+    )
+    tsuchi_relief: FloatProperty(
+        name="ざらつき",
+        description="砂の粒の出っ張りの傾き（標準偏差）。0 でなし",
+        subtype="ANGLE", default=math.radians(7.0), min=0.0, max=0.8, soft_max=math.radians(25.0),
+    )
+    tsuchi_trowel: FloatProperty(
+        name="こてむら",
+        description="こてで塗った面のゆるい波の傾き（標準偏差）。すれすれの光で見える。0 でなし",
+        subtype="ANGLE", default=math.radians(1.5), min=0.0, max=0.3, soft_max=math.radians(6.0),
+    )
+    tsuchi_mura: FloatProperty(
+        name="色むら",
+        description="土の色のむら。0 でなし",
+        default=0.3, min=0.0, max=2.0, soft_max=1.0,
+    )
+    tsuchi_straw: FloatProperty(
+        name="藁の量",
+        description="表に見える切り藁の量。1 で、藁の長さ四方におよそ 4 本。0 でなし",
+        default=0.3, min=0.0, max=1.0,
+    )
+    tsuchi_straw_size: FloatProperty(
+        name="藁の長さ",
+        description="いちばん長い切り藁の長さ",
+        subtype="DISTANCE", default=0.02, min=0.0001, soft_max=0.1, precision=3,
     )
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
@@ -1113,6 +1225,78 @@ class MATERIAL_PT_blendrt_karakami(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_ita(BlendrtPanel, bpy.types.Panel):
+    bl_label = "磨いた板（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_ita", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_ita
+        col = layout.column(align=True)
+        col.prop(b, "ita_dir")
+        col.prop(b, "ita_width")
+        sub = col.column(align=True)
+        sub.active = b.ita_width > 0.0
+        sub.prop(b, "ita_length")
+        col = layout.column(align=True)
+        col.prop(b, "ita_ring")
+        col.prop(b, "ita_contrast")
+        col.prop(b, "ita_figure")
+        col = layout.column(align=True)
+        col.prop(b, "ita_fiber")
+        col.prop(b, "ita_spread")
+        col = layout.column(align=True)
+        col.prop(b, "ita_polish")
+        col.prop(b, "ita_path")
+        col.prop(b, "ita_mura")
+        col = layout.column(align=True)
+        col.prop(b, "ita_warp")
+        col.prop(b, "ita_yase")
+        layout.label(text="不透明な面だけに効きます", icon="INFO")
+
+
+class MATERIAL_PT_blendrt_tsuchi(BlendrtPanel, bpy.types.Panel):
+    bl_label = "土壁（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_tsuchi", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_tsuchi and not b.use_ita
+        col = layout.column(align=True)
+        col.prop(b, "tsuchi_grain")
+        col.prop(b, "tsuchi_relief")
+        col.prop(b, "tsuchi_trowel")
+        col.prop(b, "tsuchi_mura")
+        col = layout.column(align=True)
+        col.prop(b, "tsuchi_straw")
+        sub = col.column(align=True)
+        sub.active = b.tsuchi_straw > 0.0
+        sub.prop(b, "tsuchi_straw_size")
+        layout.label(text="不透明な面だけに効きます（磨いた板と両方なら板）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
     bl_label = "スペクトル（Utsuroi）"
     bl_context = "material"
@@ -1615,6 +1799,8 @@ classes = (
     MATERIAL_PT_blendrt_washi,
     MATERIAL_PT_blendrt_igusa,
     MATERIAL_PT_blendrt_karakami,
+    MATERIAL_PT_blendrt_ita,
+    MATERIAL_PT_blendrt_tsuchi,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,

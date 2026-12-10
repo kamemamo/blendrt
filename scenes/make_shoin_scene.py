@@ -15,23 +15,28 @@
 # 「唐紙」）にする。行灯の光を鏡のように返す所の桐は紙より明るく光り、ほかの所の桐は沈む。既定の出力は shoin_karakami.blend
 # 段階 39: yugure を付けると、月見の部屋と庭で、その前の晩（2026 年 9 月 26 日）の日没のすぐ後にする。空は blendrt の「薄明」と
 # 「月夜」で計算し、出たばかりの月と行灯を同じ絵に入れる。既定の出力は shoin_yugure.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [rgb] [yoru | tsukimi | yugure | karakami]]
+# 段階 40: hiroen を付けると、同じ夕暮れの広縁に座って、板の木目に沿って北を見る。広縁の板・柱・障子の枠を blendrt の
+# 「磨いた板」、壁を「土壁」にし、行灯を奥の土壁のそばに置く。既定の出力は shoin_hiroen.blend（ほかの場面の素材は変えない）
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
+#   noita: 磨いた板と土壁の設定を入れない（hiroen で、段階 39 までの素材と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami: 夜・月見・夕暮れ・夜の襖（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
-from mathutils import Vector, noise
+from mathutils import Matrix, Vector, noise
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 karakami = "karakami" in args
-yugure = "yugure" in args
+hiroen = "hiroen" in args
+yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami")]
-out_path = args[0] if args else os.path.join(here, "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen")]
+out_path = args[0] if args else os.path.join(here, "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
+use_ita = hiroen and "noita" not in args[1:]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
@@ -135,11 +140,27 @@ M_EN = principled("Engawa", (0.42, 0.30, 0.19), 0.3)                # 広縁の�
 M_NOKI = principled("Noki", (0.30, 0.22, 0.15), 0.6)                # 軒裏
 M_GROUND = principled("Niwa", (0.16, 0.20, 0.09), 0.9)              # 庭（苔）
 M_WASHI = washi("Washi")
+NAGAME = {}         # 木目が長い辺に沿う材（磨いた板）: 素材の名前 → 軸ごとの素材
+if use_ita:
+    # 磨いた板と土壁（段階 40）。広縁の板は、幅 24 cm・長さ 2 間の桧を、人の通る真ん中ほどよく磨いたもの
+    M_EN = principled("Engawa", (0.40, 0.23, 0.11), 0.45)
+    blendrt(M_EN, use_ita=True, ita_dir=1, ita_width=0.24, ita_length=2 * KEN, ita_ring=0.003, ita_contrast=0.4, ita_polish=0.95, ita_path=0.8,
+            ita_mura=0.5, ita_warp=math.radians(0.35), ita_yase=6e-6)
+    blendrt(M_NOKI, use_ita=True, ita_dir=1, ita_width=0.3, ita_contrast=0.35, ita_polish=0.0)
+    blendrt(M_TSUCHI, use_tsuchi=True)
+    M_TSUCHI.node_tree.nodes["Principled BSDF"].inputs["Diffuse Roughness"].default_value = 1.0
+    for m, ring, polish in ((M_WOOD, 0.002, 0.4), (M_KUMIKO, 0.0012, 0.2)):
+        NAGAME[m.name] = []
+        for axis in range(3):
+            c = m.copy()
+            c.name = f"{m.name}{'XYZ'[axis]}"
+            blendrt(c, use_ita=True, ita_dir=axis, ita_width=0.0, ita_ring=ring, ita_contrast=0.35, ita_polish=polish, ita_warp=math.radians(0.2))
+            NAGAME[m.name].append(c)
 
 # 分光反射率の形（段階 35。スペクトルで描くときだけ効く。番号はアドオンの spec_shape と同じ）
 WASHI, IGUSA, WOOD, EARTH, LEAF = 1, 2, 3, 4, 5
 for m, shape in ((M_WASHI, WASHI), (M_FUSUMA, WASHI), (M_TATAMI, IGUSA), (M_WOOD, WOOD), (M_KUMIKO, WOOD), (M_CEIL, WOOD),
-                 (M_EN, WOOD), (M_NOKI, WOOD), (M_TSUCHI, EARTH), (M_GROUND, LEAF)):
+                 (M_EN, WOOD), (M_NOKI, WOOD), (M_TSUCHI, EARTH), (M_GROUND, LEAF), *((m, WOOD) for v in NAGAME.values() for m in v)):
     blendrt(m, spec_shape=shape)
 if "rgb" not in args[1:]:
     blendrt(sc, use_spectral=True)
@@ -157,6 +178,14 @@ def box(name, x0, x1, y0, y1, z0, z1, mat):
     me.update()
     ob = bpy.data.objects.new(name, me)
     sc.collection.objects.link(ob)
+    if hiroen:
+        # 材の真ん中を原点にし（木目と、磨かれる通り道の基準）、木目を長い辺に沿わせる
+        c = Vector(((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
+        me.transform(Matrix.Translation(-c))
+        ob.location = c
+        if mat.name in NAGAME:
+            d = (x1 - x0, y1 - y0, z1 - z0)
+            mat = NAGAME[mat.name][d.index(max(d))]
     ob.data.materials.append(mat)
     return ob
 
@@ -182,7 +211,11 @@ for ix in range(2):
         box(f"Heri{k}a", x0 + 0.002, x1 - 0.002, y0 + 0.002, y0 + HERI, 0.0, 0.054, M_HERI)
         box(f"Heri{k}b", x0 + 0.002, x1 - 0.002, y1 - HERI, y1 - 0.002, 0.0, 0.054, M_HERI)
         k += 1
-box("Yuka", -0.2, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
+if hiroen:
+    box("YukaHeya", -0.2, W, -0.2, L + 0.2, -0.3, 0.0, M_WOOD)
+    box("Yuka", W, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
+else:
+    box("Yuka", -0.2, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
 
 # 柱（4 寸角）: 部屋の四隅と 1 間ごと、広縁の外の側
 P = 0.06
@@ -227,9 +260,9 @@ for i in range(6):
     # 2 本の溝に交互に入れ、隣と框の幅だけ重ねる（すき間から日が差し込まない）
     y0 = max(i * KEN / 2 - 0.015, 0.0)
     y1 = min((i + 1) * KEN / 2 + 0.015, L)
-    if tsukimi and i in (2, 3):
+    if tsukimi and not hiroen and i in (2, 3):
         continue        # 月見: 真ん中の 1 間の 2 枚は外す
-    if tsukimi and i == 1:
+    if tsukimi and not hiroen and i == 1:
         y0, y1 = 0.015, KEN / 2 + 0.015     # 南の 1 間は、片側に寄せて半分開ける
     shoji(i, y0, y1, W - (0.005 if i % 2 == 0 else 0.04))
 
@@ -325,6 +358,21 @@ def tsukimi_niwa():
             o.rotation_euler = (0, 0, rng.uniform(0, 6.28))
             o.location = (x + rng.uniform(-0.6, 0.6), y + rng.uniform(-0.6, 0.6), GROUND + h * (0.40, 0.72, 0.98)[k])
             sc.collection.objects.link(o)
+    if hiroen:
+        # 北も岸と木立で囲む（板に沿って北を見るので）
+        box("KishiKita", -30, 160, 46, 400, GROUND - 0.4, GROUND + 0.12, bpy.data.materials["Kishi"])
+        for i in range(110):
+            x, y = -15 + 60 * (i + rng.random()) / 110, rng.uniform(48, 62)
+            h = rng.uniform(1.8, 3.4) + 1.2 * max(0.0, math.sin(x * 0.17 + 2.0)) + (y - 48) * 0.06
+            for k in range(3):
+                o = bpy.data.objects.new(f"KiKita{i}_{k}", crowns[(i + k) % 3])
+                s = h * (0.42, 0.36, 0.26)[k]
+                o.scale = (s * rng.uniform(0.9, 1.3), s * rng.uniform(0.9, 1.3), s)
+                o.rotation_euler = (0, 0, rng.uniform(0, 6.28))
+                o.location = (x + rng.uniform(-0.6, 0.6), y + rng.uniform(-0.6, 0.6), GROUND + h * (0.40, 0.72, 0.98)[k])
+                sc.collection.objects.link(o)
+        # 床下を閉じる壁（西の残照が床下を抜けて、月見台の杭に当たらないように）
+        box("Yukashita", -0.2, 0.0, -0.2, L + 0.2, GROUND - 0.3, -0.3, M_TSUCHI)
 
 
 if tsukimi:
@@ -409,7 +457,9 @@ def andon(x, y, z0):
 
 
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
-if tsukimi:
+if hiroen:
+    andon(W + 0.62, L - 0.22, 0.0)
+elif tsukimi:
     andon(3.30, 3.45, 0.055)
 elif yoru:
     nt.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
@@ -439,6 +489,11 @@ if tsukimi:
     cam.lens = 19.0
     co.location = (1.85, 2.60, 0.85)
     look = Vector((1.85 + 4, 2.60 + 4 * 0.14, 0.85 + 4 * 0.04))
+if hiroen:
+    # 広縁の南の端に座って、板に沿って北を見る
+    cam.lens = 22.0
+    co.location = (W + 1.05, 0.05, 0.62)
+    look = Vector((W + 0.98, 4.0, 0.42))
 if karakami:
     # 部屋の中ほどに座って、南の襖を斜めに見る
     cam.lens = 26.0
@@ -446,6 +501,6 @@ if karakami:
     look = Vector((2.80, 0.0, 0.80))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
-sc.view_settings.exposure = 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path)

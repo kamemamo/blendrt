@@ -49,6 +49,7 @@ FEATURE(FC_NIGHT, 22)  // 月夜の空（段階 37）
 FEATURE(FC_ROD, 23)    // 桿体の明るさも足し込む（夜の目。段階 37）
 FEATURE(FC_KARA, 24)   // 唐紙の雲母（段階 38）
 FEATURE(FC_DUSK, 25)   // 月夜に足す、沈んだ太陽の空（段階 39）
+FEATURE(FC_ITA, 26)    // 磨いた板と土壁（段階 40）
 
 // ---------------------------------------------------------------------------
 // GPU 構造体（Rust 側 gpu.rs と同じ並び。すべて 16 バイト単位）
@@ -132,6 +133,11 @@ struct GMaterial {
     float4 igusa;       // い草（段階 34、SF_IGUSA のとき）: x 莖の太さ（m）, y 目の幅（m）, z 目のくぼみ, w 色のばらつき
     float4 kara;        // 唐紙（段階 38、SF_KARA のとき）: x 雲母の重なり τ, y 傾きの σ, z 薄片の差し渡し（m）, w 摺りむら
     float4 kara2;       // x 文様（0 全面, 1 桐紋）, y 紋の大きさ（m）, z 間隔（m）
+    float4 ita;         // 磨いた板（段階 40、SF_ITA のとき）: x 板の幅（m。0 = 1 枚）, y 板の長さ（m。0 = 継がない）, z 年輪の幅（m）, w 木目の濃さ
+                        // 土壁（SF_TSUCHI のとき）: x 砂の粒（m）, y 砂のざらつき（傾き）, z こてむら（傾き）, w 色むら
+    float4 ita2;        // 板: x 繊維の反射 k, y 広がり β, z 杢（繊維の傾き）, w 磨き
+                        // 土壁: x 藁の量, y 藁の長さ（m）, z 藁の繊維の反射 k, w β
+    float4 ita3;        // 板: x 人の通る幅の半分（m。0 = 全体）, y 磨きのむら, z うねり（傾き）, w 目やせ（m）
 };
 
 struct GTexture {
@@ -712,6 +718,10 @@ inline float3 env_sample(constant Scene& s, constant Uniforms& U, float2 u, thre
 // Surf.flags: 唐紙（段階 38）。film_t にその場所の雲母の重なり τ、film_ior に傾きの σ、T にきらめきの升目（xy 番号, z 段）、
 // aniso_rot に τ = 1 のときの升目あたりの薄片の数を入れる（0 = きらめきなし）
 #define SF_KARA 131072u
+// Surf.flags: 繊維の反射（段階 40。磨いた板と、土壁の藁）。film_t に反射の強さ k、film_ior に広がり β、T に繊維の向き（ワールド。
+// 面から傾いていてよい）を入れる。bit 12-13 に板の木目の軸（オブジェクト。い草と同じ場所）
+#define SF_ITA 262144u
+#define SF_TSUCHI 524288u    // Surf.flags: 土壁（段階 40）。面の値は eval_surface で決め、藁の上だけ SF_ITA を付ける
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -1428,6 +1438,58 @@ inline float3 mica_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul
     return reflect(-wo, h);
 }
 
+// ---------------------------------------------------------------------------
+// 繊維の反射（段階 40）: 磨いた木の面の下で、繊維（並んだ細い管）が光を円錐の上に返す。Marschner ほか 2005 の木の BSDF の繊維の項
+// （面の境目で曲がったあとの向き v'、繊維の向き u、ψ = asin(v'·u)）:
+//   f' = k c / 2 · g(β, ψi + ψo) / cos²((ψi − ψo) / 2)     g は標準偏差 β の正規分布
+// k / 2 は、繊維が面に沿っているとき、板の中での反射の和がちょうど k c になる係数。面の外では、境目の透過 T と広がり 1 / n² が掛かる:
+//   f = T(θi) T(θo) / n² · f'
+// 円錐のうち全反射で出られない分は、拡散に混ざるとみなす（拡散から引くのは、出られる分の上限 0.65 k だけ）
+// ---------------------------------------------------------------------------
+#define ITA_OUT 0.65f
+inline float3 ita_in(thread const BsdfCtx& c, float3 w, float cw, thread float& ct) {
+    ct = sqrt(max(1.0f - (1.0f - cw * cw) / (c.ms * c.ms), 0.0f));
+    return (w - c.n * cw) / c.ms + c.n * ct;
+}
+// ψi を決めたときに、外へ出られる方位（繊維のまわりの、法線の側からの角度 φ）の範囲の sin
+inline float ita_smax(thread const BsdfCtx& c, float spi, float cpi, float st, float ct) {
+    float q = clamp((sqrt(max(1.0f - 1.0f / (c.ms * c.ms), 0.0f)) - spi * st) / max(cpi * ct, 1e-6f), 0.0f, 1.0f);
+    return sqrt(1.0f - q * q);
+}
+inline float3 ita_eval(thread const BsdfCtx& c, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    float co = dot(c.n, wo), ci = dot(c.n, wi);
+    if (co <= 1e-5f || ci <= 1e-6f) return 0.0f;
+    float to, ti;
+    float3 vo = ita_in(c, wo, co, to), vi = ita_in(c, wi, ci, ti);
+    float so = clamp(dot(vo, c.mg.xyz), -1.0f, 1.0f), si = clamp(dot(vi, c.mg.xyz), -1.0f, 1.0f);
+    float po = asin(so), pi = asin(si), x = (po + pi) / c.mg.w;
+    if (abs(x) > 6.0f) return 0.0f;
+    float g = exp(-0.5f * x * x) * 0.39894228f / c.mg.w;
+    float cd = cos(0.5f * (pi - po)), cpi = sqrt(max(1.0f - si * si, 1e-8f));
+    float T = (1.0f - fresnel_dielectric(co, c.ms)) * (1.0f - fresnel_dielectric(ci, c.ms));
+    float n2 = c.ms * c.ms;
+    float st = dot(c.n, c.mg.xyz), ct = sqrt(max(1.0f - st * st, 1e-8f));
+    float sm = ita_smax(c, si, cpi, st, ct), cph = (ti - si * st) / (cpi * ct);
+    if (sm > 1e-4f && cph > 0.0f) pdf = g * cph / (2.0f * sm * cpi) * ci / (n2 * max(ti, 1e-6f));
+    return c.mT * (0.5f * g / (cd * cd) * T / n2 * ci);
+}
+inline bool ita_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul, thread float3& wi) {
+    float co = dot(c.n, wo), to;
+    if (co <= 1e-5f) return false;
+    float3 vo = ita_in(c, wo, co, to), f = c.mg.xyz;
+    float pi = c.mg.w * sqrt(-2.0f * log(max(1.0f - u.x, 1e-12f))) * cos(2.0f * PI * u.y) - asin(clamp(dot(vo, f), -1.0f, 1.0f));
+    if (abs(pi) >= 1.5706f) return false;
+    float si = sin(pi), cpi = cos(pi), st = dot(c.n, f), ct = sqrt(max(1.0f - st * st, 1e-8f));
+    float s = (2.0f * ul - 1.0f) * ita_smax(c, si, cpi, st, ct);
+    float3 a = (c.n - f * st) / ct, b = cross(f, a);
+    float3 vi = f * si + (a * sqrt(max(1.0f - s * s, 0.0f)) + b * s) * cpi;
+    float ti = dot(vi, c.n), s2 = c.ms * c.ms * (1.0f - ti * ti);
+    if (ti <= 0.0f || s2 >= 1.0f) return false;
+    wi = normalize((vi - c.n * ti) * c.ms + c.n * sqrt(1.0f - s2));
+    return true;
+}
+
 // nsm: ノード・法線マップで曲げる前のなめらかな法線（Cycles の sd->N）
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
@@ -1526,6 +1588,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
             c.mp = clamp(e / max(e + pd, 1e-6f), 0.1f, 0.9f);
         }
     }
+    if (FC_ITA && (sf.flags & SF_ITA) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -1658,6 +1721,16 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     if (sum <= 0.0f) { pd = 1.0f; sum = 1.0f; }
     c.p[L_DIFFUSE] = pd / sum; c.p[L_SPEC] = ps / sum; c.p[L_METAL] = pm / sum;
     c.p[L_GLASS] = pg / sum; c.p[L_COAT] = pc / sum; c.p[L_SSS] = pss / sum; c.p[L_SHEEN] = psh / sum;
+    if (FC_ITA && (sf.flags & SF_ITA) != 0u && sf.film_t > 0.0f) {
+        // 繊維の反射（段階 40）: 色は、拡散より短い道のりを通った光として、ベースカラーの 0.3 乗（ランベルト・ベールの形）
+        float k = sf.film_t * wd;
+        c.mT = k * pow(clamp(sf.base, 1e-4f, 1.0f), 0.3f);
+        c.ms = max(eta_s, 1.0f);
+        c.mg = float4(normalize(sf.T), clamp(max(sf.film_ior, sf.blur * 0.7071f), 0.01f, 0.6f));
+        c.w[L_DIFFUSE] *= 1.0f - ITA_OUT * sf.film_t;
+        float pf = ITA_OUT * luminance(c.mT) * (1.0f - fs);
+        c.mp = clamp(pf / (pf + sum), 0.05f, 0.9f);
+    }
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) {
         // い草（段階 34）: 莖の軸 t（Surf.T。目のくぼみで層から傾く）、並ぶ向き b = n × t、層の法線 n' = t × b
         float3 Tt = normalize(sf.T);
@@ -2054,6 +2127,12 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         f += sh_n * mica_eval(c, ko, ki, pm);
         pdf = mix(pdf, pm, c.mp);
     }
+    // 磨いた板・藁（段階 40）: 面の下の繊維の反射を足す
+    if (FC_ITA && (sf.flags & SF_ITA) != 0u && c.mp > 0.0f) {
+        float pf;
+        f += sh_n * ita_eval(c, wo_w, wi_w, pf);
+        pdf = mix(pdf, pf, c.mp);
+    }
     return f;
 }
 
@@ -2068,6 +2147,16 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
             if (ki.z <= 0.0f) return false;
             wi_w = normalize(to_world(ki, c.t, c.b, c.n));
             if (dot(wi_w, c.ng) <= 0.0f) return false;
+            lobe = L_SPEC;
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            return pdf > 0.0f && max3(f) > 0.0f;
+        }
+        ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
+    }
+    // 磨いた板・藁（段階 40）: 繊維の反射も同じように選ぶ
+    if (FC_ITA && (sf.flags & SF_ITA) != 0u && c.mp > 0.0f) {
+        if (ul < c.mp) {
+            if (!ita_sample(c, wo_w, u, ul / c.mp, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
             f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
             return pdf > 0.0f && max3(f) > 0.0f;
@@ -2460,6 +2549,162 @@ inline float washi_thickness(float2 p, float amp) {
     return 1.0f + amp * (0.6f * cloud + 0.5f * (F - 3.0f * W * 1.7724539f));
 }
 
+inline float4 hash4(uint h) {   // 0〜1 の乱数 4 つ
+    uint g = hash_u(h);
+    return float4(h & 0xffffu, h >> 16, g & 0xffffu, g >> 16) * (1.0f / 65536.0f);
+}
+
+// 磨いた板（段階 40）: 木目の軸に沿った v、並びの向き u、面の外向き d のオブジェクトの座標から、板の割り付け・年輪・繊維の向き・
+// 磨かれ方を決める。板ごとに、丸太の芯の場所（板の下のどこか）を乱数で決め、芯からの距離で年輪を作るので、芯の真上の板は板目、
+// 芯が横にはずれた板は柾目になる。芯の線は板の長さに沿ってゆるく曲がっていて、その傾きがそのまま繊維の傾きになる
+inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 on, float4 g1, float4 g2, float4 g3) {
+    float3 an = abs(on);
+    uint nax = an.x >= an.y && an.x >= an.z ? 0u : an.y >= an.z ? 1u : 2u;
+    uint tax = (sf.flags >> 12) & 3u;
+    bool end = tax == nax;   // 木口（年輪だけを描き、繊維の反射はなし）
+    uint uax = end ? (tax + 1u) % 3u : 3u - tax - nax, dax = end ? (tax + 2u) % 3u : nax;
+    float sg = on[nax] >= 0.0f ? 1.0f : -1.0f;
+    float u = q[uax], v = q[tax], d = q[dax];
+    // 板の割り付け（幅と長さ。長さの継ぎ目は列ごとにずらす）
+    float x = u, xv = v, ex = 1.0f, ev = 1.0f;   // ex, ev は板の縁までの距離
+    uint hb = hash_u(as_type<uint>(O.gmul.w) + 0x1b873593u);   // Object Info の Random（オブジェクトの名前で決まる）
+    if (g1.x > 0.0f && !end) {
+        float i = floor(u / g1.x);
+        x = u - (i + 0.5f) * g1.x;
+        ex = 0.5f * g1.x - abs(x);
+        hb = hash_u(hb ^ uint(int(i)) * 0x8da6b343u);
+        if (g1.y > 0.0f) {
+            float w = v / g1.y + float(hb >> 8) * (1.0f / 16777216.0f), j = floor(w);
+            xv = (w - j - 0.5f) * g1.y;
+            ev = 0.5f * g1.y - abs(xv);
+            hb = hash_u(hb ^ uint(int(j)) * 0xd8163841u);
+        }
+    }
+    float4 r1 = hash4(hb), r2 = hash4(hash_u(hb ^ 0x5bd1e995u));
+    float seed = 64.0f * r2.w;
+    // 芯の線: 板の面から 3〜25 cm 下、左右に ±25 cm。杢が 3° のとき、長さに沿って 2 mm ほどゆれ、1 m で 10 mm ずつ近づく
+    // （幹の細り。ゆれより大きいので、板目の筋は輪に閉じずに山の形になる）。杢が 0 ならまっすぐな材
+    float wv = g2.z * 19.0985932f;
+    float a1 = 2.0f * PI * (xv / 1.7f + r1.z), a2 = 2.0f * PI * (xv / 2.3f + r1.w);
+    float taper = r2.x < 0.5f ? 0.010f * wv : -0.010f * wv;
+    float cx = (r1.y - 0.5f) * 0.5f + 0.004f * wv * sin(a1), cz = -sg * (0.03f + 0.22f * r1.x) + 0.002f * wv * sin(a2) + taper * xv;
+    float dcx = 0.0147840f * wv * cos(a1), dcz = 0.0054636f * wv * cos(a2) + taper;
+    float rx = x - cx, rz = d - cz;
+    float r = max(length(float2(rx, rz)), 1e-4f);
+    float yr = (r + 0.002f * perlin_2d(x * 14.0f + seed, v * 0.9f)) / g1.z;
+    yr += 0.9f * perlin_2d(yr * 0.17f + seed, 3.7f);   // 年ごとの幅のむら
+    float t = fract(yr);
+    // 早材（淡く柔らかい）から晩材（濃く堅い）へゆっくり移り、年の境目で急に戻る
+    float s1 = saturate((t - 0.45f) / 0.47f), s2 = saturate((t - 0.92f) / 0.08f);
+    float yh = float(hash_u(hb ^ uint(int(floor(yr)))) >> 8) * (1.0f / 16777216.0f);
+    float up = s1 * s1 * (3.0f - 2.0f * s1), dn = 1.0f - s2 * s2 * (3.0f - 2.0f * s2), am = 0.6f + 0.6f * yh;
+    float late = am * up * dn;
+    float streak = perlin_2d(x * 1300.0f + seed, v * 18.0f);   // 繊維の束の筋（0.8 mm × 5 cm）
+    // 色: 光の通る道のりの長さ（ベースカラーの指数）を変える
+    float e = 1.0f + g1.w * (1.1f * (late - 0.27f) + 0.3f * (r2.y - 0.5f) + 0.12f * streak);
+    sf.base = pow(clamp(sf.base, 1e-4f, 1.0f), max(e, 0.05f));
+    if (end) { sf.flags &= ~SF_ITA; sf.film_t = 0.0f; sf.film_ior = 0.0f; return; }
+    // 磨かれ方: 人の通る所（オブジェクトの原点の線から g3.x まで）ほど、また堅い晩材ほど、なめらかになる
+    float path = g3.x > 0.0f ? exp(-u * u / (g3.x * g3.x)) : 1.0f;
+    float n = 0.8f * perlin_2d(u * 3.1f + 5.3f, v * 0.7f) + 0.5f * perlin_2d(u * 17.0f + seed, v * 1.9f) + 0.4f * perlin_2d(x * 90.0f, v * 4.3f + seed);
+    float wear = saturate(path * (1.0f - g3.y * (0.45f + 1.2f * n)) + 0.3f * g3.y * (late - 0.27f));
+    float rough = sqrt(sf.alpha_r) * (1.0f - 0.8f * g2.w * wear);
+    // 面の傾き（外向きの高さの勾配。u, v の向き）: 板ごとの傾き・反り、かんなと足でできたゆるいうねり、晩材が浮く目やせ
+    float su = g3.z * ((r2.z - 0.5f) + 0.8f * x / max(0.5f * g1.x, 0.06f) + 0.7f * perlin_2d(u * 13.0f + seed, v * 1.3f));
+    float sv = g3.z * (0.5f * (r1.z - 0.5f) + 0.3f * perlin_2d(u * 9.0f - seed, v * 2.1f));
+    float dl = am * (6.0f * s1 * (1.0f - s1) / 0.47f * dn - up * 6.0f * s2 * (1.0f - s2) / 0.08f) / g1.z;
+    float ys = g3.w * dl / r;
+    su += ys * rx;
+    sv -= ys * (rx * dcx + rz * dcz);
+    // 板の角の丸み（1.5 mm）と、板と板のすき間（0.3 mm）
+    float gap = min(ex, ev);
+    if (ex < 0.0015f) su -= sign(x) * sqr(1.0f - ex / 0.0015f);
+    if (ev < 0.0015f) sv -= sign(xv) * sqr(1.0f - ev / 0.0015f);
+    float k = g2.x;
+    if (gap < 0.0003f) { sf.base *= 0.1f; rough = 1.0f; k = 0.0f; }
+    rough = clamp(rough, 0.02f, 1.0f);
+    sf.alpha_r = max(rough * rough, ALPHA_MIN);
+    float3 et = 0.0f, eu = 0.0f, en = 0.0f;
+    et[tax] = 1.0f; eu[uax] = 1.0f; en[nax] = 1.0f;
+    et = normalize(obj_dir(O, et)); eu = normalize(obj_dir(O, eu)); en = normalize(obj_dir(O, en));
+    h.ns = normalize(h.ns - eu * su - et * sv);
+    // 繊維の向き: 芯の線の傾きと、杢（細かい波）
+    float f1 = g2.z * 2.5f * perlin_2d(x * 35.0f + seed, v * 16.0f), f2 = g2.z * 1.5f * perlin_2d(x * 28.0f, v * 14.0f + seed);
+    sf.T = normalize(et + eu * (dcx + f2) + en * (dcz + f1));
+    // 木目に沿った細かい筋（切り開かれた細胞の溝）で、面の反射は木目に直角な向きへ広い
+    sf.aniso = 0.7f; sf.aniso_rot = 0.25f;
+    sf.film_t = k;
+    sf.film_ior = g2.y;
+}
+
+// 土壁（段階 40）: 砂の粒のざらつき、こてむら、色むらと、塗り込んだ切り藁（すさ）。p は壁の面の座標、eu, ev はその軸（ワールド）
+inline void tsuchi_surface(thread Surf& sf, thread Hit& h, float2 p, float3 eu, float3 ev, float4 g1, float4 g2) {
+    float2 a = p / g1.x;
+    // 砂の粒: 升（1 辺 = 粒の大きさ）ごとに 1 つ、丸い粒（大きさは 0.35〜1 倍）が土から頭を出す。高さが (1 − r²)² の山の傾き
+    float2 sl = 0.0f, cg = floor(a);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float2 ci = cg + float2(dx, dy);
+            float4 r = hash4(hash_u(uint(int(ci.x)) * 0x8da6b343u ^ uint(int(ci.y)) * 0xd8163841u ^ 0x2545f491u));
+            float2 q = (a - ci - r.xy) / (0.35f + 0.65f * r.z);
+            float r2 = dot(q, q);
+            if (r2 < 1.0f) sl -= q * ((1.0f - r2) * (0.4f + 1.2f * r.w));
+        }
+    }
+    // 傾きの標準偏差を g1.y にそろえる（1 方向。上の和では 0.244）。細かいざらつきと、こての跡（横に長い）のゆるい傾きを足す
+    // （perlin_2d の標準偏差 ≒ 0.25 なので 4 倍する。格子の向きが見えないよう、回した座標で読む）
+    float2 ar = float2(0.80f * a.x - 0.60f * a.y, 0.60f * a.x + 0.80f * a.y);
+    sl = g1.y * (0.85f / 0.244f * sl + 4.0f * 0.5f * float2(perlin_2d(ar.x * 0.37f + 3.3f, ar.y * 0.37f), perlin_2d(ar.x * 0.37f, ar.y * 0.37f + 8.7f)));
+    sl += g1.z * 4.0f * (0.8f * float2(perlin_2d(p.x * 3.0f + 1.7f, p.y * 8.0f), perlin_2d(p.x * 3.0f, p.y * 8.0f - 4.1f))
+                         + 0.6f * float2(perlin_2d(p.x * 17.0f, p.y * 31.0f + 2.9f), perlin_2d(p.x * 17.0f - 6.3f, p.y * 31.0f)));
+    float m = 0.5f * perlin_2d(p.x * 2.3f, p.y * 3.1f + 5.0f) + 0.4f * perlin_2d(p.x * 23.0f, p.y * 23.0f) + 0.5f * perlin_2d(ar.x * 0.7f + 9.0f, ar.y * 0.7f);
+    float3 base = clamp(sf.base, 1e-4f, 1.0f);
+    sf.flags &= ~SF_ITA;
+    sf.film_t = 0.0f; sf.film_ior = 0.0f;
+    float ex = 1.0f + g1.w * m;
+    // 藁: 升（1 辺 = 藁の長さ）ごとに 4 本の候補を置き、量の割合だけ描く。長さは 0.3〜1 倍、幅は升の 1/45〜1/15。いちばん上の 1 本だけ
+    if (g2.x > 0.0f) {
+        float2 c = p / g2.y, c0 = floor(c);
+        float best = -1.0f, off = 0.0f;
+        float2 dir = 0.0f;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                float2 ci = c0 + float2(dx, dy);
+                uint hc = hash_u(uint(int(ci.x)) * 0x8da6b343u ^ uint(int(ci.y)) * 0xd8163841u);
+                for (uint i = 0; i < 4u; i++) {
+                    uint h0 = hash_u(hc + i * 0x9e3779b9u);
+                    float4 r = hash4(h0);
+                    uint h1 = hash_u(h0 ^ 0x5bd1e995u);
+                    float pr = float(h1 & 0xffffu) * (1.0f / 65536.0f), w = (0.5f + float(h1 >> 16) * (1.0f / 65536.0f)) / 45.0f;
+                    if (pr >= g2.x || pr <= best) continue;
+                    float an = PI * r.z;
+                    float2 t = float2(cos(an), sin(an)), q = c - ci - r.xy;
+                    float l = dot(q, t), s = (q.y * t.x - q.x * t.y) / w;
+                    // 端は土に埋もれて細くなる
+                    float hl = 0.15f + 0.35f * r.w, z = 1.0f - sqr(l / hl);
+                    if (z <= 0.0f || abs(s) >= min(1.0f, 2.0f * z)) continue;
+                    best = pr; off = s; dir = t;
+                }
+            }
+        }
+        if (best >= 0.0f) {
+            // 藁の表面: 茎の丸み、土より短い光の道のり（明るい色）、なめらかな皮と、茎に沿った繊維の反射
+            sl = 0.4f * sl + 0.7f * off * float2(-dir.y, dir.x) * -1.0f;
+            base = pow(base, 0.6f);
+            sf.T = normalize(eu * dir.x + ev * dir.y);
+            sf.alpha_r = 0.16f;
+            sf.aniso = 0.5f; sf.aniso_rot = 0.25f;
+            sf.diff_r = 0.0f;
+            sf.film_t = g2.z;
+            sf.film_ior = g2.w;
+            sf.flags |= SF_ITA;
+            ex = 1.0f;
+        }
+    }
+    sf.base = pow(base, max(ex, 0.05f));
+    h.ns = normalize(h.ns - eu * sl.x - ev * sl.y);
+}
+
 // 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
 // 反射が増え、反射と透過の和は変えない）。まっすぐ抜ける割合も厚さの分だけ減らす（d^m）
 template <bool Inst, typename TR>
@@ -2558,6 +2803,22 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             float cell = max(exp2(lv), kp.z);
             sf.T = float3(floor(p / cell), cell > kp.z ? lv : 64.0f);
             sf.aniso_rot = cell * cell / (0.25f * PI * kp.z * kp.z);
+        }
+    }
+    if (FC_ITA && (sf.flags & (SF_ITA | SF_TSUCHI)) != 0u) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 q = obj_point(O, h.p), on = obj_normal(O, h.ng);
+        if ((sf.flags & SF_ITA) != 0u) {
+            ita_surface(sf, h, O, q, on, m.ita, m.ita2, m.ita3);
+        } else {
+            float3 an = abs(on), eu = float3(1.0f, 0.0f, 0.0f), ev = float3(0.0f, 0.0f, 1.0f);
+            float2 p = q.xz;
+            if (an.x >= an.y && an.x >= an.z) { p = q.yz; eu = float3(0.0f, 1.0f, 0.0f); }
+            else if (an.z > an.y) { p = q.xy; ev = float3(0.0f, 1.0f, 0.0f); }
+            tsuchi_surface(sf, h, p, normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2);
         }
     }
     return sf;

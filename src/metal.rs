@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_KARAKAMI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, karakami_ok, planck_scale, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -168,6 +168,10 @@ struct GMaterial {
     /// 唐紙（段階 38。BSDF_KARAKAMI のとき）: x 雲母の重なり τ, y 傾きの σ, z 薄片の差し渡し（m）, w 摺りむら | x 文様, y 紋の大きさ, z 間隔
     kara: [f32; 4],
     kara2: [f32; 4],
+    /// 磨いた板（段階 40。BSDF_ITA のとき）: 板の幅, 板の長さ, 年輪の幅（m）, 木目の濃さ | 繊維の反射 k, 広がり β, 杢, 磨き |
+    /// 人の通る幅の半分（m）, 磨きのむら, うねり, 目やせ（m）。
+    /// 土壁（BSDF_TSUCHI のとき）: 砂の粒（m）, ざらつき, こてむら, 色むら | 藁の量, 藁の長さ（m）, 藁の繊維の反射 k, 広がり β
+    ita: [[f32; 4]; 3],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -387,7 +391,8 @@ const FC_NIGHT: u32 = 1 << 22; // 月夜の空（段階 37）
 const FC_ROD: u32 = 1 << 23; // 桿体の明るさも足し込む（夜の目。段階 37）
 const FC_KARA: u32 = 1 << 24; // 唐紙の雲母（段階 38）
 const FC_DUSK: u32 = 1 << 25; // 沈んだ太陽の空（段階 39）
-const FC_COUNT: usize = 25;
+const FC_ITA: u32 = 1 << 26; // 磨いた板と土壁（段階 40）
+const FC_COUNT: usize = 27;
 const FC_ALL: u32 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -479,6 +484,9 @@ fn material_features(gmats: &[GMaterial]) -> u32 {
             f |= FC_EXT;
             if m.aniso[2] as u32 & BSDF_KARAKAMI != 0 {
                 f |= FC_KARA;
+            }
+            if m.aniso[2] as u32 & (BSDF_ITA | BSDF_TSUCHI) != 0 {
+                f |= FC_ITA;
             }
         }
     }
@@ -3309,6 +3317,19 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         kara = [k.amount, k.spread, k.flake, k.mura];
         kara2 = [k.pattern as f32, k.size, k.pitch, 0.0];
     }
+    // 磨いた板と土壁（段階 40）: 唐紙と同じく、不透明な BSDF だけ（両方が入っていれば板）
+    let mut ita = [[0.0f32; 4]; 3];
+    if ita_ok(m) {
+        if let Some(g) = m.ita {
+            bsdf_flags |= BSDF_ITA | (g.dir << BSDF_IGUSA_DIR_SHIFT);
+            flags |= 4;
+            ita = [[g.width, g.length, g.ring, g.contrast], [g.fiber, g.spread, g.figure, g.polish], [g.path, g.mura, g.warp, g.yase]];
+        } else if let Some(g) = m.tsuchi {
+            bsdf_flags |= BSDF_TSUCHI;
+            flags |= 4;
+            ita = [[g.grain, g.relief, g.trowel, g.mura], [g.straw, g.straw_size, 0.2, 12f32.to_radians()], [0.0; 4]];
+        }
+    }
     // 分光反射率の形（段階 35）
     if m.spec_shape != 0 {
         bsdf_flags |= m.spec_shape << BSDF_SHAPE_SHIFT;
@@ -3359,6 +3380,7 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         igusa,
         kara,
         kara2,
+        ita,
         ..Default::default()
     }
 }
