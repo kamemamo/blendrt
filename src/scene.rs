@@ -184,6 +184,8 @@ pub struct Material {
     pub haku: Option<Haku>,
     /// 濡れ（段階 42。アドオンの設定）
     pub nure: Option<Nure>,
+    /// 雪（段階 53。アドオンの設定）
+    pub yuki: Option<Yuki>,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -383,6 +385,51 @@ pub struct Nure {
 impl Default for Nure {
     fn default() -> Self {
         Nure { amount: 1.0, patch: 0.3, soak: 0.3, smooth: 0.7, rough: 0.2, puddle: 0.0, puddle_size: 0.5 }
+    }
+}
+
+/// 雪（段階 53。アドオンの設定）: どの素材の上にも載る、氷の粒の層
+#[derive(Clone, Copy, Debug)]
+pub struct Yuki {
+    /// 全体が雪（false なら、上を向いた面に積もる）
+    pub all: bool,
+    /// 厚さ（m）と密度（kg/m³）
+    pub depth: f32,
+    pub density: f32,
+    /// 粒の径（m。体積 / 投影面積の 1.5 倍）
+    pub grain: f32,
+    /// 煤（雪 1 g の中の ng）
+    pub soot: f32,
+    /// 積もる傾きの限り（ラジアン）、積もり方のむらとその大きさ（m）
+    pub slope: f32,
+    pub mura: f32,
+    pub mura_size: f32,
+    /// 面のざらつき（傾き。ラジアン）
+    pub rough: f32,
+    /// きらめく結晶の面の差し渡し（m。0 = きらめきなし）
+    pub glint: f32,
+}
+
+impl Default for Yuki {
+    fn default() -> Self {
+        Yuki { all: true, depth: 0.1, density: 150.0, grain: 2e-4, soot: 0.0, slope: 50f32.to_radians(), mura: 0.3, mura_size: 0.2, rough: 6f32.to_radians(), glint: 8e-4 }
+    }
+}
+
+impl Yuki {
+    /// 粒の形（頂点をゆがめたコッホのフラクタル結晶）を光線で追って求めた、幾何光学の非対称因子と吸収の増え方
+    pub const GG: f32 = 0.5171;
+    pub const B: f32 = 1.614;
+    /// GPU のマテリアルの値（metal.rs の GMaterial::yuki）
+    pub fn gpu(&self) -> [[f32; 4]; 2] {
+        // 光学的厚さ τ = 1.5 c z / d（c は氷の体積の割合）。輸送の厚さの 3/4 が X
+        let x = 0.75 * (1.0 - Self::GG) * 1.5 * (self.density / 917.0) * self.depth / self.grain;
+        // y² = 16 B α d / (9 (1 − g))、回折も数えた g = (1 + gG) / 2
+        let l = 16.0 * Self::B / (9.0 * 0.5 * (1.0 - Self::GG)) * self.grain;
+        // 煤: 質量吸収係数 7.5 m²/g（550 nm。Bond & Bergstrom 2006）。氷の吸収だけが粒の形で B 倍になるので、その分を割っておく
+        let soot = 7500.0 * self.soot * 1e-9 * 917.0 / Self::B;
+        let cos = if self.all { -2.0 } else { self.slope.cos() };
+        [[x, l, soot, 0.25 * std::f32::consts::PI * self.glint * self.glint], [cos, self.mura, self.mura_size, self.rough.tan()]]
     }
 }
 
@@ -743,6 +790,7 @@ impl Default for Material {
             tsuchi: None,
             haku: None,
             nure: None,
+            yuki: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -889,6 +937,7 @@ impl Material {
             tsuchi: None,
             haku: None,
             nure: None,
+            yuki: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -3783,6 +3832,11 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 織物は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿・漆・釉薬のない不透明な面だけで使えます（ふつうの面として描きます）", m.name));
         }
     }
+    // 雪（段階 53。アドオンの設定。葉にも同じ値を入れる）
+    m.yuki = read_yuki(ma);
+    for l in &mut m.leaves {
+        l.m.yuki = m.yuki;
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -4077,6 +4131,41 @@ fn read_raden(ma: &View) -> Option<Raden> {
     w.gap = w.gap.clamp(0.0, 0.5 * w.piece);
     w.amount = w.amount.clamp(0.0, 0.6);
     on.then_some(w)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から雪を読む（段階 53）。use_yuki が入っていなければ None
+fn read_yuki(ma: &View) -> Option<Yuki> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Yuki::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_yuki") => on = v != 0.0,
+            Some("yuki_mode") => w.all = v == 0.0,
+            Some("yuki_depth") => w.depth = f,
+            Some("yuki_density") => w.density = f,
+            Some("yuki_grain") => w.grain = f * 1e-3,
+            Some("yuki_soot") => w.soot = f,
+            Some("yuki_slope") => w.slope = f,
+            Some("yuki_mura") => w.mura = f,
+            Some("yuki_mura_size") => w.mura_size = f,
+            Some("yuki_rough") => w.rough = f,
+            Some("yuki_glint") => w.glint = f * 1e-3,
+            _ => {}
+        }
+    }
+    w.depth = w.depth.max(0.0);
+    w.density = w.density.clamp(10.0, 917.0);
+    w.grain = w.grain.clamp(2e-5, 5e-3);
+    w.soot = w.soot.clamp(0.0, 1e6);
+    w.slope = w.slope.clamp(1f32.to_radians(), 89f32.to_radians());
+    w.mura = w.mura.clamp(0.0, 2.0);
+    w.mura_size = w.mura_size.max(1e-3);
+    w.rough = w.rough.clamp(0.0, 45f32.to_radians());
+    w.glint = w.glint.clamp(0.0, 0.01);
+    (on && w.depth > 0.0).then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から濡れを読む（段階 42）。use_nure が入っていなければ None

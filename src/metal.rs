@@ -184,6 +184,9 @@ struct GMaterial {
     /// 釉薬（段階 47。ita[1][2] が 6）: 厚さ（mm）, 角の幅（m）, 角に残る割合, むら | 濃さ, 濁り（1/mm）, 6, 散乱の波長の指数 |
     /// 貫入の間隔（m）, 太さ（m）, 染まり方, 金属。kara = 釉際の Z, 波（m）, 溜まり, 黄み（1/mm）。kara2 = 柚肌
     ita: [[f32; 4]; 3],
+    /// 雪（段階 53。tex1[3] の bit 6 のとき）: 厚さ X, 吸収の長さ（m）, 煤の吸収（1/m）, きらめきの面の面積（m²） | 傾きの限りの余弦
+    /// （-2 = 全体が雪）, むら, むらの大きさ（m）, ざらつき
+    yuki: [[f32; 4]; 2],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -429,7 +432,8 @@ const FC_URU: u64 = 1 << 32; // 透き漆と蒔絵（段階 46）
 const FC_YU: u64 = 1 << 33; // 釉薬（段階 47）
 const FC_ORI: u64 = 1 << 34; // 織物（段階 49）
 const FC_YUTEKI: u64 = 1 << 35; // 油滴と曜変の斑点（段階 51）
-const FC_COUNT: usize = 36;
+const FC_YUKI: u64 = 1 << 36; // 雪（段階 53）
+const FC_COUNT: usize = 37;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -517,6 +521,9 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
         }
         if m.sss[3] > 0.0 {
             f |= FC_SSS;
+        }
+        if m.tex1[3] & 64 != 0 {
+            f |= FC_YUKI;
         }
         if m.tex1[3] & 4 != 0 {
             f |= FC_EXT;
@@ -3571,6 +3578,12 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         };
         ita = [[thr(g.amount), g.patch, g.soak, g.smooth], [(g.rough * g.rough).max(1e-4), thr(g.puddle), g.puddle_size, 0.0], [0.0; 4]];
     }
+    // 雪（段階 53）: ほかの素材の上に載る
+    let mut yuki = [[0.0; 4]; 2];
+    if let Some(g) = m.yuki {
+        flags |= 64;
+        yuki = g.gpu();
+    }
     // 分光反射率の形（段階 35）
     if m.spec_shape != 0 {
         bsdf_flags |= m.spec_shape << BSDF_SHAPE_SHIFT;
@@ -3622,6 +3635,7 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         kara,
         kara2,
         ita,
+        yuki,
         ..Default::default()
     }
 }

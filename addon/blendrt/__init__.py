@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export
+from . import export, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -342,10 +342,25 @@ def _ori_recipe(self, context):
         setattr(self, k, v)
 
 
+# 雪の見本（段階 53）: 密度（kg/m³）, 粒の径（mm）, 煤（ng/g）, 面のざらつき, きらめく面（mm）。国際雪質分類の密度と粒の大きさの範囲から選んだ
+YUKI_RECIPE = {
+    "SHIN": (100.0, 0.15, 0.0, 0.1047198, 0.8),
+    "SHIMARI": (250.0, 0.3, 0.0, 0.0523599, 0.4),
+    "ZARAME": (400.0, 1.2, 0.0, 0.1396263, 1.5),
+    "YOGORE": (350.0, 0.8, 1500.0, 0.1396263, 0.6),
+}
+
+
+def _yuki_recipe(self, context):
+    v = YUKI_RECIPE.get(self.yuki_recipe)
+    if v:
+        self.yuki_density, self.yuki_grain, self.yuki_soot, self.yuki_rough, self.yuki_glint = v
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori・read_yuki と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -906,6 +921,51 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     kama_wrinkle: FloatProperty(
         name="シワの間隔 (nm)", description="膜の面の細かいシワ。回折で、灯の反射のまわりに内から青・緑・赤の順に色が出る。国宝の油滴天目では約 900", default=900.0, min=100.0, max=10000.0, soft_min=500.0, soft_max=3000.0, precision=0, step=5000)
     kama_depth: FloatProperty(name="シワの深さ (nm)", description="深いほど虹色が強い。0 で出ない。国宝の油滴天目では 50〜100", default=70.0, min=0.0, max=1000.0, soft_max=200.0, precision=0, step=500)
+
+    # 雪（段階 53）。名前は CLI の scene.rs の read_yuki と同じ
+    use_yuki: BoolProperty(
+        name="雪",
+        description="氷の粒の層を載せる（Cycles にはない）。白さ・青み・まぶしさは、粒の大きさと密度と厚さから計算する。どの素材の上にも載せられる",
+        default=False,
+    )
+    yuki_recipe: EnumProperty(
+        name="見本",
+        description="選ぶと、雪の種類ごとの値を下の欄に入れる。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("SHIN", "新雪", "降ったばかりの、軽くて粒の細かい雪"),
+            ("SHIMARI", "しまり雪", "積もって締まった雪"),
+            ("ZARAME", "ざらめ雪", "とけては凍ることを繰り返した、粒の粗い雪"),
+            ("YOGORE", "よごれた雪", "煤をかぶった古い雪"),
+        ],
+        default="NONE",
+        update=_yuki_recipe,
+    )
+    # 番号は .blend に残る値
+    yuki_mode: EnumProperty(
+        name="載せ方",
+        items=[
+            ("ALL", "全体が雪", "面の向きによらず、全体が雪。「雪を積もらせる」で作った形や、雪だるまに使う", 0),
+            ("UP", "上を向いた面に積もる", "形は変えずに、上を向いた所だけを雪で覆う。うっすら積もった雪や、遠くの木に使う", 1),
+        ],
+        default="ALL",
+    )
+    yuki_depth: FloatProperty(
+        name="厚さ", description="雪の厚さ。数 cm より薄いと、下の面の色が透ける。1 cm より薄い新雪は、まばらになる（形は変わらない）",
+        subtype="DISTANCE", default=0.1, min=0.0, soft_max=1.0, precision=3)
+    yuki_density: FloatProperty(name="密度 (kg/m³)", description="新雪 50〜150、しまり雪 250〜500。透け方が変わる", default=150.0, min=10.0, max=917.0, precision=0, step=1000)
+    yuki_grain: FloatProperty(
+        name="粒の径 (mm)", description="光から見た粒の大きさ（体積 ÷ 投影面積の 1.5 倍）。新雪 0.1〜0.2、ざらめ雪 1〜2。大きいほど赤い光が吸われて、暗く青くなる",
+        default=0.2, min=0.02, max=5.0, soft_max=2.0, precision=2, step=5)
+    yuki_soot: FloatProperty(
+        name="煤 (ng/g)", description="雪 1 g に混ざった煤の量。極地で 1〜20、街の近くで数百〜数千。増えると灰色になる", default=0.0, min=0.0, soft_max=5000.0, precision=0, step=10000)
+    yuki_rough: FloatProperty(name="面のざらつき", description="雪の面の、数 mm〜数 cm の起伏の傾き", subtype="ANGLE", default=math.radians(6.0), min=0.0, max=math.radians(45.0))
+    yuki_glint: FloatProperty(
+        name="きらめく面 (mm)", description="日や月を鏡のように返す、結晶の平らな面の大きさ。大きいほど、まばらに強く光る。0 で光らない（カメラから直接見える雪だけ）",
+        default=0.8, min=0.0, max=10.0, soft_max=3.0, precision=2, step=5)
+    yuki_slope: FloatProperty(name="積もる傾き", description="これより急な面には積もらない", subtype="ANGLE", default=math.radians(50.0), min=math.radians(1.0), max=math.radians(89.0))
+    yuki_mura: FloatProperty(name="むら", description="積もり方のむら。0 でなし", default=0.3, min=0.0, max=2.0)
+    yuki_mura_size: FloatProperty(name="むらの大きさ", subtype="DISTANCE", default=0.2, min=0.001, soft_max=2.0, precision=3)
 
     use_ori: BoolProperty(
         name="織物",
@@ -2137,6 +2197,105 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆・釉薬・織物とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_yuki(BlendrtPanel, bpy.types.Panel):
+    bl_label = "雪（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_yuki", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_yuki
+        layout.prop(b, "yuki_recipe")
+        col = layout.column(align=True)
+        col.prop(b, "yuki_mode")
+        if b.yuki_mode == "UP":
+            col.prop(b, "yuki_slope")
+            col.prop(b, "yuki_mura")
+            sub = col.column(align=True)
+            sub.active = b.yuki_mura > 0.0
+            sub.prop(b, "yuki_mura_size")
+        col = layout.column(align=True)
+        col.prop(b, "yuki_depth")
+        col.prop(b, "yuki_density")
+        col.prop(b, "yuki_grain")
+        col.prop(b, "yuki_soot")
+        col = layout.column(align=True)
+        col.prop(b, "yuki_rough")
+        col.prop(b, "yuki_glint")
+
+
+class OBJECT_OT_blendrt_yuki(bpy.types.Operator):
+    """選んだ物の、空から見える上向きの面に、雪の形を作る。軒の下や物のかげには少ししか積もらない"""
+
+    bl_idname = "object.blendrt_yuki"
+    bl_label = "雪を積もらせる（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    depth: FloatProperty(name="厚さ", description="平らな所の雪の厚さ", subtype="DISTANCE", default=0.1, min=0.001, soft_max=1.0)
+    res: FloatProperty(name="升の大きさ", description="雪の形の細かさ。細い枝には、枝の太さの 3 分の 1 くらいにする", subtype="DISTANCE", default=0.02, min=0.0005, soft_max=0.2, precision=4)
+    slope: FloatProperty(name="積もる傾き", description="これより急な面には積もらない", subtype="ANGLE", default=math.radians(55.0), min=math.radians(5.0), max=math.radians(85.0))
+    wind: FloatProperty(name="吹きこみ", description="雪の降る向きの、真上からのばらつき。大きいほど軒の下にも積もる", subtype="ANGLE", default=math.radians(20.0), min=0.0, max=math.radians(60.0))
+    mura: FloatProperty(name="厚さのむら", default=0.15, min=0.0, max=1.0)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and any(o.type in {"MESH", "CURVE", "SURFACE", "FONT"} for o in context.selected_objects)
+
+    def execute(self, context):
+        kinds = {"MESH", "CURVE", "SURFACE", "FONT"}
+        obs = [o for o in context.selected_objects if o.type in kinds and "blendrt_yuki" not in o]
+        others = [o for o in context.visible_objects if o.type in kinds and "blendrt_yuki" not in o and o not in obs and not o.hide_render]
+        if not obs:
+            self.report({"WARNING"}, "雪を積もらせる物を選んでください")
+            return {"CANCELLED"}
+        mat = next((m for m in bpy.data.materials if m.get("blendrt_yuki")), None)
+        if mat is None:
+            mat = yuki.yuki_material("Yuki")
+            mat["blendrt_yuki"] = True
+        try:
+            o = yuki.tsumoru(obs, others, self.depth, self.res, math.degrees(self.slope), math.degrees(self.wind), mura=self.mura, seed=self.seed, material=mat, collection=context.collection)
+        except ValueError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if o is None:
+            self.report({"WARNING"}, "雪の積もる、上を向いた面がありません")
+            return {"CANCELLED"}
+        o["blendrt_yuki"] = True
+        self.report({"INFO"}, f"雪を積もらせました（{len(o.data.polygons)} 面）")
+        return {"FINISHED"}
+
+
+def _yuki_menu(self, context):
+    if context.engine == ENGINE_ID:
+        self.layout.separator()
+        self.layout.operator("object.blendrt_yuki", icon="FREEZE")
+
+
+class OBJECT_PT_blendrt_yuki(BlendrtPanel, bpy.types.Panel):
+    bl_label = "雪（Utsuroi）"
+    bl_context = "object"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type in {"MESH", "CURVE", "SURFACE", "FONT"} and super().poll(context)
+
+    def draw(self, context):
+        self.layout.operator("object.blendrt_yuki", icon="FREEZE")
+        self.layout.label(text="選んだ物の上に、雪の形を作ります", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
     bl_label = "スペクトル（Utsuroi）"
     bl_context = "material"
@@ -2688,6 +2847,9 @@ classes = (
     MATERIAL_PT_blendrt_yu,
     MATERIAL_PT_blendrt_ori,
     MATERIAL_PT_blendrt_nure,
+    MATERIAL_PT_blendrt_yuki,
+    OBJECT_OT_blendrt_yuki,
+    OBJECT_PT_blendrt_yuki,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,
@@ -2708,6 +2870,7 @@ def register():
     bpy.types.Material.blendrt = PointerProperty(type=BlendrtMaterialSettings)
     bpy.types.Light.blendrt = PointerProperty(type=BlendrtLightSettings)
     bpy.types.World.blendrt = PointerProperty(type=BlendrtWorldSettings)
+    bpy.types.VIEW3D_MT_object.append(_yuki_menu)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -2718,6 +2881,7 @@ def unregister():
         bpy.app.timers.unregister(_redraw_timer)
     for s in list(_live_sessions):
         s.close()
+    bpy.types.VIEW3D_MT_object.remove(_yuki_menu)
     remove_compat()
     del bpy.types.Scene.blendrt
     del bpy.types.Camera.blendrt

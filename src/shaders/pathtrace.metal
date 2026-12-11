@@ -62,6 +62,7 @@ FEATURE(FC_URU, 32)    // 透き漆と蒔絵（段階 46）
 FEATURE(FC_YU, 33)     // 釉薬（段階 47）
 FEATURE(FC_ORI, 34)    // 織物（段階 49）
 FEATURE(FC_YUTEKI, 35) // 油滴と曜変の斑点（段階 51）
+FEATURE(FC_YUKI, 36)   // 雪（段階 53）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -158,6 +159,8 @@ struct GMaterial {
                         // ita2 = 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 | ita3 = 切箔の 1 辺（m）, 野毛の割合, 霞
                         // 螺鈿（段階 45、is_raden のとき）: ita = 1 周期の厚さ（nm）, 場所のちがい, うねり（傾き）, うねりの大きさ（m）
                         // ita2 = GGX の α, ばらつき（表の番号 0〜1）, 0 全面 1 割貝 2 微塵貝, 地の白さ | ita3 = 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ
+    float4 yuki;        // 雪（段階 53、tex1.w の bit 6 のとき）: x 厚さ X（輸送の光学的厚さ × 3/4）, y 吸収の長さ ξd（m）, z 煤の吸収（1/m。550 nm）, w きらめきの面の面積（m²。0 = なし）
+    float4 yuki2;       // x 積もる傾きの限りの余弦（-2 = 向きによらず全体が雪）, y 積もり方のむら, z むらの大きさ（m）, w 雪の面のざらつき（傾き）
 };
 
 struct GTexture {
@@ -770,6 +773,10 @@ inline bool is_yu(uint f) { return FC_YU && (f & SF_YU) != 0u; }
 // 「色の付いた艶」の割合、film_ior にその広がり（長さの向きの角度の標準偏差）を入れる。箔の糸の上は SF_HAKU にする
 #define SF_ORI (1u << 31)
 #define ORI_BOUNCE 0.25f   // 影になった光のうち、隣の糸で返ってから届く割合（本物の糸の形と比べて決めた）
+// 雪（段階 53）。ほかの素材の上に載る層なので、マテリアルの旗は使わず、eval_surface で雪に覆われた所だけ SF_ORI を単独で立てる
+// （織物の糸では必ず SF_IGUSA と一緒）。base に下の面の拡散反射率、film_t に厚さ X、film_ior に吸収の長さ（m）、aniso_rot に煤の吸収、
+// T にきらめきの升目、sheen_r に升目あたりの結晶の面の数を入れる
+inline bool is_yuki(uint f) { return FC_YUKI && (f & (SF_ORI | SF_IGUSA)) == SF_ORI; }
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -1867,6 +1874,61 @@ inline float3 yu_body(float3 base) {
     return b / (0.4037f + 0.5963f * b);
 }
 
+// ---------------------------------------------------------------------------
+// 雪（段階 53）: 氷の粒の厚い層の反射。粒（頂点をゆがめたコッホのフラクタル結晶）を光線で追って位相関数を求め、層の反射を
+// モンテカルロで計算した値に当てはめた式（7 章）。白いランバートの面を 1 とした反射率で
+//   R = R0 exp(−y u(μo) u(μi) / R0) + C u(μo) u(μi)、 y = √(α ξ d)
+// R0 は吸収のない半無限の層、y は粒の中での吸収（α は氷の吸収係数、d は粒の径）、C は厚さが限られて下へ抜ける分と、下の面から返る分
+// ---------------------------------------------------------------------------
+// 氷の吸収係数の平方根（1/√m。380 nm から 10 nm ごと。Warren & Brandt 2008 の表から）
+constant float YUKI_SA[35] = {0.02572f, 0.02539f, 0.02726f, 0.02860f, 0.03063f, 0.03478f, 0.04231f, 0.05079f, 0.06016f, 0.07232f, 0.08655f, 0.10344f,
+    0.12166f, 0.14071f, 0.16125f, 0.18278f, 0.20540f, 0.22869f, 0.25240f, 0.27623f, 0.30018f, 0.32404f, 0.34642f, 0.37675f, 0.41702f, 0.45546f,
+    0.48943f, 0.52579f, 0.56220f, 0.59539f, 0.62147f, 0.66113f, 0.72153f, 0.78029f, 0.83867f};
+inline float yuki_u(float mu) { return (3.0f / 7.0f) * (1.0f + 2.0f * mu); }
+// 吸収 y と、厚さの補正 C
+inline void yuki_layer(float3 lam, float X, float L, float soot, float3 rho, thread float3& y, thread float3& C) {
+    float3 sa = float3(0.4745f, 0.2076f, 0.0346f), k = float3(0.8516f, 1.0115f, 1.2437f);   // RGB で描くときの実効の値
+    if (FC_SPEC && lam.x > 0.0f) {
+        for (uint i = 0u; i < 3u; i++) {
+            float x = clamp((lam[i] - 380.0f) * 0.1f, 0.0f, 34.0f);
+            uint j = min(uint(x), 33u);
+            sa[i] = mix(YUKI_SA[j], YUKI_SA[j + 1u], x - float(j));
+        }
+        k = 550.0f / lam;
+    }
+    y = max(sqrt((sa * sa + soot * k) * L), 1e-3f);
+    float3 T = exp(-y * (X + 0.07f)) * (1.0f - exp(-2.0f * y)) / (1.0f - exp(-2.0f * y * (X + 1.07f)));
+    float3 e = T * exp(-y * (1.0f + X)), r = exp(-y) - e;
+    C = T * T * rho / (1.0f - rho * r) - e;
+}
+inline float yuki_R0(float mo, float mi, float ct) {
+    float th = acos(clamp(ct, -1.0f, 1.0f)) * (180.0f / PI), p = mo * mi;
+    return (0.3994f + 2.0062f * (mo + mi) + 6.4637f * p + 16.2947f * exp(-0.11f * th) + 5.2573f * exp(-0.026f * th)
+            + 0.329f * (ct + p) - 0.4449f * (mo * mo + mi * mi) - 0.7408f * p * (mo + mi)) / (4.0f * (mo + mi));
+}
+inline float3 yuki_eval(thread const BsdfCtx& c, float3 wo, float3 wi) {
+    float mo = max(dot(c.nd, wo), 0.02f), mi = max(dot(c.nd, wi), 0.02f);
+    float R0 = yuki_R0(mo, mi, -dot(wo, wi)), uu = yuki_u(mo) * yuki_u(mi);
+    return max(R0 * exp(-c.mT * (uu / R0)) + c.on_ms * uu, 0.0f);
+}
+// きらめき: R0 のうち、結晶の平らな面で 1 回だけ鏡のように返る分 F / (4 (μo + μi)) を、升目の中でその向きを向いた面の数で
+// 置きかえたときの差（f·cosθi）。太陽や月のような、小さい光源にだけ使う
+#define YUKI_BIN 0.012f      // 面の向きの升目の幅（0.7°）
+inline float yuki_glint(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi) {
+    float mo = dot(c.nd, wo), mi = dot(c.nd, wi);
+    if (c.mg.w <= 0.0f || mo < 0.02f || mi < 0.02f) return 0.0f;
+    float3 h = normalize(wo + wi), a = abs(h);
+    uint k = a.x >= a.y && a.x >= a.z ? 0u : a.y >= a.z ? 1u : 2u;
+    uint hs = hash_u(uint(int(c.mg.x)) * 0x8da6b343u ^ uint(int(c.mg.y)) * 0xd8163841u ^ uint(int(c.mg.z)) * 0xcb1ab31fu);
+    float2 off = float2(hs & 0xffffu, hs >> 16) * (1.0f / 65536.0f);
+    int2 b = int2(floor(float2(h[(k + 1u) % 3u], h[(k + 2u) % 3u]) / (h[k] * YUKI_BIN) + off));
+    // 見えて、光の当たる面の、向きごとの面積の密度は μo μi / (π (μo + μi))
+    float n = c.mg.w * mo * mi / (PI * (mo + mi)) * YUKI_BIN * YUKI_BIN * a[k] * a[k] * a[k];
+    hs = hash_u(hs ^ uint(b.x) * 0x9e3779b9u ^ uint(b.y) * 0x7f4a7c15u ^ (h[k] > 0.0f ? k : k + 3u) * 0x94d049bbu);
+    float m = n < 1e-6f ? 0.0f : mica_count(hs, n);
+    return (m - 1.0f) * fresnel_dielectric(dot(h, wo), 1.31f) / (4.0f * (mo + mi)) * mi * INV_PI;
+}
+
 // --- 濡れ（段階 42）---
 #define NURE_IOR 1.333f
 #define NURE_K 0.209f      // 粒（屈折率 1.5）のまわりが空気から水に変わったときの、1 − g の比（幾何光学。g 0.650 → 0.927）
@@ -1994,7 +2056,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     }
     if (FC_ITA && (sf.flags & SF_ITA) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
     if (FC_NURE && (sf.flags & SF_NURE) != 0u) { c.film_t = 0.0f; c.film_ior = 0.0f; }
-    if (is_raden(sf.flags) || is_uru(sf.flags) || is_yu(sf.flags)) { c.film_t = 0.0f; c.film_ior = 0.0f; }
+    if (is_raden(sf.flags) || is_uru(sf.flags) || is_yu(sf.flags) || is_yuki(sf.flags)) { c.film_t = 0.0f; c.film_ior = 0.0f; }
 
     float nov = max(dot(c.n, wo), 1e-4f);
     // Cycles: Specular IOR Level で F0 を変え、そこから IOR を求め直す（0 なら IOR 1 でスペキュラー層なし）
@@ -2197,6 +2259,11 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
     }
     if (is_yu(sf.flags)) { c.mT = yG[0]; c.glass_w = yG[1]; c.on_ms = yG[2]; }   // 不透明な面なので、どれも空いている
     if (IS_FE(sf)) c.mp = c.mp > 1e-4f ? clamp(c.mp / (c.mp + sum), 0.05f, 0.9f) : 0.0f;
+    if (is_yuki(sf.flags)) {
+        // 雪（段階 53）: 拡散のローブを雪の層の反射にする（ほかのローブはない）
+        yuki_layer(lam, sf.film_t, sf.film_ior, sf.aniso_rot, saturate(sf.base), c.mT, c.on_ms);
+        c.mg = float4(sf.T, sf.sheen_r);
+    }
     if (is_uru(sf.flags)) {
         c.glass_w = uru_a;          // 不透明な面なので、ガラスの重みの場所が空いている
         c.wd = sf.film_t;
@@ -2612,7 +2679,9 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     if (c.p[L_DIFFUSE] > 0.0f && on_d) {
         float nl = dot(c.nd, wi_w), nv = dot(c.nd, wo_w);
         if (nl > 0.0f && (c.on_b <= 0.0f || nv > 0.0f)) {
-            if (c.on_b > 0.0f) {
+            if (is_yuki(sf.flags)) {
+                f += gd * nl * INV_PI * yuki_eval(c, wo_w, wi_w);
+            } else if (c.on_b > 0.0f) {
                 // Oren-Nayar（Fujii）と多重散乱の項
                 float t = dot(wi_w, wo_w) - nl * nv;
                 if (t > 0.0f) t /= max(nl, nv) + 1.17549435e-38f;
@@ -3905,6 +3974,49 @@ inline void nure_surface(thread Surf& sf, thread Hit& h, device const float* tab
     sf.coat_tint = 1.0f;
 }
 
+// --- 雪（段階 53） ---
+#define YUKI_XMIN 1.5f       // これより薄い雪は、粒がまばらに載った状態とみなし、この厚さの雪が面を覆う割合を減らす
+inline void yuki_surface(thread Surf& sf, thread Hit& h, float2 p, float4 g1, float4 g2, float3 nu, uint seed, float foot, bool primary) {
+    p += float2(float(seed & 1023u), float((seed >> 10) & 1023u)) * 0.37f;
+    float X = g1.x;
+    if (g2.x > -1.5f) {
+        // 上を向いた面ほど厚く、傾きの限りで 0 になる。重力で落ちるので、急な所から先になくなる
+        float t = saturate((nu.z - g2.x) / max(0.35f * (1.0f - g2.x), 1e-3f));
+        if (g2.y > 0.0f) t += g2.y * (0.45f * haku_noise(p, 1.0f / g2.z) + 0.18f * haku_noise(p + 5.3f, 4.3f / g2.z)) * (t > 0.0f ? 1.0f : 0.0f);
+        X *= saturate(t);
+        if (X <= 0.0f) return;
+        if (X < YUKI_XMIN) {
+            float u = 1.0f / (1.0f + exp(-1.702f * haku_noise(p, 1.0f / 0.005f)));
+            if (u * YUKI_XMIN > X) return;
+            X = YUKI_XMIN;
+        }
+    }
+    float3 g = saturate(sf.base) * (1.0f - sf.metallic) * (1.0f - sf.trans);
+    if (g2.x > -1.5f) h.ns = normalize(mix(h.ns, h.nsm, saturate(X * 0.1f)));      // 厚い雪は、下の細かい凹凸を埋める
+    if (g2.w > 0.0f) {
+        // 雪の面のざらつき: 3 cm と 8 mm ほどの起伏の傾き
+        float3 q = h.p * 33.0f, r = h.p * 121.0f;
+        float3 d = float3(perlin_3d(q.x, q.y, q.z), perlin_3d(q.y + 7.1f, q.z, q.x), perlin_3d(q.z, q.x + 3.7f, q.y))
+                 + 0.6f * float3(perlin_3d(r.x, r.y, r.z), perlin_3d(r.y + 7.1f, r.z, r.x), perlin_3d(r.z, r.x + 3.7f, r.y));
+        h.ns = normalize(h.ns + 1.6f * g2.w * d);
+    }
+    sf.base = g;
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f;
+    sf.sheen = 0.0f; sf.aniso = 0.0f;
+    sf.flags = (sf.flags & (SF_NO_BUMP_CORR | (7u << SF_SHAPE_SHIFT))) | SF_ORI;
+    sf.film_t = X;
+    sf.film_ior = g1.y;
+    sf.aniso_rot = g1.z;
+    sf.T = 0.0f;
+    sf.sheen_r = 0.0f;
+    if (g1.w > 0.0f && primary && foot > 0.0f) {
+        // カメラから直接見えるときだけ、結晶の面を数える（唐紙の雲母と同じ升目）
+        float lv = floor(log2(max(foot, 1e-7f))), s = sqrt(g1.w), cell = max(exp2(lv), s);
+        sf.T = float3(floor(p / cell), cell > s ? lv : 64.0f);
+        sf.sheen_r = cell * cell / g1.w;
+    }
+}
+
 // --- 織物（段階 49） ---
 // 経糸と緯糸のどちらが上に出ているかを組織（循環 n、飛び s）で決め、上の糸の向きを糸の軸にする。組織は「経糸 i の i s − j ≡ 0 (mod n) の
 // 緯糸 j だけが経糸の上に出る」（経の面）。文様の所は、経と緯を入れ替えた緯の面になる（緞子なら同じ糸で、向きだけが変わる）
@@ -4401,6 +4513,19 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         float2 p = an.x >= an.y && an.x >= an.z ? q.yz : an.z > an.y ? q.xy : q.xz;
         nure_surface(sf, h, s.bsdf_tab, p, hash_u(as_type<uint>(O.gmul.w)), m.ita, m.ita2);
     }
+    if (FC_YUKI && (s.mats[h.leaf].tex1.w & 64) != 0) {
+        // 雪（段階 53）: どの素材の上にも載る。上を向いた側の面（なめらかな法線で見る）を、この場所の雪の厚さだけ覆う
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        float3 nu = dot(wo, h.ng) >= 0.0f ? h.nsm : -h.nsm;
+        if (m.yuki2.x < -1.5f || nu.z > m.yuki2.x) {
+            float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng));
+            float2 p = an.x >= an.y && an.x >= an.z ? q.yz : an.z > an.y ? q.xy : q.xz;
+            yuki_surface(sf, h, p, m.yuki, m.yuki2, nu, hash_u(as_type<uint>(O.gmul.w)), pi.foot, pi.depth.x == 0u);
+        }
+    }
     return sf;
 }
 
@@ -4593,6 +4718,11 @@ inline float3 surf_albedo(Surf sf) {
     if (is_uru(sf.flags)) {
         if (is_uru_g(sf.flags)) return URU_F0[min((sf.flags >> SF_URU_METAL) & 3u, 2u)] * uru_rgb(2.0f * sf.film_t);
         return sf.base * uru_rgb(2.3f * sf.film_t);
+    }
+    if (is_yuki(sf.flags)) {
+        float3 y, C;
+        yuki_layer(0.0f, sf.film_t, sf.film_ior, sf.aniso_rot, saturate(sf.base), y, C);
+        return saturate(exp(-y) + C);
     }
     if (FC_NURE && (sf.flags & SF_NURE) != 0u) {
         float3 b = nure_soak(sf.base, sf.film_ior);
@@ -7885,6 +8015,7 @@ inline void render_impl(
                     ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
+                    if (is_yuki(sf.flags) && sss_pass == 0u && (Lt.pos.w == 1.0f ? Lt.spot.w < 1e-4f : Lt.pos.w != 3.0f && Lt.pos.w != 4.0f && Lt.dir.w < 0.014f * ls.dist)) f += yuki_glint(bc, sf, wo, ls.wi);
                     pb = gd_mix(gd_cdf, gslot, gg, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
                     RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
@@ -7915,6 +8046,7 @@ inline void render_impl(
                     if (pe > 0.0f && !ph_drop) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
+                        if (FC_SKY && is_yuki(sf.flags) && sss_pass == 0u && U.bg_sun.w > 0.0f && env_sun_pdf(U, wi) > 0.0f) f += yuki_glint(bc, sf, wo, wi);
                         pb = gd_mix(gd_cdf, gslot, gg, wi, pb);
                         if (max3(f) > 0.0f) {
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
