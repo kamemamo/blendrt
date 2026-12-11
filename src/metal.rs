@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, ori_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ha_ok, ita_ok, haku_ok, karakami_ok, nure_ok, ori_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -433,7 +433,8 @@ const FC_YU: u64 = 1 << 33; // 釉薬（段階 47）
 const FC_ORI: u64 = 1 << 34; // 織物（段階 49）
 const FC_YUTEKI: u64 = 1 << 35; // 油滴と曜変の斑点（段階 51）
 const FC_YUKI: u64 = 1 << 36; // 雪（段階 53）
-const FC_COUNT: usize = 37;
+const FC_HA: u64 = 1 << 37; // 葉（段階 54）
+const FC_COUNT: usize = 38;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -524,6 +525,9 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
         }
         if m.tex1[3] & 64 != 0 {
             f |= FC_YUKI;
+        }
+        if m.tex1[3] & 128 != 0 {
+            f |= FC_HA;
         }
         if m.tex1[3] & 4 != 0 {
             f |= FC_EXT;
@@ -3584,8 +3588,18 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         flags |= 64;
         yuki = g.gpu();
     }
+    // 葉（段階 54）: ほかの素材の設定がなければ。面の艶はコートのローブで描く
+    let (mut coat, mut p1) = ([m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight], [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength]);
+    let ha = m.ha.filter(|_| ha_ok(m));
+    if let Some(g) = ha {
+        bsdf_flags &= !(BSDF_DTRANS | BSDF_WASHI | BSDF_TRANSLUCENT | BSDF_METAL_MASK | BSDF_REFR_ONLY);
+        flags |= 128 | 4;
+        ita = g.gpu();
+        coat = [1.0; 4];
+        p1 = [m.roughness.scalar_or(0.4), m.ior, 0.0, m.normal_strength];
+    }
     // 分光反射率の形（段階 35）
-    if m.spec_shape != 0 {
+    if m.spec_shape != 0 && ha.is_none() {
         bsdf_flags |= m.spec_shape << BSDF_SHAPE_SHIFT;
         flags |= 4;
     }
@@ -3606,8 +3620,8 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         base: [bc[0], bc[1], bc[2], m.metallic.scalar()],
         p0: [m.roughness.scalar(), m.ior, m.transmission.scalar(), m.alpha.scalar()],
         spec: [st[0], st[1], st[2], m.specular_level],
-        coat: [m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight],
-        p1: [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength],
+        coat,
+        p1,
         emission: [0.0, 0.0, 0.0, m.dispersion.max(0.0)],
         tex0: [tex(&m.base_color), tex(&m.metallic), tex(&m.roughness), tex(&m.alpha)],
         tex1: [-1, m.normal_map, m.pass_index as i32, flags],

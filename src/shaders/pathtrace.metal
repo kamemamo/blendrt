@@ -63,6 +63,7 @@ FEATURE(FC_YU, 33)     // 釉薬（段階 47）
 FEATURE(FC_ORI, 34)    // 織物（段階 49）
 FEATURE(FC_YUTEKI, 35) // 油滴と曜変の斑点（段階 51）
 FEATURE(FC_YUKI, 36)   // 雪（段階 53）
+FEATURE(FC_HA, 37)   // 葉（段階 54）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -778,6 +779,8 @@ inline bool is_yu(uint f) { return FC_YU && (f & SF_YU) != 0u; }
 // T にきらめきの升目、sheen_r に升目あたりの結晶の面の数を入れる
 inline bool is_yuki(uint f) { return FC_YUKI && (f & (SF_ORI | SF_IGUSA)) == SF_ORI; }
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
+#define SF_HA (7u << SF_SHAPE_SHIFT)   // 分光反射率の形の 7 番を葉の印に使う。T に葉緑素・カロテノイド・アントシアニン、aniso_rot に褐色の色素、sheen_r に N
+inline bool is_ha(uint f) { return FC_HA && (f & SF_HA) == SF_HA; }
 struct Surf {
     float3 base;
     float  metallic;
@@ -4003,6 +4006,7 @@ inline void yuki_surface(thread Surf& sf, thread Hit& h, float2 p, float4 g1, fl
     sf.base = g;
     sf.metallic = 0.0f; sf.trans = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f;
     sf.sheen = 0.0f; sf.aniso = 0.0f;
+    if (is_ha(sf.flags)) sf.flags &= ~SF_HA;
     sf.flags = (sf.flags & (SF_NO_BUMP_CORR | (7u << SF_SHAPE_SHIFT))) | SF_ORI;
     sf.film_t = X;
     sf.film_ior = g1.y;
@@ -4288,6 +4292,172 @@ inline void ori_surface(thread Surf& sf, thread Hit& h, device const float* tab,
     sf.flags |= SF_IGUSA | SF_ORI;
 }
 
+// --- 葉（段階 54） ---
+// PROSPECT-D（Féret, Gitelson, Noble & Jacquemoud 2017）: 葉を、N 枚の板を重ねたものとみなし、色素の量から反射と透過を求める。
+// 1 枚の板は Allen ほか 1969、重ねた板は Stokes 1862 の式。380〜720 nm の 10 nm ごとの表は、色素の吸収（葉緑素・カロテノイド・
+// アントシアニン cm²/µg、褐色の色素）と、屈折率、水（0.006 cm）と乾いた物質（0.004 g/cm²）の吸収の和（400 nm より短い所は 400 nm の値）
+struct HaTab { float4 k; float2 n; };
+constant HaTab HA_TAB[35] = {
+    {float4(6.48815e-02f, 1.67340e-01f, 6.66747e-02f, 0.5272f), float2(1.5115f, 0.43880f)},
+    {float4(6.48815e-02f, 1.67340e-01f, 6.66747e-02f, 0.5272f), float2(1.5115f, 0.43880f)},
+    {float4(6.48815e-02f, 1.67340e-01f, 6.66747e-02f, 0.5272f), float2(1.5115f, 0.43880f)},
+    {float4(7.14914e-02f, 1.65882e-01f, 5.09515e-02f, 0.5172f), float2(1.5081f, 0.25200f)},
+    {float4(6.98193e-02f, 1.67164e-01f, 4.54286e-02f, 0.5072f), float2(1.5032f, 0.14268f)},
+    {float4(7.24491e-02f, 1.67551e-01f, 4.38612e-02f, 0.4972f), float2(1.5002f, 0.08096f)},
+    {float4(7.37942e-02f, 1.69569e-01f, 4.47865e-02f, 0.4852f), float2(1.4980f, 0.04384f)},
+    {float4(5.87747e-02f, 1.67441e-01f, 4.64136e-02f, 0.4733f), float2(1.4955f, 0.02664f)},
+    {float4(4.38733e-02f, 1.51672e-01f, 4.88393e-02f, 0.4608f), float2(1.4937f, 0.01830f)},
+    {float4(3.97273e-02f, 1.37008e-01f, 5.19406e-02f, 0.4504f), float2(1.4923f, 0.01385f)},
+    {float4(3.67757e-02f, 1.33271e-01f, 5.71515e-02f, 0.4401f), float2(1.4910f, 0.01121f)},
+    {float4(2.96622e-02f, 1.20655e-01f, 6.29224e-02f, 0.4272f), float2(1.4896f, 0.01029f)},
+    {float4(1.90485e-02f, 9.90044e-02f, 6.77709e-02f, 0.4144f), float2(1.4880f, 0.00967f)},
+    {float4(9.70081e-03f, 7.59473e-02f, 7.04719e-02f, 0.4057f), float2(1.4861f, 0.00931f)},
+    {float4(4.33379e-03f, 5.32106e-02f, 7.16821e-02f, 0.3962f), float2(1.4836f, 0.00920f)},
+    {float4(4.06899e-03f, 3.25209e-02f, 7.23492e-02f, 0.3867f), float2(1.4807f, 0.00920f)},
+    {float4(6.78640e-03f, 1.56048e-02f, 7.20633e-02f, 0.3654f), float2(1.4774f, 0.00920f)},
+    {float4(9.30939e-03f, 4.18898e-03f, 6.81398e-02f, 0.3511f), float2(1.4739f, 0.00920f)},
+    {float4(1.10480e-02f, 2.13163e-13f, 5.96515e-02f, 0.3401f), float2(1.4701f, 0.00920f)},
+    {float4(1.35979e-02f, 0.00000e+00f, 4.84808e-02f, 0.3223f), float2(1.4662f, 0.00920f)},
+    {float4(1.69452e-02f, 0.00000e+00f, 3.74120e-02f, 0.3019f), float2(1.4624f, 0.00921f)},
+    {float4(1.94191e-02f, 0.00000e+00f, 2.68029e-02f, 0.2821f), float2(1.4588f, 0.00921f)},
+    {float4(2.08540e-02f, 0.00000e+00f, 1.87401e-02f, 0.2636f), float2(1.4559f, 0.00921f)},
+    {float4(2.31769e-02f, 0.00000e+00f, 1.28011e-02f, 0.2463f), float2(1.4533f, 0.00922f)},
+    {float4(2.65303e-02f, 0.00000e+00f, 8.41103e-03f, 0.2302f), float2(1.4510f, 0.00922f)},
+    {float4(2.79776e-02f, 0.00000e+00f, 5.39765e-03f, 0.2156f), float2(1.4492f, 0.00922f)},
+    {float4(3.12475e-02f, 0.00000e+00f, 3.45303e-03f, 0.2020f), float2(1.4480f, 0.00922f)},
+    {float4(3.90136e-02f, 0.00000e+00f, 2.25247e-03f, 0.1890f), float2(1.4473f, 0.00922f)},
+    {float4(4.74949e-02f, 0.00000e+00f, 1.47128e-03f, 0.1768f), float2(1.4468f, 0.00922f)},
+    {float4(6.61121e-02f, 0.00000e+00f, 7.84759e-04f, 0.1641f), float2(1.4464f, 0.00922f)},
+    {float4(6.89206e-02f, 0.00000e+00f, 2.01097e-04f, 0.1504f), float2(1.4458f, 0.00923f)},
+    {float4(3.36710e-02f, 0.00000e+00f, 0.00000e+00f, 0.1370f), float2(1.4451f, 0.00923f)},
+    {float4(1.22406e-02f, 0.00000e+00f, 0.00000e+00f, 0.1245f), float2(1.4444f, 0.00923f)},
+    {float4(5.42144e-03f, 0.00000e+00f, 0.00000e+00f, 0.1133f), float2(1.4433f, 0.00924f)},
+    {float4(2.64340e-03f, 0.00000e+00f, 0.00000e+00f, 0.1024f), float2(1.4417f, 0.00926f)}
+};
+// 円すい 40° の中と、半球の光が、屈折率 n の面を抜ける割合（n 1.44〜1.51 の 2 次式。差 1e-6 以内）
+inline float ha_t40(float n) { n -= 1.46f; return 0.96354728f - (0.12600961f + 0.05151727f * n) * n; }
+inline float ha_t90(float n) { n -= 1.46f; return 0.91414041f - (0.14901433f - 0.02626685f * n) * n; }
+// 厚さ k の板を拡散光が抜ける割合 (1 − k) e^-k + k² E1(k)。E1 は Abramowitz & Stegun 5.1.53・5.1.56
+inline float ha_tau(float k) {
+    if (k < 1e-5f) return 1.0f;
+    float e = exp(-k), E;
+    if (k < 1.0f) E = -log(k) - 0.57721566f + k * (0.99999193f + k * (-0.24991055f + k * (0.05519968f + k * (-0.00976004f + k * 0.00107857f))));
+    else E = e / k * (0.2677737343f + k * (8.6347608925f + k * (18.0590169730f + k * (8.5733287401f + k))))
+             / (3.9584969228f + k * (21.0996530827f + k * (25.6329561486f + k * (9.5733223454f + k))));
+    return max((1.0f - k) * e + k * k * E, 0.0f);
+}
+// 波長 lam の（反射, 透過）。pg は葉緑素・カロテノイド・アントシアニン（µg/cm²）・褐色の色素
+inline float2 ha_rt(float lam, float4 pg, float N) {
+    float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 34.0f);
+    uint i = min(uint(x), 33u);
+    x -= float(i);
+    float2 nw = mix(HA_TAB[i].n, HA_TAB[i + 1u].n, x);
+    float tau = ha_tau((dot(pg, mix(HA_TAB[i].k, HA_TAB[i + 1u].k, x)) + nw.y) / N);
+    float ta = ha_t40(nw.x), t12 = ha_t90(nw.x), t21 = t12 / (nw.x * nw.x), r21 = 1.0f - t21;
+    float d = tau * t21 / (1.0f - r21 * r21 * tau * tau);
+    float Ta = ta * d, Ra = 1.0f - ta + r21 * tau * Ta, t = max(t12 * d, 1e-6f), r = 1.0f - t12 + r21 * tau * t;
+    float Rs, Ts;
+    if (r + t >= 0.9999f) {
+        Ts = t / (t + (1.0f - t) * (N - 1.0f));
+        Rs = 1.0f - Ts;
+    } else {
+        float D = sqrt((1.0f + r + t) * (1.0f + r - t) * (1.0f - r + t) * (1.0f - r - t));
+        float a = (1.0f + r * r - t * t + D) / (2.0f * r), b = min((1.0f - r * r + t * t + D) / (2.0f * t), 1e6f);
+        float bi = pow(b, 1.0f - N), b2 = bi * bi, de = 1.0f / (a * a - b2);     // 逆数で書いて、あふれないようにする
+        Rs = a * (1.0f - b2) * de;
+        Ts = bi * (a * a - 1.0f) * de;
+    }
+    d = Ta / (1.0f - Rs * r);
+    return float2(Ra + Rs * t * d, Ts * d);
+}
+// RGB の（反射, 透過）。fine なら 9 つの波長（差の RMS 0.0003）、そうでなければ 3 つ（0.008。デノイズ用のアルベドと光子のめやす）で足し合わせる
+constant float HA_L9[9] = {430.0f, 470.0f, 510.0f, 530.0f, 550.0f, 570.0f, 600.0f, 630.0f, 660.0f};
+constant float3 HA_W9[9] = {float3(0.0801f, -0.0712f, 0.5022f), float3(-0.1080f, 0.0522f, 0.6182f), float3(-0.1779f, 0.2337f, -0.0114f), float3(-0.1681f, 0.2727f, -0.0099f), float3(-0.0463f, 0.2809f, -0.0531f), float3(0.2656f, 0.2161f, -0.0031f), float3(0.6450f, 0.0646f, -0.0443f), float3(0.3770f, -0.0425f, 0.0075f), float3(0.1358f, -0.0079f, -0.0049f)};
+constant float HA_L3[3] = {460.0f, 540.0f, 610.0f};
+constant float3 HA_W3[3] = {float3(-0.2229f, 0.0408f, 1.0909f), float3(-0.1958f, 0.8832f, -0.0936f), float3(1.3573f, 0.0520f, -0.0328f)};
+inline void ha_rgb(float4 pg, float N, bool fine, thread float3& R, thread float3& T) {
+    R = 0.0f; T = 0.0f;
+    for (uint i = 0u; i < (fine ? 9u : 3u); i++) {
+        float2 v = ha_rt(fine ? HA_L9[i] : HA_L3[i], pg, N);
+        float3 w = fine ? HA_W9[i] : HA_W3[i];
+        R += w * v.x; T += w * v.y;
+    }
+}
+// 面で返る分 ρ はコートのローブが受け持つので、拡散の反射と透過から除く: ρ + (1 − ρ)(Rd + Td) = R + T
+inline void ha_set(thread Surf& sf, float3 R, float3 T) {
+    float rho = 1.0f - ha_t40(clamp(sf.coat_ior, 1.0f, 1.7f));
+    sf.base = saturate((R - rho) / (1.0f - rho));
+    sf.spec_tint = saturate(T / (1.0f - rho));
+}
+inline void ha_wl(thread Surf& sf, float3 lam) {
+    float3 R, T;
+    for (uint i = 0u; i < 3u; i++) {
+        float2 v = ha_rt(lam[i], float4(sf.T, sf.aniso_rot), sf.sheen_r);
+        R[i] = v.x; T[i] = v.y;
+    }
+    ha_set(sf, R, T);
+}
+constant float2 HA_LOBE[4] = {float2(0.0f, 1.0f), float2(0.663f, 0.93f), float2(1.309f, 0.76f), float2(2.059f, 0.44f)};   // もみじの裂片の向き（ラジアン）と長さ。ha.py の LOBE と同じ
+// 葉脈までの近さ（0〜1）。p は葉の付け根を原点、先を (0, 1) とする座標、ft は画素の大きさ（同じ単位）
+inline float ha_line(float d, float w, float ft) {
+    float e = max(w, ft);
+    return w / e * exp(-d * d / (e * e));
+}
+inline float ha_vein(float2 p, uint kind, float ft) {
+    float v = 0.0f;
+    if (kind == 1u) {          // いちょう: 付け根から扇に開く、細かい脈
+        float r = length(p), th = atan2(p.x, p.y);
+        float n = 26.0f * exp2(floor(log2(max(r, 0.06f) * 8.0f)));
+        return 0.45f * ha_line(abs(fract(th * n / PI) - 0.5f) * PI / n * r, 0.0035f, ft);
+    }
+    if (kind == 2u) {          // 桜・欅など: 真ん中の脈と、斜めの脈
+        v = ha_line(abs(p.x), 0.013f * (1.2f - saturate(p.y)), ft);
+        float y = (p.y - 0.75f * abs(p.x)) * 9.0f;
+        return max(v, 0.55f * ha_line(abs(fract(y) - 0.5f) / 9.0f * 0.8f, 0.005f, ft));
+    }
+    for (int i = -3; i <= 3; i++) {     // もみじ: 付け根から 7 本
+        float a = HA_LOBE[abs(i)].x * (i < 0 ? -1.0f : 1.0f), len = HA_LOBE[abs(i)].y;
+        float2 d = float2(sin(a), cos(a));
+        float u = dot(p, d), w = abs(p.x * d.y - p.y * d.x);
+        if (u <= 0.0f || u > len || w > 0.16f) continue;
+        v = max(v, ha_line(w, 0.014f * (1.15f - u / len), ft));
+        float y = (u - 1.1f * w) * 11.0f;
+        v = max(v, 0.4f * ha_line(abs(fract(y) - 0.5f) / 11.0f * 0.67f, 0.0035f, ft) * saturate(2.0f - 14.0f * w));
+    }
+    return v;
+}
+// 面の値を葉にする。g1: 葉緑素・カロテノイド・アントシアニンの量、色づきの進み | g2: むら、その大きさ（m）、枯れ、N | g3: 葉の長さ（m）、葉脈の形、葉の中のむら
+// UV は、整数の部分が葉の番号、小数の部分が葉の中の位置（addon/blendrt/ha.py の uv_of と同じ）
+inline void ha_surface(thread Surf& sf, thread Hit& h, float3 q, float4 g1, float4 g2, float4 g3, uint seed, float foot, bool front, bool fine) {
+    float2 id = floor(h.uv), p = (fract(h.uv) - 0.02f) / 0.48f - float2(1.0f, 0.6f);
+    uint hs = hash_u(hash_u(uint(int(id.x)) * 0x8da6b343u ^ uint(int(id.y)) * 0xd8163841u) ^ seed), h2 = hash_u(hs);
+    float r1 = float(hs & 0xffffu) * (1.0f / 65536.0f), r2 = float(hs >> 16) * (1.0f / 65536.0f), r3 = float(h2 & 0xffffu) * (1.0f / 65536.0f);
+    float3 w = q / g2.y + float3(float(seed & 255u), float((seed >> 8) & 255u), 0.0f) * 0.37f;
+    float km = saturate(g2.x / 0.35f), ki = saturate(g3.z / 0.35f);     // むらが 0 なら、葉ごとの差も葉脈もない（検証用）
+    float ve = ki > 0.0f ? ki * ha_vein(p, uint(g3.y), max(foot, 0.0f) / g3.x) : 0.0f, l = length(p - float2(0.0f, 0.25f));
+    float bl = perlin_2d(p.x * 2.6f + 31.0f * r1, p.y * 2.6f + 17.0f * r2);
+    // 色づきの進み: 枝ごと、葉ごと、葉の中（縁から進み、脈のまわりは遅れる）
+    float t = saturate(g1.w + g2.x * (1.1f * perlin_3d(w.x, w.y, w.z) + 0.7f * (r1 - 0.5f)) + g3.z * (0.5f * (l - 0.45f) + 0.3f * bl - 0.25f * ve));
+    // イロハモミジの葉 1 枚の 65 日の測定（Nakashima & Yamakita 2023）の順: 赤の色素が先に増え、そのあと葉緑素が急に減り、最後に赤も半分に減る
+    float a = smoothstep(0.35f, 1.0f, t), b = smoothstep(0.12f, 0.75f, t), c = smoothstep(0.8f, 1.0f, t);
+    float4 pg = float4(g1.x * mix(1.0f, 0.02f, a), g1.y * mix(1.0f, 0.5f, a), g1.z * (mix(0.08f, 1.0f, b) - 0.5f * c), 0.0f);
+    pg.xyz *= (1.0f + 0.4f * km * (r3 - 0.5f)) * (1.0f - 0.55f * ve);
+    // 枯れ: 縁と先から褐色になる
+    float br = g2.z * mix(1.0f, 0.35f + 1.3f * r2, km);
+    br *= saturate(1.0f - 0.45f * ki + g3.z * (1.2f * (l - 0.35f) + 1.2f * bl));
+    pg.w = 2.2f * br;
+    pg.x *= 1.0f - 0.8f * saturate(br); pg.z *= 1.0f - 0.45f * saturate(br);
+    float N = g2.w + 0.7f * ve + 0.8f * saturate(br);
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.aniso = 0.0f; sf.film_t = 0.0f;
+    sf.coat_w = 1.0f; sf.coat_tint = 1.0f;
+    if (!front) sf.coat_alpha = max(sf.coat_alpha, 0.45f);     // 裏は艶がない
+    sf.flags = (sf.flags & SF_NO_BUMP_CORR) | SF_DTRANS | SF_HA;
+    sf.T = pg.xyz; sf.aniso_rot = pg.w; sf.sheen_r = N;
+    float3 R, T;
+    ha_rgb(pg, N, fine, R, T);
+    ha_set(sf, R, T);
+}
+
 // 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
 // 反射が増え、反射と透過の和は変えない）。まっすぐ抜ける割合も厚さの分だけ減らす（d^m）
 template <bool Inst, typename TR>
@@ -4512,6 +4682,13 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng));
         float2 p = an.x >= an.y && an.x >= an.z ? q.yz : an.z > an.y ? q.xy : q.xz;
         nure_surface(sf, h, s.bsdf_tab, p, hash_u(as_type<uint>(O.gmul.w)), m.ita, m.ita2);
+    }
+    if (FC_HA && (s.mats[h.leaf].tex1.w & 128) != 0) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        ha_surface(sf, h, obj_point(O, h.p), m.ita, m.ita2, m.ita3, hash_u(as_type<uint>(O.gmul.w)), pi.foot, dot(wo, h.ng) >= 0.0f, !(FC_SPEC && U.tl.y != 0u));
     }
     if (FC_YUKI && (s.mats[h.leaf].tex1.w & 64) != 0) {
         // 雪（段階 53）: どの素材の上にも載る。上を向いた側の面（なめらかな法線で見る）を、この場所の雪の厚さだけ覆う
@@ -4762,6 +4939,7 @@ inline void wl_surf(thread Surf& sf, Wl w) {   // 発光は wl_emit で別に変
         sf.coat_tint = up * sf.coat_tint;
         return;
     }
+    if (is_ha(sf.flags)) { ha_wl(sf, w.lam); return; }
     uint k = FC_EXT ? (sf.flags >> SF_SHAPE_SHIFT) & 7u : 0u;
     if (k != 0u && ((sf.flags >> SF_METAL_SHIFT) & 3u) != 2u) {
         sf.base = wl_shape(w, k - 1u, sf.base);

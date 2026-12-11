@@ -186,6 +186,8 @@ pub struct Material {
     pub nure: Option<Nure>,
     /// 雪（段階 53。アドオンの設定）
     pub yuki: Option<Yuki>,
+    /// 葉（段階 54。アドオンの設定）。ほかの素材の設定があれば使わない
+    pub ha: Option<Ha>,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -430,6 +432,40 @@ impl Yuki {
         let soot = 7500.0 * self.soot * 1e-9 * 917.0 / Self::B;
         let cos = if self.all { -2.0 } else { self.slope.cos() };
         [[x, l, soot, 0.25 * std::f32::consts::PI * self.glint * self.glint], [cos, self.mura, self.mura_size, self.rough.tan()]]
+    }
+}
+
+/// 葉（段階 54。アドオンの設定）: 色素の量から、反射と裏へ抜ける光を決める
+#[derive(Clone, Copy, Debug)]
+pub struct Ha {
+    /// 緑の葉の葉緑素と、カロテノイド（µg/cm²）、いちばん赤いときのアントシアニン（µg/cm²）
+    pub chl: f32,
+    pub car: f32,
+    pub ant: f32,
+    /// 色づきの進み（0 = 緑、1 = 散る前）、そのむらと、むらの大きさ（m）、葉の中のむら
+    pub turn: f32,
+    pub mura: f32,
+    pub mura_size: f32,
+    pub inner: f32,
+    /// 枯れ（褐色の色素。0〜1）
+    pub brown: f32,
+    /// 葉の中の板の数（PROSPECT の N。大きいほど透けにくい）
+    pub layers: f32,
+    /// 葉の長さ（m）と、葉脈の形（0 もみじ, 1 いちょう, 2 桜・欅など）
+    pub size: f32,
+    pub kind: u32,
+}
+
+impl Default for Ha {
+    fn default() -> Self {
+        Ha { chl: 47.0, car: 9.0, ant: 22.0, turn: 0.85, mura: 0.35, mura_size: 0.5, inner: 0.35, brown: 0.0, layers: 1.35, size: 0.055, kind: 0 }
+    }
+}
+
+impl Ha {
+    /// GPU のマテリアルの値（metal.rs の GMaterial::ita）
+    pub fn gpu(&self) -> [[f32; 4]; 3] {
+        [[self.chl, self.car, self.ant, self.turn], [self.mura, self.mura_size, self.brown, self.layers], [self.size, self.kind as f32, self.inner, 0.0]]
     }
 }
 
@@ -791,6 +827,7 @@ impl Default for Material {
             haku: None,
             nure: None,
             yuki: None,
+            ha: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -938,6 +975,7 @@ impl Material {
             haku: None,
             nure: None,
             yuki: None,
+            ha: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -3832,6 +3870,14 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 織物は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿・漆・釉薬のない不透明な面だけで使えます（ふつうの面として描きます）", m.name));
         }
     }
+    // 葉（段階 54。アドオンの設定。Mix の葉にも同じ値を入れる）
+    m.ha = read_ha(ma);
+    for l in &mut m.leaves {
+        l.m.ha = m.ha;
+    }
+    if m.ha.is_some() && !ha_ok(&m) {
+        ld.warn(format!("マテリアル「{}」: 葉は、和紙・い草・唐紙・磨いた板・土壁・箔・濡れ・螺鈿・漆・釉薬・織物とは一緒に使えません（葉の設定を使わずに描きます）", m.name));
+    }
     // 雪（段階 53。アドオンの設定。葉にも同じ値を入れる）
     m.yuki = read_yuki(ma);
     for l in &mut m.leaves {
@@ -4130,6 +4176,51 @@ fn read_raden(ma: &View) -> Option<Raden> {
     w.piece = w.piece.max(1e-5);
     w.gap = w.gap.clamp(0.0, 0.5 * w.piece);
     w.amount = w.amount.clamp(0.0, 0.6);
+    on.then_some(w)
+}
+
+/// 葉（段階 54）が使えるか: ほかの素材の設定が 1 つもないこと
+pub fn ha_ok(m: &Material) -> bool {
+    m.washi.is_none() && m.igusa.is_none() && m.karakami.is_none() && m.ita.is_none() && m.tsuchi.is_none() && m.haku.is_none()
+        && m.nure.is_none() && m.raden.is_none() && m.urushi.is_none() && m.yu.is_none() && m.ori.is_none()
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から葉を読む（段階 54）。use_ha が入っていなければ None
+fn read_ha(ma: &View) -> Option<Ha> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Ha::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_ha") => on = v != 0.0,
+            Some("ha_kind") => w.kind = (v as i64).clamp(0, 2) as u32,
+            Some("ha_chl") => w.chl = f,
+            Some("ha_car") => w.car = f,
+            Some("ha_ant") => w.ant = f,
+            Some("ha_turn") => w.turn = f,
+            Some("ha_mura") => w.mura = f,
+            Some("ha_mura_size") => w.mura_size = f,
+            Some("ha_inner") => w.inner = f,
+            Some("ha_brown") => w.brown = f,
+            Some("ha_layers") => w.layers = f,
+            Some("ha_size") => w.size = f,
+            _ => {}
+        }
+    }
+    for v in [&mut w.chl, &mut w.car, &mut w.ant] {
+        *v = v.clamp(0.0, 200.0);
+    }
+    for v in [&mut w.turn, &mut w.brown] {
+        *v = v.clamp(0.0, 1.0);
+    }
+    for v in [&mut w.mura, &mut w.inner] {
+        *v = v.clamp(0.0, 2.0);
+    }
+    w.mura_size = w.mura_size.max(1e-3);
+    w.layers = w.layers.clamp(1.0, 4.0);
+    w.size = w.size.max(1e-3);
     on.then_some(w)
 }
 

@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export, yuki
+from . import export, ha, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -357,10 +357,29 @@ def _yuki_recipe(self, context):
         self.yuki_density, self.yuki_grain, self.yuki_soot, self.yuki_rough, self.yuki_glint = v
 
 
+# 葉の見本（段階 54）: 形, 色づき, アントシアニン, 枯れ
+HA_RECIPE = {
+    "MOMIJI": ("MOMIJI", 0.9, 22.0, 0.0),
+    "IROZUKI": ("MOMIJI", 0.65, 22.0, 0.0),
+    "AO": ("MOMIJI", 0.0, 3.0, 0.0),
+    "DAIDAI": ("MOMIJI", 0.95, 4.0, 0.0),
+    "ICHOU": ("ICHOU", 1.0, 0.0, 0.0),
+    "SAKURA": ("SAKURA", 0.85, 10.0, 0.1),
+    "OCHIBA": ("MOMIJI", 0.95, 20.0, 0.35),
+    "KARE": ("MOMIJI", 1.0, 8.0, 0.9),
+}
+
+
+def _ha_recipe(self, context):
+    v = HA_RECIPE.get(self.ha_recipe)
+    if v:
+        self.ha_kind, self.ha_turn, self.ha_ant, self.ha_brown = v
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori・read_yuki と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪、段階 54: 葉）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori・read_yuki・read_ha と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -966,6 +985,47 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     yuki_slope: FloatProperty(name="積もる傾き", description="これより急な面には積もらない", subtype="ANGLE", default=math.radians(50.0), min=math.radians(1.0), max=math.radians(89.0))
     yuki_mura: FloatProperty(name="むら", description="積もり方のむら。0 でなし", default=0.3, min=0.0, max=2.0)
     yuki_mura_size: FloatProperty(name="むらの大きさ", subtype="DISTANCE", default=0.2, min=0.001, soft_max=2.0, precision=3)
+
+    # 葉（段階 54）。名前は CLI の scene.rs の read_ha と同じ
+    use_ha: BoolProperty(
+        name="葉",
+        description="葉の色と、裏へ透ける光を、色素（葉緑素・カロテノイド・アントシアニン）の量から計算する（Cycles にはない）。ベースカラーは使わない。艶はラフネスと IOR で決める",
+        default=False,
+    )
+    ha_recipe: EnumProperty(
+        name="見本",
+        description="選ぶと、葉の種類ごとの値を下の欄に入れる。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("MOMIJI", "紅葉したもみじ", "真っ赤なもみじ"),
+            ("IROZUKI", "色づき始めのもみじ", "緑の残る、暗い赤紫"),
+            ("AO", "青もみじ", "夏の緑の葉"),
+            ("DAIDAI", "黄と橙のもみじ", "赤い色素の少ない木"),
+            ("ICHOU", "いちょう", "黄色い葉"),
+            ("SAKURA", "桜", "桜やけやきの葉"),
+            ("OCHIBA", "落ち葉", "散ったあとの、ところどころ褐色の葉"),
+            ("KARE", "枯れ葉", "褐色の葉"),
+        ],
+        default="NONE",
+        update=_ha_recipe,
+    )
+    # 番号は .blend に残る値
+    ha_kind: EnumProperty(
+        name="葉脈の形",
+        items=[("MOMIJI", "もみじ", "付け根から 7 本", 0), ("ICHOU", "いちょう", "扇の形に開く細かい脈", 1), ("SAKURA", "桜・けやき", "真ん中の脈と、斜めの脈", 2)],
+        default="MOMIJI",
+    )
+    ha_turn: FloatProperty(
+        name="色づき", description="0 で緑の葉、1 で散る前の葉。赤い色素が増えて暗い赤紫になり、そのあと葉緑素が抜けて明るい赤になる", subtype="FACTOR", default=0.85, min=0.0, max=1.0)
+    ha_chl: FloatProperty(name="葉緑素 (µg/cm²)", description="緑の葉のときの量。若葉 10〜20、ふつう 30〜60", default=47.0, min=0.0, max=200.0, soft_max=80.0, precision=1, step=100)
+    ha_car: FloatProperty(name="カロテノイド (µg/cm²)", description="黄色の色素。緑の葉のときの量。紅葉しても半分残る", default=9.0, min=0.0, max=200.0, soft_max=25.0, precision=1, step=50)
+    ha_ant: FloatProperty(name="アントシアニン (µg/cm²)", description="赤の色素。いちばん多いときの量。0 で黄色、4 で橙、20 で赤になる", default=22.0, min=0.0, max=200.0, soft_max=50.0, precision=1, step=100)
+    ha_brown: FloatProperty(name="枯れ", description="褐色の色素。縁から褐色になり、透けにくくなる", subtype="FACTOR", default=0.0, min=0.0, max=1.0)
+    ha_mura: FloatProperty(name="葉ごとのむら", description="色づきの、葉ごと・場所ごとの違い。0 でなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
+    ha_mura_size: FloatProperty(name="むらの大きさ", description="枝ごとの色の違いの、場所の大きさ", subtype="DISTANCE", default=0.5, min=0.001, soft_max=5.0, precision=3)
+    ha_inner: FloatProperty(name="葉の中のむら", description="縁から色づき、葉脈のまわりは遅れる。0 で葉脈もなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
+    ha_layers: FloatProperty(name="葉の中の層", description="葉の中で光が散らされる度合い。薄い葉 1.2、厚い葉 2。大きいほど透けにくい", default=1.35, min=1.0, max=4.0, precision=2, step=5)
+    ha_size: FloatProperty(name="葉の長さ", description="葉脈を描く細かさを決める", subtype="DISTANCE", default=0.055, min=0.001, soft_max=0.3, precision=3)
 
     use_ori: BoolProperty(
         name="織物",
@@ -2280,6 +2340,174 @@ def _yuki_menu(self, context):
     if context.engine == ENGINE_ID:
         self.layout.separator()
         self.layout.operator("object.blendrt_yuki", icon="FREEZE")
+        self.layout.operator("object.blendrt_ochiba", icon="OUTLINER_OB_POINTCLOUD")
+
+
+class MATERIAL_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
+    bl_label = "葉（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_ha", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_ha
+        layout.prop(b, "ha_recipe")
+        col = layout.column(align=True)
+        col.prop(b, "ha_turn", slider=True)
+        col.prop(b, "ha_brown", slider=True)
+        col = layout.column(align=True)
+        col.prop(b, "ha_chl")
+        col.prop(b, "ha_car")
+        col.prop(b, "ha_ant")
+        col.prop(b, "ha_layers")
+        col = layout.column(align=True)
+        col.prop(b, "ha_mura")
+        sub = col.column(align=True)
+        sub.active = b.ha_mura > 0.0
+        sub.prop(b, "ha_mura_size")
+        col = layout.column(align=True)
+        col.prop(b, "ha_kind")
+        col.prop(b, "ha_inner")
+        col.prop(b, "ha_size")
+        layout.label(text="葉脈と葉ごとの違いには、「もみじの木」「落ち葉を散らす」で作った葉の UV が要ります", icon="INFO")
+
+
+HA_KINDS = [("MOMIJI", "もみじ", ""), ("ICHOU", "いちょう", ""), ("SAKURA", "桜・けやき", "")]
+
+
+def _ha_material(name, kind, recipe, size):
+    """ボタンで作る葉のマテリアル（同じ種類のものがあれば使い回す）"""
+    key = f"{recipe}-{kind}"
+    m = next((m for m in bpy.data.materials if m.get("blendrt_ha") == key), None)
+    if m is None:
+        m = ha.ha_material(name)
+        m["blendrt_ha"] = key
+        m.blendrt.ha_recipe = recipe
+        m.blendrt.ha_kind = kind
+        if kind == "ICHOU":
+            m.blendrt.ha_ant = 0.0
+        elif kind == "SAKURA":
+            m.blendrt.ha_ant = 10.0
+        m.blendrt.ha_size = size
+    return m
+
+
+class OBJECT_OT_blendrt_ochiba(bpy.types.Operator):
+    """選んだ物の、空から見える上向きの面に、落ち葉を 1 枚ずつ散らす。軒の下や物のかげには少ししか落ちない"""
+
+    bl_idname = "object.blendrt_ochiba"
+    bl_label = "落ち葉を散らす（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: EnumProperty(name="葉", items=HA_KINDS, default="MOMIJI")
+    density: FloatProperty(name="枚数 (枚/m²)", description="平らで開けた所の、1 m² あたりの枚数", default=150.0, min=0.1, soft_max=1500.0, precision=0, step=1000)
+    size: FloatProperty(name="葉の長さ", subtype="DISTANCE", default=0.055, min=0.002, soft_max=0.3, precision=3)
+    under: BoolProperty(name="木の下に集める", description="「もみじの木」で作った木の下ほど多くする", default=False)
+    dry: FloatProperty(name="縮れ", description="乾いて縮れる強さ。0 で平ら", subtype="FACTOR", default=0.6, min=0.0, max=1.5)
+    mura: FloatProperty(name="吹き寄せ", description="多い所と少ない所の差", subtype="FACTOR", default=0.6, min=0.0, max=1.0)
+    mura_size: FloatProperty(name="吹き寄せの大きさ", subtype="DISTANCE", default=0.8, min=0.01, soft_max=5.0)
+    slope: FloatProperty(name="残る傾き", description="これより急な面には残らない", subtype="ANGLE", default=math.radians(50.0), min=math.radians(5.0), max=math.radians(85.0))
+    wind: FloatProperty(name="吹きこみ", description="落ちてくる向きの、真上からのばらつき。大きいほど軒の下にも入る", subtype="ANGLE", default=math.radians(25.0), min=0.0, max=math.radians(75.0))
+    detail: IntProperty(name="葉の細かさ", description="0 = 遠くの葉、1 = ふつう、2 = 近くの葉（縁のぎざぎざ）", default=1, min=0, max=2)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and any(o.type in {"MESH", "CURVE", "SURFACE", "FONT"} for o in context.selected_objects)
+
+    def execute(self, context):
+        kinds = {"MESH", "CURVE", "SURFACE", "FONT"}
+        obs = [o for o in context.selected_objects if o.type in kinds and not ha.is_leafy(o)]
+        others = [o for o in context.visible_objects if o.type in kinds and o not in obs and not o.hide_render and not ha.is_leafy(o)]
+        if not obs:
+            self.report({"WARNING"}, "落ち葉を散らす物を選んでください")
+            return {"CANCELLED"}
+        trees = [o for o in context.visible_objects if "blendrt_ki" in o]
+        k = [i for i, *_ in HA_KINDS].index(self.kind)
+        try:
+            o = ha.chirasu(obs, others, self.density, self.size, k, self.detail, math.degrees(self.slope), math.degrees(self.wind), self.mura, self.mura_size, self.dry, seed=self.seed,
+                           material=_ha_material("Ochiba", self.kind, "OCHIBA", self.size), collection=context.collection, weight=ha.under_trees(trees) if self.under and trees else None)
+        except ValueError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if o is None:
+            self.report({"WARNING"}, "落ち葉の載る、上を向いた面がありません")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"落ち葉を散らしました（{o['blendrt_leaves']} 枚）")
+        return {"FINISHED"}
+
+
+class OBJECT_OT_blendrt_momiji(bpy.types.Operator):
+    """3D カーソルの所に、色づいた葉の付いた木を作る"""
+
+    bl_idname = "object.blendrt_momiji"
+    bl_label = "もみじの木（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: EnumProperty(name="葉", items=HA_KINDS, default="MOMIJI")
+    recipe: EnumProperty(name="色", items=[("MOMIJI", "赤", ""), ("IROZUKI", "色づき始め", ""), ("DAIDAI", "黄と橙", ""), ("AO", "緑", "")], default="MOMIJI")
+    height: FloatProperty(name="高さ", description="おおよその高さ", subtype="DISTANCE", default=3.2, min=0.3, soft_max=10.0)
+    spread: FloatProperty(name="枝の広がり", default=1.0, min=0.2, max=2.0)
+    density: FloatProperty(name="葉の多さ", default=1.0, min=0.05, max=4.0)
+    size: FloatProperty(name="葉の長さ", subtype="DISTANCE", default=0.055, min=0.002, soft_max=0.3, precision=3)
+    detail: IntProperty(name="葉の細かさ", description="0 = 遠くの葉、1 = ふつう、2 = 近くの葉（縁のぎざぎざ）", default=1, min=0, max=2)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        bark = next((m for m in bpy.data.materials if m.get("blendrt_miki")), None)
+        if bark is None:
+            bark = bpy.data.materials.new("Miki")
+            if bark.node_tree is None:
+                bark.use_nodes = True
+            b = next(n for n in bark.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+            b.inputs["Base Color"].default_value = (0.10, 0.075, 0.055, 1)
+            b.inputs["Roughness"].default_value = 0.85
+            bark.diffuse_color = (0.10, 0.075, 0.055, 1)
+            bark["blendrt_miki"] = True
+        k = [i for i, *_ in HA_KINDS].index(self.kind)
+        col = bpy.data.collections.new("Momiji")
+        context.collection.children.link(col)
+        o = ha.momiji_ki("Momiji", self.height, self.spread, self.size, k, self.detail, self.seed, _ha_material("Ha", self.kind, self.recipe, self.size), bark, self.density, collection=col)
+        o.location = context.scene.cursor.location
+        for q in context.selected_objects:
+            q.select_set(False)
+        o.select_set(True)
+        context.view_layer.objects.active = o
+        self.report({"INFO"}, f"木を作りました（葉 {o['blendrt_leaves']} 枚）")
+        return {"FINISHED"}
+
+
+def _ki_menu(self, context):
+    if context.engine == ENGINE_ID:
+        self.layout.operator("object.blendrt_momiji", icon="OUTLINER_OB_POINTCLOUD")
+
+
+class OBJECT_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
+    bl_label = "落ち葉（Utsuroi）"
+    bl_context = "object"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type in {"MESH", "CURVE", "SURFACE", "FONT"} and super().poll(context)
+
+    def draw(self, context):
+        self.layout.operator("object.blendrt_ochiba", icon="OUTLINER_OB_POINTCLOUD")
+        self.layout.label(text="選んだ物の上に、葉を 1 枚ずつ散らします", icon="INFO")
 
 
 class OBJECT_PT_blendrt_yuki(BlendrtPanel, bpy.types.Panel):
@@ -2850,6 +3078,10 @@ classes = (
     MATERIAL_PT_blendrt_yuki,
     OBJECT_OT_blendrt_yuki,
     OBJECT_PT_blendrt_yuki,
+    MATERIAL_PT_blendrt_ha,
+    OBJECT_OT_blendrt_ochiba,
+    OBJECT_OT_blendrt_momiji,
+    OBJECT_PT_blendrt_ha,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,
@@ -2871,6 +3103,7 @@ def register():
     bpy.types.Light.blendrt = PointerProperty(type=BlendrtLightSettings)
     bpy.types.World.blendrt = PointerProperty(type=BlendrtWorldSettings)
     bpy.types.VIEW3D_MT_object.append(_yuki_menu)
+    bpy.types.VIEW3D_MT_mesh_add.append(_ki_menu)
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
@@ -2881,6 +3114,7 @@ def unregister():
         bpy.app.timers.unregister(_redraw_timer)
     for s in list(_live_sessions):
         s.close()
+    bpy.types.VIEW3D_MT_mesh_add.remove(_ki_menu)
     bpy.types.VIEW3D_MT_object.remove(_yuki_menu)
     remove_compat()
     del bpy.types.Scene.blendrt

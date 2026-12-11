@@ -61,6 +61,7 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 | `src/data/kiri.png` | 自作（`tools/karakami_pattern.py`） | Utsuroi と同じ |
 | `src/shaders/spectral.metal` | 自前の計算（`tools/spectral_basis.py`）。CIE の表と、太陽の分光の測定値（Thekaekara 1971）から | Utsuroi と同じ |
 | `src/shaders/pathtrace.metal` の `FE_NK`（赤鉄鉱の n・k） | M. R. Querry の測定値（1985 年）。[refractiveindex.info](https://refractiveindex.info/?shelf=main&book=Fe2O3&page=Querry-o) から 10 nm おきに取った | refractiveindex.info のデータベースは CC0。この項目だけの条件は確かめていない |
+| `src/shaders/pathtrace.metal` の `HA_TAB`（葉の屈折率と、色素・水・乾いた物質の吸収） | PROSPECT-D（Féret, Gitelson, Noble & Jacquemoud 2017）の係数。褐色の色素は Frédéric Baret による。[PROSAIL の Python 版](https://github.com/jgomezdans/prosail)の `prospect_d_spectra.txt` から 10 nm おきに取った | **はっきりしない**（下の 3 章） |
 
 検証用の `scenes/test.blend` と `scenes/heavy.blend` は、Blender に付いている HDRI（Greg Zaal、[Poly Haven](https://polyhaven.com)、CC0）で照らします。
 アドオンの zip には入りません。
@@ -73,6 +74,7 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 - **星の表**: NASA の HEASARC は[案内のページ](https://heasarc.gsfc.nasa.gov/W3Browse/star-catalog/bsc5p.html)で、第 5 版の著作権が Yale 大学天文台か作者に
   残っている可能性と、研究以外の使い方は自分たちでは決められないことを書いています。元を取った Harvard のページの条件は読めていません
 - **レンズの数値**: pbrt-v4-scenes には、場面ごとのライセンスはありますが、`lenses/` とリポジトリ全体のライセンスは見つかりませんでした
+- **葉の色素の係数**（2026 年 12 月 11 日）: 数値を取ったリポジトリのライセンスを読めていません。元の表には、褐色の色素の係数を作者の許しを得て使っていると書かれています
 
 ## 4. 同梱しないもの
 

@@ -35,15 +35,19 @@
 # 下から軒裏と天井を照らす。yukiyo を付けると、満月の夜に、雪の庭から灯のともった障子を見る。どちらも庭はほぼ同じで（夜は木を 1 本、縁のそばへ移す）、雪見灯籠・
 # 飛石・刈り込み・四つ目垣・裸の木に、アドオンの「雪を積もらせる」と同じ処理で雪を載せる。
 # 既定の出力は shoin_yukiasa.blend・shoin_yukiyo.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo | tenmoku | yukiasa | yukiyo]]
+# 段階 54: momiji を付けると、晩秋の朝（11 月 20 日 9 時の京都の日の高さ）に、開けた障子から紅葉の庭を見る。黒光りする広縁の板に、
+# 日を透かした葉の色が映る（床もみじ）。庭の作りは雪の庭と同じで、雪の代わりに苔と、アドオンの「もみじの木」「落ち葉を散らす」と
+# 同じ処理の木と落ち葉を置く。既定の出力は shoin_momiji.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo | tenmoku | yukiasa | yukiyo | momiji]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   noyuki: 雪を積もらせない（yukiasa・yukiyo で、雪のない庭と比べる）
+#   nosuke: 葉の裏へ抜ける光をなくす（momiji で、色は同じで透けない葉と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan・ikou・tsubo・tenmoku・yukiasa・yukiyo: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗・衣桁の絹・自然釉の壺・曜変天目・雪の朝・雪の夜（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan・ikou・tsubo・tenmoku・yukiasa・yukiyo・momiji: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗・衣桁の絹・自然釉の壺・曜変天目・雪の朝・雪の夜・紅葉の朝（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -62,13 +66,14 @@ kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yukiasa, yukiyo = "yukiasa" in args, "yukiyo" in args
 yuki = yukiasa or yukiyo
+momiji = "momiji" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo", "tenmoku", "yukiasa", "yukiyo")]
-out_path = args[0] if args else os.path.join(here, "shoin_yukiasa.blend" if yukiasa else "shoin_yukiyo.blend" if yukiyo else "shoin_tenmoku.blend" if tenmoku else "shoin_tsubo.blend" if tsubo else "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo", "tenmoku", "yukiasa", "yukiyo", "momiji")]
+out_path = args[0] if args else os.path.join(here, "shoin_momiji.blend" if momiji else "shoin_yukiasa.blend" if yukiasa else "shoin_yukiyo.blend" if yukiyo else "shoin_tenmoku.blend" if tenmoku else "shoin_tsubo.blend" if tsubo else "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
-sozai = hiroen or kinbyobu or amaagari or ikou or tsubo or tenmoku or yuki      # 段階 40 からの素材を使う場面
+sozai = hiroen or kinbyobu or amaagari or ikou or tsubo or tenmoku or yuki or momiji      # 段階 40 からの素材を使う場面
 use_ita = sozai and "noita" not in args[1:]
 use_haku = kinbyobu and "nohaku" not in args[1:]
 use_nure = amaagari and "nonure" not in args[1:]
@@ -90,7 +95,7 @@ L = 3 * KEN         # 部屋の幅（y）
 H = 3.0             # 天井の高さ
 UCHI = 1.76         # 内法（鴨居の下まで）
 EN = KEN            # 広縁の奥行き
-GROUND = -0.6 if amaagari or yuki else -1.2       # 庭の地面（床は高い。雨上がりの庭では、飛石から上がれる高さにする）
+GROUND = -0.6 if amaagari or yuki or momiji else -1.2       # 庭の地面（床は高い。雨上がりの庭では、飛石から上がれる高さにする）
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +191,10 @@ if use_ita:
     M_EN = principled("Engawa", (0.40, 0.23, 0.11), 0.45)
     blendrt(M_EN, use_ita=True, ita_dir=1, ita_width=0.24, ita_length=2 * KEN, ita_ring=0.003, ita_contrast=0.4, ita_polish=0.95, ita_path=0.8,
             ita_mura=0.5, ita_warp=math.radians(0.35), ita_yase=6e-6)
+    if momiji:      # 長い年月に磨かれて、黒光りする板
+        M_EN.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.075, 0.036, 0.018, 1)
+        M_EN.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.08
+        blendrt(M_EN, ita_polish=1.0, ita_path=0.3, ita_mura=0.2, ita_warp=math.radians(0.15), ita_yase=1e-6)
     blendrt(M_NOKI, use_ita=True, ita_dir=1, ita_width=0.3, ita_contrast=0.35, ita_polish=0.0)
     blendrt(M_TSUCHI, use_tsuchi=True)
     M_TSUCHI.node_tree.nodes["Principled BSDF"].inputs["Diffuse Roughness"].default_value = 1.0
@@ -300,7 +309,7 @@ for i in range(6):
     # 2 本の溝に交互に入れ、隣と框の幅だけ重ねる（すき間から日が差し込まない）
     y0 = max(i * KEN / 2 - 0.015, 0.0)
     y1 = min((i + 1) * KEN / 2 + 0.015, L)
-    akeru = (tsukimi and not hiroen) or yukiasa
+    akeru = (tsukimi and not hiroen) or yukiasa or momiji
     if akeru and i in (2, 3):
         continue        # 月見と雪の朝: 真ん中の 1 間の 2 枚は外す
     if akeru and i == 1:
@@ -330,7 +339,7 @@ box("EnGeta", W + EN - 0.05, W + EN + 0.12, -0.2, L + 0.2, -0.3, -0.18, M_WOOD)
 quad("EnKabeS", [(W, -0.2, 0), (W, -0.2, 2.55), (W + EN + 0.1, -0.2, 2.55), (W + EN + 0.1, -0.2, 0)], M_TSUCHI)
 quad("EnKabeN", [(W, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 2.55), (W, L + 0.2, 2.55)], M_TSUCHI)
 # 庭
-if not tsukimi and not amaagari and not yuki:
+if not tsukimi and not amaagari and not yuki and not momiji:
     quad("Niwa", [(-30, -30, GROUND), (60, -30, GROUND), (60, 60, GROUND), (-30, 60, GROUND)], M_GROUND)
 
 
@@ -416,27 +425,28 @@ def tsukimi_niwa():
         box("Yukashita", -0.2, 0.0, -0.2, L + 0.2, GROUND - 0.3, -0.3, M_TSUCHI)
 
 
+def nuno(m, scale, dist, color=None, detail=6.0):
+    """Noise で、細かい凹凸（Bump）と色のまだらを付ける"""
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    tc, nz, bp = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeTexNoise"), nt.nodes.new("ShaderNodeBump")
+    nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = scale, detail
+    bp.inputs["Strength"].default_value, bp.inputs["Distance"].default_value = 1.0, dist
+    nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+    nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    if color:
+        r = nt.nodes.new("ShaderNodeValToRGB")
+        r.color_ramp.elements[0].position, r.color_ramp.elements[1].position = 0.38, 0.62
+        r.color_ramp.elements[0].color = b.inputs["Base Color"].default_value
+        r.color_ramp.elements[1].color = (*color, 1)
+        nt.links.new(nz.outputs["Fac"], r.inputs["Fac"])
+        nt.links.new(r.outputs["Color"], b.inputs["Base Color"])
+
+
 def amaagari_niwa():
     """雨上がりの庭（段階 42）: 濡れた土と水たまり、苔の盛り上がり、沓脱石から続く飛石、軒先の雨落ちの小石"""
     rng = random.Random(42)
-
-    def nuno(m, scale, dist, color=None, detail=6.0):
-        """Noise で、細かい凹凸（Bump）と色のまだらを付ける"""
-        nt = m.node_tree
-        b = nt.nodes["Principled BSDF"]
-        tc, nz, bp = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeTexNoise"), nt.nodes.new("ShaderNodeBump")
-        nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = scale, detail
-        bp.inputs["Strength"].default_value, bp.inputs["Distance"].default_value = 1.0, dist
-        nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
-        nt.links.new(nz.outputs["Fac"], bp.inputs["Height"])
-        nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
-        if color:
-            r = nt.nodes.new("ShaderNodeValToRGB")
-            r.color_ramp.elements[0].position, r.color_ramp.elements[1].position = 0.38, 0.62
-            r.color_ramp.elements[0].color = b.inputs["Base Color"].default_value
-            r.color_ramp.elements[1].color = (*color, 1)
-            nt.links.new(nz.outputs["Fac"], r.inputs["Fac"])
-            nt.links.new(r.outputs["Color"], b.inputs["Base Color"])
 
     tsuchi = principled("NureTsuchi", (0.20, 0.145, 0.095), 0.95)
     nuno(tsuchi, 45.0, 0.005, (0.29, 0.22, 0.15))
@@ -561,8 +571,46 @@ def amaagari_niwa():
         quad(f"Noki{nm}", [(W + EN, a, 2.56), (W + EN, c, 2.56), (XN, c, 2.25), (XN, a, 2.25)], M_NOKI)
 
 
+def momiji_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
+    """もみじの木を植え、落ち葉を散らす（段階 54）"""
+    import importlib.util
+
+    sys.modules["yuki"] = Y
+    spec = importlib.util.spec_from_file_location("ha", os.path.join(here, "../addon/blendrt/ha.py"))
+    A = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(A)
+    iro = {"Aka": dict(ha_turn=0.94, ha_ant=20.0), "Daidai": dict(ha_turn=0.92, ha_ant=4.0), "Irozuki": dict(ha_turn=0.72, ha_ant=14.0)}
+    iro = {k: A.ha_material(k, ha_mura=0.22, ha_mura_size=0.9, ha_layers=1.25, **v) for k, v in iro.items()}
+    if "nosuke" in args[1:]:
+        for (k, m), c in zip(iro.items(), ((0.248, 0.063, 0.043), (0.329, 0.169, 0.044), (0.091, 0.052, 0.040))):    # 葉の式の反射率（むらのないとき）
+            m.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*c, 1)
+            blendrt(m, use_ha=False)
+    trees = []
+    for k, (x, y, h, c, lean) in enumerate(((10.9, 5.9, 4.6, "Aka", (-0.10, -0.15)), (12.7, 2.3, 5.2, "Daidai", (-0.05, 0.05)), (10.3, -0.9, 4.7, "Aka", (-0.12, 0.10)),
+                                           (14.2, -2.6, 5.4, "Irozuki", (0.0, 0.1)), (15.2, 5.4, 5.8, "Aka", (0.0, -0.1)), (9.0, -3.4, 5.0, "Aka", (0.02, 0.22)), (15.8, 1.6, 5.6, "Irozuki", (0.0, 0.0)),
+                                           (12.6, 9.4, 5.2, "Daidai", (0.0, -0.1)), (15.5, 10.5, 5.6, "Aka", (0.0, 0.0)))):
+        o = A.momiji_ki(f"Momiji{k}", height=h, size=0.058, detail=1 if x < 12 else 0, seed=k + 11, ha=iro[c], ki=ki, density=0.9, lean=lean)
+        o.location = (x, y, oka(x, y))
+        trees.append(o)
+        print("もみじ", k, "葉", o["blendrt_leaves"])
+    bpy.context.view_layer.update()
+    ochiba = A.ha_material("Ochiba", ha_turn=0.95, ha_ant=17.0, ha_brown=0.25, ha_mura=0.40, ha_mura_size=0.25)
+    ochiba.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.6
+    tate = [o for o in sc.collection.objects if o.type == "MESH" and o.name.startswith(("Yane", "Noki", "Yuka", "EnTenjo", "Sode", "Kabe", "EnKabe", "Hashira"))]
+    yuka = [bpy.data.objects["Yuka"]]
+    niwa = [jimen, *ishis]
+    every = [*niwa, *toro, *kaki, *maru, *trees, *tate]
+    w = A.under_trees(trees)
+    for nm, obs, kw in (("Niwa", niwa, dict(density=420, detail=1, bounds=(XE - 0.4, 12.0, -3.5, 11.5), weight=lambda x, y: 0.14 + 0.86 * w(x, y))),
+                        ("Oku", niwa, dict(density=300, detail=0, bounds=(12.0, 19.0, -7.0, 13.0), weight=lambda x, y: 0.1 + 0.9 * w(x, y))),
+                        ("Toro", toro, dict(density=160, detail=1, mura=0.0)), ("Karikomi", maru, dict(density=90, detail=1, slope=62.0)),
+                        ("En", yuka, dict(density=60, detail=2, wind=80.0, mura=0.3, bounds=(W + EN - 1.2, XE, 0.0, L)))):
+        o = A.chirasu(obs, [q for q in every if q not in obs], size=0.055, seed=54, name="Ochiba" + nm, material=ochiba, **kw)
+        print("落ち葉", nm, o and o["blendrt_leaves"], "枚")
+
+
 def yuki_niwa():
-    """雪の庭（段階 53）: 沓脱石と飛石、雪見灯籠、刈り込み、四つ目垣、裸の木、遠くの木立"""
+    """雪の庭（段階 53）と紅葉の庭（段階 54）: 沓脱石と飛石、雪見灯籠、刈り込み、四つ目垣、裸の木かもみじ、遠くの木立"""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("yuki", os.path.join(here, "../addon/blendrt/yuki.py"))
@@ -577,6 +625,12 @@ def yuki_niwa():
     ha = principled("KarikomiHa", (0.035, 0.060, 0.022), 0.7)
     for m, shape in ((tsuchi, EARTH), (take, IGUSA), (ki, WOOD), (ha, LEAF)):
         blendrt(m, spec_shape=shape)
+    if momiji:      # 地面を苔にする
+        koke = principled("Koke", (0.045, 0.062, 0.012), 0.9)
+        nuno(koke, 60.0, 0.010, (0.11, 0.135, 0.028), 4.0)
+        blendrt(koke, spec_shape=LEAF)
+        nuno(ha, 70.0, 0.03, (0.07, 0.11, 0.035), 4.0)
+        nuno(ishi, 55.0, 0.0018, (0.34, 0.335, 0.32))
 
     def mesh(name, v, f, mat, loc=(0, 0, 0)):
         me = bpy.data.meshes.new(name)
@@ -619,7 +673,7 @@ def yuki_niwa():
         o.data.materials.append(ishi)
         return o
 
-    jimen = grid("Jimen", XE - 3.2, 24.0, -14.0, 20.0, 110, 140, oka, tsuchi)
+    jimen = grid("Jimen", XE - 3.2, 24.0, -14.0, 20.0, 110, 140, oka, koke if momiji else tsuchi)
     ishis = [iwa(f"Tobiishi{i}", x, y, r, r * 0.9, 0.22, 0.02, i, 0.09) for i, (x, y, r) in enumerate(((7.75, 2.75, 0.31), (8.38, 2.38, 0.28), (9.02, 2.62, 0.29), (9.66, 2.25, 0.27), (10.30, 2.55, 0.31)))]
     ishis.append(iwa("Kutsunugi", XE + 0.45, 2.85, 0.40, 0.85, 0.40, 0.02, 9, 0.28))
     ishis += [iwa("Iwa0", 10.6, 5.5, 0.55, 0.42, 0.62, 0.1, 21), iwa("Iwa1", 11.35, 5.95, 0.36, 0.40, 0.30, 0.05, 22), iwa("Iwa2", 10.2, 0.2, 0.42, 0.5, 0.34, 0.06, 23), iwa("Iwa3", 12.8, 1.2, 0.6, 0.8, 0.5, 0.1, 24)]
@@ -702,7 +756,7 @@ def yuki_niwa():
             edawake(p.lerp(q, 1.0 if k == 0 else rng.uniform(0.5, 0.95)), e.normalized(), l * rng.uniform(0.60, 0.82), r * (0.60 if k == 0 else 0.46), g - 1, v, f)
 
     kis = []
-    for k, (x, y, l, r, lean) in enumerate(((*((9.2, 5.55) if yukiyo else (11.9, 5.25)), 1.15, 0.085, (-0.22, -0.30)), (12.3, -0.4, 1.05, 0.075, (-0.15, 0.22)))):
+    for k, (x, y, l, r, lean) in enumerate(() if momiji else ((*((9.2, 5.55) if yukiyo else (11.9, 5.25)), 1.15, 0.085, (-0.22, -0.30)), (12.3, -0.4, 1.05, 0.075, (-0.15, 0.22)))):
         v, f = [], []
         edawake(Vector((0, 0, -0.1)), Vector((*lean, 1.0)).normalized(), l, r, 5, v, f)
         kis.append(mesh(f"HadakaGi{k}", v, f, ki, (x, y, oka(x, y))))
@@ -722,6 +776,8 @@ def yuki_niwa():
 
     # 遠くの木立: 雪をかぶった葉のかたまり。形は変えずに、上を向いた所を雪で覆う
     tooku = principled("Kodachi", (0.030, 0.045, 0.020), 0.8)
+    if momiji:
+        tooku.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.050, 0.062, 0.016, 1)
     blendrt(tooku, spec_shape=LEAF)
     fuyu = dict(yuki_density=120.0, yuki_grain=0.2)
     if use_yuki:
@@ -737,6 +793,13 @@ def yuki_niwa():
         o.data.polygons.foreach_set("use_smooth", [True] * len(o.data.polygons))
         crowns.append(o.data)
         bpy.data.objects.remove(o)
+    aki = []
+    if momiji:      # 遠くの木立に、色づいた木を混ぜる
+        for i, c in enumerate(((0.20, 0.060, 0.010), (0.24, 0.135, 0.015), (0.13, 0.060, 0.016))):
+            me = crowns[i].copy()
+            me.materials.clear()
+            me.materials.append(principled(f"KodachiAki{i}", c, 0.8))
+            aki.append(me)
 
     def yama(x, y):
         return GROUND + 0.10 + max(x - 23.0, 0.0) * 0.10 + 0.4 * noise.noise(Vector((x * 0.05, y * 0.05, 3)))
@@ -746,14 +809,27 @@ def yuki_niwa():
         ochi += [(-30 + 55 * (i + rng.random()) / 90, rng.uniform(-34, -18)) for i in range(90)]
     for i, (x, y) in enumerate(ochi):
         h = rng.uniform(2.0, 4.4) + 1.2 * max(0.0, math.sin(y * 0.13 + 1.0))
+        iro = aki[i % 3] if aki and noise.noise(Vector((x * 0.15, y * 0.15, 9))) > 0.05 else None
         for k in range(3):
-            o = bpy.data.objects.new(f"Ki{i}_{k}", crowns[(i + k) % 3])
+            o = bpy.data.objects.new(f"Ki{i}_{k}", iro or crowns[(i + k) % 3])
             s = h * (0.40, 0.32, 0.21)[k]
             o.scale = (s * rng.uniform(0.85, 1.15), s * rng.uniform(0.85, 1.15), s)
             o.rotation_euler = (0, 0, rng.uniform(0, 6.28))
             o.location = (x + rng.uniform(-0.3, 0.3), y + rng.uniform(-0.3, 0.3), yama(x, y) + h * (0.32, 0.68, 0.98)[k])
             sc.collection.objects.link(o)
+    if momiji:      # 庭の奥の植え込み（遠くの地面との境を隠す）
+        for i in range(64):
+            me = (crowns + crowns + aki)[rng.randrange(9)]
+            o = bpy.data.objects.new(f"Ueki{i}", me)
+            y = -22 + 52 * (i + rng.random()) / 64
+            x, t = rng.uniform(18.5, 21.5), rng.uniform(0.8, 1.5)
+            o.scale, o.rotation_euler, o.location = (t * 1.2, t * 1.2, t), (0, 0, rng.uniform(0, 6.28)), (x, y, oka(x, y) + 0.35 * t)
+            sc.collection.objects.link(o)
     bpy.context.view_layer.update()
+    if momiji:
+        grid("Tooku", 22.0, 160.0, -120.0, 140.0, 140, 130, yama, koke)
+        momiji_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE)
+        return
     if not use_yuki:
         grid("Tooku", 22.0, 160.0, -120.0, 140.0, 140, 130, yama, tsuchi)
         return
@@ -777,7 +853,7 @@ if amaagari:
     amaagari_niwa()
 
 
-if yuki:
+if yuki or momiji:
     yuki_niwa()
 
 
@@ -810,6 +886,9 @@ if not yoru:
     if yukiasa:
         # 冬の朝: 南東の低い日。軒が浅い角度の日をさえぎり、日は広縁までしか入らない
         sky.sun_elevation, sky.sun_rotation = math.radians(21.0), math.radians(YUKI_AZ)
+    if momiji:
+        # 2026 年 11 月 20 日 9 時の京都の日（高さ 20.6°、方位 135°）
+        sky.sun_elevation, sky.sun_rotation = math.radians(20.6), math.radians(135.0)
     if yukiyo:
         # 満月の夜: 2027 年 1 月 22 日 22 時の京都
         blendrt(w, use_moon=True, moon_auto=True, year=2027, month=1, day=22, hour=22.0, utc_offset=9.0, latitude=34.98, longitude=135.71)
@@ -1562,6 +1641,11 @@ if yukiasa:
     cam.lens = 19.0
     co.location = (0.45, 1.75, 1.00)
     look = Vector((0.45 + 4, 1.75 + 4 * 0.21, 1.00 + 4 * 0.06))
+if momiji:
+    # 部屋の縁ぎわに低く座って、黒光りする板ごしに庭を見る
+    cam.lens = 21.0
+    co.location = (3.05, 2.62, 0.50)
+    look = Vector((3.05 + 4, 2.62 + 4 * 0.10, 0.50 - 4 * 0.02))
 if yukiyo:
     # 庭の奥から、灯籠ごしに灯のともった障子を見る
     cam.lens = 23.0
@@ -1613,6 +1697,6 @@ if kinbyobu:
 if yukiyo:
     sc.view_settings.use_white_balance = True       # 月の光（4100 K）を、わずかに青い白にする
     sc.view_settings.white_balance_temperature = 4000.0
-sc.view_settings.exposure = -1.9 if yukiasa else 11.2 if yukiyo else -1.6 if ikou or tsubo or tenmoku else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = -1.3 if momiji else -1.9 if yukiasa else 11.2 if yukiyo else -1.6 if ikou or tsubo or tenmoku else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
-bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou or tsubo or tenmoku or yuki)
+bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou or tsubo or tenmoku or yuki or momiji)
