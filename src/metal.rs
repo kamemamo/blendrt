@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, invert_affine, ita_ok, haku_ok, karakami_ok, nure_ok, ori_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -423,7 +423,8 @@ const FC_FLICK: u64 = 1 << 30; // 曲がった炎（段階 44）
 const FC_RADEN: u64 = 1 << 31; // 螺鈿の貝（段階 45）
 const FC_URU: u64 = 1 << 32; // 透き漆と蒔絵（段階 46）
 const FC_YU: u64 = 1 << 33; // 釉薬（段階 47）
-const FC_COUNT: usize = 34;
+const FC_ORI: u64 = 1 << 34; // 織物（段階 49）
+const FC_COUNT: usize = 35;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -521,7 +522,10 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
                 f |= FC_ITA;
             }
             if m.aniso[2] as u32 & BSDF_RADEN == BSDF_RADEN {
-                if m.ita[1][2] > 5.5 {
+                if m.ita[1][2] > 6.5 {
+                    // 箔の糸は箔と同じ金属の面になる
+                    f |= FC_ORI | if m.ita[1][3] > 2.5 { FC_HAKU } else { 0 };
+                } else if m.ita[1][2] > 5.5 {
                     f |= FC_YU;
                 } else if m.ita[1][2] > 2.5 {
                     // 研ぎ出した丸粉は箔と同じ金属の面になる
@@ -1283,7 +1287,7 @@ impl Renderer {
         let nure = sc.materials.iter().any(|m| m.nure.is_some());
         let rain = if nure { sc.world.rain } else { None };
         // 螺鈿の表（段階 45）と釉薬の表（段階 47）も、唐紙の表と一緒に足す
-        if (!self.kara_tab && (nure || sc.materials.iter().any(|m| m.raden.is_some() || m.yu.is_some() || m.leaves.iter().any(|l| l.m.raden.is_some() || l.m.yu.is_some())) || sc.materials.iter().any(|m| m.karakami.is_some()))) || (nure && self.nure_tab != Some(rain)) {
+        if (!self.kara_tab && (nure || sc.materials.iter().any(|m| m.raden.is_some() || m.yu.is_some() || m.ori.is_some() || m.leaves.iter().any(|l| l.m.raden.is_some() || l.m.yu.is_some() || l.m.ori.is_some())) || sc.materials.iter().any(|m| m.karakami.is_some()))) || (nure && self.nure_tab != Some(rain)) {
             let mut t = [crate::bsdf_tables::all(), crate::karakami::table(), crate::raden::table(), crate::yu::table()].concat();
             if nure {
                 t.extend(crate::ame::table(rain));
@@ -3457,6 +3461,23 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         ita = [[g.thick, g.edge, g.edge_min, g.mura], [g.dense, g.scatter, 6.0, 4.0 * g.fine], [g.crack, g.crack_width, g.stain, g.metal as f32]];
         kara = [g.foot.unwrap_or(-1e30), g.wave, g.bead, g.yellow];
         kara2 = [g.pit, 0.0, 0.0, 0.0];
+    }
+    // 織物（段階 49）: い草とは一緒に使わないので、その場所にも入れる
+    if let Some(g) = m.ori.filter(|_| ori_ok(m)) {
+        bsdf_flags |= BSDF_RADEN;
+        flags |= 4;
+        let alpha = (std::f32::consts::SQRT_2 * g.foil_spread.tan()).clamp(1e-3, 1.0);
+        ita = [
+            [g.warp, g.weft, g.bend.tan(), g.round.tan()],
+            [g.n as f32, g.step as f32, 7.0, g.thread as f32],
+            [g.pattern as f32, g.size, g.line, g.yure],
+        ];
+        let wc = g.weft_color.unwrap_or([-1.0; 3]);
+        kara = [wc[0], wc[1], wc[2], (g.dir + if g.uv { 4 } else { 0 }) as f32];
+        kara2 = [g.color[0], g.color[1], g.color[2], g.uv_scale];
+        washi = [g.hata, g.fushi, 0.0, 0.0];
+        // θh の標準偏差 γv → 出る角度の標準偏差 2 γv
+        igusa = [g.lustre, 2.0 * g.spread, alpha, g.foil_twist.tan()];
     }
     // 透き漆と蒔絵（段階 46）
     if let Some(g) = m.urushi.filter(|_| urushi_ok(m)) {

@@ -190,6 +190,8 @@ pub struct Material {
     pub urushi: Option<Urushi>,
     /// 釉薬（段階 47。アドオンの設定）。螺鈿・透き漆があれば使わない
     pub yu: Option<Yu>,
+    /// 織物（段階 49）
+    pub ori: Option<Ori>,
     /// 分光反射率の形（段階 35。スペクトルで描くときだけ）: 0 = RGB の基底のまま、1〜 = `tools/spectral_basis.py` の
     /// shapes() の順（和紙・い草・木・土・苔と葉）
     pub spec_shape: u32,
@@ -518,6 +520,72 @@ impl Default for Raden {
     }
 }
 
+/// 織物（段階 49。アドオンの設定）: 経糸の色はベースカラー、繊維の表面の粗さと IOR は Principled の値を使う
+#[derive(Clone, Copy, Debug)]
+pub struct Ori {
+    /// 経糸の向き（0 X・U, 1 Y・V, 2 Z）、UV の向きと座標を使うか、UV の 1 の長さ（m）
+    pub dir: u32,
+    pub uv: bool,
+    pub uv_scale: f32,
+    /// 経糸・緯糸の間隔（m）
+    pub warp: f32,
+    pub weft: f32,
+    /// 地の組織の循環と飛び（平 2・1、綾 4・1、五枚繻子 5・2、八枚繻子 8・3、1 なら並んだ経糸だけ）
+    pub n: u32,
+    pub step: u32,
+    /// 浮きの端で糸が沈む角度と、糸の幅の端の傾き（ラジアン）
+    pub bend: f32,
+    pub round: f32,
+    /// 色の付いた艶の割合（1 − kd）と、その広がり（Sadeghi らの γv。ラジアン）
+    pub lustre: f32,
+    pub spread: f32,
+    /// 地の緯糸の色（None = 経糸と同じ）と、文様の緯糸の色
+    pub weft_color: Option<[f32; 3]>,
+    pub color: [f32; 3],
+    /// 文様の糸（0 文様なし, 1 地の緯糸, 2 色の緯糸, 3 金箔, 4 銀箔）、文様の番号、大きさ（m）、線の太さ（大きさに対する割合）
+    pub thread: u32,
+    pub pattern: u32,
+    pub size: f32,
+    pub line: f32,
+    /// 箔の面の細かい傾き（標準偏差）と、糸のねじれ（ラジアン）
+    pub foil_spread: f32,
+    pub foil_twist: f32,
+    /// 糸と織りのゆらぎ（0 で、まっすぐで同じ糸）
+    pub yure: f32,
+    /// 織り機のむら（織段・筬筋）と、緯糸の節
+    pub hata: f32,
+    pub fushi: f32,
+}
+
+impl Default for Ori {
+    fn default() -> Self {
+        Ori {
+            dir: 1,
+            uv: false,
+            uv_scale: 1.0,
+            warp: 0.00013,
+            weft: 0.00025,
+            n: 5,
+            step: 2,
+            bend: 30f32.to_radians(),
+            round: 25f32.to_radians(),
+            lustre: 0.8,
+            spread: 10f32.to_radians(),
+            weft_color: None,
+            color: [0.6, 0.35, 0.08],
+            thread: 0,
+            pattern: 2,
+            size: 0.03,
+            line: 0.12,
+            foil_spread: 8f32.to_radians(),
+            foil_twist: 5f32.to_radians(),
+            yure: 1.0,
+            hata: 0.5,
+            fushi: 0.0,
+        }
+    }
+}
+
 /// 足し合わせる BSDF の 1 つ。重み（定数かノードプログラムの値）にはその BSDF のアルファも掛けてある
 #[derive(Clone, Debug)]
 pub struct Leaf {
@@ -536,7 +604,7 @@ impl Material {
         let no_diffuse = (konst(&self.metallic) && self.metallic.scalar() >= 1.0) || (konst(&self.transmission) && self.transmission.scalar() >= 1.0);
         let coat_ok = self.coat_weight <= 0.0 || self.coat_roughness <= tau;
         let no_sss = self.sss.method == 0 || self.sss.weight <= 0.0;
-        self.haku.is_none() && self.raden.is_none() && self.urushi.is_none() && self.yu.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
+        self.haku.is_none() && self.raden.is_none() && self.urushi.is_none() && self.yu.is_none() && self.ori.is_none() && rough_ok && no_diffuse && coat_ok && no_sss && self.sheen_weight <= 1e-5 && self.leaves.is_empty() && self.volume.is_none()
     }
 }
 
@@ -675,6 +743,7 @@ impl Default for Material {
             raden: None,
             urushi: None,
             yu: None,
+            ori: None,
             spec_shape: 0,
         }
     }
@@ -820,6 +889,7 @@ impl Material {
             raden: None,
             urushi: None,
             yu: None,
+            ori: None,
             spec_shape: 0,
         }
     }
@@ -2037,6 +2107,20 @@ fn idprop_children<'a>(p: &View<'a>) -> Vec<View<'a>> {
         return vec![];
     }
     p.sub("data").map(|d| d.listbase("group")).unwrap_or_default()
+}
+
+/// 色の設定（実数 3 つの配列）
+fn idprop_rgb(p: &View) -> Option<[f32; 3]> {
+    if p.i32_or("type", -1) != 5 || p.i32_or("len", 0) < 3 {
+        return None;
+    }
+    let d = p.sub("data")?;
+    let b = d.deref_bytes("pointer")?;
+    match p.i32_or("subtype", -1) {
+        2 if b.len() >= 12 => Some(std::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))),
+        8 if b.len() >= 24 => Some(std::array::from_fn(|i| f64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()) as f32)),
+        _ => None,
+    }
 }
 
 fn idprop_number(p: &View) -> Option<f64> {
@@ -3682,6 +3766,16 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
             ld.warn(format!("マテリアル「{}」: 釉薬は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿・漆のない不透明な面だけで使えます（素地だけを描きます）", m.name));
         }
     }
+    // 織物（段階 49。アドオンの設定。葉にも同じ値を入れる）
+    m.ori = read_ori(ma);
+    if m.ori.is_some() {
+        for l in &mut m.leaves {
+            l.m.ori = m.ori;
+        }
+        if !ori_ok(&m) && !m.leaves.iter().any(|l| ori_ok(&l.m)) {
+            ld.warn(format!("マテリアル「{}」: 織物は、透過・サブサーフェス・コート・い草・唐紙・磨いた板・土壁・箔・螺鈿・漆・釉薬のない不透明な面だけで使えます（ふつうの面として描きます）", m.name));
+        }
+    }
     // 分光反射率の形（段階 35。アドオンの設定。葉にも同じ値を入れる）
     m.spec_shape = read_spec_shape(ma);
     for l in &mut m.leaves {
@@ -3762,9 +3856,74 @@ pub fn yu_ok(m: &Material) -> bool {
     m.urushi.is_none() && urushi_ok(m)
 }
 
-/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆・釉薬でないもの）
-pub fn nure_ok(m: &Material) -> bool {
+/// 織物（段階 49）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆・釉薬でないもの）
+pub fn ori_ok(m: &Material) -> bool {
     m.yu.is_none() && yu_ok(m)
+}
+
+/// 濡れ（段階 42）を使える BSDF か（箔と同じ条件で、箔・螺鈿・透き漆・釉薬・織物でないもの）
+pub fn nure_ok(m: &Material) -> bool {
+    m.ori.is_none() && ori_ok(m)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から織物を読む（段階 49）。use_ori が入っていなければ None
+fn read_ori(ma: &View) -> Option<Ori> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Ori::default();
+    let (mut on, mut same, mut weft) = (false, true, [0.3, 0.05, 0.04]);
+    for p in idprop_children(&g) {
+        let name = p.string("name");
+        if let Some(c) = idprop_rgb(&p) {
+            match name.as_deref() {
+                Some("ori_weft_color") => weft = c.map(|v| v.max(0.0)),
+                Some("ori_color") => w.color = c.map(|v| v.max(0.0)),
+                _ => {}
+            }
+            continue;
+        }
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match name.as_deref() {
+            Some("use_ori") => on = v != 0.0,
+            Some("ori_weft_same") => same = v != 0.0,
+            Some("ori_dir") => w.dir = (v as i64).clamp(0, 2) as u32,
+            Some("ori_coord") => w.uv = v != 0.0,
+            Some("ori_uv_scale") => w.uv_scale = f,
+            Some("ori_warp") => w.warp = f,
+            Some("ori_weft") => w.weft = f,
+            Some("ori_weave") => (w.n, w.step) = [(5, 2), (8, 3), (4, 1), (2, 1), (1, 1)][(v as i64).clamp(0, 4) as usize],
+            Some("ori_bend") => w.bend = f,
+            Some("ori_round") => w.round = f,
+            Some("ori_lustre") => w.lustre = f,
+            Some("ori_spread") => w.spread = f,
+            Some("ori_thread") => w.thread = (v as i64).clamp(0, 4) as u32,
+            Some("ori_pattern") => w.pattern = (v as i64).clamp(1, 7) as u32,
+            Some("ori_size") => w.size = f,
+            Some("ori_line") => w.line = f,
+            Some("ori_foil_spread") => w.foil_spread = f,
+            Some("ori_foil_twist") => w.foil_twist = f,
+            Some("ori_yure") => w.yure = f,
+            Some("ori_hata") => w.hata = f,
+            Some("ori_fushi") => w.fushi = f,
+            _ => {}
+        }
+    }
+    w.weft_color = (!same).then_some(weft);
+    w.uv_scale = w.uv_scale.max(1e-6);
+    w.warp = w.warp.max(1e-5);
+    w.weft = w.weft.max(1e-5);
+    w.bend = w.bend.clamp(0.0, 60f32.to_radians());
+    w.round = w.round.clamp(0.0, 60f32.to_radians());
+    w.lustre = w.lustre.clamp(0.0, 1.0);
+    w.spread = w.spread.clamp(1f32.to_radians(), 40f32.to_radians());
+    w.size = w.size.max(1e-4);
+    w.line = w.line.clamp(0.0, 1.0);
+    w.foil_spread = w.foil_spread.clamp(0.1f32.to_radians(), 30f32.to_radians());
+    w.foil_twist = w.foil_twist.clamp(0.0, 45f32.to_radians());
+    w.hata = w.hata.clamp(0.0, 3.0);
+    w.fushi = w.fushi.clamp(0.0, 3.0);
+    w.yure = w.yure.clamp(0.0, 3.0);
+    on.then_some(w)
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から釉薬を読む（段階 47）。use_yu が入っていなければ None

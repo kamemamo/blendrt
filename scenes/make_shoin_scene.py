@@ -26,14 +26,16 @@
 # 段階 45: raden を付けると、朝の障子のそばの畳に、桜と流水の螺鈿の手箱（blendrt の「螺鈿」）を置く。既定の出力は shoin_raden.blend
 # 段階 46: makie を付けると、同じ場所に、溜塗の角盆と、芒に月の蒔絵の棗（blendrt の「漆」）を置く。既定の出力は shoin_makie.blend
 # 段階 47: chawan を付けると、同じ盆に、棗と、抹茶の入った志野の茶碗（blendrt の「釉薬」）を置く（盆略点前）。既定の出力は shoin_chawan.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan]]
+# 段階 49: ikou を付けると、障子のそばに黒漆の衣桁を立て、金襴の帯と緞子と繻子の絹（blendrt の「織物」）を掛ける。畳縁も織物にする。
+# 既定の出力は shoin_ikou.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan・ikou: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗・衣桁の絹（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -45,15 +47,16 @@ shokudai = "shokudai" in args
 raden = "raden" in args
 chawan = "chawan" in args
 makie = "makie" in args or chawan
+ikou = "ikou" in args
 kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan")]
-out_path = args[0] if args else os.path.join(here, "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou")]
+out_path = args[0] if args else os.path.join(here, "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
-sozai = hiroen or kinbyobu or amaagari      # 段階 40 からの素材を使う場面
+sozai = hiroen or kinbyobu or amaagari or ikou      # 段階 40 からの素材を使う場面
 use_ita = sozai and "noita" not in args[1:]
 use_haku = kinbyobu and "nohaku" not in args[1:]
 use_nure = amaagari and "nonure" not in args[1:]
@@ -1017,6 +1020,116 @@ def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
         x, y = x + pw * math.cos(a), y + pw * math.sin(a)
 
 
+# ---------------------------------------------------------------------------
+# 衣桁と絹（段階 49）
+# ---------------------------------------------------------------------------
+def kinu(name, base, rough=0.35, **kw):
+    """絹の織物: 繊維の表面の粗さ 0.35（傾きの標準偏差 5°）、IOR 1.54。糸の向きは UV（V が経糸、1 = 1 m）"""
+    m = principled(name, base, rough, IOR=1.54)
+    blendrt(m, use_ori=True, ori_coord=1, ori_dir=1, ori_uv_scale=1.0, **kw)
+    return m
+
+
+def nuno(name, M, mat, xc, width, path, fold, waves, phase=0.0):
+    """布: path は (奥行き y, 高さ z) の点の列（奥から、竿の上を越えて、手前へ）。fold(l) は長さ l での襞の深さ（m）、
+    waves は幅の中の襞の数。襞は path に垂直な向きへ動かす。UV は布の上の長さ（m。上が +V）"""
+    # 点の列を 1 cm ごとに取り直す（Catmull-Rom）
+    P = [Vector(p) for p in path]
+    Q = []
+    for i in range(len(P) - 1):
+        a, b, c, d = P[max(i - 1, 0)], P[i], P[i + 1], P[min(i + 2, len(P) - 1)]
+        n = max(int((c - b).length / 0.012), 1)
+        l1 = (c - b).length
+        t1 = (c - a) / max((c - a).length, 1e-9) * l1
+        t2 = (d - b) / max((d - b).length, 1e-9) * l1
+        for k in range(n):
+            t = k / n
+            Q.append(b * (2 * t**3 - 3 * t**2 + 1) + t1 * (t**3 - 2 * t**2 + t) + c * (3 * t**2 - 2 * t**3) + t2 * (t**3 - t**2))
+    Q.append(P[-1])
+    L_ = [0.0]
+    for a, b in zip(Q, Q[1:]):
+        L_.append(L_[-1] + (b - a).length)
+    NX = 96
+    amp = max(fold(l) for l in L_)
+
+    def wave(u, l):
+        return math.sin(2 * math.pi * waves * u + phase + 0.8 * math.sin(2.1 * l + phase)) * (0.75 + 0.25 * math.sin(2 * math.pi * 0.7 * u + 2 * phase))
+
+    # 襞の分だけ、布の幅が縮む（一番深い所の長さで合わせる）
+    k = 2 * math.pi * waves * amp / width
+    shrink = 1 / (1 + 0.25 * k * k) if k < 1 else 0.8
+    v, f, uv = [], [], []
+    for i, (p, l) in enumerate(zip(Q, L_)):
+        t = Q[min(i + 1, len(Q) - 1)] - Q[max(i - 1, 0)]
+        n = Vector((t.y, -t.x)).normalized()
+        for j in range(NX + 1):
+            u = j / NX
+            d = fold(l) * wave(u, l)
+            q = p + n * d
+            v.append(tuple(M @ Vector((xc + width * shrink * (u - 0.5), q.x, max(q.y, 0.0016)))))
+            uv.append((width * (u - 0.5), -l))
+    f = [(i * (NX + 1) + j, (i + 1) * (NX + 1) + j, (i + 1) * (NX + 1) + j + 1, i * (NX + 1) + j + 1) for i in range(len(Q) - 1) for j in range(NX)]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(v, [], f)
+    lay = me.uv_layers.new(name="UV")
+    for lp in me.loops:
+        lay.data[lp.index].uv = uv[lp.vertex_index]
+    me.materials.append(mat)
+    me.shade_smooth()
+    o = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(o)
+
+
+def ikou_at(x, y, rot):
+    """衣桁: 2 本の柱（高さ 1.45 m）に、上と中ほどと下の竿を渡した、黒漆の台。竿の端に金具。絹を 3 枚掛ける"""
+    M = Matrix.Translation((x, y, 0.055)) @ Matrix.Rotation(rot, 4, "Z")
+    kuro = principled("IkouUrushi", (0.012, 0.011, 0.010), 0.10, IOR=1.53)
+    kane = principled("IkouKanagu", (0.9, 0.6, 0.2), 0.3)
+    blendrt(kane, use_haku=True, haku_metal=0, haku_pattern=0, haku_size=10.0, haku_wear=0.0, haku_wrinkle=0.0, haku_spread=math.radians(6.0))
+
+    def b(name, cx, cy, cz, sx, sy, sz, mat, bev=0.003):
+        o = box(name, -sx / 2, sx / 2, -sy / 2, sy / 2, -sz / 2, sz / 2, mat)
+        o.matrix_world = M @ Matrix.Translation((cx, cy, cz))
+        md = o.modifiers.new("Men", "BEVEL")
+        md.width, md.segments = min(bev, 0.3 * min(sx, sy, sz)), 3
+        return o
+
+    HW, TOP = 0.74, 1.42
+    for sx in (-1, 1):
+        b(f"IkouHashira{sx}", sx * HW, 0, TOP / 2 + 0.02, 0.034, 0.034, TOP - 0.04, kuro)
+        b(f"IkouDodai{sx}", sx * HW, 0, 0.032, 0.052, 0.40, 0.052, kuro, 0.010)
+        b(f"IkouDaiwa{sx}", sx * HW, 0, 0.075, 0.046, 0.14, 0.040, kuro, 0.008)
+    for name, z, ex, t in (("Kami", TOP, 0.14, 0.032), ("Naka", 0.60, 0.0, 0.024), ("Shimo", 0.17, 0.0, 0.024)):
+        b(f"Ikou{name}", 0, 0, z, 2 * (HW + ex), t, t, kuro, 0.006)
+        if ex:
+            for sx in (-1, 1):
+                b(f"IkouKanagu{sx}", sx * (HW + ex - 0.018), 0, z, 0.042, t + 0.003, t + 0.003, kane, 0.006)
+                b(f"IkouKanaguH{sx}", sx * HW, 0, z, 0.060, t + 0.003, t + 0.003, kane, 0.006)
+
+    r = 0.021       # 竿の半分の太さ + 布のすき間
+    over = [(r * math.cos(a), TOP + r * math.sin(a)) for a in [math.radians(d) for d in range(0, 181, 20)]]
+    # 帯（金襴・幅 31 cm）: 手前へ垂れ、畳の上を前へ伸びる
+    obi = kinu("ObiKinran", (0.012, 0.016, 0.052), ori_weave=0, ori_warp=0.00013, ori_weft=0.0003, ori_thread=3, ori_pattern=6, ori_size=0.078, ori_line=0.06)
+    drape = [(r, 0.55)] + over + [(-r - 0.004, 1.0), (-r - 0.010, 0.5), (-r - 0.030, 0.17), (-r - 0.085, 0.045), (-0.20, 0.006), (-0.33, 0.010), (-0.44, 0.022), (-0.55, 0.008), (-0.66, 0.003)]
+    nuno("Obi", M, obi, 0.03, 0.31, [(a, c + 0.0) for a, c in drape], lambda l: 0.004 * min(max((l - 0.95) / 0.7, 0.0), 1.0), 1.3, 0.7)
+    # 緞子（幅 37 cm）: 見る向きで七宝が浮き沈みする
+    don = kinu("DonsuShippo", (0.30, 0.030, 0.030), ori_weave=1, ori_warp=0.0001, ori_weft=0.0002, ori_round=0.35, ori_thread=1, ori_pattern=2, ori_size=0.062, ori_line=0.13)
+    drape = [(r, 0.35)] + over + [(-r - 0.006, 1.0), (-r - 0.016, 0.5), (-r - 0.05, 0.13), (-r - 0.12, 0.030), (-0.24, 0.008), (-0.34, 0.018), (-0.43, 0.007), (-0.50, 0.005)]
+    nuno("Donsu", M, don, -0.45, 0.37, drape, lambda l: 0.012 * min(max((l - 1.08) / 0.5, 0.0), 1.0) * (1.0 - 0.7 * min(max((l - 2.45) / 0.25, 0.0), 1.0)), 2.3, 2.1)
+    # 繻子（幅 37 cm。やわらかく、襞が多い）
+    shu = kinu("ShusuHiwa", (0.36, 0.40, 0.20), ori_weave=1, ori_warp=0.0001, ori_weft=0.00022, ori_round=0.35)
+    drape = [(r, 0.45)] + over + [(-r - 0.008, 1.0), (-r - 0.016, 0.6), (-r - 0.020, 0.36)]
+    nuno("Shusu", M, shu, 0.47, 0.37, drape, lambda l: 0.004 + 0.018 * min(max((l - 0.97) / 0.5, 0.0), 1.0), 3.4, 0.3)
+
+
+if ikou:
+    # 畳縁: 綾の地に、小さな七宝
+    M_HERI.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.028, 0.026, 0.030, 1)
+    M_HERI.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.5
+    blendrt(M_HERI, use_ori=True, ori_coord=0, ori_dir=0, ori_weave=2, ori_warp=0.0003, ori_weft=0.0005, ori_lustre=0.7, ori_spread=math.radians(20.0),
+            ori_thread=2, ori_pattern=2, ori_size=0.013, ori_line=0.15, ori_color=(0.16, 0.13, 0.07))
+    ikou_at(2.38, 4.72, math.radians(18.0))
+
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
 if chawan:
     # 盆の上に、棗と茶碗（盆略点前）。盆の向きはカメラに少し斜め
@@ -1112,6 +1225,11 @@ if raden:
     cam.lens = 47.0
     co.location = (2.42, 2.86, 0.74)
     look = Vector((2.945, 3.045, 0.108))
+if ikou:
+    # 衣桁の前に座って、北を見る（右が障子）
+    cam.lens = 30.0
+    co.location = (2.78, 1.72, 0.92)
+    look = Vector((2.46, 4.6, 0.69))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
 if kinbyobu:
@@ -1119,6 +1237,6 @@ if kinbyobu:
     sc.view_settings.use_white_balance = True
     sc.view_settings.white_balance_temperature = 3000.0
     sc.view_settings.white_balance_tint = -40.0
-sc.view_settings.exposure = -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = -1.6 if ikou else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
-bpy.ops.wm.save_as_mainfile(filepath=out_path)
+bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou)

@@ -283,10 +283,28 @@ def _yu_recipe(self, context):
         setattr(self, k, v)
 
 
+# 織物の見本（織物のパネルの「見本」）。値は見た目で合わせたもの。経糸の色（ベースカラー）は変えない
+ORI_RECIPE = {
+    "SHUSU": dict(ori_weave="SHUSU8", ori_warp=0.00010, ori_weft=0.00022, ori_bend=0.5236, ori_round=0.35, ori_thread="NONE", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "DONSU": dict(ori_weave="SHUSU8", ori_warp=0.00010, ori_weft=0.00020, ori_bend=0.5236, ori_round=0.35, ori_thread="SAME", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "KINRAN": dict(ori_weave="SHUSU5", ori_warp=0.00013, ori_weft=0.00030, ori_bend=0.5236, ori_round=0.4363, ori_thread="KIN", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "GINRAN": dict(ori_weave="SHUSU5", ori_warp=0.00013, ori_weft=0.00030, ori_bend=0.5236, ori_round=0.4363, ori_thread="GIN", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "NISHIKI": dict(ori_weave="AYA", ori_warp=0.00013, ori_weft=0.00030, ori_bend=0.5236, ori_round=0.4363, ori_thread="IRO", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "AYA": dict(ori_weave="AYA", ori_warp=0.00015, ori_weft=0.00025, ori_bend=0.5236, ori_round=0.4363, ori_thread="NONE", ori_weft_same=True, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+    "TSUMUGI": dict(ori_weave="HIRA", ori_warp=0.00022, ori_weft=0.00028, ori_bend=0.4363, ori_round=0.6109, ori_thread="NONE", ori_weft_same=True, ori_lustre=0.7, ori_spread=0.5236, ori_hata=1.0, ori_fushi=2.0),
+    "TAMA": dict(ori_weave="HIRA", ori_warp=0.00016, ori_weft=0.00016, ori_bend=0.4363, ori_round=0.4363, ori_thread="NONE", ori_weft_same=False, ori_lustre=0.8, ori_spread=0.1745329, ori_hata=0.5, ori_fushi=0.0),
+}
+
+
+def _ori_recipe(self, context):
+    for k, v in ORI_RECIPE.get(self.ori_recipe, {}).items():
+        setattr(self, k, v)
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬）。
-    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu と同じ"""
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物）。
+    名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori と同じ"""
 
     use_washi: BoolProperty(
         name="和紙",
@@ -780,6 +798,113 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     yu_foot: FloatProperty(name="釉際の高さ", description="釉の終わる高さ（オブジェクトの Z）", subtype="DISTANCE", default=0.01, soft_min=-0.1, soft_max=0.3, precision=4)
     yu_wave: FloatProperty(name="釉際の波", description="流れた釉の終わりの、高さの揺れ", subtype="DISTANCE", default=0.001, min=0.0, soft_max=0.02, precision=4)
     yu_bead: FloatProperty(name="釉際の溜まり", description="流れて溜まった釉の厚さ（釉の厚さに対する割合）", default=0.8, min=0.0, max=4.0)
+
+    use_ori: BoolProperty(
+        name="織物",
+        description="経糸と緯糸を 1 本ずつ織った布にする（Cycles にはない）。糸は細い繊維の束で、艶が糸の向きで変わる。"
+        "経糸の色はベースカラー、繊維の表面の艶は粗さと IOR（絹は 0.35・1.54 がめやす）",
+        default=False,
+    )
+    ori_recipe: EnumProperty(
+        name="見本",
+        description="選ぶと、よくある織物の値を下の欄に入れる（経糸の色・文様の形・糸の向きは変えない）。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("SHUSU", "繻子（無地）", "経糸を長く浮かせた、艶の強い絹"),
+            ("DONSU", "緞子", "地と文様が同じ色の糸。見る向きで文様が浮いたり沈んだりする"),
+            ("KINRAN", "金襴", "繻子の地に、金箔を細く切った糸で文様を織る"),
+            ("GINRAN", "銀襴", "繻子の地に、銀箔の糸で文様を織る"),
+            ("NISHIKI", "錦", "綾の地に、色の緯糸で文様を織る"),
+            ("AYA", "綾（無地）", "斜めの筋の出る織り"),
+            ("TSUMUGI", "紬", "節のある糸の、艶を抑えた平織"),
+            ("TAMA", "玉虫", "経糸と緯糸の色が違う平織。見る向きで色が変わる"),
+        ],
+        default="NONE",
+        update=_ori_recipe,
+    )
+    # 番号は .blend に残る値（CLI の scene.rs の read_ori と同じ）
+    ori_coord: EnumProperty(
+        name="座標",
+        description="糸の向きと位置を決める座標",
+        items=[
+            ("OBJECT", "オブジェクト", "オブジェクトの軸。平らな布に使う", 0),
+            ("UV", "UV", "UV の向き。曲がった布でも、糸が布に沿って曲がる", 1),
+        ],
+        default="OBJECT",
+    )
+    ori_dir: EnumProperty(
+        name="経糸の向き",
+        description="経糸の通る向き（オブジェクトの軸。UV のときは X が U、Y が V）",
+        items=[("X", "X", "", 0), ("Y", "Y", "", 1), ("Z", "Z", "", 2)],
+        default="Y",
+    )
+    ori_uv_scale: FloatProperty(
+        name="UV の 1 の長さ", description="UV の 1 が、布の上で何メートルか（U と V で同じ）", subtype="DISTANCE", default=1.0, min=0.000001, soft_max=10.0)
+    ori_weave: EnumProperty(
+        name="地の組織",
+        description="経糸と緯糸の組み合わせ方",
+        items=[
+            ("SHUSU5", "五枚繻子", "経糸が緯糸 4 本の上に浮く", 0),
+            ("SHUSU8", "八枚繻子", "経糸が緯糸 7 本の上に浮く。一番艶が強い", 1),
+            ("AYA", "綾（三上一下）", "浮きが 1 本ずつずれて、斜めの筋になる", 2),
+            ("HIRA", "平", "1 本おきに上下する", 3),
+            ("ITO", "並んだ経糸だけ", "織らずに、経糸だけを並べる（房や紐、検証用）", 4),
+        ],
+        default="SHUSU5",
+    )
+    ori_warp: FloatProperty(
+        name="経糸の間隔", description="隣の経糸との間隔（糸の幅）", subtype="DISTANCE", default=0.00013, min=0.00001, soft_max=0.002, precision=5)
+    ori_weft: FloatProperty(
+        name="緯糸の間隔", description="隣の緯糸との間隔（糸の幅）", subtype="DISTANCE", default=0.00025, min=0.00001, soft_max=0.002, precision=5)
+    ori_bend: FloatProperty(
+        name="糸の沈み", description="浮いた糸が、相手の糸の下へ沈む端の傾き。艶が糸に沿って割れる角度になる", subtype="ANGLE", default=0.5235988, min=0.0, max=1.0471976)
+    ori_round: FloatProperty(name="糸の丸み", description="糸の幅の端の傾き。0 で平たい糸", subtype="ANGLE", default=0.4363323, min=0.0, max=1.0471976)
+    ori_lustre: FloatProperty(
+        name="色の付いた艶", description="糸に入った光のうち、繊維に沿った艶になって返る割合（残りはどの向きにも散る）。絹の測定は 0.7〜0.9、綿や麻は 0.7 で広がりが大きい",
+        default=0.8, min=0.0, max=1.0)
+    ori_spread: FloatProperty(
+        name="艶の広がり", description="色の付いた艶の広がり（繊維の向きのばらつき）。平らな絹糸の測定は 8〜10 度、強く撚った糸は 30 度",
+        subtype="ANGLE", default=0.1745329, min=0.0174533, max=0.6981317)
+    ori_weft_same: BoolProperty(name="緯糸も経糸の色", description="地の緯糸に、経糸と同じ色（ベースカラー）を使う", default=True)
+    ori_weft_color: FloatVectorProperty(name="緯糸の色", description="地の緯糸の色", subtype="COLOR", size=3, default=(0.3, 0.05, 0.04), min=0.0, max=1.0)
+    ori_thread: EnumProperty(
+        name="文様の糸",
+        description="文様の所で、経糸の上に浮かせる緯糸",
+        items=[
+            ("NONE", "なし（無地）", "文様を織らない", 0),
+            ("SAME", "地の緯糸", "地と同じ糸。糸の向きの違いだけで文様が見える（緞子）", 1),
+            ("IRO", "色の緯糸", "文様だけ別の色の糸（錦）", 2),
+            ("KIN", "金箔の糸", "和紙に金箔を貼って細く切った糸（金襴）", 3),
+            ("GIN", "銀箔の糸", "銀箔の糸（銀襴）", 4),
+        ],
+        default="NONE",
+    )
+    ori_color: FloatVectorProperty(name="文様の色", description="文様の色の緯糸の色", subtype="COLOR", size=3, default=(0.6, 0.35, 0.08), min=0.0, max=1.0)
+    ori_pattern: EnumProperty(
+        name="文様",
+        items=[
+            ("ICHIMATSU", "市松", "四角を 1 つおきに並べる", 1),
+            ("SHIPPO", "七宝", "円を 4 分の 1 ずつ重ねる", 2),
+            ("SEIGAIHA", "青海波", "波の形の円を重ねる", 3),
+            ("TATEWAKU", "立涌", "向かい合う波の線", 4),
+            ("ASANOHA", "麻の葉", "正三角形を組んだ葉の形", 5),
+            ("KIKKO", "亀甲", "六角形に花", 6),
+            ("KIRI", "桐", "桐紋を互い違いに散らす（唐紙と同じ型）", 7),
+        ],
+        default="SHIPPO",
+    )
+    ori_size: FloatProperty(name="文様の大きさ", description="文様の繰り返しの幅", subtype="DISTANCE", default=0.03, min=0.0001, soft_max=0.3, precision=4)
+    ori_line: FloatProperty(name="線の太さ", description="文様の線の太さ（文様の大きさに対する割合）", default=0.12, min=0.0, max=1.0, soft_max=0.4)
+    ori_foil_spread: FloatProperty(
+        name="箔の粗さ", description="箔の面の細かい傾き（標準偏差）。小さいほど鋭く光る", subtype="ANGLE", default=0.1396263, min=0.0017453, max=0.5235988)
+    ori_foil_twist: FloatProperty(
+        name="箔の糸のねじれ", description="箔の糸が 1 本ごとに傾く角度。大きいほど、あちこちの糸がばらばらに光る", subtype="ANGLE", default=0.0872665, min=0.0, max=0.7853982)
+    ori_yure: FloatProperty(
+        name="織りのゆらぎ", description="糸の幅・色・張りのむらと、布のゆるい起伏。0 で、まっすぐで同じ糸が並ぶ", default=1.0, min=0.0, max=3.0)
+    ori_hata: FloatProperty(
+        name="織り機のむら", description="緯糸の打ち込みの強さと管の替わり目で出る横の段（織段）と、筬の羽ごとの張りで出る縦の筋（筬筋）。機械織りは 0.2、手織りは 1 がめやす",
+        default=0.5, min=0.0, max=3.0)
+    ori_fushi: FloatProperty(name="糸の節", description="緯糸のところどころにある、太くなった所の多さ。1 で紬の手前、2 以上で紬", default=0.0, min=0.0, max=3.0)
 
     # 番号は .blend に残る値（CLI の scene.rs の read_spec_shape、tools/spectral_basis.py の shapes() の順）
     spec_shape: EnumProperty(
@@ -1788,6 +1913,56 @@ class MATERIAL_PT_blendrt_yu(BlendrtPanel, bpy.types.Panel):
         layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆とは一緒に使えません）", icon="INFO")
 
 
+class MATERIAL_PT_blendrt_ori(BlendrtPanel, bpy.types.Panel):
+    bl_label = "織物（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_ori", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_ori and not (b.use_igusa or b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi or b.use_yu)
+        layout.prop(b, "ori_recipe")
+        col = layout.column(align=True)
+        col.prop(b, "ori_coord")
+        col.prop(b, "ori_dir")
+        if b.ori_coord == "UV":
+            col.prop(b, "ori_uv_scale")
+        col = layout.column(align=True)
+        for k in ("ori_weave", "ori_warp", "ori_weft", "ori_bend", "ori_round"):
+            col.prop(b, k)
+        col = layout.column(align=True)
+        col.prop(b, "ori_lustre")
+        col.prop(b, "ori_spread")
+        col = layout.column(align=True)
+        col.prop(b, "ori_weft_same")
+        if not b.ori_weft_same:
+            col.prop(b, "ori_weft_color")
+        col = layout.column(align=True)
+        col.prop(b, "ori_thread")
+        if b.ori_thread != "NONE":
+            if b.ori_thread == "IRO":
+                col.prop(b, "ori_color")
+            for k in ("ori_pattern", "ori_size", "ori_line"):
+                col.prop(b, k)
+            if b.ori_thread in {"KIN", "GIN"}:
+                col.prop(b, "ori_foil_spread")
+                col.prop(b, "ori_foil_twist")
+        col = layout.column(align=True)
+        for k in ("ori_yure", "ori_hata", "ori_fushi"):
+            col.prop(b, k)
+        layout.label(text="不透明な面だけに効きます（い草・唐紙・板・土壁・箔・螺鈿・漆・釉薬とは一緒に使えません）", icon="INFO")
+
+
 class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
     bl_label = "濡れ（Utsuroi）"
     bl_context = "material"
@@ -1805,7 +1980,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         layout = self.layout
         layout.use_property_split = True
         b = context.material.blendrt
-        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi or b.use_yu)
+        layout.active = b.use_nure and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi or b.use_yu or b.use_ori)
         col = layout.column(align=True)
         col.prop(b, "nure_amount")
         sub = col.column(align=True)
@@ -1820,7 +1995,7 @@ class MATERIAL_PT_blendrt_nure(BlendrtPanel, bpy.types.Panel):
         sub = col.column(align=True)
         sub.active = b.nure_puddle < 1.0
         sub.prop(b, "nure_puddle_size")
-        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆・釉薬とは一緒に使えません）", icon="INFO")
+        layout.label(text="不透明な面だけに効きます（唐紙・板・土壁・箔・螺鈿・漆・釉薬・織物とは一緒に使えません）", icon="INFO")
 
 
 class MATERIAL_PT_blendrt_spectral(BlendrtPanel, bpy.types.Panel):
@@ -2370,6 +2545,7 @@ classes = (
     MATERIAL_PT_blendrt_raden,
     MATERIAL_PT_blendrt_urushi,
     MATERIAL_PT_blendrt_yu,
+    MATERIAL_PT_blendrt_ori,
     MATERIAL_PT_blendrt_nure,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,

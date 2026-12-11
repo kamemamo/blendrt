@@ -60,6 +60,7 @@ FEATURE(FC_FLICK, 30)  // 曲がった炎（段階 44）
 FEATURE(FC_RADEN, 31)  // 螺鈿の貝（段階 45）
 FEATURE(FC_URU, 32)    // 透き漆と蒔絵（段階 46）
 FEATURE(FC_YU, 33)     // 釉薬（段階 47）
+FEATURE(FC_ORI, 34)    // 織物（段階 49）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -761,6 +762,10 @@ inline bool is_uru_g(uint f) { return FC_URU && (f & SF_URU_G) != 0u; }
 #define SF_YU (1u << 28)
 #define SF_YU_METAL 29u
 inline bool is_yu(uint f) { return FC_YU && (f & SF_YU) != 0u; }
+// 織物（段階 49）。釉薬と同じく eval_surface で付ける（マテリアルでは ita2.z = 7）。糸の上では SF_IGUSA と一緒に立て、coat_ior に
+// 「色の付いた艶」の割合、film_ior にその広がり（長さの向きの角度の標準偏差）を入れる。箔の糸の上は SF_HAKU にする
+#define SF_ORI (1u << 31)
+#define ORI_BOUNCE 0.25f   // 影になった光のうち、隣の糸で返ってから届く割合（本物の糸の形と比べて決めた）
 #define SF_SHAPE_SHIFT 14u   // Surf.flags: bit 14-16 に素材の分光反射率の形（段階 35。0 = なし）
 struct Surf {
     float3 base;
@@ -2108,6 +2113,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         c.bg = normalize(bb);
         c.n_out = cross(c.tg, c.bg);
         c.film_t = 0.0f; c.film_ior = 0.0f;
+        if (FC_ORI && (sf.flags & SF_ORI) != 0u) { c.wd = sf.coat_ior; c.wk = sf.film_ior; c.ms = 1.0f; }
         // ローブの選び方は層の法線での重みで決める（拡散かスペキュラーか。莖の上の点は igusa_sample で選ぶ）
         float3 ws;
         float wdf;
@@ -2116,6 +2122,20 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         float ps2 = c.eta_spec != 1.0f ? max(1.0f - wdf, 0.02f) : 0.0f;
         for (int i = 0; i < NLOBE; i++) { c.w[i] = 0.0f; c.p[i] = 0.0f; }
         c.w[L_DIFFUSE] = wdf; c.w[L_SPEC] = ps2 > 0.0f ? 1.0f : 0.0f;
+        if (FC_ORI && c.wd > 0.0f) {
+            // 織物（段階 49）: 色の付いた艶を確率 mp で選ぶ。対称な形にするために割り引いた分 1 − E は、層の拡散へ回す（ms）
+            float th = asin(clamp(dot(wo, c.tg), -1.0f, 1.0f)), co2 = max(sqr(cos(th)), 1e-6f), E = 0.0f;
+            const float gx[3] = {0.0f, 1.3556262f, 2.8569700f}, gw[3] = {0.5333333f, 0.2220759f, 0.0112574f};
+            for (int i = 0; i < 5; i++) {
+                int k = (i + 1) / 2;
+                float t = th + c.wk * gx[k] * ((i & 1) != 0 ? 1.0f : -1.0f);
+                if (abs(t) < 0.5f * PI) E += gw[k] * min(1.0f, sqr(cos(t)) / co2);
+            }
+            c.ms = 1.0f - c.wd * E;
+            float pc = pd2 * (1.0f - c.ms);
+            pd2 -= pc;
+            c.mp = clamp(pc / (pc + pd2 + max(ps2, 0.1f)), 0.1f, 0.9f);
+        }
         c.p[L_DIFFUSE] = pd2 / (pd2 + ps2); c.p[L_SPEC] = ps2 / (pd2 + ps2);
     }
     return c;
@@ -2270,7 +2290,7 @@ inline float3 igusa_eval1(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi
     return f;
 }
 
-inline float3 igusa_eval(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, thread float& pdf) {
+inline float3 igusa_eval_layer(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, thread float& pdf) {
     float3 f = igusa_eval1(c, sf, wo, wi, pdf);
     if (!(pdf > 0.0f)) return f;
     float3 B = c.bg, N = c.n_out;
@@ -2308,8 +2328,8 @@ inline float3 igusa_eval(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi,
 
 // い草の層のサンプリング: 見える弧の上で射影の幅に比例して莖の点 φ を選び（ローブを選んだ乱数の残りで）、その点の
 // 法線で拡散なら余弦、スペキュラーなら GGX の可視法線から選ぶ。隣の莖に隠れる向きもそのまま評価する（値が 0 か小さい）
-inline bool igusa_sample(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, float ul,
-                         thread float3& wi, thread float3& f, thread float& pdf, thread int& lobe) {
+inline bool igusa_sample_layer(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, float ul,
+                               thread float3& wi, thread float3& f, thread float& pdf, thread int& lobe) {
     float3 B = c.bg, N = c.n_out;
     float ox = dot(wo, B), oy = dot(wo, N);
     if (oy <= 1e-4f) return false;
@@ -2347,6 +2367,94 @@ inline bool igusa_sample(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, 
     wi = d;
     igusa_eval1(c, sf, wo, wi, pdf);
     f = beta * pdf;
+    return pdf > 0.0f && max3(f) > 0.0f;
+}
+
+// --- 織物の糸（段階 49） ---
+// 糸は細い繊維の束で、上の層（接して並ぶ円柱。表面の反射と、どの向きにも散る拡散）に、色の付いた艶を足す: 繊維に入った光は、
+// 並んだ繊維を何本か抜けても、繊維の軸との角度をほとんど変えないので、鏡の向きの円錐（wo と軸の角度 θ の反対側）へ広がりながら
+// 出てくる。まわりの向き φ は、何本も抜けるうちにならされる。長さの向きは標準偏差 σ のガウス、φ は層の法線のまわりの余弦とする:
+//   f = A g(θi + θo; σ) / (2 max(cosθo, cosθi)²)
+// 対称で、∫ f cos ≤ A になる。cosθo = cosθi のところは Sadeghi ら（2013）の糸の体積散乱の式（(1 − kd) g / (cosθi + cosθr) / cosθd）と
+// 同じ形（あちらの g は θh = (θi + θr)/2 の分布なので、σ = 2 γv）
+inline float ori_cone(thread const BsdfCtx& c, float3 wo, float3 wi, thread float& pdf) {
+    pdf = 0.0f;
+    float iy = dot(wi, c.n_out);
+    if (iy <= 0.0f || dot(wo, c.n_out) <= 0.0f) return 0.0f;
+    float so = clamp(dot(wo, c.tg), -1.0f, 1.0f), si = clamp(dot(wi, c.tg), -1.0f, 1.0f);
+    float co2 = max(1.0f - so * so, 1e-6f), ci2 = max(1.0f - si * si, 1e-6f);
+    float d = (asin(so) + asin(si)) / c.wk;
+    float g = exp(-0.5f * d * d) / (c.wk * 2.5066283f) * 0.5f * iy;
+    pdf = g / ci2;
+    return g / max(co2, ci2);
+}
+
+// 艶に掛ける色: ベースカラー × 割合 × 表面の反射の残り（見える弧の N·wo の、幅で重みを付けた平均で求める）
+inline float3 ori_tint(thread const BsdfCtx& c, Surf sf, float3 wo) {
+    float so = dot(wo, c.tg);
+    float3 ws;
+    float wdf;
+    // 見える弧は wo の射影から −90° 〜 e（igusa_arc）。N·wo の平均は ∫cos² / ∫cos
+    float e = asin(clamp(2.0f * cos(atan2(dot(wo, c.bg), dot(wo, c.n_out))) - 1.0f, -1.0f, 1.0f));
+    float av = (0.5f * (0.5f * PI + e) + 0.25f * sin(2.0f * e)) / max(1.0f + sin(e), 1e-4f);
+    igusa_layer(c, sf, clamp(av, 0.0f, 1.0f) * sqrt(max(1.0f - so * so, 0.0f)), ws, wdf);
+    return max(sf.base, 0.0f) * (c.wd * wdf);
+}
+
+// まわりの糸の影: 糸に沿った前後と、幅の向きの左右で、まわりの糸が空を隠す高さ（仰角の tan。2 つずつ詰めて coat_alpha と
+// sheen_r に入れてある）を、wi の方位で混ぜて、それより低い光を消す。消えた光の一部は、隣の糸で 1 回返ってから届く
+inline float ori_pack(float2 v) { v = floor(saturate(v * 0.25f) * 4095.0f); return v.x * 4096.0f + v.y; }
+inline float2 ori_unpack(float v) { float a = floor(v / 4096.0f); return float2(a, v - a * 4096.0f) * (4.0f / 4095.0f); }
+inline float3 ori_shadow(thread const BsdfCtx& c, Surf sf, float3 base, float3 wi) {
+    float3 n = c.nsm, A = normalize(c.tg - n * dot(n, c.tg)), C = cross(n, A);
+    float a = dot(wi, A), b = dot(wi, C), z = dot(wi, n), r2 = a * a + b * b;
+    if (r2 < 1e-8f) return 1.0f;
+    float2 ha = ori_unpack(sf.coat_alpha), hc = ori_unpack(sf.sheen_r);
+    float H = (a * a * (a > 0.0f ? ha.x : ha.y) + b * b * (b > 0.0f ? hc.x : hc.y)) / r2;
+    if (H <= 0.0f) return 1.0f;
+    float V = saturate((z / sqrt(r2) - H) / (0.1f + 0.4f * H) + 0.5f);
+    return V + (1.0f - V) * ORI_BOUNCE * base;
+}
+
+inline float3 igusa_eval(thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, thread float& pdf) {
+    if (!(FC_ORI && (sf.flags & SF_ORI) != 0u)) return igusa_eval_layer(c, sf, wo, wi, pdf);
+    float pc;
+    float3 sh = ori_shadow(c, sf, saturate(sf.base), wi);
+    float3 f = ori_tint(c, sf, wo) * ori_cone(c, wo, wi, pc);
+    sf.base *= c.ms;
+    f += igusa_eval_layer(c, sf, wo, wi, pdf);
+    pdf = mix(pdf, pc, c.mp);
+    return f * sh;
+}
+
+// 艶と層のどちらかを選び、選んだ方の重みだけを返す（2 つの和の期待値が f）。pdf は両方を混ぜたもの（MIS の重みに使う）
+inline bool igusa_sample(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, float ul,
+                         thread float3& wi, thread float3& f, thread float& pdf, thread int& lobe) {
+    if (!(FC_ORI && (sf.flags & SF_ORI) != 0u)) return igusa_sample_layer(c, sf, wo, u, ul, wi, f, pdf, lobe);
+    float3 N = c.n_out, B = c.bg, tint = ori_tint(c, sf, wo), base = saturate(sf.base);
+    sf.base *= c.ms;
+    if (ul < c.mp) {
+        if (dot(wo, N) <= 1e-4f) return false;
+        float th = -asin(clamp(dot(wo, c.tg), -1.0f, 1.0f)) + c.wk * sqrt(-2.0f * log(max(1.0f - u.x, 1e-9f))) * cos(2.0f * PI * u.y);
+        if (abs(th) >= 0.5f * PI - 1e-3f) return false;
+        float sp = 2.0f * fract(ul / c.mp) - 1.0f, cp = sqrt(max(1.0f - sp * sp, 0.0f)), ct = cos(th);
+        wi = normalize(c.tg * sin(th) + (B * sp + N * cp) * ct);
+        if (dot(wi, N) <= 0.0f || dot(wi, c.ng) <= 0.0f) return false;
+        float pc, pl;
+        float fc = ori_cone(c, wo, wi, pc);
+        if (!(pc > 0.0f)) return false;
+        igusa_eval1(c, sf, wo, wi, pl);
+        pdf = mix(pl, pc, c.mp);
+        f = tint * ori_shadow(c, sf, base, wi) * (fc / (pc * c.mp) * pdf);
+        lobe = L_DIFFUSE;
+        return pdf > 0.0f && max3(f) > 0.0f;
+    }
+    if (!igusa_sample_layer(c, sf, wo, u, min((ul - c.mp) / (1.0f - c.mp), 0.99999994f), wi, f, pdf, lobe)) return false;
+    float3 w = f / (pdf * (1.0f - c.mp));
+    float pc;
+    ori_cone(c, wo, wi, pc);
+    pdf = mix(pdf, pc, c.mp);
+    f = w * ori_shadow(c, sf, base, wi) * pdf;
     return pdf > 0.0f && max3(f) > 0.0f;
 }
 
@@ -3590,6 +3698,277 @@ inline void nure_surface(thread Surf& sf, thread Hit& h, device const float* tab
     sf.coat_tint = 1.0f;
 }
 
+// --- 織物（段階 49） ---
+// 経糸と緯糸のどちらが上に出ているかを組織（循環 n、飛び s）で決め、上の糸の向きを糸の軸にする。組織は「経糸 i の i s − j ≡ 0 (mod n) の
+// 緯糸 j だけが経糸の上に出る」（経の面）。文様の所は、経と緯を入れ替えた緯の面になる（緞子なら同じ糸で、向きだけが変わる）
+struct Ori {
+    float2 w;        // 経糸・緯糸の間隔（m）
+    float  tb, tr;   // 糸の端の傾き tanψ、糸の幅の丸み tanρ
+    int    n, s, si; // 循環、飛び、飛びの逆数（mod n）
+    uint   th;       // 文様の糸（0 文様なし, 1 地の緯糸, 2 色の緯糸, 3 金箔, 4 銀箔）
+    uint   pat;      // 文様
+    float  size, line, yure;
+    bool   back;     // 裏から見ている（経と緯が逆になる）
+    uint   seed;
+};
+struct OriPt {
+    uint  kind;      // 0 経糸, 1 地の緯糸, 2 文様の緯糸, 3 箔
+    float sa, sc;    // 糸に沿った傾き、幅の向きの傾き（高さの勾配）
+    float d;         // 一番高い所からの深さ（m）
+    float a, c;      // 浮きの中心からの距離（m）、幅の中の場所（−1〜1）
+    int   id;        // 糸の番号
+};
+
+// 文様: p は文様の大きさを 1 とした座標、ln は線の太さ
+inline bool ori_pattern(device const float* tab, uint pat, float2 p, float ln) {
+    if (pat == 1u) {                   // 市松
+        return ((int(floor(p.x)) + int(floor(p.y))) & 1) != 0;
+    } else if (pat == 2u) {            // 七宝: 円を 4 分の 1 ずつ重ねた、花びらの形と、円の真ん中の小さな菱
+        float2 q = p * 2.0f, b = floor(q);
+        float d1 = 9.0f, d2 = 9.0f;
+        for (int y = -1; y <= 2; y++) for (int x = -1; x <= 2; x++) {
+            float2 k = b + float2(x, y);
+            if (((int(k.x) + int(k.y)) & 1) != 0) continue;
+            float d = length(q - k);
+            if (d < d1) { d2 = d1; d1 = d; if (abs(q.x - k.x) + abs(q.y - k.y) < 1.6f * ln) return true; }
+            else d2 = min(d2, d);
+        }
+        return d2 < 1.0f - 0.35f * ln;
+    } else if (pat == 3u) {            // 青海波: 下の段ほど手前
+        for (int j = int(floor((p.y - 0.5f) * 4.0f)); j <= int(floor(p.y * 4.0f)) + 2; j++) {
+            float2 k = float2(0.5f * float(j & 1), 0.25f * float(j));
+            k.x += floor(p.x - k.x + 0.5f);
+            float d = length(p - k);
+            if (d < 0.5f) return fract(d * 8.0f + 0.5f * ln) > 1.0f - clamp(3.5f * ln, 0.05f, 0.95f);
+        }
+        return false;
+    } else if (pat == 4u) {            // 立涌
+        float c = 0.17f * cos(2.0f * PI * p.y / 1.5f), x = p.x * 2.0f;
+        for (int k = int(floor(x)) - 1; k <= int(floor(x)) + 2; k++) {
+            if (abs(x - float(k) - ((k & 1) != 0 ? 2.0f * c : -2.0f * c)) < ln) return true;
+        }
+        return false;
+    } else if (pat == 5u) {            // 麻の葉: 正三角形の格子と、三角形の真ん中から角への線
+        float y = p.y * 1.1547005f, x = p.x - 0.5f * y;
+        float a = fract(x), b = fract(y);
+        if (a + b > 1.0f) { a = 1.0f - a; b = 1.0f - b; }
+        float c = 1.0f - a - b, lo = min(a, min(b, c)), hi = max(a, max(b, c)), mid = 1.0f - lo - hi;
+        return lo * 0.8660254f < 0.5f * ln || (mid - lo) * 0.5f < 0.5f * ln;
+    } else if (pat == 6u) {            // 亀甲: 六角形と、中の一回り小さな六角形、真ん中の花
+        const float2 r = float2(1.0f, 1.7320508f);
+        float2 a = p - r * floor(p / r + 0.5f), b = p - 0.5f * r;
+        b -= r * floor(b / r + 0.5f);
+        float2 g = dot(a, a) < dot(b, b) ? a : b, q = abs(g);
+        float d = 0.5f - max(q.x, 0.5f * q.x + 0.8660254f * q.y), l = length(g);   // 縁までの距離
+        if (d < 0.5f * ln || (d > 1.1f * ln && d < 1.5f * ln)) return true;
+        return l < 0.15f + 0.07f * cos(6.0f * atan2(g.x, g.y)) && l > 0.035f;
+    } else if (pat == 7u) {            // 桐紋を 1 段ごとに半分ずらして並べる（唐紙と同じ型）
+        float row = floor(p.y + 0.5f);
+        float2 d = float2(p.x - 0.5f * fmod(abs(row), 2.0f), p.y - row);
+        d.x -= floor(d.x + 0.5f);
+        float2 v = d * 2.4f;
+        if (max(abs(v.x), abs(v.y)) >= 1.0f) return false;
+        uint2 i = uint2(clamp(float2(v.x + 1.0f, 1.0f - v.y) * 256.0f, 0.0f, 511.0f));
+        return tab[TAB_KARA_KIRI + i.y * 512u + i.x] > 0.0f;
+    }
+    return false;
+}
+
+inline int ori_mod(int a, int n) { int k = a % n; return k < 0 ? k + n : k; }
+
+// 浮きの端から bend の長さで、傾きが 0 から tanψ まで増える（Sadeghi らが繻子に合わせた傾きの並び 0, 18, 32, 32 度と同じ形）。
+// a は浮きの中心からの距離、l は浮きの長さの半分。戻り値は傾き、dp に中央からの深さを入れる
+inline float ori_bend(float a, float l, float bend, float tb, thread float& dp) {
+    bend = min(bend, l);
+    float q = clamp((l - abs(a)) / bend, 0.0f, 1.0f), S, I;
+    if (q >= 0.5f) { S = 1.125f * (1.0f - q); I = 0.5625f * (1.0f - q) * (1.0f - q); }
+    else if (q >= 0.33333333f) { float e = 0.5f - q; S = 0.5625f + 2.625f * e; I = 0.140625f + 0.5625f * e + 1.3125f * e * e; }
+    else { S = 1.0f; I = 0.2708333f + 0.33333333f - q; }
+    dp = bend * tb * I;
+    return a > 0.0f ? -tb * S : tb * S;
+}
+
+// p: x 経糸の並ぶ向き（緯糸に沿う）、y 経糸に沿う向き（m）
+inline OriPt ori_at(device const float* tab, thread const Ori& O, float2 p) {
+    OriPt r;
+    if (O.yure > 0.0f) {
+        // 糸の幅と通り道のゆらぎ（なめらかな場所のずれなので、糸の間にすき間はできない）
+        float2 g = p / O.w;
+        p += O.yure * 0.22f * O.w * float2(perlin_2d(g.x * 0.83f + 3.1f, p.y / (9.0f * O.w.x)), perlin_2d(p.x / (9.0f * O.w.y) - 1.7f, g.y * 0.79f));
+    }
+    float2 g = p / O.w, ci = floor(g), f = g - ci;
+    int i = int(ci.x), j = int(ci.y);
+    r.d = 0.0f;
+    if (O.n < 2) {                     // 並んだ経糸だけ（織らない）
+        r.kind = 0u; r.id = i; r.sa = 0.0f; r.a = p.y; r.c = 2.0f * f.x - 1.0f;
+        r.sc = -O.tr * r.c; r.d = 0.25f * O.w.x * O.tr * r.c * r.c;
+        return r;
+    }
+    bool pt = O.th > 0u && ori_pattern(tab, O.pat, (ci + 0.5f) * O.w / O.size, O.line);
+    bool weft = pt != O.back;          // 緯の面
+    int k = ori_mod(i * O.s - j, O.n);
+    float l;
+    bool warp = weft ? k == 0 : k != 0;
+    float pa = warp ? O.w.y : O.w.x;
+    if (weft == warp) { r.a = ((warp ? f.y : f.x) - 0.5f) * pa; l = 0.5f * pa; }   // 1 本だけ上に出た所
+    else {
+        int m = warp ? O.n - k : ori_mod(k * O.si, O.n);
+        r.a = (float(m) + (warp ? f.y : f.x) - 0.5f * float(O.n + 1)) * pa;
+        l = 0.5f * float(O.n - 1) * pa;
+    }
+    r.id = warp ? i : j;
+    r.c = 2.0f * (warp ? f.x : f.y) - 1.0f;
+    r.kind = warp ? 0u : pt && O.th > 1u ? O.th > 2u && !O.back ? 3u : 2u : 1u;
+    float dp, tr = O.tr, tb = O.tb;
+    if (r.kind == 3u) {
+        if (abs(r.c) > 0.88f) {        // 箔の糸のすき間から見える、地の緯糸
+            r.kind = 1u; r.sa = 0.0f; r.sc = 0.0f; r.d = 0.3f * O.w.y;
+            return r;
+        }
+        tr = 0.0f; tb *= 0.35f;        // 箔の糸は平たく、硬いので、あまり曲がらない
+    }
+    r.sa = ori_bend(r.a, l, 1.6f * pa, tb, dp);
+    r.sc = -tr * r.c;
+    r.d = dp + 0.25f * (warp ? O.w.x : O.w.y) * tr * r.c * r.c;
+    return r;
+}
+
+// 織り機のむら。p を打ち込みのむらの分だけずらし、mu に（織段, 筬筋, 筬の羽の中の場所 −1〜1, 節の太さ）、sl に節のふくらみの勾配を返す
+//   織段: 緯糸の打ち込みの強さと、糸巻き（管）を替えた所で、布を横切る帯が出る。機を止めた所には細い段が残る
+//   筬筋: 経糸は 4 本ずつ筬の羽の間を通るので、羽ごとの張りの違いが、布の端から端まで続く縦の筋になる
+//   節: 緯糸のところどころの、太くなった所（長さ 1〜3 cm）
+inline void ori_hata(thread float2& p, float2 w, float hata, float fushi, uint seed, thread float4& mu, thread float2& sl) {
+    mu = 0.0f; sl = 0.0f;
+    if (hata > 0.0f) {
+        float y = p.y, o = float(seed & 1023u) * 0.37f;
+        float g = y / 0.045f + 0.6f * perlin_2d(y * 11.0f, o), k = floor(g), f = g - k;
+        float4 r = hash4(hash_u(uint(int(k)) * 0x9e3779b9u ^ seed)), r1 = hash4(hash_u(uint(int(k) + 1) * 0x9e3779b9u ^ seed));
+        // 管の替わり目は 2 mm ほどでつながり、3 回に 1 回ほど、止めた所の細い段（幅 1 mm）が残る
+        float t = smoothstep(0.95f, 1.0f, f), e = (1.0f - f) * 0.045f / 0.0005f;
+        mu.x = mix(r.x, r1.x, t) * 1.6f - 0.8f + 1.1f * perlin_2d(y * 60.0f, o + 5.0f) + (r.y < 0.35f ? 1.8f * exp(-e * e) : 0.0f);
+        p.y += hata * (0.0016f * perlin_2d(y * 40.0f, o + 9.0f) + 0.0004f * perlin_2d(y * 170.0f, o + 2.0f));
+        float d = p.x / (4.0f * w.x), c = floor(d), h = hash4(hash_u(uint(int(c)) * 0x2c1b3c6du ^ seed ^ 0x77u)).x * 2.0f - 1.0f;
+        mu.y = 1.6f * h * h * h + 0.9f * perlin_2d(p.x * 140.0f, o + 3.0f);
+        mu.z = 2.0f * (d - c) - 1.0f;
+    }
+    if (fushi > 0.0f) {
+        const float2 cl = float2(0.035f, 0.0024f);
+        float2 q = p / cl, b = floor(q);
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            float2 ci = b + float2(x, y);
+            float4 r = hash4(hash_cell(ci, seed ^ 0x5151u)), r2 = hash4(hash_u(hash_cell(ci, seed ^ 0x5151u) ^ 0x5bd1e995u));
+            if (r.x >= 0.12f * fushi) continue;
+            // 緯糸 1 本の真ん中に置く。長さの向きは端で細くなり、幅は緯糸の 1.5 倍まで
+            float2 k0 = (ci + 0.2f + 0.6f * r.yz) * cl;
+            k0.y = (floor(k0.y / w.y) + 0.5f) * w.y;
+            float l = 0.005f + 0.011f * r2.x, sw = 0.75f * w.y, dx = (p.x - k0.x) / l, dy = (p.y - k0.y) / sw;
+            float a = (0.4f + 0.6f * r2.y) * exp(-dx * dx * dx * dx) * exp(-dy * dy);
+            if (a < 1e-3f) continue;
+            mu.w = max(mu.w, a);
+            sl.y += 0.55f * a * 2.0f * dy;        // ふくらみの勾配（幅の向き）
+            p.y -= 0.42f * a * dy * sw;           // 緯糸が太る分、まわりの糸を押しのける
+        }
+    }
+}
+
+// 織物の面: p は面の座標（m）、n は見ている側の法線、eu・ev は p の x・y の向き（ワールド。n に垂直）
+inline void ori_surface(thread Surf& sf, thread Hit& h, device const float* tab, device const GMaterial& m, float2 p, float3 wo, float3 n,
+                        float3 eu, float3 ev, uint seed, bool front) {
+    Ori O;
+    O.w = m.ita.xy; O.tb = m.ita.z; O.tr = m.ita.w;
+    O.n = int(m.ita2.x); O.s = int(m.ita2.y); O.th = uint(m.ita2.w); O.si = 1;
+    for (int k = 1; k < O.n; k++) if (ori_mod(k * O.s, O.n) == 1) O.si = k;
+    O.pat = uint(m.ita3.x); O.size = m.ita3.y; O.line = m.ita3.z; O.yure = m.ita3.w;
+    O.back = !front; O.seed = seed;
+    float4 mu;
+    float2 fl;
+    ori_hata(p, O.w, m.washi.x, m.washi.y, seed, mu, fl);
+    // 糸の高さの分だけ、見る向きに沿って奥の点へ進む（斜めから見ると、こちらを向いた面が広く、向こうを向いた面が狭く見える）
+    float2 V = float2(dot(wo, eu), dot(wo, ev)) / max(dot(wo, n), 0.12f);
+    OriPt r = ori_at(tab, O, p);
+    float H = O.tb * 0.605f * 1.6f * max(O.w.x, O.w.y) + 0.25f * O.tr * max(O.w.x, O.w.y);
+    if (H > 0.0f && dot(V, V) > 1e-4f) {
+        float d0 = 0.0f, dz = H / 8.0f;
+        for (int k = 0; k <= 8; k++) {
+            float d = dz * float(k);
+            r = ori_at(tab, O, p - V * d);
+            if (r.d <= d) break;
+            d0 = d;
+        }
+        float d1 = d0 + dz;
+        for (int k = 0; k < 3; k++) {
+            float d = 0.5f * (d0 + d1);
+            OriPt q = ori_at(tab, O, p - V * d);
+            if (q.d <= d) { d1 = d; r = q; } else d0 = d;
+        }
+    }
+    float3 A = r.kind == 0u ? ev : eu, C = r.kind == 0u ? eu : ev;
+    float4 rn = hash4(hash_u(uint(r.id) * 0x9e3779b9u ^ (r.kind == 0u ? 0x51f15e35u : 0x2c1b3c6du) ^ seed));
+    float sa = r.sa, sc = r.sc, yaw = 0.0f;
+    if (O.yure > 0.0f) {
+        // 布のゆるみ（数 mm〜数 cm のゆるい起伏）、糸ごとの張り、繊維のよじれ
+        float2 g = float2(perlin_2d(p.x * 70.0f, p.y * 45.0f + 8.0f), perlin_2d(p.x * 45.0f - 4.0f, p.y * 70.0f))
+                 + 0.7f * float2(perlin_2d(p.x * 260.0f, p.y * 210.0f + 2.0f), perlin_2d(p.x * 210.0f - 9.0f, p.y * 260.0f));
+        sa += O.yure * (0.015f * (r.kind == 0u ? g.y : g.x) + 0.04f * (rn.x - 0.5f));
+        sc += O.yure * 0.015f * (r.kind == 0u ? g.x : g.y);
+        yaw = O.yure * (0.07f * perlin_2d(r.c * 4.0f + 37.0f * rn.y, r.a * 900.0f + 91.0f * rn.z) + 0.05f * (rn.w - 0.5f));
+    }
+    // 織り機のむら: 織段は経糸の沈みの深さと緯糸の傾き・濃さ、筬筋は経糸の張りと寄り方を変える
+    float tone = 1.0f;
+    if (m.washi.x > 0.0f) {
+        float M = m.washi.x;
+        sa *= max(1.0f + M * (0.22f * mu.x + (r.kind == 0u ? 0.22f * mu.y : 0.0f)), 0.2f);
+        if (r.kind == 0u) { sa += 0.030f * M * mu.x; sc += M * (0.045f * mu.y - 0.05f * mu.z); tone += M * 0.05f * mu.y; }
+        else { sc += 0.030f * M * mu.x; tone += M * 0.07f * mu.x; }
+    }
+    if (mu.w > 0.0f) {
+        if (r.kind == 0u) sa -= fl.y; else sc -= fl.y;
+        if (r.kind != 0u) tone += 0.12f * mu.w;
+    }
+    // まわりの糸が空を隠す高さ（見えている点から、糸の前後と左右へ、糸の間隔の何倍かずつ離れた所の深さとの差）
+    float4 hz = 0.0f;
+    if (r.kind != 3u && O.n > 1 && H > 0.0f) {
+        float2 q0 = p - V * r.d, ax = r.kind == 0u ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f), cx = ax.yx;
+        if (dot(cross(n, A), C) < 0.0f) cx = -cx;
+        float pa = dot(abs(ax), O.w), pc = dot(abs(cx), O.w);
+        const float st[4] = {0.3f, 0.7f, 1.3f, 2.2f};
+        for (int k = 0; k < 4; k++) {
+            float ta = st[k] * pa, tc = st[k] * pc;
+            hz = max(hz, float4(float2(r.d - ori_at(tab, O, q0 + ax * ta).d, r.d - ori_at(tab, O, q0 - ax * ta).d) / ta,
+                                float2(r.d - ori_at(tab, O, q0 + cx * tc).d, r.d - ori_at(tab, O, q0 - cx * tc).d) / tc));
+        }
+    }
+    float4 gp = m.igusa;
+    sf.flags &= ~(SF_RADEN | SF_GLOSSY_ANISO);
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
+    sf.aniso = 0.0f; sf.aniso_rot = 0.0f; sf.film_t = 0.0f; sf.film_ior = 0.0f; sf.T = 0.0f;
+    if (r.kind == 3u) {
+        // 箔の糸: 和紙に漆で箔を貼って細く切ったもの。1 本ごとに、ゆるくねじれる
+        float tw = gp.w * (2.0f * rn.x - 1.0f + 1.4f * perlin_2d(p.x * 130.0f + 53.0f * rn.y, 31.0f * rn.z));
+        float tl = 0.5f * gp.w * perlin_2d(p.x * 420.0f + 17.0f * rn.w, 11.0f * rn.y + 3.0f);
+        uint metal = O.th - 3u;
+        haku_metal(sf, metal, gp.z);
+        sf.flags |= metal << SF_HAKU_SHIFT;
+        float3 nn = normalize(n - A * (sa + tl) - C * (sc + tw));
+        if (dot(nn, wo) < 0.02f) nn = n;
+        h.ns = front ? nn : -nn;
+        return;
+    }
+    if (r.kind == 1u) { if (m.kara.x >= 0.0f) sf.base = m.kara.xyz; }
+    else if (r.kind == 2u) sf.base = m.kara2.xyz;
+    if (O.yure > 0.0f) sf.base *= 1.0f + O.yure * (0.16f * (rn.y - 0.5f) + 0.07f * perlin_2d(r.c * 5.0f + 29.0f * rn.z, r.a * 1300.0f));
+    sf.base *= max(tone, 0.2f);
+    float3 nn = normalize(n - A * sa - C * sc);
+    float3 T = normalize(A + n * sa);
+    if (dot(nn, wo) < 0.02f) { nn = n; T = A; }
+    T = normalize(T + yaw * cross(nn, T));
+    sf.T = T;
+    h.ns = front ? nn : -nn;
+    sf.coat_ior = gp.x; sf.film_ior = gp.y;
+    sf.coat_alpha = ori_pack(hz.xy); sf.sheen_r = ori_pack(hz.zw);
+    sf.flags |= SF_IGUSA | SF_ORI;
+}
+
 // 面を評価する。和紙（段階 33）なら、繊維のむらで透過と反射の割合を場所ごとに変える（厚い所ほど透過が減って
 // 反射が増え、反射と透過の和は変えない）。まっすぐ抜ける割合も厚さの分だけ減らす（d^m）
 template <bool Inst, typename TR>
@@ -3711,7 +4090,44 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             tsuchi_surface(sf, h, p, normalize(obj_dir(O, eu)), normalize(obj_dir(O, ev)), m.ita, m.ita2);
         }
     }
-    if (FC_YU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 5.5f) {
+    if (FC_ORI && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 6.5f) {
+        device const GMaterial& m = s.mats[h.leaf];
+        device const GInstance& I = s.insts[h.inst];
+        device const GMesh& M = s.meshes[I.info.x];
+        device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
+        bool front = dot(wo, h.ng) >= 0.0f;
+        float3 n = front ? h.ns : -h.ns, eu = 0.0f, ev = 0.0f;
+        if (dot(n, wo) <= 0.0f) n = front ? h.ng : -h.ng;
+        float2 p = 0.0f;
+        uint dir = uint(m.kara.w) & 3u;
+        bool uv = m.kara.w > 3.5f;
+        if (uv) {
+            // UV の向き: 三角形の辺から dP/du・dP/dv を求める（曲がった布でも、糸が布に沿って曲がる）
+            uint t = 3u * h.tri;
+            float2 d1 = M.uv[t + 1u] - M.uv[t], d2 = M.uv[t + 2u] - M.uv[t];
+            float3 e1 = xf_dir<Inst>(I, float3(M.pos[t + 1u]) - float3(M.pos[t])), e2 = xf_dir<Inst>(I, float3(M.pos[t + 2u]) - float3(M.pos[t]));
+            float det = d1.x * d2.y - d2.x * d1.y;
+            if (abs(det) > 1e-20f) {
+                det = det > 0.0f ? 1.0f : -1.0f;
+                eu = (e1 * d2.y - e2 * d1.y) * det;
+                ev = (e2 * d1.x - e1 * d2.x) * det;
+                p = h.uv * m.kara2.w;
+                if (dir == 0u) { p = p.yx; float3 e = eu; eu = ev; ev = e; }
+            } else uv = false;
+        }
+        if (!uv) {
+            float3 q = obj_point(O, h.p), an = abs(obj_normal(O, h.ng));
+            uint nax = an.x >= an.y && an.x >= an.z ? 0u : an.y >= an.z ? 1u : 2u;
+            uint tax = dir == nax ? (nax + 2u) % 3u : dir, uax = 3u - tax - nax;
+            float3 a = 0.0f, b = 0.0f;
+            a[uax] = 1.0f; b[tax] = 1.0f;
+            eu = obj_dir(O, a); ev = obj_dir(O, b);
+            p = float2(q[uax], q[tax]);
+        }
+        ev = normalize(ev - n * dot(n, ev));
+        eu = normalize(eu - n * dot(n, eu) - ev * dot(ev, eu));
+        ori_surface(sf, h, s.bsdf_tab, m, p, wo, n, eu, ev, hash_u(as_type<uint>(O.gmul.w)), front);
+    } else if (FC_YU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 5.5f) {
         device const GMaterial& m = s.mats[h.leaf];
         device const GInstance& I = s.insts[h.inst];
         device const GMesh& M = s.meshes[I.info.x];
