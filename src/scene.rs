@@ -227,11 +227,13 @@ pub struct Igusa {
     pub depth: f32,
     /// 莖ごとの色のばらつき（0 = なし）
     pub var: f32,
+    /// 織りのゆらぎ（段階 48。0 で、まっすぐな莖とまっすぐな目）
+    pub yure: f32,
 }
 
 impl Default for Igusa {
     fn default() -> Self {
-        Igusa { dir: 1, diameter: 0.0013, me: 0.015, depth: 0.5, var: 0.2 }
+        Igusa { dir: 1, diameter: 0.0013, me: 0.015, depth: 0.5, var: 0.2, yure: 1.0 }
     }
 }
 
@@ -3712,6 +3714,7 @@ fn read_igusa(ma: &View) -> Option<Igusa> {
             Some("igusa_me") => w.me = v as f32,
             Some("igusa_depth") => w.depth = v as f32,
             Some("igusa_var") => w.var = v as f32,
+            Some("igusa_yure") => w.yure = v as f32,
             _ => {}
         }
     }
@@ -3719,6 +3722,7 @@ fn read_igusa(ma: &View) -> Option<Igusa> {
     w.me = w.me.max(1e-4);
     w.depth = w.depth.clamp(0.0, 1.0);
     w.var = w.var.clamp(0.0, 1.0);
+    w.yure = w.yure.clamp(0.0, 3.0);
     on.then_some(w)
 }
 

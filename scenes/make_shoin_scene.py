@@ -123,10 +123,11 @@ def washi(name, refl=(0.99, 0.98, 0.95), trans=(1.0, 0.98, 0.92), fac=0.42):
 def tatami(name):
     """畳: 長い辺が x で、い草の莖は短い辺（y）の向きに並ぶ。
     い草（段階 34）: 莖の表面は少し艶のある Principled（ラフネス 0.35）で、莖の太さ 1.3 mm・目の幅 1.5 cm。
+    段階 48 で、目ごとに見える莖が入れ替わる織りと、莖と目のゆらぎを足した。
     noigusa: 段階 33 までの、い草の目（Wave の縞）で色を少し変えたラフネス 0.55 の Principled"""
     if use_igusa:
         m = principled(name, (0.52, 0.47, 0.28), 0.35)
-        blendrt(m, use_igusa=True, igusa_dir=1, igusa_diameter=0.0013, igusa_me=0.015, igusa_depth=0.5, igusa_var=0.2)
+        blendrt(m, use_igusa=True, igusa_dir=1, igusa_diameter=0.0013, igusa_me=0.015, igusa_depth=0.5, igusa_var=0.2, igusa_yure=1.0)
         return m
     m = principled(name, (0.52, 0.47, 0.28), 0.55)
     nt = m.node_tree

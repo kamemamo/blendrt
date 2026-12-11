@@ -349,6 +349,14 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         description="莖ごとの明るさと緑みのばらつき（と莖の向きのわずかなゆがみ）。0 でなし",
         default=0.2, min=0.0, max=1.0,
     )
+    igusa_yure: FloatProperty(
+        name="織りのゆらぎ",
+        description="目ごとに見える莖が入れ替わる織りと、莖の束の曲がり・目の線の乱れ。0 で、まっすぐな莖とまっすぐな目",
+        default=1.0,
+        min=0.0,
+        max=3.0,
+        soft_max=2.0,
+    )
 
     use_karakami: BoolProperty(
         name="唐紙",
@@ -1512,6 +1520,7 @@ class MATERIAL_PT_blendrt_igusa(BlendrtPanel, bpy.types.Panel):
         layout.prop(b, "igusa_me")
         layout.prop(b, "igusa_depth")
         layout.prop(b, "igusa_var")
+        layout.prop(b, "igusa_yure")
         layout.label(text="拡散と誘電体のスペキュラーだけを使います（金属・ガラス・コート・シーンは使わない）", icon="INFO")
 
 

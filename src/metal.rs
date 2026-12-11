@@ -3418,6 +3418,10 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
     }
     // 唐紙（段階 38）: 拡散透過・透過・サブサーフェス・コートのない、不透明な BSDF だけ（薄膜の場所に値を入れるので、薄膜は使わない）
     let (mut kara, mut kara2) = ([0.0f32; 4], [0.0f32; 4]);
+    // い草の織りのゆらぎ（段階 48）。唐紙とは一緒に使わないので、その場所に入れる
+    if bsdf_flags & BSDF_IGUSA != 0 {
+        kara[0] = m.igusa.map_or(0.0, |g| g.yure);
+    }
     if let Some(k) = m.karakami.filter(|_| karakami_ok(m)) {
         bsdf_flags |= BSDF_KARAKAMI;
         flags |= 4;

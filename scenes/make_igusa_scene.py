@@ -116,7 +116,7 @@ if shape in ("bsdf", "flat"):
     me.from_pydata(verts, [], faces)
 if shape == "bsdf":
     m["blendrt"] = {"use_igusa": 1, "igusa_dir": 1, "igusa_diameter": 2 * R, "igusa_me": 0.015,
-                    "igusa_depth": 0.0, "igusa_var": 0.0}
+                    "igusa_depth": 0.0, "igusa_var": 0.0, "igusa_yure": 0.0}
 elif shape == "geo":
     # 半径 R の円柱を、軸を y にして x の向きに 2R おきに並べる（なめらかな法線、64 角形）
     K = int(opt.get("seg", 64))

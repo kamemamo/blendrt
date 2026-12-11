@@ -3388,6 +3388,43 @@ inline void uru_surface(thread Surf& sf, thread Hit& h, float2 p, uint seed, flo
     uru_grain(sf, h, metal, bz, bs, eu, ev);
 }
 
+// --- 畳表の織り（段階 48） ---
+// 畳表は、い草を緯にして、経糸が隠れるまで詰めた平織りの仲間。ある目で上に出る草は、次の目では下へ潜り、間の草が代わりに上へ出る。
+// p = (莖の並ぶ向き, 莖に沿った向き)（m）、gp は GMaterial.igusa、y はゆらぎの大きさ。莖の軸の傾き（tilt は面から、yaw は面の中）を返す
+inline float igusa_mean(float2 p, float y, float sd) {
+    // 莖の束の蛇行（m）: 20 cm ほどのゆるい曲がりと、3 cm ほどの細かいよれ
+    return y * (0.0034f * perlin_3d(p.x * 7.0f, p.y * 5.0f, sd) + 0.0006f * perlin_3d(p.x * 60.0f, p.y * 32.0f, sd + 7.3f));
+}
+inline void igusa_weave(thread Surf& sf, float2 p, float4 gp, float y, uint seed, thread float& tilt, thread float& yaw) {
+    float sd = 0.37f * float(seed & 1023u);
+    const float e = 0.002f;
+    float m0 = igusa_mean(p, y, sd), bend = (igusa_mean(p + float2(0.0f, e), y, sd) - m0) / e;
+    float a = (p.x - m0) / gp.x;
+    // 経糸の線の曲がりと、目ごとの幅のちがい
+    float v = p.y - y * (0.0030f * perlin_3d(p.x * 4.0f, p.y * 9.0f, sd + 3.1f) + 0.0005f * perlin_3d(p.x * 38.0f, p.y * 70.0f, sd + 5.9f));
+    // 目の境は、両側の莖が半本ずつずれて噛み合うので、ぎざぎざになる
+    float g = round(v / gp.y);
+    float odd = float(int(g) & 1);                       // 境の上の側（目 g）の、莖の半本のずれ。下の側は 1 − odd
+    float edge = g * gp.y - gp.x * (min(y, 1.0f) * 0.45f * cos(2.0f * PI * (a - 0.5f - 0.5f * odd)) + y * 1.1f * perlin_2d(a * 0.83f + sd, g * 13.7f));
+    int j = int(v < edge ? g - 1.0f : g);
+    float par = float(j & 1);
+    int i = int(floor(a - 0.5f * par));
+    uint h1 = hash_u(uint(2 * i + (j & 1)) * 0x9e3779b9u + seed), h2 = hash_u(h1 ^ uint(j) * 0x85ebca6bu);
+    float4 r = hash4(h1), k = hash4(h2);
+    // 莖ごとの明るさと緑みは、根元から先へ少しずつ変わる。ときどき茶色く枯れた莖が混じる
+    float along = perlin_2d(p.y * 9.0f + 91.0f * r.z, 57.0f * r.w);
+    sf.base *= (1.0f + gp.w * (0.38f * (2.0f * r.x - 1.0f) + 0.6f * along + 0.08f * (2.0f * k.x - 1.0f)))
+        * float3(1.0f, 1.0f + 0.25f * gp.w * (2.0f * r.y - 1.0f + along), 1.0f);
+    if (r.w < 0.02f) sf.base *= mix(float3(1.0f), float3(0.84f, 0.72f, 0.58f), min(2.5f * gp.w, 1.0f));
+    // 境のきわでは、莖が隣の目の莖の下へ潜って陰になる（形は動かさないので、色を暗くして代える）
+    float w = max(1.0f - abs(v - edge) / ((0.6f + 0.9f * k.x) * gp.x), 0.0f);
+    sf.base *= 1.0f - min(gp.z, 0.5f) * min(y, 1.0f) * (0.2f + 1.0f * k.y) * w * w;
+    float x = (v - edge) / (0.15f * gp.y);
+    tilt = gp.z * (0.8f + 0.4f * k.y) * 0.6f * x * exp(0.5f * (1.0f - x * x)) + 0.05f * y * (k.z - 0.5f);
+    // 面の中の向き: 束の曲がりと、目ごとの莖の 1 本ずつのずれ
+    yaw = bend + 0.15f * gp.w * (2.0f * r.z - 1.0f) + 0.10f * y * (k.w - 0.5f);
+}
+
 // --- 釉薬（段階 47） ---
 inline float yu_noise(float3 p) { return 2.4f * (0.85f * perlin_3d(p.x, p.y, p.z) + 0.5f * perlin_3d(p.x * 2.7f + 3.1f, p.y * 2.7f - 1.7f, p.z * 2.7f + 5.3f)); }
 // 釉際の高さ（オブジェクトの Z）
@@ -3593,18 +3630,23 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
             sf.flags &= ~SF_IGUSA;   // 莖が面に立つ向き: ふつうの BSDF にする
         } else {
             uint uax = 3u - tax - nax;
-            int si = int(floor(q[uax] / gp.x));
-            uint hs = hash_u(uint(si) * 0x9e3779b9u + 0x7f4a7c15u);
-            uint hs2 = hash_u(hs);
-            float r1 = float(hs & 0xffffu) * (1.0f / 65536.0f), r2 = float(hs >> 16) * (1.0f / 65536.0f);
-            float r3 = float(hs2 & 0xffffu) * (1.0f / 65536.0f);
-            // 莖ごとの明るさと緑み
-            sf.base *= (1.0f + 0.5f * gp.w * (2.0f * r1 - 1.0f)) * float3(1.0f, 1.0f + 0.25f * gp.w * (2.0f * r2 - 1.0f), 1.0f);
-            // 目: 経糸の線（v が目の幅の整数倍）のところで莖が沈む（幅が目の 0.12 倍のガウスの形のくぼみの勾配で傾く）
-            float v = q[tax];
-            float x = (v - gp.y * round(v / gp.y)) / (0.12f * gp.y);
-            float tilt = gp.z * 0.6f * x * exp(0.5f * (1.0f - x * x));
-            float yaw = 0.15f * gp.w * (2.0f * r3 - 1.0f);   // 莖の向きのゆがみ（色のばらつき 0.2 で ±1.7°）
+            float tilt, yaw, yure = s.mats[h.leaf].kara.x;
+            if (yure > 0.0f) {
+                igusa_weave(sf, float2(q[uax], q[tax]), gp, yure, hash_u(as_type<uint>(O.gmul.w)), tilt, yaw);
+            } else {
+                int si = int(floor(q[uax] / gp.x));
+                uint hs = hash_u(uint(si) * 0x9e3779b9u + 0x7f4a7c15u);
+                uint hs2 = hash_u(hs);
+                float r1 = float(hs & 0xffffu) * (1.0f / 65536.0f), r2 = float(hs >> 16) * (1.0f / 65536.0f);
+                float r3 = float(hs2 & 0xffffu) * (1.0f / 65536.0f);
+                // 莖ごとの明るさと緑み
+                sf.base *= (1.0f + 0.5f * gp.w * (2.0f * r1 - 1.0f)) * float3(1.0f, 1.0f + 0.25f * gp.w * (2.0f * r2 - 1.0f), 1.0f);
+                // 目: 経糸の線（v が目の幅の整数倍）のところで莖が沈む（幅が目の 0.12 倍のガウスの形のくぼみの勾配で傾く）
+                float v = q[tax];
+                float x = (v - gp.y * round(v / gp.y)) / (0.12f * gp.y);
+                tilt = gp.z * 0.6f * x * exp(0.5f * (1.0f - x * x));
+                yaw = 0.15f * gp.w * (2.0f * r3 - 1.0f);   // 莖の向きのゆがみ（色のばらつき 0.2 で ±1.7°）
+            }
             float3 et = 0.0f, eu = 0.0f, en = 0.0f;
             et[tax] = 1.0f; eu[uax] = 1.0f; en[nax] = on[nax] >= 0.0f ? 1.0f : -1.0f;
             sf.T = normalize(obj_dir(O, et * cos(tilt) + en * sin(tilt) + eu * yaw));
