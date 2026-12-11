@@ -1308,7 +1308,6 @@ if shokudai:
     co.location = (2.70, 2.95, 0.80)
     look = Vector((0.70, 2.16, 0.735))
     sc.render.fps, sc.frame_start, sc.frame_end = 24, 1, 96
-    blendrt(sc, use_guide=True)
 if amaagari:
     # 庭に立って、飛石の先の広縁と障子を見る
     cam.lens = 27.0

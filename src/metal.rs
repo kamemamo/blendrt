@@ -102,7 +102,7 @@ struct Uniforms {
     /// x センサーの反射率（段階 24）
     gh2: [f32; 4],
     /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
-    /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）
+    /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）, w 1 回の呼び出しで続けて描くサンプルの数（段階 52）
     tl: [u32; 4],
     /// 月夜の空（段階 37）: Night::uniform
     night: [[f32; 4]; 8],
@@ -378,13 +378,17 @@ type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 /// 向きの学習（段階 43）: 升目の表の大きさ（2 の累乗）と、升目 1 つの数の個数（シェーダーの GD_STRIDE）
 const GUIDE_SLOTS: usize = 1 << 16;
-const GUIDE_STRIDE: usize = 260;
+const GUIDE_STRIDE: usize = 272;
 /// 升目の大きさ ÷ カメラからの距離（この大きさ以下の 2 の累乗にする）
 const GUIDE_CELL: f32 = 0.08;
 /// 打ち切りの強さ（大きいほどパスを長く残す）。書院の 5 場面で、誤差 × 時間が小さかった値
 const GUIDE_ROULETTE: f32 = 1.5;
 /// 学習を続けるサンプルの数（2 の累乗）
 const GUIDE_TRAIN: u32 = 1024;
+/// 初めにすべてのパスで学習するサンプルの数。そのあとは、書き込みの時間を減らすため 4 回に 1 回の呼び出しだけで学習する（段階 52）
+const GUIDE_WARMUP: u32 = 64;
+/// 光源を調べる確率の強さ（段階 52）: 小さいほど、絵に効かない光源を多く飛ばす。これより小さいとノイズが増えて割に合わない
+const GUIDE_NEE: f32 = 4.0;
 /// 選ぶ表を作るカーネル（guide_build）の番号
 const GUIDE_MODE: usize = 13;
 
@@ -1001,7 +1005,12 @@ impl Renderer {
         // --- シェーダー ---
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
-        opts.setMathMode(if std::env::var("BLENDRT_FASTMATH").is_ok() { MTLMathMode::Fast } else { MTLMathMode::Safe });
+        // Relaxed（段階 52）: 式の並べ替えを許す。無限大と NaN の扱いは Safe と同じ。どの場面も 2〜3 割速い
+        opts.setMathMode(match std::env::var("BLENDRT_FASTMATH").as_deref() {
+            Ok("0") => MTLMathMode::Safe,
+            Ok(_) => MTLMathMode::Fast,
+            Err(_) => MTLMathMode::Relaxed,
+        });
         let lib = device
             .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL)), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
@@ -1557,7 +1566,12 @@ impl Renderer {
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
-        u.gd = [fx.guide.clamp(0.0, 0.95), GUIDE_CELL, GUIDE_ROULETTE, 0.0];
+        // 向きの学習の割合が負なら「自動」（段階 52）: 光が小さな所から何度も跳ねて届く、障子（透ける面）か炎のある場面だけで使う
+        let guide_on = fx.guide >= 0.0 || glights.iter().any(|l| l.pos[3] == 4.0) || {
+            let tl = translucent_mats(&gmats);
+            slots.iter().any(|&k| tl.get(k as usize).copied().unwrap_or(false))
+        };
+        u.gd = [if guide_on { fx.guide.abs().min(0.95) } else { 0.0 }, GUIDE_CELL, GUIDE_ROULETTE, GUIDE_NEE];
         u.gd_i = [GUIDE_SLOTS as u32 - 1, 0, 0, 0];
         u.tl[1] = fx.spectral as u32;
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
@@ -2416,9 +2430,18 @@ impl Renderer {
                     enc.setBuffer_offset_atIndex(Some(src), 0, 14);
                 }
             }
-            for k in 0..n {
+            let mut k = 0;
+            while k < n {
                 let mut u = self.uniforms;
                 u.dims[2] = base + s + k;
+                // 1 回の呼び出しで続けて描くサンプルの数（段階 52。パスが終わった席で、すぐ次のサンプルを始める）。光子は
+                // サンプルごとに飛ばし直すので 1 つずつ、向きの学習は表を作り直す所で区切る
+                let mut m = if ph_pipes.is_some() { 1 } else { n - k };
+                if gd_pipe.is_some() && u.dims[2] < GUIDE_TRAIN {
+                    m = m.min((u.dims[2] + 1).next_power_of_two() - u.dims[2]);
+                }
+                u.tl[3] = m;
+                k += m;
                 if let Some(gp) = &gd_pipe {
                     // 最初に表を空にし、サンプルの数が 2 の累乗になるたびに、積んだ分から選ぶ表を作り直す
                     let i = u.dims[2];
@@ -2432,7 +2455,8 @@ impl Renderer {
                         );
                         enc.setComputePipelineState(&pipeline);
                     }
-                    u.gd_i = [GUIDE_SLOTS as u32 - 1, (i < GUIDE_TRAIN) as u32, (i > 0) as u32, 0];
+                    let learn = i < GUIDE_WARMUP || (i < GUIDE_TRAIN && i / CHUNK % 4 == 0);
+                    u.gd_i = [GUIDE_SLOTS as u32 - 1, learn as u32, (i > 0) as u32, 0];
                 }
                 if let (Some((pp, cp)), Some(ph), Some((_, _, mask))) = (&ph_pipes, &self.photon, &ph_map) {
                     let r2 = ph.r0_2 * ph.shrink[u.dims[2] as usize];
@@ -2463,10 +2487,15 @@ impl Renderer {
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
                 if let Some(gp) = &gh_pipe {
                     enc.setComputePipelineState(gp);
-                    enc.dispatchThreads_threadsPerThreadgroup(
-                        MTLSize { width: u.gh_i[0] as usize, height: 1, depth: 1 },
-                        MTLSize { width: 64, height: 1, depth: 1 },
-                    );
+                    for j in 0..m {
+                        let mut u = u;
+                        u.dims[2] += j;
+                        unsafe { enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0) };
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            MTLSize { width: u.gh_i[0] as usize, height: 1, depth: 1 },
+                            MTLSize { width: 64, height: 1, depth: 1 },
+                        );
+                    }
                     enc.setComputePipelineState(&pipeline);
                 }
             }
@@ -3289,15 +3318,17 @@ struct TlCells {
 const TL_CELL: f32 = 0.12;
 const TL_MAX_CELLS: usize = 1 << 16;
 
+/// マテリアルごとに、Translucent BSDF か拡散透過を持つか（葉も見る）
+fn translucent_mats(gmats: &[GMaterial]) -> Vec<bool> {
+    let is_tl = |g: &GMaterial| g.tex1[3] & 4 != 0 && (g.aniso[2] as u32) & (BSDF_TRANSLUCENT | BSDF_DTRANS) != 0;
+    gmats.iter().map(|m| is_tl(m) || (0..m.mix[1]).any(|i| gmats.get((m.mix[0] + i) as usize).is_some_and(is_tl))).collect()
+}
+
 /// Translucent BSDF を持つマテリアル（葉も見る）の三角形を、1 辺を n 等分した n² 個の小さな三角形（セル）に分け、
 /// 面積に比例した確率で選ぶ表を作る。シェーダーは、部屋の中の点からこのセルの上の点を選び、そこから空・太陽へ
 /// もう 1 本影の光線を飛ばす（障子越しの光を、BSDF でたまたま障子に当たるのを待たずに数える）
 fn translucent_cells(ginsts: &mut [GInstance], gpu: &[GpuMesh], slots: &[u32], gmats: &[GMaterial]) -> TlCells {
-    let is_tl = |g: &GMaterial| g.tex1[3] & 4 != 0 && (g.aniso[2] as u32) & (BSDF_TRANSLUCENT | BSDF_DTRANS) != 0;
-    let mat_tl: Vec<bool> = gmats
-        .iter()
-        .map(|m| is_tl(m) || (0..m.mix[1]).any(|i| gmats.get((m.mix[0] + i) as usize).is_some_and(is_tl)))
-        .collect();
+    let mat_tl = translucent_mats(gmats);
     let mut cells: Vec<[[f32; 4]; 3]> = Vec::new();
     let mut tri: Vec<[u32; 2]> = Vec::new();
     let mut areas: Vec<f64> = Vec::new();

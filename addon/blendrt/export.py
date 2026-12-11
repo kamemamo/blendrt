@@ -423,6 +423,13 @@ def set_settings(sc, scene, width, height, samples):
         sc.set_light_fx(**light_fx_settings(scene))
 
 
+def guide_setting(b):
+    """光の来る向きの学習で、学習した向きを選ぶ確率（0 = 使わない、負 = 自動。段階 52）"""
+    if b.guide_mode == "OFF":
+        return 0.0
+    return -b.guide if b.guide_mode == "AUTO" else b.guide
+
+
 def light_fx_settings(scene):
     """描画の中でかける blendrt 独自の光の設定（Scene.set_light_fx の引数）"""
     b = scene.blendrt
@@ -440,7 +447,7 @@ def light_fx_settings(scene):
         night_eye=b.night_eye if b.use_night_eye else 0.0,
         night_blue=b.night_blue,
         night_blur=b.night_blur,
-        guide=b.guide if b.use_guide else 0.0,   # 光の来る向きの学習（段階 43）
+        guide=guide_setting(b),   # 光の来る向きの学習（段階 43）
         time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋・炎のゆらぎ
         frame_len=scene.render.fps_base / scene.render.fps,
     )

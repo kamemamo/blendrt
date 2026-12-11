@@ -175,10 +175,15 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         default=0.1, min=0.0, max=0.5, subtype="FACTOR")
 
     # ---- 光の来る向きの学習（段階 43） ----
-    use_guide: BoolProperty(
-        name="光の来る向きの学習", description="描きながら、場所ごとに光の来る向きと強さを覚え、明るい所へ届く光線を多く飛ばす。"
-        "障子の奥や行灯の夜など、光が小さな所からしか来ない暗い室内で、同じ時間のノイズが減る。明るさは変わらない",
-        default=False)
+    guide_mode: EnumProperty(
+        name="使い方", description="描きながら、場所ごとに光の来る向きと強さ、届く光源を覚え、明るい所へ届く光線を多く飛ばす。"
+        "障子の奥や行灯の夜など、光が小さな所からしか来ない室内で、同じ時間のノイズが減る。明るさは変わらない",
+        items=[
+            ("AUTO", "自動", "障子のような透ける面か、炎のある場面で使う"),
+            ("ON", "使う", "いつも使う"),
+            ("OFF", "使わない", "いつも使わない"),
+        ],
+        default="AUTO")
     guide: FloatProperty(
         name="学習した向きの割合", description="拡散の面で、次の向きを覚えた分布から選ぶ確率。残りは素材の反射のしかたから選ぶ",
         default=0.75, min=0.05, max=0.9, subtype="FACTOR")
@@ -2386,11 +2391,13 @@ class RENDER_PT_blendrt_caustics(BlendrtFxSubPanel, bpy.types.Panel):
 class RENDER_PT_blendrt_guide(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "光の来る向きの学習（Utsuroi）"
     bl_parent_id = "RENDER_PT_blendrt_sampling"
-    toggle = "use_guide"
 
     def draw_props(self, col, b):
-        col.prop(b, "guide")
-        col.label(text="光が小さな所からしか来ない、暗い室内で使います", icon="INFO")
+        col.prop(b, "guide_mode")
+        sub = col.column()
+        sub.active = b.guide_mode != "OFF"
+        sub.prop(b, "guide")
+        col.label(text="自動では、障子や炎のある場面で使います", icon="INFO")
 
 
 class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):

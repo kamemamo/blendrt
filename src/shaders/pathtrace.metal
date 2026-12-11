@@ -109,10 +109,10 @@ struct Uniforms {
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     float4 gh2;          // x センサーの反射率（0 = センサーで反射するゴーストを描かない。段階 24）
     uint4  tl;           // 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
-                         // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）, bit2 曲がった炎がある（段階 44）
+                         // z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）, bit2 曲がった炎がある（段階 44）, w 1 回の呼び出しで続けて描くサンプルの数（段階 52）
     float4 night[8];     // 月夜の空（段階 37）: night.rs の Night::uniform
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
-    float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ
+    float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ, w 光源を調べる確率の強さ（段階 52）
     uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
 };
 
@@ -6177,6 +6177,39 @@ inline Surf white_diffuse() {
     return o;
 }
 
+// white_diffuse だけの面の BsdfCtx（SSS の出口）。bsdf_setup に white_diffuse を渡し、拡散の重みと確率を 1 にしたものと同じ。
+// 本体に bsdf_setup を 2 つ埋め込むと、Metal のコンパイラが誤ったコードを作ることがある（段階 52、9 章）
+inline BsdfCtx bsdf_setup_white(float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab) {
+    BsdfCtx c = {};
+    c.tab = tab;
+    bool front = dot(wo, ng_front) >= 0.0f;
+    c.ng = front ? ng_front : -ng_front;
+    float3 n = front ? ns : -ns;
+    c.nd = n;
+    n = ensure_valid_reflection(c.ng, wo, n);
+    if (dot(n, wo) <= 1e-4f) n = c.ng;
+    c.n = n;
+    c.nsm = front ? nsm : -nsm;
+    c.bumped = any(c.n != c.nsm);
+    c.bumped_d = any(c.nd != c.nsm);
+    c.bump_a2 = -1.0f;
+    if (c.bumped_d) {
+        float cd = abs(dot(c.nsm, c.nd));
+        if (cd < 1.0f) c.bump_a2 = saturate(0.125f * (1.0f / (cd * cd) - 1.0f));
+    }
+    c.n_out = dot(ns, ng_front) < 0.0f ? -ns : ns;
+    make_frame(c.n, c.t, c.b);
+    make_frame(c.n_out, c.tg, c.bg);
+    c.ax = c.ay = c.rough = 1.0f;
+    c.eta = 1.5f;
+    c.eta_spec = 1.0f;
+    c.on_a = INV_PI;
+    c.term_f = 1.0f;
+    c.w[L_DIFFUSE] = 1.0f;
+    c.p[L_DIFFUSE] = 1.0f;
+    return c;
+}
+
 // 肌: 半径を IOR とアルベドで直す（双極子の式を二分法で解く）
 inline float dipole_rd(float ap, float fa) {
     float s = sqrt(3.0f * (1.0f - ap));
@@ -6796,8 +6829,11 @@ inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device c
 // その向きへ進んだパスが持ち帰った光（BSDF・余弦・MIS の重みを含む）の 2 乗を積み、平方根に比例した確率で次の向きを選ぶ
 constant uint GD_N = 16u;
 constant uint GD_B = GD_N * GD_N;
-constant uint GD_STRIDE = GD_B + 4u;   // 積む表: [枠 256][向きの数][着いた数][光の和][光の 2 乗の和]、選ぶ表: [確からしさ][累積 256][光の平均][2 乗平均の平方根]
+constant uint GD_L = GD_B + 4u;        // 光源の調べ方ごとの値の始まり（段階 52）: 0 環境, 1 障子越し, 2 発光面かライトツリー, 3〜10 ライト
+constant uint GD_LN = 12u;
+constant uint GD_STRIDE = GD_L + GD_LN;   // 積む表: [枠 256][向きの数][着いた数][光の和][光の 2 乗の和]、選ぶ表: [確からしさ][累積 256][光の平均][2 乗平均の平方根]
 constant uint GD_NONE = 0xffffffffu;
+constant float GD_QMIN = 0.1f;          // 光源を調べる確率の下限（段階 52）
 
 // 反射した点の覚え書き: 升目・選んだ向きの枠（GD_NONE = 向きは選ばなかった）・面に着いたときの重みとそれまでの光（打ち切り用）・
 // 向きを選ぶ前の重みとそれまでの光・選んだ pdf
@@ -6881,6 +6917,19 @@ inline float gd_frac(constant Uniforms& U, device const float* cdf, uint slot, t
     return pd > 0.05f ? U.gd.x * pd * cdf[slot * GD_STRIDE] : 0.0f;
 }
 
+// 光源の調べ方 s を行う確率（段階 52）: この升目で、重み 1 あたりに持ち帰った光の 2 乗平均の平方根（遮られたときは 0 として
+// 数える）と、いまの重みから、絵に効く大きさに比例させる。まだ分からなければ 1
+inline float gd_nee(constant Uniforms& U, device const float* cdf, uint slot, uint s, float3 thr, float I) {
+    if (!FC_GUIDE || slot == GD_NONE || U.gd_i.z == 0u || !(I > 0.0f)) return 1.0f;
+    return clamp(U.gd.w * (thr.x + thr.y + thr.z) / 3.0f * cdf[slot * GD_STRIDE + GD_L + s] / I, GD_QMIN, 1.0f);
+}
+// 光源を調べて持ち帰った光 c（重み thr と 1/q 込み）を覚える
+inline void gd_nee_add(device atomic_float* acc, uint slot, uint s, float3 thr, float3 c, float q) {
+    float t = thr.x + thr.y + thr.z, x = t > 0.0f ? (c.x + c.y + c.z) * q / t : 0.0f;
+    float v = min(x * x / q, 1e12f);
+    if (v > 0.0f && isfinite(v)) atomic_fetch_add_explicit(&acc[slot * GD_STRIDE + GD_L + s], v, memory_order_relaxed);
+}
+
 // 積んだ表から、選ぶ表を作る（サンプルの数が 1, 2, 4, 8… になるたび）。U.gd_i.w = 1 なら全部を空にする
 kernel void guide_build(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
                         device uint* keys [[buffer(15)]], device float* acc [[buffer(16)]], device float* cdf [[buffer(17)]]) {
@@ -6889,7 +6938,7 @@ kernel void guide_build(uint id [[thread_position_in_grid]], constant Uniforms& 
     if (U.gd_i.w != 0u) {
         keys[id] = 0u;
         for (uint i = 0; i < GD_STRIDE; i++) a[i] = 0.0f;
-        c[0] = c[GD_B + 1u] = c[GD_B + 2u] = 0.0f;
+        for (uint i = 0; i < GD_STRIDE; i++) c[i] = i < GD_L ? 0.0f : 1e30f;
         return;
     }
     c[0] = 0.0f;
@@ -6898,6 +6947,9 @@ kernel void guide_build(uint id [[thread_position_in_grid]], constant Uniforms& 
     if (keys[id] != 0u && a[GD_B + 1u] >= 16.0f) {
         c[GD_B + 1u] = a[GD_B + 2u] / a[GD_B + 1u];
         c[GD_B + 2u] = sqrt(a[GD_B + 3u] / a[GD_B + 1u]);
+        if (a[GD_B + 1u] >= 64.0f) {
+            for (uint i = GD_L; i < GD_STRIDE; i++) c[i] = sqrt(a[i] / a[GD_B + 1u]);
+        }
     }
     float n = a[GD_B];
     if (keys[id] == 0u || n < 8.0f) return;
@@ -7024,177 +7076,271 @@ inline void render_impl(
     uint W = U.win.z, H = U.win.w;
     uint fpix = fpx.y * W + fpx.x;
 
-    Sampler sp;
-    sp.pixel_seed = hash_u(fpix * 0x9e3779b1u + 0x85ebca6bu);
-    sp.index = U.dims.z;
-    sp.dim = 0;
-    // スペクトル（段階 32）: このパスの 3 つの波長（RGB で描くときは乱数を使わない）
+    // 1 回の呼び出しで、この画素の ns 個のサンプルを続けて描く（段階 52）。パスが終わったら、待たずにその場で次のサンプルを
+    // 始める。GPU は 32 本ずつ足並みをそろえて動き、サンプルごとに分けると、一番長いパスが終わるまで残りが遊ぶため
+    // （足す順番は同じなので、絵はビットまで変わらない）。PATH_END は「このパスはここまで」
+    uint ns = max(U.tl.w, 1u), ks = 0u, guard = 256u;
+    bool started = false;
     bool wl_on = FC_SPEC && U.tl.y != 0u;
-    Wl wl = wl_none();
-    if (wl_on) wl = wl_make(sp.next().x);
-
-    // ピクセルフィルタ（Blackman-Harris を重点サンプリング）
-    float2 uf = sp.next();
-    float2 off = float2(filter_offset(S, uf.x), filter_offset(S, uf.y)) * U.clampv.z;
-    float2 px = float2(fpx) + 0.5f + off;
-    float sx = (px.x / float(W)) * 2.0f - 1.0f + U.cam_shift.x;
-    float sy = 1.0f - (px.y / float(H)) * 2.0f + U.cam_shift.y;
-
-    float3 ro, rd;
-    float2 ul = sp.next();
-    bool blocked = false;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
-    float lam_cam = 0.0f;   // レンズの色収差で選んだ波長（0 = 選ばない）
-    float3 lens_w = 1.0f;   // レンズを通った光の重み（周辺減光と波長の色）
-    if (U.cam_shift.z > 0.5f) {
-        ro = U.cam_pos.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy;
-        rd = U.cam_fwd.xyz;
-    } else if (FC_LENS && U.lens_info.x > 0.0f) {
-        // フィルムの点（レンズは像を倒立させるので、画面と逆向きに置く）から、後ろの面の頂点の平面にある
-        // 射出瞳の範囲の点へ向けて光線を出し、レンズの面を順にたどる
-        float2 pf = -float2(sx, sy) * U.lens_film.xy;
-        float r = length(pf);
-        uint b = min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u);
-        float4 bx = U.lens_pupil[b];
-        if (U.lens_info2.y > 0.0f) lam_cam = wl_on ? wl.lam.x : 380.0f + 340.0f * sp.next().x;
-        if (!(bx.z > bx.x)) {
-            blocked = true;
-            ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
-        } else {
-            // 表は +x 軸の上のフィルムの点で作ってあるので、フィルムの点の向きに回す
-            float2 q = mix(bx.xy, bx.zw, ul);
-            float2 cs = r > 0.0f ? pf / r : float2(1.0f, 0.0f);
-            float2 pl = float2(cs.x * q.x - cs.y * q.y, cs.y * q.x + cs.x * q.y);
-            float3 o = float3(pf, U.lens_film.w);
-            float3 d = normalize(float3(pl, U.lens_info.z) - o);
-            // 放射照度の重み: cos⁴θ × 範囲の面積 / 距離²（中心の画素で 1 になるよう正規化）
-            float dz = U.lens_film.w - U.lens_info.z;
-            float c2 = d.z * d.z;
-            float w = c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w;
-            if (!lens_trace(U, o, d, lam_cam)) {
-                blocked = true;
-                ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
-            } else {
-                float3 R = normalize(U.cam_right.xyz), Up = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
-                ro = U.cam_pos.xyz + R * o.x + Up * o.y - F * (o.z - U.lens_info2.x);
-                rd = normalize(R * d.x + Up * d.y - F * d.z);
-                // スペクトルで描くときは 1 本目の波長だけを残す（残りの 2 本の分を 3 倍で埋める。PBRT と同じ）
-                lens_w = w * (lam_cam > 0.0f ? (wl_on ? float3(3.0f, 0.0f, 0.0f) : spectral_weight(lam_cam)) : float3(1.0f));
-            }
-        }
-    } else {
-        ro = U.cam_pos.xyz;
-        rd = normalize(U.cam_fwd.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy);
-        if (U.cam_shift.w > 0.0f) {
-            float3 fp = ro + rd * (U.cam_focus.x / dot(rd, U.cam_fwd.xyz));
-            float2 ap = (U.lens.x >= 3.0f || U.lens.z != 1.0f) ? sample_aperture(U, ul) : sample_disk(ul);
-            if (U.lens.w > 0.0f) {
-                // 猫目ボケ: 画面の端ほど鏡筒の縁（絞りと同じ大きさの円）が中心からずれて、絞りを欠けさせる。
-                // 欠けた所を通る光は届かない（周辺減光にもなる）
-                float hw = length(U.cam_right.xyz), hh = length(U.cam_up.xyz);
-                float2 ndc = float2(px.x / float(W) * 2.0f - 1.0f, 1.0f - px.y / float(H) * 2.0f) * float2(hw, hh) / max(hw, hh);
-                if (length(ap - ndc * U.lens.w) > 1.0f) blocked = true;
-            }
-            float2 lens = ap * U.cam_shift.w;
-            ro += normalize(U.cam_right.xyz) * lens.x + normalize(U.cam_up.xyz) * lens.y;
-            rd = normalize(fp - ro);
-        }
-    }
-    float tmin = U.cam_fwd.w / max(dot(rd, U.cam_fwd.xyz), 1e-3f);
-
     Isect isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
     isect.accept_any_intersection(false);
-
-    float3 L = 0.0f;
-    VolStack vs;            // いま中にいるボリューム
-    vs.n = 0u;
-    vs.thit = U.misc.x;
-    if (FC_VOL && U.vol.y != 0u && !blocked) {
-        // カメラが入っているボリューム: Cycles と同じく、カメラの位置から +Z 向きに光線を飛ばし、
-        // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
-        uint enc_obj[8], enc_mat[8];
-        uint ne = 0;
-        RayOrg zo = org_free(ro);
-        const float3 dz = float3(0.0f, 0.0f, 1.0f);
-        for (uint k = 0; k < 32u; k++) {
-            ray vr(zo.p, dz, 0.0f, INFINITY);
-            auto vres = trace_from<Inst>(S, isect, accel, vr, zo.self);
-            if (vres.type == intersection_type::none) break;
-            uint2 vid = hit_id<Inst>(S, vres);
-            Hit vh = make_hit<Inst>(S, vid.x, vid.y, vres.triangle_barycentric_coord);
-            if ((vol_flags(S, vh.mat) & 1u) != 0u) {
-                uint ob = obj_of(S, vid.x, vid.y);
-                if (dot(dz, vh.ng) < 0.0f) {
-                    if (ne < 8u) { enc_obj[ne] = ob; enc_mat[ne] = vh.mat; ne++; }
-                } else {
-                    bool enc = false;
-                    for (uint e = 0; e < ne; e++) enc = enc || (enc_obj[e] == ob && enc_mat[e] == vh.mat);
-                    if (!enc) vol_cross(vs, ob, vh.mat, true);
-                }
-            }
-            zo = org_through(vh, dz);
-        }
-    }
-    float3 thr = 1.0f;
-    float3 aov_albedo = 0.0f, aov_normal = 0.0f;
-    float3 aov_thr = 1.0f;     // 鏡面・ガラスを通り抜けたぶんの色（デノイズ用の手がかりは最初の粗い面で取る）
-    bool aov_done = false;
-    float prev_pdf = 0.0f;      // 直前の BSDF pdf（0 = カメラレイ）
-    float3 prev_n = 0.0f;       // 直前に反射した面の法線（透過のある面・ボリュームでは 0）
-    float3 prev_p = 0.0f;       // 直前に反射した点（ライトツリーの MIS 用）
-    bool prev_nee = true;       // 直前の点で光源サンプリングをした（鏡に近い面ではしない。段階 36 の炎だけが見る）
-    bool prev_tl = false;       // 直前の点で障子越しの光を選んだ（段階 31。ここで当たった障子の環境光の MIS の相手）
-    uint prev_recv = 64u;       // 直前に反射した面の受け手のライトセット（ライトリンク。64 = 絞らない）
-    float min_pdf = 1e30f;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
-    uint bounce = 0, nd = 0, ng = 0, nt = 0, ntr = 0;
-    bool last_transp = false;   // 直前にアルファで通り抜けた（ロシアンルーレットの下限を透明バウンスで数える）
-    // バウンスの上限に届いた（Cycles の PATH_RAY_TERMINATE_AFTER_TRANSPARENT）: この光線の先では発光・光源・背景と
-    // 透明な面の通り抜けだけを数えて終える（光源サンプリングの MIS の相手になる、反射で当たる側を落とさない）
-    bool term_after = false;
-    // 透明バウンスの上限の回数めに通り抜けた（Cycles の PATH_RAY_TERMINATE_ON_NEXT_SURFACE）: 次の面では発光だけを
-    // 数えて終える（その面のアルファで通り抜けることも、データパスを取ることもしない）
-    bool term_next = false;
-    uint term = 0;   // デバッグ: パスが終わった理由
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
     float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
-    // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
-    uint pflags = 1u;
-    float path_len = 0.0f;
-    float lambda = lam_cam; // 分光: 分散のある面（とレンズ）で選んだ波長（nm。0 = まだ RGB のまま）
-    bool after_scatter = false; // 霧・ボリュームの中で散乱してから、まだ面で反射していない
-    uint vb = 0;            // ボリュームの中で散乱した回数
-    bool vol_term = false;  // 散乱の上限を超えて散乱した: この先はボリュームの発光だけを拾って、次の面で終える（Cycles と同じ）
-    if (blocked) thr = 0.0f;
-    else thr *= lens_w;
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
-    // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）
     bool film_transparent = FC_FILM && (U.pass.x & 1u) != 0u;
     bool data_on = FC_FILM && (U.pass.x & 2u) != 0u;
-    float alpha_out = 1.0f;     // 透過フィルムで背景が見えたら 0
-    float mist_acc = 0.0f;      // Σ (1 − ミスト) × 不透明度
-    bool data_done = false;
-    float4 d_normal = 0.0f, d_uv = 0.0f, d_pos = 0.0f, d_ids = 0.0f;
-    if (data_on) d_pos.w = 1e10f;   // 背景の深度
-    // コースティクスの光子: ph_cs 0 = 最初の拡散面の前, 1 = そこで集めた後（鏡・ガラスだけを通っている間）, 2 = それより後。
-    // ph_drop: 直前の面が集めた後の鏡・ガラス（そこからの光源・環境の光は光子で数えたので足さない）
     bool ph_on = FC_PHOTON && U.ph_i.x > 0u;
-    uint ph_cs = 0u;
-    bool ph_drop = false;
-    uint2 self = NO_TRI;    // 光線が出発した三角形（カメラ・媒質の中からは NO_TRI）
-    // 光源は光線を止めない（Cycles と同じ。影の光線も光源を素通りするので、止めると、光源の向こうの空や発光面を
-    // 選ぶ側と当たる側で数え方が食い違う）。当たったら光を足して、同じ光線をその先から続ける
-    float lit_t = 0.0f;     // この光線で、ここまでの光源はもう数えた（back も入れた距離）
-    float back = 0.0f;      // 直前に反射した点から ro までの距離（途中で透明な面を抜けた分。光源の pdf は反射した点から測る）
-    // 向きの学習（段階 43）: 反射した点ごとに、升目・向きの枠・その前の重みと、そこまでに足した光を覚えておく
     GdRec grec[8];
-    uint gn = 0u;
     bool gd_on = FC_GUIDE && U.gd.x > 0.0f;
-    float gd_I = 0.0f;      // カメラから見えた面の升目の、光の平均（打ち切りの目安。0 = まだ分からない）
+    Sampler sp;
+    Wl wl;
+    float3 ro, rd;
+    bool blocked;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
+    float tmin;
+    float3 L;
+    VolStack vs;            // いま中にいるボリューム
+    float3 thr;
+    float3 aov_albedo, aov_normal;
+    float3 aov_thr;     // 鏡面・ガラスを通り抜けたぶんの色（デノイズ用の手がかりは最初の粗い面で取る）
+    bool aov_done;
+    float prev_pdf;      // 直前の BSDF pdf（0 = カメラレイ）
+    float3 prev_n;       // 直前に反射した面の法線（透過のある面・ボリュームでは 0）
+    float3 prev_p;       // 直前に反射した点（ライトツリーの MIS 用）
+    bool prev_nee;       // 直前の点で光源サンプリングをした（鏡に近い面ではしない。段階 36 の炎だけが見る）
+    bool prev_tl;       // 直前の点で障子越しの光を選んだ（段階 31。ここで当たった障子の環境光の MIS の相手）
+    uint prev_recv;       // 直前に反射した面の受け手のライトセット（ライトリンク。64 = 絞らない）
+    float min_pdf;      // ここまでの最小 BSDF pdf（Filter Glossy 用）
+    uint bounce, nd, ng, nt, ntr;
+    bool last_transp;   // 直前にアルファで通り抜けた（ロシアンルーレットの下限を透明バウンスで数える）
+    bool term_after;
+    bool term_next;
+    uint term;   // デバッグ: パスが終わった理由
+    uint pflags;
+    float path_len;
+    float lambda; // 分光: 分散のある面（とレンズ）で選んだ波長（nm。0 = まだ RGB のまま）
+    bool after_scatter; // 霧・ボリュームの中で散乱してから、まだ面で反射していない
+    uint vb;            // ボリュームの中で散乱した回数
+    bool vol_term;  // 散乱の上限を超えて散乱した: この先はボリュームの発光だけを拾って、次の面で終える（Cycles と同じ）
+    float alpha_out;     // 透過フィルムで背景が見えたら 0
+    float mist_acc;      // Σ (1 − ミスト) × 不透明度
+    bool data_done;
+    float4 d_normal, d_uv, d_pos, d_ids;
+    uint ph_cs;
+    bool ph_drop;
+    uint2 self;    // 光線が出発した三角形（カメラ・媒質の中からは NO_TRI）
+    float lit_t;     // この光線で、ここまでの光源はもう数えた（back も入れた距離）
+    float back;      // 直前に反射した点から ro までの距離（途中で透明な面を抜けた分。光源の pdf は反射した点から測る）
+    uint gn;
+    float gd_I;      // カメラから見えた面の升目の、光の平均（打ち切りの目安。0 = まだ分からない）
 
-    for (uint guard = 0; guard < 256u; guard++) {
+#define PATH_END { guard = 1000u; continue; }
+    for (;;) {
+        if (guard >= 256u) {
+            if (started) {
+                // 向きの学習: それぞれの点から先で集めた光を、選んだ向きの枠に積む
+                if (FC_GUIDE && gn > 0u && all(isfinite(L))) {
+                    float Le = (L.x + L.y + L.z) / 3.0f;
+                    for (uint i = 0; i < gn; i++) {
+                        GdRec g = grec[i];
+                        device atomic_float* a = gd_acc + g.slot * GD_STRIDE;
+                        float y = g.thr0 > 0.0f ? min(max(Le - g.L0, 0.0f) / g.thr0, 1e6f) : 0.0f;
+                        atomic_fetch_add_explicit(&a[GD_B + 1u], 1.0f, memory_order_relaxed);
+                        if (y > 0.0f) {
+                            atomic_fetch_add_explicit(&a[GD_B + 2u], y, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&a[GD_B + 3u], y * y, memory_order_relaxed);
+                        }
+                        if (g.bin == GD_NONE) continue;
+                        atomic_fetch_add_explicit(&a[GD_B], 1.0f, memory_order_relaxed);
+                        float x = g.thr1 > 0.0f ? max(Le - g.L1, 0.0f) / g.thr1 : 0.0f;
+                        float v = min(x * x * g.pdf, 1e12f);
+                        if (v > 0.0f && isfinite(v)) atomic_fetch_add_explicit(&a[g.bin], v, memory_order_relaxed);
+                    }
+                }
+
+                float rod = 0.0f;   // 桿体の明るさ（段階 37）
+                if (FC_ROD && U.eye.x > 0.0f && all(isfinite(L))) rod = wl_on ? dot(L, wl_rod(wl)) : dot(L, ROD_RGB);
+                if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
+                if (!all(isfinite(L))) L = 0.0f;
+                acc_color[pix] += float4(L, 1.0f);
+                acc_aux[pix] += float4(alpha_out, mist_acc, rod, 0.0f);
+                if (data_on) {
+                    uint npx = WW * WH;
+                    acc_data[pix] += d_normal;
+                    acc_data[npx + pix] += d_uv;
+                    // 位置・深度・インデックスは最初のサンプルだけ（Cycles と同じ）
+                    if (sp.index == 0u) {
+                        acc_data[2u * npx + pix] = d_pos;
+                        acc_data[3u * npx + pix] = d_ids;
+                    }
+                }
+                if (U.env.w != 1u) acc_albedo[pix] += float4(aov_albedo, 1.0f);
+                if (U.env.w == 1u) {
+                    // 1 列目のヒットのマテリアルと終了理由を記録
+                    acc_albedo[pix] += float4(float(term == 1), float(term == 2), float(term == 6), 1.0f);
+                    acc_normal[pix] += float4(float(term == 3 || term == 4 || term == 5), float(term == 9), float(term == 7 || term == 8), 1.0f);
+                } else {
+                    acc_normal[pix] += float4(aov_normal, 1.0f);
+                }
+                if (++ks >= ns) return;
+            }
+            started = true;
+            sp.pixel_seed = hash_u(fpix * 0x9e3779b1u + 0x85ebca6bu);
+            sp.index = U.dims.z + ks;
+            sp.dim = 0;
+            // スペクトル（段階 32）: このパスの 3 つの波長（RGB で描くときは乱数を使わない）
+            wl = wl_none();
+            if (wl_on) wl = wl_make(sp.next().x);
+
+            // ピクセルフィルタ（Blackman-Harris を重点サンプリング）
+            float2 uf = sp.next();
+            float2 off = float2(filter_offset(S, uf.x), filter_offset(S, uf.y)) * U.clampv.z;
+            float2 px = float2(fpx) + 0.5f + off;
+            float sx = (px.x / float(W)) * 2.0f - 1.0f + U.cam_shift.x;
+            float sy = 1.0f - (px.y / float(H)) * 2.0f + U.cam_shift.y;
+
+            float2 ul = sp.next();
+            blocked = false;
+            float lam_cam = 0.0f;   // レンズの色収差で選んだ波長（0 = 選ばない）
+            float3 lens_w = 1.0f;   // レンズを通った光の重み（周辺減光と波長の色）
+            if (U.cam_shift.z > 0.5f) {
+                ro = U.cam_pos.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy;
+                rd = U.cam_fwd.xyz;
+            } else if (FC_LENS && U.lens_info.x > 0.0f) {
+                // フィルムの点（レンズは像を倒立させるので、画面と逆向きに置く）から、後ろの面の頂点の平面にある
+                // 射出瞳の範囲の点へ向けて光線を出し、レンズの面を順にたどる
+                float2 pf = -float2(sx, sy) * U.lens_film.xy;
+                float r = length(pf);
+                uint b = min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u);
+                float4 bx = U.lens_pupil[b];
+                if (U.lens_info2.y > 0.0f) lam_cam = wl_on ? wl.lam.x : 380.0f + 340.0f * sp.next().x;
+                if (!(bx.z > bx.x)) {
+                    blocked = true;
+                    ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
+                } else {
+                    // 表は +x 軸の上のフィルムの点で作ってあるので、フィルムの点の向きに回す
+                    float2 q = mix(bx.xy, bx.zw, ul);
+                    float2 cs = r > 0.0f ? pf / r : float2(1.0f, 0.0f);
+                    float2 pl = float2(cs.x * q.x - cs.y * q.y, cs.y * q.x + cs.x * q.y);
+                    float3 o = float3(pf, U.lens_film.w);
+                    float3 d = normalize(float3(pl, U.lens_info.z) - o);
+                    // 放射照度の重み: cos⁴θ × 範囲の面積 / 距離²（中心の画素で 1 になるよう正規化）
+                    float dz = U.lens_film.w - U.lens_info.z;
+                    float c2 = d.z * d.z;
+                    float w = c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w;
+                    if (!lens_trace(U, o, d, lam_cam)) {
+                        blocked = true;
+                        ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
+                    } else {
+                        float3 R = normalize(U.cam_right.xyz), Up = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
+                        ro = U.cam_pos.xyz + R * o.x + Up * o.y - F * (o.z - U.lens_info2.x);
+                        rd = normalize(R * d.x + Up * d.y - F * d.z);
+                        // スペクトルで描くときは 1 本目の波長だけを残す（残りの 2 本の分を 3 倍で埋める。PBRT と同じ）
+                        lens_w = w * (lam_cam > 0.0f ? (wl_on ? float3(3.0f, 0.0f, 0.0f) : spectral_weight(lam_cam)) : float3(1.0f));
+                    }
+                }
+            } else {
+                ro = U.cam_pos.xyz;
+                rd = normalize(U.cam_fwd.xyz + U.cam_right.xyz * sx + U.cam_up.xyz * sy);
+                if (U.cam_shift.w > 0.0f) {
+                    float3 fp = ro + rd * (U.cam_focus.x / dot(rd, U.cam_fwd.xyz));
+                    float2 ap = (U.lens.x >= 3.0f || U.lens.z != 1.0f) ? sample_aperture(U, ul) : sample_disk(ul);
+                    if (U.lens.w > 0.0f) {
+                        // 猫目ボケ: 画面の端ほど鏡筒の縁（絞りと同じ大きさの円）が中心からずれて、絞りを欠けさせる。
+                        // 欠けた所を通る光は届かない（周辺減光にもなる）
+                        float hw = length(U.cam_right.xyz), hh = length(U.cam_up.xyz);
+                        float2 ndc = float2(px.x / float(W) * 2.0f - 1.0f, 1.0f - px.y / float(H) * 2.0f) * float2(hw, hh) / max(hw, hh);
+                        if (length(ap - ndc * U.lens.w) > 1.0f) blocked = true;
+                    }
+                    float2 lens = ap * U.cam_shift.w;
+                    ro += normalize(U.cam_right.xyz) * lens.x + normalize(U.cam_up.xyz) * lens.y;
+                    rd = normalize(fp - ro);
+                }
+            }
+            tmin = U.cam_fwd.w / max(dot(rd, U.cam_fwd.xyz), 1e-3f);
+
+            L = 0.0f;
+            vs.n = 0u;
+            vs.thit = U.misc.x;
+            if (FC_VOL && U.vol.y != 0u && !blocked) {
+                // カメラが入っているボリューム: Cycles と同じく、カメラの位置から +Z 向きに光線を飛ばし、
+                // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
+                uint enc_obj[8], enc_mat[8];
+                uint ne = 0;
+                RayOrg zo = org_free(ro);
+                const float3 dz = float3(0.0f, 0.0f, 1.0f);
+                for (uint k = 0; k < 32u; k++) {
+                    ray vr(zo.p, dz, 0.0f, INFINITY);
+                    auto vres = trace_from<Inst>(S, isect, accel, vr, zo.self);
+                    if (vres.type == intersection_type::none) break;
+                    uint2 vid = hit_id<Inst>(S, vres);
+                    Hit vh = make_hit<Inst>(S, vid.x, vid.y, vres.triangle_barycentric_coord);
+                    if ((vol_flags(S, vh.mat) & 1u) != 0u) {
+                        uint ob = obj_of(S, vid.x, vid.y);
+                        if (dot(dz, vh.ng) < 0.0f) {
+                            if (ne < 8u) { enc_obj[ne] = ob; enc_mat[ne] = vh.mat; ne++; }
+                        } else {
+                            bool enc = false;
+                            for (uint e = 0; e < ne; e++) enc = enc || (enc_obj[e] == ob && enc_mat[e] == vh.mat);
+                            if (!enc) vol_cross(vs, ob, vh.mat, true);
+                        }
+                    }
+                    zo = org_through(vh, dz);
+                }
+            }
+            thr = 1.0f;
+            aov_albedo = 0.0f; aov_normal = 0.0f;
+            aov_thr = 1.0f;
+            aov_done = false;
+            prev_pdf = 0.0f;
+            prev_n = 0.0f;
+            prev_p = 0.0f;
+            prev_nee = true;
+            prev_tl = false;
+            prev_recv = 64u;
+            min_pdf = 1e30f;
+            bounce = nd = ng = nt = ntr = 0u;
+            last_transp = false;
+            // バウンスの上限に届いた（Cycles の PATH_RAY_TERMINATE_AFTER_TRANSPARENT）: この光線の先では発光・光源・背景と
+            // 透明な面の通り抜けだけを数えて終える（光源サンプリングの MIS の相手になる、反射で当たる側を落とさない）
+            term_after = false;
+            // 透明バウンスの上限の回数めに通り抜けた（Cycles の PATH_RAY_TERMINATE_ON_NEXT_SURFACE）: 次の面では発光だけを
+            // 数えて終える（その面のアルファで通り抜けることも、データパスを取ることもしない）
+            term_next = false;
+            term = 0;
+            // ノードプログラム用: Light Path の種類と、バンプの微分の大きさ（1 画素の広がり）
+            pflags = 1u;
+            path_len = 0.0f;
+            lambda = lam_cam;
+            after_scatter = false;
+            vb = 0;
+            vol_term = false;
+            if (blocked) thr = 0.0f;
+            else thr *= lens_w;
+            // フィルム: 透過背景とデータパス（カメラから透明な面だけを抜けている間に取る）
+            alpha_out = 1.0f;
+            mist_acc = 0.0f;
+            data_done = false;
+            d_normal = 0.0f; d_uv = 0.0f; d_pos = 0.0f; d_ids = 0.0f;
+            if (data_on) d_pos.w = 1e10f;   // 背景の深度
+            // コースティクスの光子: ph_cs 0 = 最初の拡散面の前, 1 = そこで集めた後（鏡・ガラスだけを通っている間）, 2 = それより後。
+            // ph_drop: 直前の面が集めた後の鏡・ガラス（そこからの光源・環境の光は光子で数えたので足さない）
+            ph_cs = 0u;
+            ph_drop = false;
+            self = NO_TRI;
+            // 光源は光線を止めない（Cycles と同じ。影の光線も光源を素通りするので、止めると、光源の向こうの空や発光面を
+            // 選ぶ側と当たる側で数え方が食い違う）。当たったら光を足して、同じ光線をその先から続ける
+            lit_t = 0.0f;
+            back = 0.0f;
+            // 向きの学習（段階 43）: 反射した点ごとに、升目・向きの枠・その前の重みと、そこまでに足した光を覚えておく
+            gn = 0u;
+            gd_I = 0.0f;
+            guard = 0u;
+        }
+        guard++;
         ray r(ro, rd, tmin, INFINITY);
         float t_start = tmin;
         float lit0 = lit_t;
@@ -7292,7 +7438,7 @@ inline void render_impl(
             if (analog) {
                 float3 wa = max(thr, 0.0f);
                 float sw = wa.x + wa.y + wa.z;
-                if (sw <= 0.0f) { term = 6; break; }
+                if (sw <= 0.0f) { term = 6; PATH_END; }
                 pa = wa / sw;
                 float2 ua = sp.next();
                 a_ch = ua.x < pa.x ? 0 : (ua.x < pa.x + pa.y ? 1 : 2);
@@ -7316,7 +7462,7 @@ inline void render_impl(
                     // 区間の中で散乱した
                     float3 st = vm.a.c.s + vm.a.c.a;
                     float pdf = dot(pa, st * vm.a.T);
-                    if (pdf <= 0.0f) { term = 6; break; }
+                    if (pdf <= 0.0f) { term = 6; PATH_END; }
                     thr *= vm.a.c.s * vm.a.T / pdf;
                     float3 p = ro + rd * vm.a.t;
                     path_len += vm.a.t;
@@ -7332,10 +7478,10 @@ inline void render_impl(
                     vb++;
                     if (bounce >= 4u) {
                         float q2 = min(max3(thr), 1.0f);
-                        if (sp.next().x >= q2) { term = 6; break; }
+                        if (sp.next().x >= q2) { term = 6; PATH_END; }
                         thr /= q2;
                     }
-                    if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; break; }
+                    if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
                     prev_pdf = hg_phase(dot(rd, wi), g);
                     min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
                     prev_n = 0.0f;
@@ -7352,12 +7498,12 @@ inline void render_impl(
                 }
                 // 区間を通り抜けた
                 float pdf = dot(pa, T_end);
-                if (pdf <= 0.0f) { term = 6; break; }
+                if (pdf <= 0.0f) { term = 6; PATH_END; }
                 thr *= T_end / pdf;
             } else {
                 thr *= T_end;
             }
-            if (max3(thr) <= 0.0f) { term = 6; break; }
+            if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
         }
 
         // 霧: 次の面（か光源）までの区間で
@@ -7386,7 +7532,7 @@ inline void render_impl(
                     float3 p = ro + rd * tb;
                     path_len += tb;
                     if (!aov_done) { aov_albedo = clamp(aov_thr * U.fog_color.xyz, 0.0f, 1.0f); aov_normal = 0.0f; aov_done = true; }
-                    if (bounce >= U.bounces.x) { term = 9; break; }
+                    if (bounce >= U.bounces.x) { term = 9; PATH_END; }
                     float2 uph = sp.next();
                     float3 wi = sample_hg(rd, U.fog.z, uph);
                     thr *= U.fog_color.xyz;
@@ -7394,10 +7540,10 @@ inline void render_impl(
                     if (bounce >= 4u) {
                         // 白い霧の中を何十回も散乱しても重みが膨らまないよう、上限は 1（面とは違う）
                         float q = min(max3(thr), 1.0f);
-                        if (sp.next().x >= q) { term = 6; break; }
+                        if (sp.next().x >= q) { term = 6; PATH_END; }
                         thr /= q;
                     }
-                    if (max3(thr) <= 0.0f) { term = 6; break; }
+                    if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
                     prev_pdf = hg_phase(dot(rd, wi), U.fog.z);
                     min_pdf = min(min_pdf, prev_pdf);
                     prev_n = 0.0f;
@@ -7430,7 +7576,7 @@ inline void render_impl(
                 alpha_out = 0.0f;
                 if (!aov_done) { aov_albedo = 0.0f; aov_normal = 0.0f; aov_done = true; }
                 term = 7;
-                break;
+                PATH_END;
             }
             // スペクトルでは、デノイズ用のアルベドにだけ RGB の色を使う
             float3 le = !wl_on || !aov_done ? env_eval(S, U, rd) : float3(0.0f);
@@ -7463,7 +7609,7 @@ inline void render_impl(
             L += clamp_wl(c, limit_hit, wl_on, wl);
             if (!aov_done) { aov_albedo = clamp(aov_thr * le, 0.0f, 1.0f); aov_normal = 0.0f; aov_done = true; }
             term = 7;
-            break;
+            PATH_END;
         }
 
         uint2 id = hit_id<Inst>(S, res);
@@ -7472,7 +7618,7 @@ inline void render_impl(
         uint vfl = FC_VOL ? vol_flags(S, h.mat) : 0u;
         if ((vfl & 8u) != 0u) {
             // ボリュームだけの面: 出入りを記録して通り抜ける（Cycles と同じく透明バウンスには数えない）
-            if (term_next) { term = 9; break; }
+            if (term_next) { term = 9; PATH_END; }
             vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
             RayOrg no = org_through(h, rd);
             back += res.distance;
@@ -7529,7 +7675,7 @@ inline void render_impl(
             }
         }
 
-        if (blocked) { term = 1; break; }
+        if (blocked) { term = 1; PATH_END; }
 
         // ロシアンルーレット（Cycles と同じく面に当たるたびに、thr の最大値の平方根の確率で続ける。
         // 発光は割る前の thr で足してから終えるか割る。下限は直前が透明バウンスなら Min Transparent Bounces）
@@ -7560,7 +7706,7 @@ inline void render_impl(
         if (has_alpha) {
             float2 ua = sp.next();
             if (ua.x >= sf.opacity) {
-                if (rr_kill || term_next) { term = 6; break; }
+                if (rr_kill || term_next) { term = 6; PATH_END; }
                 thr /= q_rr;
                 last_transp = true;
                 ntr++;
@@ -7575,7 +7721,7 @@ inline void render_impl(
             }
         }
 
-        if (vol_term) { term = 9; break; }
+        if (vol_term) { term = 9; PATH_END; }
 
         // 発光メッシュ（反射で当たったときは、ライトリンクで除かれたものとシャドウリンクのあるものは数えない）
         uint recv = 0u;      // 受け手のライトセット
@@ -7613,8 +7759,8 @@ inline void render_impl(
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, wl_o(wl_on, wl, ce));
         }
 
-        if (term_after || term_next) { term = 9; break; }
-        if (rr_kill) { term = 6; break; }
+        if (term_after || term_next) { term = 9; PATH_END; }
+        if (rr_kill) { term = 6; PATH_END; }
         thr /= q_rr;
         last_transp = false;
         uint grec_i = GD_NONE;
@@ -7625,7 +7771,7 @@ inline void render_impl(
 
         // 足し合わせる BSDF から 1 つ選んだときの重み（発光は足した後に掛ける）
         if (sf.bsdf_w != 1.0f) {
-            if (!(sf.bsdf_w > 0.0f)) { term = 9; break; }
+            if (!(sf.bsdf_w > 0.0f)) { term = 9; PATH_END; }
             thr *= sf.bsdf_w;
         }
 
@@ -7714,6 +7860,9 @@ inline void render_impl(
             float pt = tl_pdf_at(S, h.inst, h.tri, h.bary, prev_p, rd, length(h.p - prev_p));
             if (pt > 0.0f) tl_wa = power_heuristic(prev_pdf, pt);
         }
+        // 光源の届きやすさの学習（段階 52）: 調べ方ごとに、行うかどうかを決める乱数（1 つの値をずらして使う）
+        bool gl_on = gd_on && gslot != GD_NONE, gl_add = gl_on && grec_i != GD_NONE;
+        float ugl = gl_on ? sp.next().x : 0.0f;
         // サブサーフェスを選んだら、ランダムウォークで出た点を白い拡散面として、光源サンプリングと反射をもう一度する
         for (uint sss_pass = 0; sss_pass < 2u; sss_pass++) {
             if (!smooth_only) {
@@ -7729,6 +7878,9 @@ inline void render_impl(
                     LightSample ls;
                     float2 ulg = sp.next();
                     if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
+                    uint gs = nlights > 8u && !lt_l ? 3u : 3u + min(k, 7u);
+                    float gq = gl_on ? gd_nee(U, gd_cdf, gslot, gs, thr, gd_I) : 1.0f;
+                    if (gq < 1.0f && fract(ugl + 0.6180340f * float(gs)) >= gq) continue;
                     if (!sample_light(Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
                     ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
                     float pb;
@@ -7747,7 +7899,8 @@ inline void render_impl(
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                         c = f * ls.Li * vis * mw / pl;
                     }
-                    float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w == 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl);
+                    float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w == 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl) / gq;
+                    if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, gs, thr, cc, gq);
                     L += cc;
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, cc));
                 }
@@ -7757,7 +7910,8 @@ inline void render_impl(
                     // 光源として選ばないときは乱数だけ進める（pe = 0 で何もしない）
                     float pe = 0.0f;
                     float3 wi = float3(0.0f, 0.0f, 1.0f);
-                    if (env_light_on(U)) wi = env_sample(S, U, ue, pe);
+                    float gq = gl_on ? gd_nee(U, gd_cdf, gslot, 0u, thr, gd_I) : 1.0f;
+                    if (env_light_on(U) && !(gq < 1.0f && ugl >= gq)) wi = env_sample(S, U, ue, pe);
                     if (pe > 0.0f && !ph_drop) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
@@ -7767,7 +7921,8 @@ inline void render_impl(
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 le = wl_env(S, U, wl_on, wl, wi);
-                                float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl);
+                                float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
+                                if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 0u, thr, ce, gq);
                                 L += ce;
                                 if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));
                             }
@@ -7780,7 +7935,8 @@ inline void render_impl(
                     float2 ul = sp.next();
                     bool tr = two_sided;
                     EmitPick ep;
-                    if (lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep) &&
+                    float gq = gl_on ? gd_nee(U, gd_cdf, gslot, 2u, thr, gd_I) : 1.0f;
+                    if (!(gq < 1.0f && fract(ugl + 0.2360680f) >= gq) && lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep) &&
                         !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) && (ep.tri || !ph_drop)) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
@@ -7792,7 +7948,8 @@ inline void render_impl(
                                 float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
                                 float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
                                 float3 c = f * le * vis * mw / ep.pdf;
-                                float3 cc = clamp_wl(thr * c, limit, wl_on, wl);
+                                float3 cc = clamp_wl(thr * c, limit, wl_on, wl) / gq;
+                                if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 2u, thr, cc, gq);
                                 L += cc;
                                 if (lg_on) lgo.add(ep.lg, wl_o(wl_on, wl, cc));
                             }
@@ -7808,7 +7965,8 @@ inline void render_impl(
                     uint eo = obj_of(S, et.x, et.y);
                     uint4 em_mask = links ? S.objects[eo].mask : uint4(0xffffffffu);
                     TriSample ts;
-                    if (!(et.x == h.inst && et.y == h.tri) && mask_has(em_mask.xy, recv) && emit_tri_point<Inst>(S, k, h.p, ub, ts)) {
+                    float gq = gl_on ? gd_nee(U, gd_cdf, gslot, 2u, thr, gd_I) : 1.0f;
+                    if (!(gq < 1.0f && fract(ugl + 0.2360680f) >= gq) && !(et.x == h.inst && et.y == h.tri) && mask_has(em_mask.xy, recv) && emit_tri_point<Inst>(S, k, h.p, ub, ts)) {
                         float pl = emit_pdf_of(S, S.insts[et.x], et.y) * ts.area * ts.pdf;
                         float3 wi = ts.wi;
                         float pb;
@@ -7820,7 +7978,8 @@ inline void render_impl(
                             if (max3(vis) > 0.0f) {
                                 float3 le = emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl);
                                 float mw = all(em_mask.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
-                                float3 cc = clamp_wl(thr * f * le * vis * mw / pl, limit, wl_on, wl);
+                                float3 cc = clamp_wl(thr * f * le * vis * mw / pl, limit, wl_on, wl) / gq;
+                                if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 2u, thr, cc, gq);
                                 L += cc;
                                 if (lg_on) lgo.add(S.objects[eo].link.z, wl_o(wl_on, wl, cc));
                             }
@@ -7840,6 +7999,8 @@ inline void render_impl(
                       bounce < U.bounces.x && nd < U.bounces.y && ng < U.bounces.z && nt < U.bounces.w;
             if (tl_here) {
                 float2 uc = sp.next(), up = sp.next(), ue2 = sp.next(), ul2 = sp.next();
+                float gq = gl_on ? gd_nee(U, gd_cdf, gslot, 1u, thr, gd_I) : 1.0f;
+                if (!(gq < 1.0f && fract(ugl + 0.6180340f) >= gq)) {
                 uint c = upper_bound(S.tl_cdf, U.tl.x, uc.x);
                 GTlCell C = S.tl_cells[c];
                 uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
@@ -7860,12 +8021,14 @@ inline void render_impl(
                         if (max3(vis) > 0.0f) {
                             float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl, gd_keys, gd_cdf);
                             if (max3(ly) > 0.0f) {
-                                float3 cc = clamp_wl(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y, wl_on, wl);
+                                float3 cc = clamp_wl(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y, wl_on, wl) / gq;
                                 L += cc;
+                                if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 1u, thr, cc, gq);
                                 if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, cc));
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -7942,10 +8105,7 @@ inline void render_impl(
             h = hx;
             sf = white_diffuse();
             wo = xd;
-            bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
-            for (int i = 0; i < NLOBE; i++) { bc.w[i] = 0.0f; bc.p[i] = 0.0f; }
-            bc.w[L_DIFFUSE] = 1.0f;
-            bc.p[L_DIFFUSE] = 1.0f;
+            bc = bsdf_setup_white(h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
             term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
             bc.term_f = term.y;
             p_out = org_from(h, bc.ng);
@@ -7953,7 +8113,7 @@ inline void render_impl(
             smooth_only = false;
             vs_in = vs;
         }
-        if (dead) { term = 1; break; }
+        if (dead) { term = 1; PATH_END; }
         bool transmit = dot(wi, bc.ng) < 0.0f;
         {
             bool diffuse_lobe = lobe == L_DIFFUSE || lobe == L_SHEEN;   // シーンは Cycles でも拡散のラベル
@@ -7972,7 +8132,7 @@ inline void render_impl(
         }
         thr *= wgt;
         if (!aov_done && !wl_on) aov_thr *= clamp(wgt, 0.0f, 1.0f);
-        if (!all(isfinite(thr))) { term = 2; break; }
+        if (!all(isfinite(thr))) { term = 2; PATH_END; }
 
         // 上限を超えたら、この光線は次に当たった先の発光だけを数えて終える（Cycles と同じく、上限 N なら
         // N + 1 回めの散乱の光線まで発光を拾う）
@@ -7999,51 +8159,7 @@ inline void render_impl(
         self = no.self;
         rd = wi;
     }
-
-    // 向きの学習: それぞれの点から先で集めた光を、選んだ向きの枠に積む
-    if (FC_GUIDE && gn > 0u && all(isfinite(L))) {
-        float Le = (L.x + L.y + L.z) / 3.0f;
-        for (uint i = 0; i < gn; i++) {
-            GdRec g = grec[i];
-            device atomic_float* a = gd_acc + g.slot * GD_STRIDE;
-            float y = g.thr0 > 0.0f ? min(max(Le - g.L0, 0.0f) / g.thr0, 1e6f) : 0.0f;
-            atomic_fetch_add_explicit(&a[GD_B + 1u], 1.0f, memory_order_relaxed);
-            if (y > 0.0f) {
-                atomic_fetch_add_explicit(&a[GD_B + 2u], y, memory_order_relaxed);
-                atomic_fetch_add_explicit(&a[GD_B + 3u], y * y, memory_order_relaxed);
-            }
-            if (g.bin == GD_NONE) continue;
-            atomic_fetch_add_explicit(&a[GD_B], 1.0f, memory_order_relaxed);
-            float x = g.thr1 > 0.0f ? max(Le - g.L1, 0.0f) / g.thr1 : 0.0f;
-            float v = min(x * x * g.pdf, 1e12f);
-            if (v > 0.0f && isfinite(v)) atomic_fetch_add_explicit(&a[g.bin], v, memory_order_relaxed);
-        }
-    }
-
-    float rod = 0.0f;   // 桿体の明るさ（段階 37）
-    if (FC_ROD && U.eye.x > 0.0f && all(isfinite(L))) rod = wl_on ? dot(L, wl_rod(wl)) : dot(L, ROD_RGB);
-    if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
-    if (!all(isfinite(L))) L = 0.0f;
-    acc_color[pix] += float4(L, 1.0f);
-    acc_aux[pix] += float4(alpha_out, mist_acc, rod, 0.0f);
-    if (data_on) {
-        uint npx = WW * WH;
-        acc_data[pix] += d_normal;
-        acc_data[npx + pix] += d_uv;
-        // 位置・深度・インデックスは最初のサンプルだけ（Cycles と同じ）
-        if (U.dims.z == 0u) {
-            acc_data[2u * npx + pix] = d_pos;
-            acc_data[3u * npx + pix] = d_ids;
-        }
-    }
-    if (U.env.w != 1u) acc_albedo[pix] += float4(aov_albedo, 1.0f);
-    if (U.env.w == 1u) {
-        // 1 列目のヒットのマテリアルと終了理由を記録
-        acc_albedo[pix] += float4(float(term == 1), float(term == 2), float(term == 6), 1.0f);
-        acc_normal[pix] += float4(float(term == 3 || term == 4 || term == 5), float(term == 9), float(term == 7 || term == 8), 1.0f);
-        return;
-    }
-    acc_normal[pix] += float4(aov_normal, 1.0f);
+#undef PATH_END
 }
 
 // 形状が 1 つ（単位行列のインスタンス 1 つ）のとき: BLAS を直接たどる（2 段の AS より 2 割ほど速い）
