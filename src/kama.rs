@@ -41,11 +41,40 @@ pub struct Kama {
     pub ash: f32,
     /// 素地の縮み方（10⁻⁶/℃）
     pub body: f32,
+    /// 油滴（段階 51）: 斑点の量（0 = 出さない）、一番大きい径（mm）、酸化鉄の膜の厚さ（nm）、まわりへ広がる幅（mm）、中心の抜け（0〜1）、
+    /// シワの間隔と深さ（nm）
+    pub spot: f32,
+    pub spot_size: f32,
+    pub film: f32,
+    pub halo: f32,
+    pub core: f32,
+    pub wrinkle: f32,
+    pub depth: f32,
 }
 
 impl Default for Kama {
     fn default() -> Self {
-        Kama { base: 0, fe: 1.5, cu: 0.0, co: 0.0, temp: 1250.0, hold: 1.0, cool: 100.0, flame: 3.0, dir: 0.0, uneven: 0.0, ash: 0.0, body: 6.0 }
+        Kama {
+            base: 0,
+            fe: 1.5,
+            cu: 0.0,
+            co: 0.0,
+            temp: 1250.0,
+            hold: 1.0,
+            cool: 100.0,
+            flame: 3.0,
+            dir: 0.0,
+            uneven: 0.0,
+            ash: 0.0,
+            body: 6.0,
+            spot: 0.0,
+            spot_size: 2.5,
+            film: 40.0,
+            halo: 0.1,
+            core: 0.0,
+            wrinkle: 900.0,
+            depth: 70.0,
+        }
     }
 }
 
@@ -145,6 +174,10 @@ pub struct Fired {
     pub crack: f64,
     /// 溶けきらない面の粗さ（0 なめらか〜1）
     pub matte: f64,
+    /// 油滴（段階 51）: 鉄が放した酸素の体積（釉の体積の何倍か）、斑点の数（升あたり）、泡がはじけたあとに流れる量（1/m）
+    pub gas: f64,
+    pub spots: f64,
+    pub late: f64,
 }
 
 /// ストークス・アインシュタイン（アイリング）の拡散係数（m²/s）。λ は網目の大きさ 0.28 nm
@@ -179,9 +212,14 @@ impl Kama {
         let sep = ((ratio - 10.0) / 3.0).clamp(0.0, 1.0);
         let sep = 0.2 * sep * sep * (3.0 - 2.0 * sep);
         let (mut flow, mut melted, mut r3) = (0.0, 0.0, 0.0);
+        let mut late = 0.0;
         let mut step = |t: f64, dt: f64, cooling: bool| {
             let e = melt.visc(t);
-            flow += RHO * G / (3.0 * 10f64.powf(e)) * dt;
+            let df = RHO * G / (3.0 * 10f64.powf(e)) * dt;
+            flow += df;
+            if cooling {
+                late += df;
+            }
             let d = diffusion(e, t);
             melted += 2.0 * d * dt;
             // オストワルド成長: r³ の増え方 = (4/9) D c ℓ。c ℓ（溶ける量 × 毛管の長さ）は、1 時間に 100℃ で冷ました鈞窯の釉で径 90 nm になる値
@@ -221,6 +259,10 @@ impl Kama {
         let conc = |wt: f32, m: f64, n: f64| n * wt as f64 * 0.01 * RHO / m;
         let abs = |e: f64, c: f64| e * c * std::f64::consts::LN_10 / 10.0;
         let cf = conc(self.fe, 159.688, 2.0);
+        // 油滴（段階 51）: 鉄は熱いほど二価になり、その分の酸素を放す（4 Fe³⁺ → 4 Fe²⁺ + O₂）。1100℃ から最高の温度までに出る酸素の体積。
+        // はじめから還元で焼くと三価の鉄が少なく、泡は立たない。斑点は、酸素が釉の体積の 6 倍を超え、鉄が 6% を超えれば十分に出るとみなす
+        let f3 = |t: f64| melt.ferric(t, ln_fo2(self.flame as f64, t));
+        let gas = (f3(1373.15) - f3(tp)).max(0.0) * cf / 4.0 * 0.08206 * tp;
         // 固まる温度: 粘りが 10¹² Pa·s になる所
         let (mut a, mut b) = (500.0, 1500.0);
         for _ in 0..40 {
@@ -244,6 +286,9 @@ impl Kama {
             drop,
             cte,
             tg: a - 273.15,
+            gas,
+            spots: 2.0 * (gas / 6.0).min(1.0) * ((self.fe as f64 - 3.0) / 3.0).clamp(0.0, 1.0),
+            late,
             ..Default::default()
         };
         r.crack = r.crack_spacing(self.body as f64, 1e-3);
@@ -259,6 +304,11 @@ impl Kama {
 const GROW: f64 = 1.7e-10;
 
 impl Fired {
+    /// 斑点が流れで伸びる倍率。泡は冷ましはじめにはじけるとみなし、そのあと釉の面が進む距離 1.5 Λ h²（薄い膜の面の速さ）を径に足す
+    pub fn stretch(&self, h: f64, size: f64) -> f64 {
+        (1.0 + 1.5 * self.late * h * h / size).min(25.0)
+    }
+
     /// 貫入の入る、一番薄い釉の厚さ（m）
     pub fn crack_min(&self, body: f64) -> f64 {
         let s = 70e9 * (self.cte - body) * 1e-6 * (self.tg - 25.0) / 0.78;
@@ -291,6 +341,15 @@ pub fn report(k: &Kama, thick: f32) -> Vec<String> {
     }
     let c = f.crack_spacing(k.body as f64, h);
     v.push(if c > 0.0 { format!("貫入の間隔 {:.1} mm", 1e3 * c) } else { "貫入は入らない".into() });
+    if k.spot > 0.0 {
+        v.push(if f.spots > 0.05 {
+            let d = k.spot_size.max(0.1) as f64;
+            let s = f.stretch(h, d * 1e-3);
+            format!("鉄が放す酸素 {:.0} 倍、{}（長さ {:.0} mm）", f.gas, if s > 4.0 { "禾目" } else { "油滴" }, d * s)
+        } else {
+            "斑点は出ない（鉄が 3% より多く、はじめから酸化の炎で焼くと出る）".into()
+        });
+    }
     if f.matte > 0.05 {
         v.push("溶けきらず、面がざらつく".into());
     }
@@ -912,6 +971,13 @@ mod tests {
 
     #[test]
     fn show() {
+        for (fe, t, fl, cool) in
+            [(7.0, 1250.0, -5.0, 100.0), (7.0, 1290.0, -5.0, 100.0), (7.0, 1290.0, -5.0, 30.0), (7.0, 1250.0, 2.0, 100.0), (4.0, 1250.0, -5.0, 100.0)]
+        {
+            let k = Kama { base: 3, fe, temp: t, flame: fl, cool, ..Default::default() };
+            let f = k.fire();
+            eprintln!("油滴 鉄 {fe} {t}℃ 炎 {fl} 冷 {cool}: 酸素 {:.1} 倍 数 {:.2} 伸び {:.1}", f.gas, f.spots, f.stretch(0.9e-3, 2.5e-3));
+        }
         for (b, fe, cu, t, fl) in [
             (0, 1.5, 0.0, 1250.0, 3.0),
             (0, 1.5, 0.0, 1250.0, -5.0),

@@ -770,9 +770,9 @@ impl PyRenderer {
 
 /// 窯の焼き上がりの説明（段階 50）。値の順はアドオンの _kama_text と同じ
 #[pyfunction]
-fn kama_report(base: u32, v: [f32; 11], thick: f32) -> Vec<String> {
-    let [fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body] = v;
-    blendrt::kama::report(&blendrt::kama::Kama { base, fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body }, thick)
+fn kama_report(base: u32, v: [f32; 13], thick: f32) -> Vec<String> {
+    let [fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body, spot, spot_size] = v;
+    blendrt::kama::report(&blendrt::kama::Kama { base, fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body, spot, spot_size, ..Default::default() }, thick)
 }
 
 #[pymodule]

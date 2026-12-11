@@ -4,12 +4,13 @@
 #   kama   窯の焼き方（段階 50）。奥: 同じ鉄の釉を、炎だけ変えて焼く（酸素 5% 余り・ちょうど・一酸化炭素 0.3%・3%）/
 #          手前: 銅の釉を片側だけ還元で・天目を 1300℃ で・鈞窯の釉を速く冷ます・ゆっくり冷ます
 #   tsubo  釉を掛けない壺に、炎に乗った灰が積もって溶けた自然釉。左から 1160℃・1200℃・1250℃
+#   yuteki 油滴と曜変の天目（段階 51）。左から、油滴（1250℃）・禾目（同じ釉を 1290℃ でゆっくり冷ます）・曜変
 import bpy, math, os, random, sys
 from mathutils import Vector
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
-kama, tsubo = "kama" in args, "tsubo" in args
+kama, tsubo, yuteki = "kama" in args, "tsubo" in args, "yuteki" in args
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.engine = "CYCLES"
@@ -109,6 +110,18 @@ if tsubo:
     for i, t in enumerate((1160.0, 1200.0, 1250.0)):
         kw = dict(use_kama=True, yu_thick=0.0, yu_stain=0.1, kama_base=4, kama_fe=2.0, kama_temp=t, kama_hold=1.0, kama_flame=1.5, kama_uneven=1.0, kama_dir=-1.9, kama_ash=1.6)
         o = chawan(f"Tsubo{i}", (0.26 * (i - 1), 0.0, 0), yu(f"Tsubo{i}", YAKI, 0.08, **kw), seed=i + 3, seg=480, key=TSUBO)
+# 天目形: すぼまった小さな高台から、すり鉢の形に開き、口の下で少しくびれる
+TENMOKU = [(0.0, 0.005), (0.013, 0.005), (0.0160, 0.0040), (0.0170, 0.0), (0.0195, 0.0), (0.0202, 0.0010), (0.0205, 0.0085), (0.0240, 0.0115), (0.0370, 0.0270),
+           (0.0500, 0.0455), (0.0572, 0.0580), (0.0588, 0.0630), (0.0590, 0.0665), (0.0608, 0.0700), (0.0604, 0.0712), (0.0590, 0.0705), (0.0570, 0.0670), (0.0562, 0.0625),
+           (0.0480, 0.0480), (0.0350, 0.0300), (0.0200, 0.0165), (0.0090, 0.0118), (0.0, 0.0110)]
+JIAN = (0.045, 0.030, 0.024)      # 鉄の多い、建窯の黒い土
+if yuteki:
+    Y = []
+    Z = dict(use_kama=True, yu_thick=1.1, yu_mura=0.10, yu_stain=0.0, kama_base=3, kama_fe=8.0, kama_hold=0.5, kama_flame=-5.0, kama_body=6.0, yu_use_foot=True, yu_foot=0.0105, yu_wave=0.003)
+    for i, (n, kw) in enumerate((("Yuteki", dict(kama_temp=1250.0, kama_cool=300.0, kama_spot=1.0, kama_spot_size=2.8, kama_film=38.0, kama_halo=0.15)),
+                                 ("Nogime", dict(yu_thick=0.95, kama_temp=1300.0, kama_cool=30.0, kama_spot=1.2, kama_spot_size=1.1, kama_film=28.0, kama_halo=0.15)),
+                                 ("Yohen", dict(yu_thick=1.2, kama_fe=9.0, kama_temp=1240.0, kama_cool=400.0, kama_spot=0.3, kama_spot_size=5.0, kama_film=50.0, kama_halo=5.0, kama_core=1.0)))):
+        o = chawan(n, (0.145 * (i - 1), 0.0, 0), yu(n, JIAN, 0.05, **{**Z, **kw}), seed=i + 21, seg=96, key=TENMOKU)
 for i, (name, base, kw) in enumerate(Y):
     o = chawan(name, (0.15 * (i % 4 - 1.5), 0.08 if i < 4 else -0.09, 0), yu(name, base, **kw), seed=i + 1)
     o.rotation_euler.z = i * 0.7
@@ -139,5 +152,16 @@ sc.collection.objects.link(o)
 if tsubo:
     o.location = (0, -1.35, 0.46)
     o.rotation_euler = (Vector((0, 0, 0.115)) - o.location).to_track_quat("-Z", "Y").to_euler()
+if yuteki:
+    # 中をのぞき込む高さから。小さな明るい灯を足して、シワの光彩を出す
+    c.lens = 70
+    o.location = (0, -0.66, 0.60)
+    o.rotation_euler = (Vector((0, -0.004, 0.030)) - o.location).to_track_quat("-Z", "Y").to_euler()
+    l = bpy.data.lights.new("Akari", "AREA")
+    l.shape, l.size, l.energy = "DISK", 0.03, 2.5
+    q = bpy.data.objects.new("Akari", l)
+    q.location = (0.10, 0.55, 0.70)
+    q.rotation_euler = (-q.location).to_track_quat("-Z", "Y").to_euler()
+    sc.collection.objects.link(q)
 sc.camera = o
 bpy.ops.wm.save_as_mainfile(filepath=args[0] if args else os.path.join(here, "yu.blend"))

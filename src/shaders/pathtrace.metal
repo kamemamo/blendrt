@@ -61,6 +61,7 @@ FEATURE(FC_RADEN, 31)  // 螺鈿の貝（段階 45）
 FEATURE(FC_URU, 32)    // 透き漆と蒔絵（段階 46）
 FEATURE(FC_YU, 33)     // 釉薬（段階 47）
 FEATURE(FC_ORI, 34)    // 織物（段階 49）
+FEATURE(FC_YUTEKI, 35) // 油滴と曜変の斑点（段階 51）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -152,6 +153,7 @@ struct GMaterial {
     float4 ita2;        // 板: x 繊維の反射 k, y 広がり β, z 杢（繊維の傾き）, w 磨き
                         // 土壁: x 藁の量, y 藁の長さ（m）, z 藁の繊維の反射 k, w β
     float4 ita3;        // 板: x 人の通る幅の半分（m。0 = 全体）, y 磨きのむら, z うねり（傾き）, w 目やせ（m）
+                        // 油滴（段階 51）: igusa と washi に、yu_spots の a・b を入れる
                         // 箔（段階 41、SF_HAKU のとき）: ita = 箔の 1 辺（m）, 箔足の幅（m）, GGX の α, 皺（傾き）
                         // ita2 = 擦れのしきい値, 箔ごとのちがい, 0 箔押し 1 砂子, 砂子の覆う割合 | ita3 = 切箔の 1 辺（m）, 野毛の割合, 霞
                         // 螺鈿（段階 45、is_raden のとき）: ita = 1 周期の厚さ（nm）, 場所のちがい, うねり（傾き）, うねりの大きさ（m）
@@ -761,7 +763,9 @@ inline bool is_uru_g(uint f) { return FC_URU && (f & SF_URU_G) != 0u; }
 // film_t に釉の厚さ（mm）、film_ior に散乱の波長の指数、T に（金属の濃さ, 濁り, 黄み）（1/mm）を入れる
 #define SF_YU (1u << 28)
 #define SF_YU_METAL 29u
+// 油滴（段階 51）: 釉薬の面で、aniso_rot に酸化鉄の膜の厚さ（nm。0 = なし）、coat_ior にシワの間隔（nm）、sheen_r にシワの高さの標準偏差（nm）
 inline bool is_yu(uint f) { return FC_YU && (f & SF_YU) != 0u; }
+#define IS_FE(sf) (FC_YUTEKI && is_yu((sf).flags) && (sf).aniso_rot > 0.1f)
 // 織物（段階 49）。釉薬と同じく eval_surface で付ける（マテリアルでは ita2.z = 7）。糸の上では SF_IGUSA と一緒に立て、coat_ior に
 // 「色の付いた艶」の割合、film_ior にその広がり（長さの向きの角度の標準偏差）を入れる。箔の糸の上は SF_HAKU にする
 #define SF_ORI (1u << 31)
@@ -1535,6 +1539,102 @@ inline bool ita_sample(thread const BsdfCtx& c, float3 wo, float2 u, float ul, t
 }
 
 // ---------------------------------------------------------------------------
+// 油滴と曜変の斑点（段階 51）: 釉の面に浮いた酸化鉄の結晶の薄い膜と、その面の細かいシワ。
+// 膜の反射と透過は、吸収のある 1 枚の膜の式（s 偏光と p 偏光の平均）。シワは、間隔のそろった（向きはばらばらの）波とみなし、
+// 高さが正規分布のときのスカラー回折の式で、鏡の反射 e^{−g} と、n 次の輪 e^{−g} gⁿ/n! に分ける。
+//   g = (2π σ (cosθo + cosθi) / λ)²、  f = R · e^{−g} gⁿ/n! · Pn(Δ/λ) / λ²（Δ は wo + wi の面に沿った成分）
+// P1 は半径 1/間隔 の輪（幅 FE_RING）、2 次から上は、そのたたみ込みを正規分布で近似する
+// ---------------------------------------------------------------------------
+#define FE_RING 0.14f
+// 赤鉄鉱（常光線）の n・k、380〜730 nm を 10 nm おき（Querry 1985、refractiveindex.info から）
+constant float2 FE_NK[36] = {
+    float2(2.545f, 1.258f), float2(2.645f, 1.291f), float2(2.756f, 1.294f), float2(2.863f, 1.271f), float2(2.962f, 1.231f), float2(3.052f, 1.173f),
+    float2(3.126f, 1.101f), float2(3.181f, 1.020f), float2(3.217f, 0.943f), float2(3.242f, 0.874f), float2(3.264f, 0.809f), float2(3.280f, 0.741f),
+    float2(3.282f, 0.675f), float2(3.272f, 0.622f), float2(3.262f, 0.587f), float2(3.266f, 0.564f), float2(3.286f, 0.538f), float2(3.318f, 0.498f),
+    float2(3.348f, 0.437f), float2(3.361f, 0.357f), float2(3.348f, 0.274f), float2(3.312f, 0.202f), float2(3.265f, 0.149f), float2(3.218f, 0.114f),
+    float2(3.175f, 0.089f), float2(3.135f, 0.073f), float2(3.102f, 0.065f), float2(3.074f, 0.057f), float2(3.051f, 0.051f), float2(3.029f, 0.043f),
+    float2(3.008f, 0.038f), float2(2.990f, 0.034f), float2(2.972f, 0.031f), float2(2.956f, 0.028f), float2(2.942f, 0.026f), float2(2.929f, 0.024f)};
+inline float2 cx_mul(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+inline float2 cx_div(float2 a, float2 b) { return float2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) / dot(b, b); }
+inline float2 cx_sqrt(float2 a) {
+    float r = length(a), x = sqrt(max(0.5f * (r + a.x), 0.0f));
+    return float2(x, a.y / max(2.0f * x, 1e-9f));
+}
+// 厚さ t（nm）の膜の反射率。T には釉の中へ抜ける割合
+inline float fe_film1(float t, float lam, float co, thread float& T) {
+    float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 35.0f);
+    uint j = min(uint(x), 34u);
+    float2 N = mix(FE_NK[j], FE_NK[j + 1u], x - float(j));
+    co = clamp(co, 1e-3f, 1.0f);
+    const float ng = 1.5f;
+    float s2 = 1.0f - co * co, c2 = sqrt(1.0f - s2 / (ng * ng));
+    float2 one = float2(1.0f, 0.0f), c1 = cx_sqrt(one - s2 * cx_div(one, cx_mul(N, N))), Nc = cx_mul(N, c1);
+    float2 b = (2.0f * PI * t / lam) * Nc;
+    float2 e1 = exp(-b.y) * float2(cos(b.x), sin(b.x)), e2 = cx_mul(e1, e1);
+    float R = 0.0f;
+    T = 0.0f;
+    for (uint p = 0u; p < 2u; p++) {
+        // 入る側 a・膜 m・釉 g の、偏光ごとのアドミタンス（s: n cosθ、p: n / cosθ）
+        float ya = p == 0u ? co : 1.0f / co, yg = p == 0u ? ng * c2 : ng / c2;
+        float2 ym = p == 0u ? Nc : cx_div(N, c1), A = float2(ya, 0.0f), G = float2(yg, 0.0f);
+        float2 r1 = cx_div(A - ym, A + ym), r2 = cx_div(ym - G, ym + G), den = one + cx_mul(cx_mul(r1, r2), e2);
+        float2 r = cx_div(r1 + cx_mul(r2, e2), den), u = cx_div(cx_mul(cx_mul(2.0f * A, cx_div(2.0f * ym, cx_mul(A + ym, ym + G))), e1), den);
+        R += 0.5f * dot(r, r);
+        T += 0.5f * yg / ya * dot(u, u);
+    }
+    return R;
+}
+// 波長の組（RGB で描くときは代わりの 3 つ）
+inline float3 fe_lam(thread const BsdfCtx& c) { return FC_SPEC && c.lam.x > 0.0f ? c.lam : float3(612.0f, 549.0f, 465.0f); }
+inline float3 fe_film(float t, float3 lam, float co, thread float3& T) {
+    float3 R;
+    for (uint i = 0u; i < 3u; i++) { float a; R[i] = fe_film1(t, lam[i], co, a); T[i] = a; }
+    return R;
+}
+// シワの粗さ g（c.wk = σ nm）
+inline float3 fe_g(thread const BsdfCtx& c, float3 lam, float co, float ci) { float3 p = 2.0f * PI * c.wk * (co + ci) / lam; return p * p; }
+// 輪の次数 n の密度（x は空間周波数 × 間隔。面積 (1/間隔)² あたり）
+inline float fe_order(uint n, float x) {
+    if (n == 1u) return exp(-0.5f * sqr((x - 1.0f) / FE_RING)) / (2.0f * PI * 2.5066283f * FE_RING);
+    return exp(-x * x / float(n)) / (PI * float(n));
+}
+// シワの回折（c.ms = 間隔 nm）: f·cosθi と pdf
+inline float3 fe_ring(thread const BsdfCtx& c, float3 wo_w, float3 wi_w, thread float& pdf) {
+    pdf = 0.0f;
+    float co = dot(c.n, wo_w), ci = dot(c.n, wi_w);
+    if (co <= 1e-4f || ci <= 1e-5f) return 0.0f;
+    float3 s = wo_w + wi_w, lam = fe_lam(c), T;
+    float3 x = length(s - c.n * dot(s, c.n)) * c.ms / lam, g = fe_g(c, lam, co, ci), go = fe_g(c, lam, co, co);
+    float3 R = fe_film(c.wd, lam, dot(normalize(s), wo_w), T), f;
+    for (uint i = 0u; i < 3u; i++) {
+        float p1 = fe_order(1u, x[i]), p2 = fe_order(2u, x[i]), p3 = fe_order(3u, x[i]), k = sqr(c.ms / lam[i]) * ci;
+        f[i] = R[i] * exp(-g[i]) * g[i] * (p1 + g[i] * (0.5f * p2 + g[i] * p3 / 6.0f)) * k;
+        float a = 0.5f * go[i], b = go[i] * go[i] / 6.0f;
+        pdf += (p1 + a * p2 + b * p3) / (1.0f + a + b) * k / 3.0f;
+    }
+    return f;
+}
+inline bool fe_sample(thread const BsdfCtx& c, float3 wo_w, float2 u, float ul, thread float3& wi_w) {
+    float co = dot(c.n, wo_w);
+    if (co <= 1e-4f) return false;
+    float3 lam = fe_lam(c);
+    float v = min(ul * 3.0f, 2.9999998f);
+    uint i = uint(v);
+    v -= float(i);
+    float go = fe_g(c, lam, co, co)[i], a = 0.5f * go, b = go * go / 6.0f, w = v * (1.0f + a + b), x;
+    if (w < 1.0f) x = abs(1.0f + FE_RING * sqrt(-2.0f * log(max(1.0f - u.x, 1e-12f))) * cos(2.0f * PI * w));     // ボックス・ミュラー
+    else x = sqrt(-(w < 1.0f + a ? 2.0f : 3.0f) * log(max(1.0f - u.x, 1e-12f)));
+    float ph = 2.0f * PI * u.y;
+    float3 t, bb;
+    make_frame(c.n, t, bb);
+    float3 d = (t * cos(ph) + bb * sin(ph)) * (x * lam[i] / c.ms) - (wo_w - c.n * co);
+    float z2 = 1.0f - dot(d, d);
+    if (z2 <= 1e-9f) return false;      // 面に沿う向きより外の次数は、出ていかない
+    wi_w = normalize(d + c.n * sqrt(z2));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // 螺鈿の貝（段階 45）: 研いで平らにした面（漆と同じ艶）の下で、うねった真珠層が光を返す。層の反射率 R は、多層膜の式を厚さの
 // ばらつきで平均した表（raden.rs）。面の境目で曲がった向き v'、層の法線 m のまわりの GGX で
 //   f cosθi = T(θo) T(θi) · R(v'·h') D(h') G(v') / (4 v'o·m) · cosθi / (n² cosθ'i)
@@ -2043,7 +2143,15 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         // 釉薬（段階 47）: 素地と釉の中の散乱は yG（光の来る向きの分は bsdf_eval で掛ける）、面の反射は元のスペキュラーのまま
         float to = sqrt(1.0f - (1.0f - nov * nov) / (YU_N * YU_N));
         yu_layer(tab, yu_abs(lam, (sf.flags >> SF_YU_METAL) & 3u, sf.T.x, sf.T.z), yu_scat(lam, sf.T.y, sf.film_ior), sf.film_t, yu_body(sf.base), to, yG);
-        float k = wd * (1.0f - fresnel_dielectric(nov, YU_N)) / (YU_N * YU_N);
+        float3 k = wd * (1.0f - fresnel_dielectric(nov, YU_N)) / (YU_N * YU_N);
+        if (IS_FE(sf)) {
+            // 油滴（段階 51）: 面の反射を、酸化鉄の膜の反射に替える
+            c.wd = sf.aniso_rot; c.ms = sf.coat_ior; c.wk = sf.sheen_r;
+            float3 l3 = fe_lam(c), To, Ro = fe_film(c.wd, l3, nov, To), eg = exp(-fe_g(c, l3, nov, nov));
+            k = wd * To / (YU_N * YU_N);
+            fs = luminance(Ro * eg);
+            c.mp = luminance(Ro * (1.0f - eg));
+        }
         c.w[L_DIFFUSE] = 0.0f;
         wet = k * yG[1];
         for (uint i = 0u; i < 3u; i++) yG[i] = log(max(k * yG[i], 1e-12f));
@@ -2088,6 +2196,7 @@ inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float
         c.mp = clamp(pf / (pf + sum), 0.1f, 0.9f);
     }
     if (is_yu(sf.flags)) { c.mT = yG[0]; c.glass_w = yG[1]; c.on_ms = yG[2]; }   // 不透明な面なので、どれも空いている
+    if (IS_FE(sf)) c.mp = c.mp > 1e-4f ? clamp(c.mp / (c.mp + sum), 0.05f, 0.9f) : 0.0f;
     if (is_uru(sf.flags)) {
         c.glass_w = uru_a;          // 不透明な面なので、ガラスの重みの場所が空いている
         c.wd = sf.film_t;
@@ -2516,7 +2625,9 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             if (is_yu(sf.flags)) {
                 float ci = max(dot(c.n, wi_w), 0.0f);
                 float3 L = yu_lag(sqrt(1.0f - (1.0f - ci * ci) / (YU_N * YU_N)));
-                f += gd * nl * INV_PI * (1.0f - fresnel_dielectric(ci, YU_N)) * exp(L.x * c.mT + L.y * c.glass_w + L.z * c.on_ms);
+                float3 Ti = 1.0f - fresnel_dielectric(ci, YU_N);
+                if (IS_FE(sf)) fe_film(c.wd, fe_lam(c), ci, Ti);
+                f += gd * nl * INV_PI * Ti * exp(L.x * c.mT + L.y * c.glass_w + L.z * c.on_ms);
             }
             if (is_uru(sf.flags)) {
                 float ti, ci = max(dot(c.n, wi_w), 0.0f);
@@ -2553,7 +2664,14 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
             float D = ggx_D(h, c.ax, c.ay), G = ggx_G(wo, wi, c.ax, c.ay);
             float spec_pdf = ggx_Dv(wo, h, c.ax, c.ay) / (4.0f * max(hov, 1e-6f));
             float base_term = D * G / (4.0f * wo.z);
-            if (use_s) { f += sh_n * c.spec_w * spec_fresnel(c, hov) * base_term; pdf += c.p[L_SPEC] * spec_pdf; }
+            if (use_s) {
+                float3 F;
+                if (IS_FE(sf)) {
+                    float3 l3 = fe_lam(c), T;
+                    F = c.w[L_SPEC] * fe_film(c.wd, l3, hov, T) * exp(-fe_g(c, l3, wo.z, wi.z));
+                } else F = c.spec_w * spec_fresnel(c, hov);
+                f += sh_n * F * base_term; pdf += c.p[L_SPEC] * spec_pdf;
+            }
             if (use_m) { f += sh_n * c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
         }
         if (c.p[L_COAT] > 0.0f && on_c) {
@@ -2641,6 +2759,12 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         f += sh_n * uru_eval(c, wo_w, wi_w, pf);
         pdf = mix(pdf, pf, c.mp);
     }
+    // 油滴（段階 51）: シワの回折を足す
+    if (IS_FE(sf) && c.mp > 0.0f) {
+        float pf;
+        f += sh_n * c.w[L_SPEC] * fe_ring(c, wo_w, wi_w, pf);
+        pdf = mix(pdf, pf, c.mp);
+    }
     return f;
 }
 
@@ -2675,6 +2799,16 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
     if (is_raden(sf.flags) || is_uru_g(sf.flags)) {
         if (ul < c.mp) {
             if (!raden_sample(c, wo_w, u, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
+            lobe = L_SPEC;
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            return pdf > 0.0f && max3(f) > 0.0f;
+        }
+        ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
+    }
+    // 油滴（段階 51）のシワの回折
+    if (IS_FE(sf) && c.mp > 0.0f) {
+        if (ul < c.mp) {
+            if (!fe_sample(c, wo_w, u, ul / c.mp, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
             f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
             return pdf > 0.0f && max3(f) > 0.0f;
@@ -3607,9 +3741,60 @@ inline float3 yu_kama(device const GMesh& M, thread const Hit& h) {
     }
     return 0.0f;
 }
+// 油滴（段階 51）: 泡のはじけた跡に浮いた酸化鉄の膜。跡は 3 次元に撒いた泡を面で切ったもの（半径は深さ h で R − h²/R。
+// 本当の球 √(R² − h²) では、面をかすめた所で曲がりのために形が崩れる）で、釉が流れた分だけ、面を下る向きに尾を引く
+// （はじけた場所から細く始まり、下へ行くほど太い）。面の点 p からは、流れの上へ戻る線分に近い跡を探せばよい。
+// a = 一番大きい径（m）, 升あたりの数, 引き伸ばし, 膜の厚さ（nm）。b = まわりへ広がる幅（m）, 中心の抜け, シワの間隔, σ（nm）
+inline void yu_spots(thread Surf& sf, float3 q, float3 n, uint seed, float4 a, float4 b) {
+    // 升の 1 辺は、一番大きい跡の広がりが隣の升までに収まる大きさ
+    float cell = max(a.x, (0.5f * a.x + b.x) / 0.95f), S = a.x / cell;
+    float3 p = q / cell;
+    p += 0.06f * float3(perlin_3d(p.x * 2.3f, p.y * 2.3f, p.z * 2.3f), perlin_3d(p.y * 2.3f + 7.1f, p.z * 2.3f, p.x * 2.3f), 0.0f);
+    float sl = length(n.xy), L = (a.z - 1.0f) * sl * S;                       // 流れる長さは、傾きの正弦に比例する
+    float3 down = sl > 1e-4f ? float3(n.xy * (n.z / sl), -sl) : float3(0.0f);
+    float w = max(b.x / cell, 0.05f), in = 0.0f, t = 0.0f;
+    float W = clamp(0.5f * S + w, 0.6f, 0.951f);                            // 線分からこの距離までの跡を探す
+    uint ns = uint(ceil(0.5f * L / sqrt(1.0f - W * W))) + 1u;               // まわりの 27 個の升で確かに届く間隔
+    float hs = ns > 1u ? 0.5f * L / float(ns - 1u) : 0.0f;
+    float num = min(a.y / (S * S * S * (1.0f + 0.5f * L / S)), 3.0f);                                 // 1 つの泡が運ぶ鉄は同じなので、長い尾を引くほど薄く、まばらに
+    for (uint k = 0u; k < ns; k++) {
+        float3 c0 = floor(p - down * (2.0f * hs * float(k)));
+        for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            float3 ci = c0 + float3(x, y, z);
+            uint hc = hash_cell(ci.xy, seed ^ 0x79757465u) ^ uint(int(ci.z)) * 0xcb1ab31fu;
+            for (uint i = 0u; i < 3u; i++) {
+                float4 r = hash4(hash_u(hc + i * 0x9e3779b9u));
+                if (float(i) + r.w >= 2.0f * num) break;
+                float3 d = p - ci - r.xyz;
+                float size = fract(r.w * 64.0f), l = L * (0.4f + 0.6f * fract(r.w * 1024.0f));
+                float v = clamp(dot(d, down), 0.0f, l);
+                float3 dh = d - down * l;        // はじけ終えた泡の中心（尾の先）から
+                d -= down * v;
+                float R = 0.5f * S * (0.3f + 0.7f * size) * (l > 1e-3f ? mix(1.0f, 0.4f + 0.6f * v / l, min(l / S, 1.0f)) : 1.0f);
+                float h = dot(d, n), dd = dot(d, d);
+                if (abs(h) >= R || dd >= W * W) continue;
+                // 群れて出る所と、出ない所がある。数の境目の跡は小さくする（num は面の傾きで変わるので、1 つの跡の途中で切り替わらないように）
+                float g = 6.0f * (num * clamp(1.0f + 2.0f * perlin_3d(ci.x * 0.23f + 0.4f, ci.y * 0.23f, ci.z * 0.23f), 0.15f, 2.0f) - float(i) - r.w);
+                if (g <= 0.0f) break;
+                R *= min(g, 1.0f);
+                if (abs(h) >= R) continue;
+                float r0 = R - h * h / R, e = r0 - sqrt(max(dd - h * h, 0.0f));
+                if (e > 0.0f) {
+                    if (e > in) { in = e; t = 1.0f - b.y * (1.0f - smoothstep(0.5f, 0.85f, length(dh - n * h) / r0)); }
+                } else if (in == 0.0f) t = max(t, sqr(max(1.0f + e / (w * min(r0 / R, g)), 0.0f)));   // かすめただけの泡は、広がりも小さい
+            }
+        }
+    }
+    if (t < 0.01f) return;
+    sf.aniso_rot = a.w * t * (1.0f + 0.12f * yu_noise(q / (0.35f * a.x)));
+    sf.coat_ior = b.z;
+    sf.sheen_r = b.w * smoothstep(0.0f, 0.25f, t);
+    sf.alpha_r = max(sf.alpha_r, 0.06f * t);       // 結晶の枝でざらつく
+}
 // q・n はオブジェクトの座標、th は角で薄くなる割合、q2 は視線が素地に届く点（厚さ 1 mm あたりのずれ）
-inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 n, float3 dq, uint seed, float4 g1, float4 g2, float4 g3, float4 ft, float4 kp, float th) {
+inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 n, float3 dq, uint seed, float4 g1, float4 g2, float4 g3, float4 ft, float4 kp, float th, float4 sa, float4 sb) {
     float pit = kp.x;
+    float3 ns = normalize(obj_normal(O, h.ns));
     sf.flags &= ~(SF_RADEN | SF_GLOSSY_ANISO);
     sf.trans = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
     sf.aniso = 0.0f; sf.aniso_rot = 0.0f; sf.film_t = 0.0f; sf.film_ior = 0.0f;
@@ -3652,6 +3837,7 @@ inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, 
     sf.film_ior = g2.w;
     sf.T = float3(g2.x, scat, ft.w);
     sf.flags |= SF_YU | (uint(g3.w) << SF_YU_METAL);
+    if (FC_YUTEKI && kp.z > 0.5f && sa.x > 0.0f && d > 0.15f) yu_spots(sf, q, ns, seed, sa, sb);
 }
 
 #define TAB_NURE (TAB_YU + 26460)
@@ -4164,7 +4350,7 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         }
         float3 w = (wo - n * dot(n, wo)) / YU_N;
         w *= -0.001f / sqrt(max(1.0f - dot(w, w), 0.1f));
-        yu_surface(sf, h, O, q, normalize(obj_normal(O, h.ng)), obj_point(O, h.p + w) - q, hash_u(as_type<uint>(O.gmul.w)), g1, g2, m.ita3, ft, m.kara2, th);
+        yu_surface(sf, h, O, q, normalize(obj_normal(O, h.ng)), obj_point(O, h.p + w) - q, hash_u(as_type<uint>(O.gmul.w)), g1, g2, m.ita3, ft, m.kara2, th, m.igusa, m.washi);
     } else if (FC_URU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 2.5f) {
         device const GMaterial& m = s.mats[h.leaf];
         device const GInstance& I = s.insts[h.inst];
@@ -4400,7 +4586,9 @@ inline float3 surf_albedo(Surf sf) {
         // 釉薬: クベルカ・ムンクの式のめやす
         float3 S = 0.75f * yu_scat(0.0f, sf.T.y, sf.film_ior) + 1e-4f, a = 1.0f + 2.0f * yu_abs(0.0f, (sf.flags >> SF_YU_METAL) & 3u, sf.T.x, sf.T.z) / S;
         float3 b = sqrt(max(a * a - 1.0f, 1e-6f)), k = b / tanh(min(b * S * sf.film_t, 20.0f) + 1e-5f), r = saturate(sf.base);
-        return saturate((1.0f - r * (a - k)) / (a - r + k));
+        float3 o = saturate((1.0f - r * (a - k)) / (a - r + k));
+        if (IS_FE(sf)) { float3 T, R = fe_film(sf.aniso_rot, float3(612.0f, 549.0f, 465.0f), 1.0f, T); o = saturate(o * T * T + R); }
+        return o;
     }
     if (is_uru(sf.flags)) {
         if (is_uru_g(sf.flags)) return URU_F0[min((sf.flags >> SF_URU_METAL) & 3u, 2u)] * uru_rgb(2.0f * sf.film_t);

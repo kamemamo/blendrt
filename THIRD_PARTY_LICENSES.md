@@ -60,6 +60,7 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 | `src/lens.rs` の組み込みレンズ 4 本 | [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes) の `lenses/*.dat` と同じ数値。元は特許の設計で、Warren J. Smith『Modern Lens Design』に載っているもの | **はっきりしない**（下の 3 章） |
 | `src/data/kiri.png` | 自作（`tools/karakami_pattern.py`） | Utsuroi と同じ |
 | `src/shaders/spectral.metal` | 自前の計算（`tools/spectral_basis.py`）。CIE の表と、太陽の分光の測定値（Thekaekara 1971）から | Utsuroi と同じ |
+| `src/shaders/pathtrace.metal` の `FE_NK`（赤鉄鉱の n・k） | M. R. Querry の測定値（1985 年）。[refractiveindex.info](https://refractiveindex.info/?shelf=main&book=Fe2O3&page=Querry-o) から 10 nm おきに取った | refractiveindex.info のデータベースは CC0。この項目だけの条件は確かめていない |
 
 検証用の `scenes/test.blend` と `scenes/heavy.blend` は、Blender に付いている HDRI（Greg Zaal、[Poly Haven](https://polyhaven.com)、CC0）で照らします。
 アドオンの zip には入りません。

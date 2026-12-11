@@ -424,7 +424,8 @@ const FC_RADEN: u64 = 1 << 31; // 螺鈿の貝（段階 45）
 const FC_URU: u64 = 1 << 32; // 透き漆と蒔絵（段階 46）
 const FC_YU: u64 = 1 << 33; // 釉薬（段階 47）
 const FC_ORI: u64 = 1 << 34; // 織物（段階 49）
-const FC_COUNT: usize = 35;
+const FC_YUTEKI: u64 = 1 << 35; // 油滴と曜変の斑点（段階 51）
+const FC_COUNT: usize = 36;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -526,7 +527,7 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
                     // 箔の糸は箔と同じ金属の面になる
                     f |= FC_ORI | if m.ita[1][3] > 2.5 { FC_HAKU } else { 0 };
                 } else if m.ita[1][2] > 5.5 {
-                    f |= FC_YU;
+                    f |= FC_YU | if m.igusa[0] > 0.0 { FC_YUTEKI } else { 0 };
                 } else if m.ita[1][2] > 2.5 {
                     // 研ぎ出した丸粉は箔と同じ金属の面になる
                     f |= FC_URU | if m.ita[1][2] == 4.0 { FC_HAKU } else { 0 };
@@ -3480,6 +3481,14 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
             ita = [[g.thick, 0.0, 1.0, 0.0], [0.0, f.scatter as f32, 6.0, f.power as f32], [f.crack_spacing(k.body as f64, thick) as f32, g.crack_width, g.stain, metal as f32]];
             kara = [-1e30, 0.0, 0.0, 0.0];
             kara2 = [g.pit, f.matte as f32, 1.0, f.crack_min(k.body as f64) as f32 * 1e3];
+            // 油滴（段階 51）
+            let n = f.spots * k.spot as f64;
+            if n > 1e-3 {
+                let size = k.spot_size.max(0.1) * 1e-3;
+                igusa = [size, n.min(3.0) as f32, f.stretch(thick, size as f64) as f32, k.film];
+                // 高さの差 d の波の標準偏差は d / (2√2)
+                washi = [k.halo * 1e-3, k.core, k.wrinkle.max(100.0), k.depth / 8f32.sqrt()];
+            }
         }
     }
     // 織物（段階 49）: い草とは一緒に使わないので、その場所にも入れる

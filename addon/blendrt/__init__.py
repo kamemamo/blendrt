@@ -288,11 +288,18 @@ KAMA_RECIPE = {
     "ORIBE": dict(kama_base="SEKKAI", yu_thick=0.6, kama_fe=0.8, kama_cu=5.0, kama_co=0.0, kama_temp=1230.0, kama_hold=1.0, kama_cool=100.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0),
     "YOHEN": dict(kama_base="SEKKAI", yu_thick=0.9, kama_fe=0.4, kama_cu=0.5, kama_co=0.0, kama_temp=1250.0, kama_hold=1.0, kama_cool=100.0, kama_flame=0.7, kama_uneven=1.6, kama_ash=0.0),
     "SHIZEN": dict(kama_base="HAI", yu_thick=0.0, kama_fe=2.0, kama_cu=0.0, kama_co=0.0, kama_temp=1210.0, kama_hold=1.0, kama_cool=100.0, kama_flame=1.5, kama_uneven=1.0, kama_ash=1.5),
+    "YUTEKI": dict(kama_base="TENMOKU", yu_thick=1.1, kama_fe=8.0, kama_cu=0.0, kama_co=0.0, kama_temp=1250.0, kama_hold=0.5, kama_cool=300.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0,
+                   kama_spot=1.0, kama_spot_size=2.8, kama_film=38.0, kama_halo=0.15, kama_core=0.0, kama_wrinkle=900.0, kama_depth=70.0),
+    "NOGIME": dict(kama_base="TENMOKU", yu_thick=0.95, kama_fe=8.0, kama_cu=0.0, kama_co=0.0, kama_temp=1300.0, kama_hold=0.5, kama_cool=30.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0,
+                   kama_spot=1.2, kama_spot_size=1.1, kama_film=28.0, kama_halo=0.15, kama_core=0.0, kama_wrinkle=900.0, kama_depth=70.0),
+    "YOHEN_T": dict(kama_base="TENMOKU", yu_thick=1.2, kama_fe=9.0, kama_cu=0.0, kama_co=0.0, kama_temp=1240.0, kama_hold=0.5, kama_cool=400.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0,
+                    kama_spot=0.3, kama_spot_size=5.0, kama_film=50.0, kama_halo=5.0, kama_core=1.0, kama_wrinkle=900.0, kama_depth=70.0),
 }
 
 
 def _kama_recipe(self, context):
-    for k, v in KAMA_RECIPE.get(self.kama_recipe, {}).items():
+    r = KAMA_RECIPE.get(self.kama_recipe)
+    for k, v in ({"kama_spot": 0.0, **r} if r else {}).items():
         setattr(self, k, v)
 
 
@@ -302,7 +309,7 @@ def _kama_text(b):
         return []
     try:
         return core.kama_report(b.bl_rna.properties["kama_base"].enum_items.find(b.kama_base), [b.kama_fe, b.kama_cu, b.kama_co, b.kama_temp, b.kama_hold, b.kama_cool, b.kama_flame,
-                                b.kama_dir, b.kama_uneven, b.kama_ash, b.kama_body], b.yu_thick)
+                                b.kama_dir, b.kama_uneven, b.kama_ash, b.kama_body, b.kama_spot, b.kama_spot_size], b.yu_thick)
     except (AttributeError, ValueError):
         return []
 
@@ -846,6 +853,9 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
             ("KIN", "鈞窯", "冷める間に液滴が育つ乳白の青"),
             ("ORIBE", "織部（酸化）", "銅を酸化で焼いた緑"),
             ("YOHEN", "窯変（銅）", "炎の当たる側だけ赤くなった銅の釉"),
+            ("YUTEKI", "油滴天目", "鉄の泡がはじけた跡が、銀色の丸い斑点になる。灯の反射のまわりに虹色が出る"),
+            ("NOGIME", "禾目天目", "油滴と同じ釉を高い温度でゆっくり冷まし、斑点が流れて筋になったもの"),
+            ("YOHEN_T", "曜変天目", "斑点のまわりに青い光彩が広がる。でき方は分かっていないので、値は見た目で合わせたもの"),
             ("SHIZEN", "自然釉", "釉を掛けず、炎に乗った灰が積もって溶けたもの"),
         ],
         default="NONE",
@@ -881,6 +891,16 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         name="灰かぶり (mm)", description="炎に乗って積もり、溶けて釉になった灰の厚さ。炎の来る側の肩に厚い", default=0.0, min=0.0, max=10.0, soft_max=3.0, precision=2, step=10)
     kama_body: FloatProperty(
         name="素地の縮み方", description="素地の熱膨張率（10⁻⁶/℃）。釉より小さいほど、貫入が細かく入る。磁器や陶器は 5〜7", default=6.0, min=1.0, max=15.0, precision=2)
+    kama_spot: FloatProperty(
+        name="斑点の量", description="鉄の泡がはじけた跡の多さ（油滴）。0 で出さない。鉄が 3% より多く、酸化の炎で焼いたときだけ出る", default=0.0, min=0.0, max=3.0, precision=2)
+    kama_spot_size: FloatProperty(name="斑点の径 (mm)", description="一番大きい斑点の径。流れの長さは、粘りと釉の厚さから決まる", default=2.5, min=0.1, max=50.0, soft_max=10.0, precision=2)
+    kama_film: FloatProperty(
+        name="膜の厚さ (nm)", description="斑点の面に浮いた酸化鉄の膜。10 で青みの灰、30〜40 で銀、60 で銅、80 で紫、100 で青緑", default=40.0, min=0.0, max=1000.0, soft_max=200.0, precision=0, step=500)
+    kama_halo: FloatProperty(name="光彩の幅 (mm)", description="斑点の外へ、膜が薄くなりながら広がる幅。曜変は 5 ほど", default=0.1, min=0.0, max=50.0, soft_max=10.0, precision=2)
+    kama_core: FloatProperty(name="中心の抜け", description="斑点の中心に膜のない黒い所を残す（曜変）", default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    kama_wrinkle: FloatProperty(
+        name="シワの間隔 (nm)", description="膜の面の細かいシワ。回折で、灯の反射のまわりに内から青・緑・赤の順に色が出る。国宝の油滴天目では約 900", default=900.0, min=100.0, max=10000.0, soft_min=500.0, soft_max=3000.0, precision=0, step=5000)
+    kama_depth: FloatProperty(name="シワの深さ (nm)", description="深いほど虹色が強い。0 で出ない。国宝の油滴天目では 50〜100", default=70.0, min=0.0, max=1000.0, soft_max=200.0, precision=0, step=500)
 
     use_ori: BoolProperty(
         name="織物",
@@ -1967,6 +1987,12 @@ class MATERIAL_PT_blendrt_yu(BlendrtPanel, bpy.types.Panel):
             col = layout.column(align=True)
             for k in keys:
                 col.prop(b, k)
+        col = layout.column(align=True)
+        col.prop(b, "kama_spot")
+        sub = col.column(align=True)
+        sub.active = b.kama_spot > 0.0
+        for k in ("kama_spot_size", "kama_film", "kama_halo", "kama_core", "kama_wrinkle", "kama_depth"):
+            sub.prop(b, k)
         layout.prop(b, "yu_use_foot")
         if b.yu_use_foot:
             col = layout.column(align=True)
