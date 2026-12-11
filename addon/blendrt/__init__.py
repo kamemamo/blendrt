@@ -376,6 +376,24 @@ def _ha_recipe(self, context):
         self.ha_kind, self.ha_turn, self.ha_ant, self.ha_brown = v
 
 
+# 花びらの見本（段階 55）: アントシアニン, 咲き進み, 付け根の濃さ, しおれ
+HANA_RECIPE = {
+    "TSUBOMI": (0.8, 0.12, 1.0, 0.0),
+    "SAKIHAJIME": (0.8, 0.35, 1.0, 0.0),
+    "MANKAI": (0.8, 0.5, 1.0, 0.0),
+    "CHIRIGIWA": (0.8, 0.85, 1.5, 0.0),
+    "CHIRU": (0.8, 0.9, 1.0, 0.04),
+    "YAMAZAKURA": (0.3, 0.5, 0.5, 0.0),
+    "KOI": (3.5, 0.5, 0.6, 0.0),
+}
+
+
+def _hana_recipe(self, context):
+    v = HANA_RECIPE.get(self.hana_recipe)
+    if v:
+        self.hana_ant, self.hana_hiraki, self.hana_moto, self.hana_brown = v
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
     段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪、段階 54: 葉）。
@@ -1026,6 +1044,43 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     ha_inner: FloatProperty(name="葉の中のむら", description="縁から色づき、葉脈のまわりは遅れる。0 で葉脈もなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
     ha_layers: FloatProperty(name="葉の中の層", description="葉の中で光が散らされる度合い。薄い葉 1.2、厚い葉 2。大きいほど透けにくい", default=1.35, min=1.0, max=4.0, precision=2, step=5)
     ha_size: FloatProperty(name="葉の長さ", description="葉脈を描く細かさを決める", subtype="DISTANCE", default=0.055, min=0.001, soft_max=0.3, precision=3)
+
+    use_hana: BoolProperty(
+        name="花びら",
+        description="花びらの色と、裏へ透ける光を、表皮のアントシアニンと、中の層の散乱から計算する（Cycles にはない）。ベースカラーは使わない。"
+        "表（花の内側）は艶がなく、裏の艶はラフネスと IOR で決める",
+        default=False,
+    )
+    hana_recipe: EnumProperty(
+        name="見本",
+        description="選ぶと、花ごとの値を下の欄に入れる。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("TSUBOMI", "蕾", "ソメイヨシノの、濃い紅の蕾"),
+            ("SAKIHAJIME", "咲き始め", "開いたばかりの、淡い紅"),
+            ("MANKAI", "満開", "白に近い、ごく淡い紅"),
+            ("CHIRIGIWA", "散りぎわ", "白くなり、付け根だけ紅が残る"),
+            ("CHIRU", "散った花びら", "地面や縁に散った花びら"),
+            ("YAMAZAKURA", "山桜", "ほぼ白い花"),
+            ("KOI", "濃い紅", "八重桜や寒緋桜のような濃い花"),
+        ],
+        default="NONE",
+        update=_hana_recipe,
+    )
+    hana_ant: FloatProperty(
+        name="アントシアニン (µg/cm²)", description="満開のときの、花びらの表（内側）の表皮の量。0 で白、0.8 でソメイヨシノ、4 で濃い紅", default=0.8, min=0.0, max=50.0, soft_max=8.0, precision=2, step=10)
+    hana_ura: FloatProperty(name="裏の色素", description="裏（外側）の表皮の色素の、表に対する割合", subtype="FACTOR", default=0.5, min=0.0, max=1.0)
+    hana_hiraki: FloatProperty(
+        name="咲き進み", description="0 で蕾、0.5 で満開、1 で散りぎわ。蕾のうちは色素が 3 倍あり、開くと薄まり、散りぎわにもう少し抜ける", subtype="FACTOR", default=0.5, min=0.0, max=1.0)
+    hana_moto: FloatProperty(name="付け根の濃さ", description="花びらの付け根で、色素を何倍足すか", default=1.0, min=0.0, max=10.0, soft_max=3.0)
+    hana_brown: FloatProperty(name="しおれ", description="褐色の色素。散って日がたった花びら", subtype="FACTOR", default=0.0, min=0.0, max=1.0)
+    hana_thick: FloatProperty(name="厚さ (mm)", description="花びらの厚さ。桜は 0.1 mm ほど", default=0.12, min=0.01, max=2.0, soft_max=0.5, precision=3, step=1)
+    hana_scatter: FloatProperty(
+        name="散乱 (1/mm)", description="花びらの中の、細胞のあいだの空気が光を散らす強さ。大きいほど白く、透けにくい（花びらで 1〜9 が測られている）", default=6.0, min=0.0, max=100.0, soft_max=15.0)
+    hana_mura: FloatProperty(name="花ごとのむら", description="色の、花ごと・花びらごとの違い。0 でなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
+    hana_mura_size: FloatProperty(name="むらの大きさ", subtype="DISTANCE", default=0.3, min=0.001, soft_max=5.0, precision=3)
+    hana_inner: FloatProperty(name="花びらの中のむら", description="付け根の濃さと脈の、花びらごとの違い。0 で脈もなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
+    hana_size: FloatProperty(name="花びらの長さ", description="脈を描く細かさを決める", subtype="DISTANCE", default=0.016, min=0.001, soft_max=0.1, precision=4)
 
     use_ori: BoolProperty(
         name="織物",
@@ -2383,6 +2438,81 @@ class MATERIAL_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
 
 
 HA_KINDS = [("MOMIJI", "もみじ", ""), ("ICHOU", "いちょう", ""), ("SAKURA", "桜・けやき", "")]
+CHIRU_KINDS = HA_KINDS + [("HANA", "桜の花びら", "")]       # 落ち葉を散らすボタンの「葉」（段階 55: 花びらも）
+
+
+class MATERIAL_PT_blendrt_hana(BlendrtPanel, bpy.types.Panel):
+    bl_label = "花びら（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_hana", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.material.blendrt
+        layout.active = b.use_hana and not b.use_ha
+        layout.prop(b, "hana_recipe")
+        col = layout.column(align=True)
+        col.prop(b, "hana_hiraki", slider=True)
+        col.prop(b, "hana_brown", slider=True)
+        col = layout.column(align=True)
+        col.prop(b, "hana_ant")
+        col.prop(b, "hana_ura", slider=True)
+        col.prop(b, "hana_moto")
+        col = layout.column(align=True)
+        col.prop(b, "hana_thick")
+        col.prop(b, "hana_scatter")
+        col = layout.column(align=True)
+        col.prop(b, "hana_mura")
+        sub = col.column(align=True)
+        sub.active = b.hana_mura > 0.0
+        sub.prop(b, "hana_mura_size")
+        col = layout.column(align=True)
+        col.prop(b, "hana_inner")
+        col.prop(b, "hana_size")
+        if b.use_ha:
+            layout.label(text="葉の設定が入っているので、葉として描きます", icon="ERROR")
+        layout.label(text="付け根の濃さと脈には、「桜の木」「落ち葉を散らす」で作った花びらの UV が要ります", icon="INFO")
+
+
+def _hana_material(name, recipe, size=0.016):
+    """ボタンで作る花びらのマテリアル（同じ見本のものがあれば使い回す）"""
+    m = next((m for m in bpy.data.materials if m.get("blendrt_hana") == recipe), None)
+    if m is None:
+        m = ha.hana_material(name)
+        m["blendrt_hana"] = recipe
+        m.blendrt.use_hana = True
+        if recipe in HANA_RECIPE:
+            m.blendrt.hana_recipe = recipe
+        m.blendrt.hana_size = size
+    return m
+
+
+def _plain_material(key, name, color, rough):
+    m = next((m for m in bpy.data.materials if m.get("blendrt_sakura") == key), None)
+    if m is None:
+        m = bpy.data.materials.new(name)
+        if m.node_tree is None:
+            m.use_nodes = True
+        b = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        b.inputs["Base Color"].default_value = (*color, 1)
+        b.inputs["Roughness"].default_value = rough
+        m.diffuse_color = (*color, 1)
+        m["blendrt_sakura"] = key
+    return m
+
+
+def _chiru_kind(self, context):
+    self.size = 0.016 if self.kind == "HANA" else 0.055
+    self.dry = 0.25 if self.kind == "HANA" else 0.6
 
 
 def _ha_material(name, kind, recipe, size):
@@ -2409,10 +2539,10 @@ class OBJECT_OT_blendrt_ochiba(bpy.types.Operator):
     bl_label = "落ち葉を散らす（Utsuroi）"
     bl_options = {"REGISTER", "UNDO"}
 
-    kind: EnumProperty(name="葉", items=HA_KINDS, default="MOMIJI")
+    kind: EnumProperty(name="葉", description="桜の花びらにすると、長さと縮れを花びらの値にする", items=CHIRU_KINDS, default="MOMIJI", update=_chiru_kind)
     density: FloatProperty(name="枚数 (枚/m²)", description="平らで開けた所の、1 m² あたりの枚数", default=150.0, min=0.1, soft_max=1500.0, precision=0, step=1000)
     size: FloatProperty(name="葉の長さ", subtype="DISTANCE", default=0.055, min=0.002, soft_max=0.3, precision=3)
-    under: BoolProperty(name="木の下に集める", description="「もみじの木」で作った木の下ほど多くする", default=False)
+    under: BoolProperty(name="木の下に集める", description="「もみじの木」「桜の木」で作った木の下ほど多くする", default=False)
     dry: FloatProperty(name="縮れ", description="乾いて縮れる強さ。0 で平ら", subtype="FACTOR", default=0.6, min=0.0, max=1.5)
     mura: FloatProperty(name="吹き寄せ", description="多い所と少ない所の差", subtype="FACTOR", default=0.6, min=0.0, max=1.0)
     mura_size: FloatProperty(name="吹き寄せの大きさ", subtype="DISTANCE", default=0.8, min=0.01, soft_max=5.0)
@@ -2433,10 +2563,11 @@ class OBJECT_OT_blendrt_ochiba(bpy.types.Operator):
             self.report({"WARNING"}, "落ち葉を散らす物を選んでください")
             return {"CANCELLED"}
         trees = [o for o in context.visible_objects if "blendrt_ki" in o]
-        k = [i for i, *_ in HA_KINDS].index(self.kind)
+        k = [i for i, *_ in CHIRU_KINDS].index(self.kind)
+        mat = _hana_material("Chiru", "CHIRU", self.size) if self.kind == "HANA" else _ha_material("Ochiba", self.kind, "OCHIBA", self.size)
         try:
             o = ha.chirasu(obs, others, self.density, self.size, k, self.detail, math.degrees(self.slope), math.degrees(self.wind), self.mura, self.mura_size, self.dry, seed=self.seed,
-                           material=_ha_material("Ochiba", self.kind, "OCHIBA", self.size), collection=context.collection, weight=ha.under_trees(trees) if self.under and trees else None)
+                           material=mat, collection=context.collection, weight=ha.under_trees(trees) if self.under and trees else None)
         except ValueError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -2491,9 +2622,50 @@ class OBJECT_OT_blendrt_momiji(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class OBJECT_OT_blendrt_sakura(bpy.types.Operator):
+    """3D カーソルの所に、花の付いた桜の木（ソメイヨシノ）を作る"""
+
+    bl_idname = "object.blendrt_sakura"
+    bl_label = "桜の木（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    recipe: EnumProperty(name="咲き具合", items=[("MANKAI", "満開", ""), ("SAKIHAJIME", "咲き始め", ""), ("CHIRIGIWA", "散りぎわ", ""), ("YAMAZAKURA", "山桜", ""), ("KOI", "濃い紅", "")],
+                         default="MANKAI")
+    height: FloatProperty(name="高さ", description="おおよその高さ", subtype="DISTANCE", default=4.5, min=0.3, soft_max=12.0)
+    spread: FloatProperty(name="枝の広がり", default=1.6, min=0.2, max=2.5)
+    density: FloatProperty(name="花の多さ", default=1.0, min=0.05, max=4.0)
+    size: FloatProperty(name="花びらの長さ", subtype="DISTANCE", default=0.016, min=0.002, soft_max=0.05, precision=4)
+    detail: IntProperty(name="花の細かさ", description="0 = 遠くの木（雄しべを減らす）、1 = ふつう、2 = 近くの木", default=1, min=0, max=2)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        hana = _hana_material("Hanabira", self.recipe, self.size)
+        ki = _plain_material("ki", "SakuraKi", (0.070, 0.058, 0.054), 0.75)
+        gaku = _plain_material("gaku", "Gaku", (0.20, 0.045, 0.035), 0.5)
+        yaku = _plain_material("yaku", "Yaku", (0.60, 0.40, 0.09), 0.6)
+        shibe = _hana_material("Shibe", "SHIBE", self.size * 0.55)
+        shibe.blendrt.hana_ant, shibe.blendrt.hana_ura, shibe.blendrt.hana_moto, shibe.blendrt.hana_inner, shibe.blendrt.hana_thick = 1.2, 1.0, 0.0, 0.0, 0.08
+        col = bpy.data.collections.new("Sakura")
+        context.collection.children.link(col)
+        o = ha.sakura_ki("Sakura", self.height, self.spread, self.size, self.detail, self.seed, hana, ki, gaku, shibe, yaku, self.density, collection=col,
+                         open_=0.75 if self.recipe == "SAKIHAJIME" else 1.0)
+        o.location = context.scene.cursor.location
+        for q in context.selected_objects:
+            q.select_set(False)
+        o.select_set(True)
+        context.view_layer.objects.active = o
+        self.report({"INFO"}, f"桜の木を作りました（花びら {o['blendrt_leaves']} 枚）")
+        return {"FINISHED"}
+
+
 def _ki_menu(self, context):
     if context.engine == ENGINE_ID:
         self.layout.operator("object.blendrt_momiji", icon="OUTLINER_OB_POINTCLOUD")
+        self.layout.operator("object.blendrt_sakura", icon="OUTLINER_OB_POINTCLOUD")
 
 
 class OBJECT_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
@@ -2507,7 +2679,7 @@ class OBJECT_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
 
     def draw(self, context):
         self.layout.operator("object.blendrt_ochiba", icon="OUTLINER_OB_POINTCLOUD")
-        self.layout.label(text="選んだ物の上に、葉を 1 枚ずつ散らします", icon="INFO")
+        self.layout.label(text="選んだ物の上に、葉か桜の花びらを 1 枚ずつ散らします", icon="INFO")
 
 
 class OBJECT_PT_blendrt_yuki(BlendrtPanel, bpy.types.Panel):
@@ -3079,8 +3251,10 @@ classes = (
     OBJECT_OT_blendrt_yuki,
     OBJECT_PT_blendrt_yuki,
     MATERIAL_PT_blendrt_ha,
+    MATERIAL_PT_blendrt_hana,
     OBJECT_OT_blendrt_ochiba,
     OBJECT_OT_blendrt_momiji,
+    OBJECT_OT_blendrt_sakura,
     OBJECT_PT_blendrt_ha,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,

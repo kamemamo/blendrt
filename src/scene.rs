@@ -188,6 +188,8 @@ pub struct Material {
     pub yuki: Option<Yuki>,
     /// 葉（段階 54。アドオンの設定）。ほかの素材の設定があれば使わない
     pub ha: Option<Ha>,
+    /// 花びら（段階 55。アドオンの設定）。葉と同じく、ほかの素材の設定があれば使わない
+    pub hana: Option<Hana>,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -466,6 +468,41 @@ impl Ha {
     /// GPU のマテリアルの値（metal.rs の GMaterial::ita）
     pub fn gpu(&self) -> [[f32; 4]; 3] {
         [[self.chl, self.car, self.ant, self.turn], [self.mura, self.mura_size, self.brown, self.layers], [self.size, self.kind as f32, self.inner, 0.0]]
+    }
+}
+
+/// 花びら（段階 55。アドオンの設定）: 表皮のアントシアニンと、葉肉の散乱から、反射と裏へ抜ける光を決める
+#[derive(Clone, Copy, Debug)]
+pub struct Hana {
+    /// 満開のときの、上の表皮のアントシアニン（µg/cm²）と、下の表皮のその割合
+    pub ant: f32,
+    pub ura: f32,
+    /// 咲き進み（0 = 蕾、0.5 = 満開、1 = 散りぎわ）と、付け根の濃さ（付け根で何倍足すか）
+    pub hiraki: f32,
+    pub moto: f32,
+    /// 花ごと・花びらごとのむらと、むらの大きさ（m）、花びらの中のむら
+    pub mura: f32,
+    pub mura_size: f32,
+    pub inner: f32,
+    /// しおれ（褐色の色素。0〜1）
+    pub brown: f32,
+    /// 厚さ（mm）と、散乱の係数（1/mm）
+    pub thick: f32,
+    pub scatter: f32,
+    /// 花びらの長さ（m）
+    pub size: f32,
+}
+
+impl Default for Hana {
+    fn default() -> Self {
+        Hana { ant: 0.8, ura: 0.5, hiraki: 0.5, moto: 1.0, mura: 0.35, mura_size: 0.3, inner: 0.35, brown: 0.0, thick: 0.12, scatter: 6.0, size: 0.016 }
+    }
+}
+
+impl Hana {
+    /// GPU のマテリアルの値（葉と同じ場所。3 つ目の 2 番目の 3 が花びらの印）
+    pub fn gpu(&self) -> [[f32; 4]; 3] {
+        [[self.ant, self.ura, self.hiraki, self.moto], [self.mura, self.mura_size, self.brown, self.thick], [self.size, 3.0, self.inner, self.scatter]]
     }
 }
 
@@ -828,6 +865,7 @@ impl Default for Material {
             nure: None,
             yuki: None,
             ha: None,
+            hana: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -976,6 +1014,7 @@ impl Material {
             nure: None,
             yuki: None,
             ha: None,
+            hana: None,
             raden: None,
             urushi: None,
             yu: None,
@@ -3875,8 +3914,13 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     for l in &mut m.leaves {
         l.m.ha = m.ha;
     }
-    if m.ha.is_some() && !ha_ok(&m) {
-        ld.warn(format!("マテリアル「{}」: 葉は、和紙・い草・唐紙・磨いた板・土壁・箔・濡れ・螺鈿・漆・釉薬・織物とは一緒に使えません（葉の設定を使わずに描きます）", m.name));
+    // 花びら（段階 55）: 葉の設定があれば、そちらを使う
+    m.hana = if m.ha.is_none() { read_hana(ma) } else { None };
+    for l in &mut m.leaves {
+        l.m.hana = m.hana;
+    }
+    if (m.ha.is_some() || m.hana.is_some()) && !ha_ok(&m) {
+        ld.warn(format!("マテリアル「{}」: 葉と花びらは、和紙・い草・唐紙・磨いた板・土壁・箔・濡れ・螺鈿・漆・釉薬・織物とは一緒に使えません（葉の設定を使わずに描きます）", m.name));
     }
     // 雪（段階 53。アドオンの設定。葉にも同じ値を入れる）
     m.yuki = read_yuki(ma);
@@ -4220,6 +4264,45 @@ fn read_ha(ma: &View) -> Option<Ha> {
     }
     w.mura_size = w.mura_size.max(1e-3);
     w.layers = w.layers.clamp(1.0, 4.0);
+    w.size = w.size.max(1e-3);
+    on.then_some(w)
+}
+
+/// マテリアルのアドオンの設定（IDProperty "blendrt"）から花びらを読む（段階 55）。use_hana が入っていなければ None
+fn read_hana(ma: &View) -> Option<Hana> {
+    let g = idprop_group(ma, "blendrt")?;
+    let mut w = Hana::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_hana") => on = v != 0.0,
+            Some("hana_ant") => w.ant = f,
+            Some("hana_ura") => w.ura = f,
+            Some("hana_hiraki") => w.hiraki = f,
+            Some("hana_moto") => w.moto = f,
+            Some("hana_mura") => w.mura = f,
+            Some("hana_mura_size") => w.mura_size = f,
+            Some("hana_inner") => w.inner = f,
+            Some("hana_brown") => w.brown = f,
+            Some("hana_thick") => w.thick = f,
+            Some("hana_scatter") => w.scatter = f,
+            Some("hana_size") => w.size = f,
+            _ => {}
+        }
+    }
+    w.ant = w.ant.clamp(0.0, 50.0);
+    for v in [&mut w.ura, &mut w.hiraki, &mut w.brown] {
+        *v = v.clamp(0.0, 1.0);
+    }
+    for v in [&mut w.mura, &mut w.inner] {
+        *v = v.clamp(0.0, 2.0);
+    }
+    w.moto = w.moto.clamp(0.0, 10.0);
+    w.mura_size = w.mura_size.max(1e-3);
+    w.thick = w.thick.clamp(0.01, 2.0);
+    w.scatter = w.scatter.clamp(0.0, 100.0);
     w.size = w.size.max(1e-3);
     on.then_some(w)
 }

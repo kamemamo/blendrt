@@ -3590,11 +3590,11 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
     }
     // 葉（段階 54）: ほかの素材の設定がなければ。面の艶はコートのローブで描く
     let (mut coat, mut p1) = ([m.coat_tint[0], m.coat_tint[1], m.coat_tint[2], m.coat_weight], [m.coat_roughness, m.coat_ior, m.sheen_weight, m.normal_strength]);
-    let ha = m.ha.filter(|_| ha_ok(m));
+    let ha = m.ha.map(|g| g.gpu()).or(m.hana.map(|g| g.gpu())).filter(|_| ha_ok(m));     // 花びら（段階 55）も同じ場所に入れる
     if let Some(g) = ha {
         bsdf_flags &= !(BSDF_DTRANS | BSDF_WASHI | BSDF_TRANSLUCENT | BSDF_METAL_MASK | BSDF_REFR_ONLY);
         flags |= 128 | 4;
-        ita = g.gpu();
+        ita = g;
         coat = [1.0; 4];
         p1 = [m.roughness.scalar_or(0.4), m.ior, 0.0, m.normal_strength];
     }

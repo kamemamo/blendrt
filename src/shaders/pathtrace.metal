@@ -4346,8 +4346,10 @@ inline float ha_tau(float k) {
              / (3.9584969228f + k * (21.0996530827f + k * (25.6329561486f + k * (9.5733223454f + k))));
     return max((1.0f - k) * e + k * k * E, 0.0f);
 }
-// 波長 lam の（反射, 透過）。pg は葉緑素・カロテノイド・アントシアニン（µg/cm²）・褐色の色素
+inline float2 hana_rt(float lam, float4 pg, float sd);
+// 波長 lam の（反射, 透過）。pg は葉緑素・カロテノイド・アントシアニン（µg/cm²）・褐色の色素。N が負なら花びら（hana_rt）
 inline float2 ha_rt(float lam, float4 pg, float N) {
+    if (N < 0.0f) return hana_rt(lam, pg, -N);
     float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 34.0f);
     uint i = min(uint(x), 33u);
     x -= float(i);
@@ -4410,6 +4412,11 @@ inline float ha_vein(float2 p, uint kind, float ft) {
         float n = 26.0f * exp2(floor(log2(max(r, 0.06f) * 8.0f)));
         return 0.45f * ha_line(abs(fract(th * n / PI) - 0.5f) * PI / n * r, 0.0035f, ft);
     }
+    if (kind == 3u) {          // 花びら: 付け根から扇に開いて、先で枝分かれする細い脈
+        float r = length(p), th = atan2(p.x, p.y);
+        float n = 7.0f * exp2(floor(log2(max(r, 0.1f) * 4.0f)));
+        return ha_line(abs(fract(th * n / PI) - 0.5f) * PI / n * r, 0.004f, ft);
+    }
     if (kind == 2u) {          // 桜・欅など: 真ん中の脈と、斜めの脈
         v = ha_line(abs(p.x), 0.013f * (1.2f - saturate(p.y)), ft);
         float y = (p.y - 0.75f * abs(p.x)) * 9.0f;
@@ -4455,6 +4462,66 @@ inline void ha_surface(thread Surf& sf, thread Hit& h, float3 q, float4 g1, floa
     sf.T = pg.xyz; sf.aniso_rot = pg.w; sf.sheen_r = N;
     float3 R, T;
     ha_rgb(pg, N, fine, R, T);
+    ha_set(sf, R, T);
+}
+
+// --- 花びら（段階 55） ---
+// 花びらを、上の表皮・葉肉・下の表皮の 3 つの層と、2 つの面とみなす（van der Kooi ほか 2016, Stavenga & van der Kooi 2016）。
+// 層は Kubelka–Munk の式で、色素（アントシアニン）は表皮だけにある。重ねた層の反射と透過は、層のあいだの往復を足し合わせる。
+// 吸収の係数は葉と同じ表（PROSPECT-D）で、拡散光の K は吸収の 2 倍とする。pg: 光の来る側の表皮と向こうの表皮のアントシアニン（µg/cm²）、
+// 水と乾いた物質の量（葉の何倍か）、褐色の色素。sd: 散乱の強さ S × 厚さ
+constant float HANA_EP = 0.15f;      // 表皮 1 枚の厚さの割合
+// 厚さ 1 の層の（反射, 透過）。K・S は吸収と散乱 × 厚さ
+inline float2 hana_km(float K, float S) {
+    float B = sqrt(K * (K + 2.0f * S));
+    float sh = B > 1e-4f ? sinh(B) / B : 1.0f + B * B / 6.0f;
+    float de = 1.0f / ((K + S) * sh + cosh(B));
+    return float2(S * sh * de, de);
+}
+// 上の重ね（光の来る側から見た反射 a.x、向こうから見た反射 a.y、透過 a.z）の下に、反射 r・透過 t の層を足す
+inline float3 hana_add(float3 a, float2 l) {
+    float d = 1.0f / (1.0f - a.y * l.x);
+    return float3(a.x + a.z * a.z * l.x * d, l.x + l.y * l.y * a.y * d, a.z * l.y * d);
+}
+inline float2 hana_rt(float lam, float4 pg, float sd) {
+    float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 34.0f);
+    uint i = min(uint(x), 33u);
+    x -= float(i);
+    float4 k = mix(HA_TAB[i].k, HA_TAB[i + 1u].k, x);
+    float2 nw = mix(HA_TAB[i].n, HA_TAB[i + 1u].n, x);
+    float bg = 2.0f * (nw.y * pg.z + pg.w * k.w);       // 色素のほかの吸収は、厚さに沿って一様
+    float rs = 1.0f - ha_t40(nw.x);
+    float3 a = float3(rs, rs, 1.0f - rs);
+    a = hana_add(a, hana_km(2.0f * k.z * pg.x + HANA_EP * bg, HANA_EP * sd));
+    a = hana_add(a, hana_km((1.0f - 2.0f * HANA_EP) * bg, (1.0f - 2.0f * HANA_EP) * sd));
+    a = hana_add(a, hana_km(2.0f * k.z * pg.y + HANA_EP * bg, HANA_EP * sd));
+    a = hana_add(a, float2(rs, 1.0f - rs));
+    return a.xz;
+}
+// 面の値を花びらにする。g1: 満開のときのアントシアニン（µg/cm²）、裏の表皮の割合、咲き進み（0 = 蕾、0.5 = 満開、1 = 散りぎわ）、付け根の濃さ |
+// g2: むら、その大きさ（m）、しおれ（褐色）、厚さ（mm） | g3: 花びらの長さ（m）、3、花びらの中のむら、散乱の係数（1/mm）
+inline void hana_surface(thread Surf& sf, thread Hit& h, float3 q, float4 g1, float4 g2, float4 g3, uint seed, float foot, bool front, bool fine) {
+    float2 id = floor(h.uv), p = (fract(h.uv) - 0.02f) / 0.48f - float2(1.0f, 0.6f);
+    uint hs = hash_u(hash_u(uint(int(id.x)) * 0x8da6b343u ^ uint(int(id.y)) * 0xd8163841u) ^ seed);
+    float r1 = float(hs & 0xffffu) * (1.0f / 65536.0f), r2 = float(hs >> 16) * (1.0f / 65536.0f);
+    float3 w = q / g2.y + float3(float(seed & 255u), float((seed >> 8) & 255u), 0.0f) * 0.37f;
+    float km = saturate(g2.x / 0.35f), ki = saturate(g3.z / 0.35f);
+    float ve = ki > 0.0f ? ki * ha_vein(p, 3u, max(foot, 0.0f) / g3.x) : 0.0f;
+    // 咲き進み: 蕾のうちは濃く、開くと薄まり、散りぎわにさらに少し抜ける。花ごと（場所）と花びらごとにずらす
+    float t = saturate(g1.z + g2.x * (0.6f * perlin_3d(w.x, w.y, w.z) + 0.3f * (r1 - 0.5f)));
+    float a = g1.x * (1.0f + 2.0f * (1.0f - smoothstep(0.0f, 0.55f, t)) - 0.3f * smoothstep(0.55f, 1.0f, t));
+    a *= (1.0f + 0.5f * km * (r2 - 0.5f)) * (1.0f + g1.w * exp(-3.5f * saturate(p.y)) * mix(1.0f, 0.75f + 0.5f * r1, ki)) * (1.0f + 0.35f * ve);
+    float br = g2.z * mix(1.0f, 0.4f + 1.2f * r2, km) * (1.0f + g3.z * (1.2f * saturate(p.y) - 0.5f));
+    float sd = max(g3.w * g2.w * (1.0f - 0.35f * ve), 1e-3f);     // 脈は空気が少なく、透けやすい
+    float a2 = a * saturate(g1.y);
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.aniso = 0.0f; sf.film_t = 0.0f;
+    sf.coat_w = 1.0f; sf.coat_tint = 1.0f;
+    if (front) sf.coat_alpha = max(sf.coat_alpha, 0.36f);    // 内側（上の表皮）は円すいの細胞で、艶がない
+    sf.flags = (sf.flags & SF_NO_BUMP_CORR) | SF_DTRANS | SF_HA;
+    sf.T = float3(front ? a : a2, front ? a2 : a, g2.w / 0.25f);
+    sf.aniso_rot = max(br, 0.0f); sf.sheen_r = -sd;
+    float3 R, T;
+    ha_rgb(float4(sf.T, sf.aniso_rot), sf.sheen_r, fine, R, T);
     ha_set(sf, R, T);
 }
 
@@ -4688,7 +4755,8 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         device const GInstance& I = s.insts[h.inst];
         device const GMesh& M = s.meshes[I.info.x];
         device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
-        ha_surface(sf, h, obj_point(O, h.p), m.ita, m.ita2, m.ita3, hash_u(as_type<uint>(O.gmul.w)), pi.foot, dot(wo, h.ng) >= 0.0f, !(FC_SPEC && U.tl.y != 0u));
+        if (m.ita3.y > 2.5f) hana_surface(sf, h, obj_point(O, h.p), m.ita, m.ita2, m.ita3, hash_u(as_type<uint>(O.gmul.w)), pi.foot, dot(wo, h.ng) >= 0.0f, !(FC_SPEC && U.tl.y != 0u));
+        else ha_surface(sf, h, obj_point(O, h.p), m.ita, m.ita2, m.ita3, hash_u(as_type<uint>(O.gmul.w)), pi.foot, dot(wo, h.ng) >= 0.0f, !(FC_SPEC && U.tl.y != 0u));
     }
     if (FC_YUKI && (s.mats[h.leaf].tex1.w & 64) != 0) {
         // 雪（段階 53）: どの素材の上にも載る。上を向いた側の面（なめらかな法線で見る）を、この場所の雪の厚さだけ覆う
