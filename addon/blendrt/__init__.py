@@ -278,6 +278,35 @@ YU_RECIPE = {
 }
 
 
+# 窯で焼く釉（「釉」）: 選ぶと、厚さ・加える金属・焼き方のめやすを入れる。値は見た目で合わせたもの
+KAMA_RECIPE = {
+    "SEIJI": dict(kama_base="SEKKAI", yu_thick=1.1, kama_fe=1.3, kama_cu=0.0, kama_co=0.0, kama_temp=1250.0, kama_hold=1.0, kama_cool=100.0, kama_flame=3.0, kama_uneven=0.0, kama_ash=0.0),
+    "KISETO": dict(kama_base="SEKKAI", yu_thick=0.8, kama_fe=2.0, kama_cu=0.0, kama_co=0.0, kama_temp=1230.0, kama_hold=1.0, kama_cool=100.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0),
+    "TENMOKU": dict(kama_base="TENMOKU", yu_thick=0.9, kama_fe=7.0, kama_cu=0.0, kama_co=0.0, kama_temp=1290.0, kama_hold=0.5, kama_cool=100.0, kama_flame=-2.0, kama_uneven=0.0, kama_ash=0.0),
+    "SHINO": dict(kama_base="CHOSEKI", yu_thick=1.6, kama_fe=0.1, kama_cu=0.0, kama_co=0.0, kama_temp=1230.0, kama_hold=3.0, kama_cool=50.0, kama_flame=1.0, kama_uneven=0.0, kama_ash=0.0),
+    "KIN": dict(kama_base="KIN", yu_thick=1.4, kama_fe=1.0, kama_cu=0.0, kama_co=0.0, kama_temp=1270.0, kama_hold=1.0, kama_cool=50.0, kama_flame=2.0, kama_uneven=0.0, kama_ash=0.0),
+    "ORIBE": dict(kama_base="SEKKAI", yu_thick=0.6, kama_fe=0.8, kama_cu=5.0, kama_co=0.0, kama_temp=1230.0, kama_hold=1.0, kama_cool=100.0, kama_flame=-5.0, kama_uneven=0.0, kama_ash=0.0),
+    "YOHEN": dict(kama_base="SEKKAI", yu_thick=0.9, kama_fe=0.4, kama_cu=0.5, kama_co=0.0, kama_temp=1250.0, kama_hold=1.0, kama_cool=100.0, kama_flame=0.7, kama_uneven=1.6, kama_ash=0.0),
+    "SHIZEN": dict(kama_base="HAI", yu_thick=0.0, kama_fe=2.0, kama_cu=0.0, kama_co=0.0, kama_temp=1210.0, kama_hold=1.0, kama_cool=100.0, kama_flame=1.5, kama_uneven=1.0, kama_ash=1.5),
+}
+
+
+def _kama_recipe(self, context):
+    for k, v in KAMA_RECIPE.get(self.kama_recipe, {}).items():
+        setattr(self, k, v)
+
+
+def _kama_text(b):
+    """焼き上がりの説明の行（計算は CLI と同じ kama.rs）"""
+    if core is None:
+        return []
+    try:
+        return core.kama_report(b.bl_rna.properties["kama_base"].enum_items.find(b.kama_base), [b.kama_fe, b.kama_cu, b.kama_co, b.kama_temp, b.kama_hold, b.kama_cool, b.kama_flame,
+                                b.kama_dir, b.kama_uneven, b.kama_ash, b.kama_body], b.yu_thick)
+    except (AttributeError, ValueError):
+        return []
+
+
 def _yu_recipe(self, context):
     for k, v in YU_RECIPE.get(self.yu_recipe, {}).items():
         setattr(self, k, v)
@@ -798,6 +827,60 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     yu_foot: FloatProperty(name="釉際の高さ", description="釉の終わる高さ（オブジェクトの Z）", subtype="DISTANCE", default=0.01, soft_min=-0.1, soft_max=0.3, precision=4)
     yu_wave: FloatProperty(name="釉際の波", description="流れた釉の終わりの、高さの揺れ", subtype="DISTANCE", default=0.001, min=0.0, soft_max=0.02, precision=4)
     yu_bead: FloatProperty(name="釉際の溜まり", description="流れて溜まった釉の厚さ（釉の厚さに対する割合）", default=0.8, min=0.0, max=4.0)
+
+    use_kama: BoolProperty(
+        name="窯の焼き方で決める",
+        description="釉の成分と焼き方（温度・炎・冷まし方）から、色・濁り・貫入を計算し、溶けた釉を器の形の上で流す。釉の厚さの分だけ形もふくらむ。"
+        "オブジェクトの Z を上にして焼く。メッシュは 1 辺 2 mm ほどまで細かくする",
+        default=False,
+    )
+    kama_recipe: EnumProperty(
+        name="見本",
+        description="選ぶと、よくある釉と焼き方のめやすを下の欄に入れる。入れたあとで変えてよい",
+        items=[
+            ("NONE", "—", "下の値のまま"),
+            ("SEIJI", "青磁（強い還元）", "鉄を少し。煙の多い炎で焼いた青緑"),
+            ("KISETO", "黄瀬戸（酸化）", "青磁とほとんど同じ釉を、空気の多い炎で焼いた黄色"),
+            ("TENMOKU", "天目", "鉄の多い釉を高い温度で。縁で薄く、裾に溜まる"),
+            ("SHINO", "志野", "溶けにくい長石の釉。泡と溶け残りで白い"),
+            ("KIN", "鈞窯", "冷める間に液滴が育つ乳白の青"),
+            ("ORIBE", "織部（酸化）", "銅を酸化で焼いた緑"),
+            ("YOHEN", "窯変（銅）", "炎の当たる側だけ赤くなった銅の釉"),
+            ("SHIZEN", "自然釉", "釉を掛けず、炎に乗った灰が積もって溶けたもの"),
+        ],
+        default="NONE",
+        update=_kama_recipe,
+    )
+    # 番号は .blend に残る値（CLI の kama.rs の BASES の順）
+    kama_base: EnumProperty(
+        name="下地の釉",
+        description="色の金属を加える前の、釉の成分",
+        items=[
+            ("SEKKAI", "石灰釉", "青磁・織部などのもと", 0),
+            ("CHOSEKI", "長石釉", "志野のもと。粘りが強く、白く濁る", 1),
+            ("KIN", "鈞窯の釉", "石英が多く、冷める間に細かい液滴ができる", 2),
+            ("TENMOKU", "天目の釉", "土の多い釉。鉄を 5〜8% 加える", 3),
+            ("HAI", "灰釉", "灰と土が溶けたもの。よく流れる", 4),
+        ],
+        default="SEKKAI",
+    )
+    kama_fe: FloatProperty(name="鉄 (%)", description="釉に加える酸化鉄の重さの割合。1〜2 で青磁、5 以上で黒に近い茶", default=1.5, min=0.0, max=20.0, soft_max=10.0, precision=2)
+    kama_cu: FloatProperty(name="銅 (%)", description="釉に加える酸化銅の重さの割合。酸化で緑（3〜5）、還元で赤（0.3〜0.5）", default=0.0, min=0.0, max=10.0, precision=2)
+    kama_co: FloatProperty(name="コバルト (%)", description="釉に加える酸化コバルトの重さの割合。0.5 で濃い青。炎では変わらない", default=0.0, min=0.0, max=5.0, precision=2)
+    kama_temp: FloatProperty(name="最高の温度 (℃)", description="高いほど釉がゆるんで流れ、泡や溶け残りが減る", default=1250.0, min=1000.0, max=1400.0, soft_min=1150.0, soft_max=1320.0, precision=0, step=1000)
+    kama_hold: FloatProperty(name="保つ時間 (時間)", description="最高の温度のまま焼く時間", default=1.0, min=0.0, max=200.0, soft_max=24.0, precision=1)
+    kama_cool: FloatProperty(
+        name="冷ます速さ (℃/時間)", description="遅いほど、液滴が大きく育って白く濁る（鈞窯の釉）。流れる時間も長くなる", default=100.0, min=1.0, max=2000.0, soft_min=10.0, soft_max=500.0, precision=0, step=1000)
+    kama_flame: FloatProperty(
+        name="炎 (%)", description="正は煙の中の一酸化炭素の割合（還元）、負は余った酸素の割合（酸化）。0 で過不足なし。色の変わり目は 0〜1 の間にある",
+        default=3.0, min=-20.0, max=10.0, soft_min=-5.0, soft_max=5.0, precision=2, step=10)
+    kama_dir: FloatProperty(name="炎の来る向き", description="オブジェクトの Z まわりの角度（0 で +X）。この側に煙と灰が当たる", subtype="ANGLE", default=0.0)
+    kama_uneven: FloatProperty(
+        name="炎のちがい (%)", description="1 つの器の中での、炎の違いの幅。炎の来る側は還元に、陰は酸化に寄る（窯変）", default=0.0, min=0.0, max=10.0, soft_max=3.0, precision=2, step=10)
+    kama_ash: FloatProperty(
+        name="灰かぶり (mm)", description="炎に乗って積もり、溶けて釉になった灰の厚さ。炎の来る側の肩に厚い", default=0.0, min=0.0, max=10.0, soft_max=3.0, precision=2, step=10)
+    kama_body: FloatProperty(
+        name="素地の縮み方", description="素地の熱膨張率（10⁻⁶/℃）。釉より小さいほど、貫入が細かく入る。磁器や陶器は 5〜7", default=6.0, min=1.0, max=15.0, precision=2)
 
     use_ori: BoolProperty(
         name="織物",
@@ -1877,11 +1960,36 @@ class MATERIAL_PT_blendrt_yu(BlendrtPanel, bpy.types.Panel):
     def draw_header(self, context):
         self.layout.prop(context.material.blendrt, "use_yu", text="")
 
+    def draw_kama(self, context, layout, b):
+        layout.prop(b, "kama_recipe")
+        for keys in (("kama_base", "kama_fe", "kama_cu", "kama_co"), ("yu_thick", "yu_mura", "yu_pit"), ("kama_temp", "kama_hold", "kama_cool"),
+                     ("kama_flame", "kama_uneven", "kama_dir", "kama_ash"), ("kama_body", "yu_crack_width", "yu_stain")):
+            col = layout.column(align=True)
+            for k in keys:
+                col.prop(b, k)
+        layout.prop(b, "yu_use_foot")
+        if b.yu_use_foot:
+            col = layout.column(align=True)
+            col.prop(b, "yu_foot")
+            col.prop(b, "yu_wave")
+        text = _kama_text(b)
+        if text:
+            box = layout.box().column(align=True)
+            box.label(text="焼き上がり")
+            for t in text:
+                box.label(text=t)
+        if not context.scene.blendrt.use_spectral:
+            layout.label(text="「スペクトル」を切っていると、濃い釉の色がずれます", icon="INFO")
+
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         b = context.material.blendrt
         layout.active = b.use_yu and not (b.use_ita or b.use_tsuchi or b.use_karakami or b.use_haku or b.use_raden or b.use_urushi)
+        layout.prop(b, "use_kama")
+        if b.use_kama:
+            self.draw_kama(context, layout, b)
+            return
         layout.prop(b, "yu_recipe")
         col = layout.column(align=True)
         for k in ("yu_thick", "yu_mura", "yu_pit"):

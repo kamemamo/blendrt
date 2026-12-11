@@ -1719,13 +1719,15 @@ constant float YU_A[175] = {
 // RGB で描くときの、実効の吸収係数
 constant float3 YU_A_RGB[5] = {float3(0.6482f, 0.1747f, 0.0f), float3(0.0f, 0.1460f, 1.0972f), float3(0.7434f, 0.1962f, 0.0413f), float3(1.0174f, 0.6447f, 0.0682f), float3(0.0368f, 0.9372f, 2.0580f)};
 inline float3 yu_abs(float3 lam, uint metal, float dense, float yellow) {
-    uint k = metal == 0u ? 0u : metal + 1u;
-    if (!(FC_SPEC && lam.x > 0.0f)) return dense * YU_A_RGB[k] + yellow * YU_A_RGB[1];
+    // 窯（段階 50）: 黄みが負なら、その大きさは金属の銅の粒の吸収
+    uint k = metal == 0u ? 0u : metal + 1u, y = yellow < 0.0f ? 4u : 1u;
+    float yl = abs(yellow);
+    if (!(FC_SPEC && lam.x > 0.0f)) return dense * YU_A_RGB[k] + yl * YU_A_RGB[y];
     float3 a;
     for (uint i = 0u; i < 3u; i++) {
         float x = clamp((lam[i] - 380.0f) * 0.1f, 0.0f, 34.0f);
         uint j = min(uint(x), 33u);
-        a[i] = dense * mix(YU_A[j * 5u + k], YU_A[j * 5u + 5u + k], x - float(j)) + yellow * mix(YU_A[j * 5u + 1u], YU_A[j * 5u + 6u], x - float(j));
+        a[i] = dense * mix(YU_A[j * 5u + k], YU_A[j * 5u + 5u + k], x - float(j)) + yl * mix(YU_A[j * 5u + y], YU_A[j * 5u + 5u + y], x - float(j));
     }
     return a;
 }
@@ -3595,8 +3597,19 @@ inline uint yu_crack(float3 q, float size, uint seed, float3 n, thread float& ed
     edge = min(e1 * 2.6f, e2) * size;
     return k;
 }
+#define KAMA_ATTR 0xa6e67f16u     // 属性の名前 "\u{1}kama" のハッシュ（scene.rs の attr_hash）
+// 窯（段階 50）: 頂点ごとに求めた釉の（厚さ mm, 色の金属の吸収, 黄み。負は金属の銅）を読む
+inline float3 yu_kama(device const GMesh& M, thread const Hit& h) {
+    for (uint k = 0u; k < M.nattr; k++) {
+        if (M.ainfo[k].x != KAMA_ATTR) continue;
+        device const float4* D = M.attr + (k * M.ntri + h.tri) * 3u;
+        return D[0].xyz * (1.0f - h.bary.x - h.bary.y) + D[1].xyz * h.bary.x + D[2].xyz * h.bary.y;
+    }
+    return 0.0f;
+}
 // q・n はオブジェクトの座標、th は角で薄くなる割合、q2 は視線が素地に届く点（厚さ 1 mm あたりのずれ）
-inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 n, float3 dq, uint seed, float4 g1, float4 g2, float4 g3, float4 ft, float pit, float th) {
+inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 n, float3 dq, uint seed, float4 g1, float4 g2, float4 g3, float4 ft, float4 kp, float th) {
+    float pit = kp.x;
     sf.flags &= ~(SF_RADEN | SF_GLOSSY_ANISO);
     sf.trans = 0.0f; sf.diff_r = 0.0f; sf.sheen = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f;
     sf.aniso = 0.0f; sf.aniso_rot = 0.0f; sf.film_t = 0.0f; sf.film_ior = 0.0f;
@@ -3606,6 +3619,12 @@ inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, 
         // 土見せ: 釉のない素地。焼き締まった土の、つやのない面
         sf.alpha_r = 0.6f;
         return;
+    }
+    if (kp.z > 0.5f) {
+        // 窯（段階 50）: 0.08 mm より薄い釉は土と溶け合って、つやがない。その上に乗るほど、つやが出る
+        float w = smoothstep(0.05f, 0.14f, g1.x);
+        sf.alpha_r = mix(0.6f, sf.alpha_r, w * w);
+        if (g1.x < 0.005f) return;
     }
     float d = g1.x * th * r0;
     // 厚さの勾配だけ、釉の面が傾く。溶けた釉は表面張力で平らになるので、流れのむらは 3 割だけ形に出るとみなす（残りは色だけ）
@@ -3617,8 +3636,10 @@ inline void yu_surface(thread Surf& sf, thread Hit& h, device const GObject& O, 
         float l = length(g);
         if (l > 0.0f) h.ns = normalize(h.ns - normalize(obj_dir(O, g)) * min(l, 1.2f));
     }
+    // 窯（段階 50）: 溶けきらない面はざらつく。薄い所には貫入が入らない
+    if (kp.z > 0.5f) sf.alpha_r = max(sf.alpha_r, 0.5f * kp.y);
     float scat = g2.y;
-    if (g3.x > 0.0f && g3.z > 0.0f) {
+    if (g3.x > 0.0f && g3.z > 0.0f && d > kp.w) {
         float edge = 1e9f, e2 = 0.0f;
         uint a = yu_crack(q, g3.x, seed, n, edge, true);
         float s = 0.0f;
@@ -4136,9 +4157,14 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         // 角では釉が流れて薄くなり、へこんだ隅では溜まる（漆と同じ測り方）
         float th = 1.0f;
         if (m.ita.y > 0.0f) th = clamp(1.0f - 2.0f * nd_convex(tr, s, h, n, m.ita.y) * (1.0f - m.ita.z), m.ita.z, 2.0f);
+        float4 g1 = m.ita, g2 = m.ita2, ft = m.kara;
+        if (m.kara2.z > 0.5f) {
+            float3 a = yu_kama(M, h);
+            g1.x = a.x; g2.x = a.y; ft.w = a.z;
+        }
         float3 w = (wo - n * dot(n, wo)) / YU_N;
         w *= -0.001f / sqrt(max(1.0f - dot(w, w), 0.1f));
-        yu_surface(sf, h, O, q, normalize(obj_normal(O, h.ng)), obj_point(O, h.p + w) - q, hash_u(as_type<uint>(O.gmul.w)), m.ita, m.ita2, m.ita3, m.kara, m.kara2.x, th);
+        yu_surface(sf, h, O, q, normalize(obj_normal(O, h.ng)), obj_point(O, h.p + w) - q, hash_u(as_type<uint>(O.gmul.w)), g1, g2, m.ita3, ft, m.kara2, th);
     } else if (FC_URU && (sf.flags & SF_RADEN) == SF_RADEN && s.mats[h.leaf].ita2.z > 2.5f) {
         device const GMaterial& m = s.mats[h.leaf];
         device const GInstance& I = s.insts[h.inst];

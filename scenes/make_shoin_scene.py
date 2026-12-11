@@ -28,14 +28,16 @@
 # 段階 47: chawan を付けると、同じ盆に、棗と、抹茶の入った志野の茶碗（blendrt の「釉薬」）を置く（盆略点前）。既定の出力は shoin_chawan.blend
 # 段階 49: ikou を付けると、障子のそばに黒漆の衣桁を立て、金襴の帯と緞子と繻子の絹（blendrt の「織物」）を掛ける。畳縁も織物にする。
 # 既定の出力は shoin_ikou.blend
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou]]
+# 段階 50: tsubo を付けると、障子のそばの薄板に、灰をかぶった焼き締めの壺（blendrt の「釉薬」を「窯の焼き方で決める」にしたもの）を置く。
+# 既定の出力は shoin_tsubo.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
 #   nohaku: 箔の設定を入れない（kinbyobu で、屏風を一様な金色の金属、襖を無地の紙にして比べる）
 #   nonure: 濡れの設定を入れない（amaagari で、乾いた庭と比べる）
 #   rgb: スペクトルの設定を入れず、RGB で描く
-#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan・ikou: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗・衣桁の絹（出力の名前を省いて、これだけを書いてもよい）
+#   yoru・tsukimi・yugure・karakami・hiroen・kinbyobu・amaagari・shokudai・raden・makie・chawan・ikou・tsubo: 夜・月見・夕暮れ・夜の襖・夕暮れの広縁・夜の金屏風・雨上がりの庭・燭台の炎・螺鈿の手箱・蒔絵の棗・志野の茶碗・衣桁の絹・自然釉の壺（出力の名前を省いて、これだけを書いてもよい）
 import bpy, os, math, random, sys
 from mathutils import Matrix, Vector, noise
 
@@ -48,15 +50,16 @@ raden = "raden" in args
 chawan = "chawan" in args
 makie = "makie" in args or chawan
 ikou = "ikou" in args
+tsubo = "tsubo" in args
 kinbyobu = "kinbyobu" in args or shokudai
 amaagari = "amaagari" in args
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou")]
-out_path = args[0] if args else os.path.join(here, "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo")]
+out_path = args[0] if args else os.path.join(here, "shoin_tsubo.blend" if tsubo else "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
-sozai = hiroen or kinbyobu or amaagari or ikou      # 段階 40 からの素材を使う場面
+sozai = hiroen or kinbyobu or amaagari or ikou or tsubo      # 段階 40 からの素材を使う場面
 use_ita = sozai and "noita" not in args[1:]
 use_haku = kinbyobu and "nohaku" not in args[1:]
 use_nure = amaagari and "nonure" not in args[1:]
@@ -989,6 +992,58 @@ def shino_chawan(x, y, z0, rot):
     add("Matcha", v, f, ma)
 
 
+def tsubo_at(x, y, z0, rot):
+    """自然釉の壺（高さ 25 cm）を、黒漆の薄板に置く。釉は掛けず、肩に積もった灰が溶けて流れたもの。炎は、カメラから見て左手前から来る"""
+    ita = principled("Usuita", (0.012, 0.009, 0.008), 0.12)
+    h, r, b = 0.012, 0.19, 0.0015
+    me = bpy.data.meshes.new("Usuita")
+    n, ring = 256, [(0.0, 0.0), (r - b, 0.0), (r, b), (r, h - b), (r - 0.3 * b, h - 0.3 * b), (r - b, h), (0.0, h)]
+    v = [(a * math.cos(2 * math.pi * k / n), a * math.sin(2 * math.pi * k / n), z) for a, z in ring[1:-1] for k in range(n)]
+    m = len(ring) - 2
+    f = [(i * n + k, i * n + (k + 1) % n, (i + 1) * n + (k + 1) % n, (i + 1) * n + k) for i in range(m - 1) for k in range(n)]
+    f += [tuple(range(n))[::-1], tuple((m - 1) * n + k for k in range(n))]
+    me.from_pydata(v, [], f)
+    me.materials.append(ita)
+    o = bpy.data.objects.new("Usuita", me)
+    o.location = (x, y, z0)
+    sc.collection.objects.link(o)
+
+    m = principled("Yakishime", (0.42, 0.25, 0.15), 0.08)
+    m.node_tree.nodes["Principled BSDF"].inputs["IOR"].default_value = 1.5
+    blendrt(m, use_yu=True, use_kama=True, yu_thick=0.0, yu_mura=0.15, yu_crack_width=0.00005, yu_stain=0.12, yu_pit=0.2, kama_base=4, kama_fe=2.0, kama_temp=1225.0,
+            kama_hold=1.0, kama_cool=100.0, kama_flame=1.5, kama_uneven=1.0, kama_dir=0.0, kama_ash=2.0, kama_body=6.0)
+    key = [(0.0, 0.004), (0.050, 0.003), (0.0565, 0.0), (0.0600, 0.0015), (0.0680, 0.020), (0.0850, 0.060), (0.0990, 0.105), (0.1030, 0.140), (0.0960, 0.172), (0.0760, 0.195),
+           (0.0540, 0.208), (0.0440, 0.218), (0.0425, 0.232), (0.0500, 0.246), (0.0530, 0.2495), (0.0525, 0.2525), (0.0480, 0.2515), (0.0400, 0.240), (0.0360, 0.226),
+           (0.0370, 0.212), (0.0600, 0.196), (0.0880, 0.165), (0.0940, 0.135), (0.0880, 0.100), (0.0720, 0.050), (0.0540, 0.016), (0.0, 0.012)]
+    P = []
+    for i in range(len(key) - 1):
+        p0, p1, p2, p3 = (Vector(key[min(max(i + j, 0), len(key) - 1)]) for j in (-1, 0, 1, 2))
+        l1 = (p2 - p1).length
+        t1 = (p2 - p0) / max((p2 - p0).length, 1e-9) * min(l1, 1.2 * (p1 - p0).length if i else l1)
+        t2 = (p3 - p1) / max((p3 - p1).length, 1e-9) * min(l1, 1.2 * (p3 - p2).length if i < len(key) - 2 else l1)
+        k = max(int(l1 / 0.0019), 2)
+        P += [p1 * (2 * u**3 - 3 * u**2 + 1) + t1 * (u**3 - 2 * u**2 + u) + p2 * (3 * u**2 - 2 * u**3) + t2 * (u**3 - u**2) for u in (j / k for j in range(k))]
+    P.append(Vector(key[-1]))
+    seg, sd = 360, Vector((3.1, 7.7, 1.9))
+    def at(p, a):
+        d = Vector((math.cos(a), math.sin(a), 0.0))
+        w = min(p.y / 0.07, 1.0)
+        q = p.x * (1 + 0.022 * w * noise.noise(d * 0.9 + sd + Vector((0, 0, p.y * 5))) + 0.0035 * w * math.sin(2 * math.pi * p.y / 0.011 + a + 3 * noise.noise(d + sd)))      # 歪みと、ろくろ目
+        return (q * d.x, q * d.y, p.y + 0.003 * max(p.y - 0.2, 0.0) / 0.05 * noise.noise(d * 1.2 - sd))
+    A = [2 * math.pi * k / seg for k in range(seg)]
+    n = len(P) - 2
+    v = [at(p, a) for p in P[1:-1] for a in A] + [(0, 0, P[0].y), (0, 0, P[-1].y)]
+    f = [(i * seg + k, i * seg + (k + 1) % seg, (i + 1) * seg + (k + 1) % seg, (i + 1) * seg + k) for i in range(n - 1) for k in range(seg)]
+    f += [(n * seg, (k + 1) % seg, k) for k in range(seg)] + [(n * seg + 1, (n - 1) * seg + k, (n - 1) * seg + (k + 1) % seg) for k in range(seg)]
+    me = bpy.data.meshes.new("Tsubo")
+    me.from_pydata(v, [], f)
+    me.materials.append(m)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    o = bpy.data.objects.new("Tsubo", me)
+    o.matrix_world = Matrix.Translation((x, y, z0 + h)) @ Matrix.Rotation(rot, 4, "Z")
+    sc.collection.objects.link(o)
+
+
 def byobu(x, y, rot, n=6, pw=0.62, ph=1.55, fold=math.radians(20.0)):
     """屏風: n 曲。1 扇の幅 pw・高さ ph を、fold ずつ互い違いに折って立てる。(x, y) は右の端、rot は並ぶ向き（床の面の角度）。
     おもては金箔（109 mm 角）を、朱がかった下地の紙に押したもの。まわりに黒漆の縁"""
@@ -1131,7 +1186,9 @@ if ikou:
     ikou_at(2.38, 4.72, math.radians(18.0))
 
 AX, AY = 3.35, 0.85       # 唐紙の絵の行灯（襖の近く）
-if chawan:
+if tsubo:
+    tsubo_at(2.80, 3.35, 0.055, math.radians(-95.0))
+elif chawan:
     # 盆の上に、棗と茶碗（盆略点前）。盆の向きはカメラに少し斜め
     r = math.radians(28.0)
     makie_natsume(2.95, 3.05, 0.055, r, (-0.056, 0.052), math.radians(-97.0) - r)
@@ -1230,6 +1287,11 @@ if ikou:
     cam.lens = 30.0
     co.location = (2.78, 1.72, 0.92)
     look = Vector((2.46, 4.6, 0.69))
+if tsubo:
+    # 壺の前に座って、北東を見る（右が障子）
+    cam.lens = 62.0
+    co.location = (2.28, 2.28, 0.46)
+    look = Vector((2.83, 3.35, 0.190))
 co.rotation_euler = (look - co.location).to_track_quat("-Z", "Y").to_euler()
 sc.camera = co
 if kinbyobu:
@@ -1237,6 +1299,6 @@ if kinbyobu:
     sc.view_settings.use_white_balance = True
     sc.view_settings.white_balance_temperature = 3000.0
     sc.view_settings.white_balance_tint = -40.0
-sc.view_settings.exposure = -1.6 if ikou else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = -1.6 if ikou or tsubo else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
-bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou)
+bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou or tsubo)

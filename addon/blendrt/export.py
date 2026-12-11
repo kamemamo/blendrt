@@ -69,7 +69,7 @@ def material_attr_names(materials):
 
 
 def material_disp_key(materials):
-    """マテリアルの並びのうち、形を動かす変位（段階 25）を使うものの印。変わったら形状を送り直す
+    """マテリアルの並びのうち、形を動かす変位（段階 25）と、釉を形の上で流す窯（段階 50）を使うものの印。変わったら形状を送り直す
     （動かすかどうかが変わると、レンダラーは動かす前の形状を持っていないことがある）"""
     out = []
     for m in materials:
@@ -84,7 +84,8 @@ def material_disp_key(materials):
                 outs = [n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
                 if not any(o.inputs["Displacement"].is_linked for o in outs):
                     method = None
-        out.append(method)
+        b = getattr(m, "blendrt", None)
+        out.append((method, bool(b is not None and b.use_yu and b.use_kama)))
     return tuple(out)
 
 

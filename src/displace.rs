@@ -47,7 +47,7 @@ pub struct Plan {
 
 /// コーナーごとの頂点の番号を 0 から詰めて付ける。geo.verts があればそれを、無いコーナーは位置が同じものを
 /// 同じ頂点とみなす
-fn vertex_ids(geo: &Geometry) -> (Vec<u32>, usize) {
+pub(crate) fn vertex_ids(geo: &Geometry) -> (Vec<u32>, usize) {
     let nc = geo.positions.len();
     let has = geo.verts.len() == nc;
     // ふつうはすべてのコーナーに番号がある: 表で詰める

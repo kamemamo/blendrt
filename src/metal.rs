@@ -1254,6 +1254,7 @@ impl Renderer {
 
         // --- 形を動かす変位（段階 25）: マテリアルの変位のプログラムの表と、そのパイプライン ---
         let dtab = DispTable::new(sc);
+        let kama = crate::kama::used(sc);
         let disp_pipe = if dtab.any() {
             if self.disp_pipe.is_none() {
                 self.disp_pipe = Some(make_pipeline(device, &self.library, 9, None)?);
@@ -1328,13 +1329,18 @@ impl Renderer {
         let mut uploads: Vec<NewMesh> = Vec::new();
         for (mi, m) in sc.meshes.iter().enumerate() {
             let inst = sc.instances.iter().position(|i| i.mesh == mi);
-            let sig = match (&disp_pipe, inst) {
+            let dsig = match (&disp_pipe, inst) {
                 (Some(_), Some(ii)) => dtab.signature(sc, ii),
                 _ => 0,
             };
+            // 窯（段階 50）も形を動かすので、指紋に混ぜる
+            let sig = match inst {
+                Some(ii) if kama => dsig ^ crate::kama::signature(sc, ii),
+                _ => dsig,
+            };
             match &m.geo {
                 Some(g) if g.tri_count() > 0 => {
-                    uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| sig != 0), sc, inst, g, m.key, sig)?);
+                    uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| dsig != 0), sc, inst, g, m.key, sig)?);
                     srcs.push(Some(Src::New(uploads.len() - 1)));
                 }
                 Some(_) => srcs.push(None),
@@ -1348,7 +1354,7 @@ impl Renderer {
                     match &self.meshes[j].base {
                         Some(base) if self.meshes[j].disp_sig != sig => {
                             let base = base.clone();
-                            uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| sig != 0), sc, inst, &base, m.key, sig)?);
+                            uploads.push(dk.upload(disp_pipe.as_ref().filter(|_| dsig != 0), sc, inst, &base, m.key, sig)?);
                             srcs.push(Some(Src::New(uploads.len() - 1)));
                         }
                         _ => srcs.push(Some(Src::Old(j))),
@@ -2818,6 +2824,11 @@ impl DispKit<'_> {
             }
             _ => None,
         };
+        // 窯（段階 50）: 釉を流して、その厚さの分だけ形をふくらませる
+        let displaced = match inst.and_then(|ii| crate::kama::glaze(sc, ii, displaced.as_ref().unwrap_or(g))) {
+            Some(k) => Some(k),
+            None => displaced,
+        };
         let (buf, table) = match &displaced {
             Some(d) => upload_mesh(self.device, d, Some((&g.positions, &g.normals)))?,
             None => upload_mesh(self.device, g, None)?,
@@ -3461,6 +3472,15 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
         ita = [[g.thick, g.edge, g.edge_min, g.mura], [g.dense, g.scatter, 6.0, 4.0 * g.fine], [g.crack, g.crack_width, g.stain, g.metal as f32]];
         kara = [g.foot.unwrap_or(-1e30), g.wave, g.bead, g.yellow];
         kara2 = [g.pit, 0.0, 0.0, 0.0];
+        // 窯（段階 50）: 厚さ・色・黄みは形状の属性から読み、濁り・貫入・面の粗さは焼き方から決まる
+        if let Some(k) = &g.kama {
+            let f = k.fire();
+            let thick = (g.thick + k.ash).max(0.1) as f64 * 1e-3;
+            let metal = if k.co > 0.0 { 2 } else if k.cu > 0.0 { 1 } else { 0 };
+            ita = [[g.thick, 0.0, 1.0, 0.0], [0.0, f.scatter as f32, 6.0, f.power as f32], [f.crack_spacing(k.body as f64, thick) as f32, g.crack_width, g.stain, metal as f32]];
+            kara = [-1e30, 0.0, 0.0, 0.0];
+            kara2 = [g.pit, f.matte as f32, 1.0, f.crack_min(k.body as f64) as f32 * 1e3];
+        }
     }
     // 織物（段階 49）: い草とは一緒に使わないので、その場所にも入れる
     if let Some(g) = m.ori.filter(|_| ori_ok(m)) {

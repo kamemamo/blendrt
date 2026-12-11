@@ -768,8 +768,16 @@ impl PyRenderer {
     }
 }
 
+/// 窯の焼き上がりの説明（段階 50）。値の順はアドオンの _kama_text と同じ
+#[pyfunction]
+fn kama_report(base: u32, v: [f32; 11], thick: f32) -> Vec<String> {
+    let [fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body] = v;
+    blendrt::kama::report(&blendrt::kama::Kama { base, fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body }, thick)
+}
+
 #[pymodule]
 fn blendrt_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(kama_report, m)?)?;
     m.add_class::<PyScene>()?;
     m.add_class::<PyRenderer>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

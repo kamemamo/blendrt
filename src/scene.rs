@@ -412,6 +412,8 @@ pub struct Yu {
     pub foot: Option<f32>,
     pub wave: f32,
     pub bead: f32,
+    /// 窯の焼き方（段階 50）。あれば、色・濁り・貫入の間隔は焼き方から求め、釉を形の上で流す
+    pub kama: Option<crate::kama::Kama>,
 }
 
 impl Default for Yu {
@@ -433,6 +435,7 @@ impl Default for Yu {
             foot: None,
             wave: 0.001,
             bead: 0.8,
+            kama: None,
         }
     }
 }
@@ -3931,10 +3934,24 @@ fn read_yu(ma: &View) -> Option<Yu> {
     let g = idprop_group(ma, "blendrt")?;
     let mut w = Yu::default();
     let (mut on, mut foot, mut z) = (false, false, 0.01);
+    let (mut kama, mut k) = (false, crate::kama::Kama::default());
     for p in idprop_children(&g) {
         let Some(v) = idprop_number(&p) else { continue };
         let f = v as f32;
         match p.string("name").as_deref() {
+            Some("use_kama") => kama = v != 0.0,
+            Some("kama_base") => k.base = (v as i64).clamp(0, crate::kama::BASES.len() as i64 - 1) as u32,
+            Some("kama_fe") => k.fe = f.clamp(0.0, 20.0),
+            Some("kama_cu") => k.cu = f.clamp(0.0, 10.0),
+            Some("kama_co") => k.co = f.clamp(0.0, 5.0),
+            Some("kama_temp") => k.temp = f.clamp(1000.0, 1400.0),
+            Some("kama_hold") => k.hold = f.clamp(0.0, 200.0),
+            Some("kama_cool") => k.cool = f.clamp(1.0, 2000.0),
+            Some("kama_flame") => k.flame = f.clamp(-20.0, 10.0),
+            Some("kama_dir") => k.dir = f,
+            Some("kama_uneven") => k.uneven = f.clamp(0.0, 10.0),
+            Some("kama_ash") => k.ash = f.clamp(0.0, 10.0),
+            Some("kama_body") => k.body = f.clamp(1.0, 15.0),
             Some("use_yu") => on = v != 0.0,
             Some("yu_thick") => w.thick = f,
             Some("yu_edge") => w.edge = f,
@@ -3971,6 +3988,7 @@ fn read_yu(ma: &View) -> Option<Yu> {
     w.wave = w.wave.max(0.0);
     w.bead = w.bead.clamp(0.0, 4.0);
     w.foot = foot.then_some(z);
+    w.kama = kama.then_some(k);
     on.then_some(w)
 }
 
