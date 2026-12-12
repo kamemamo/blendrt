@@ -10,6 +10,7 @@ pub mod denoise;
 pub mod diffraction;
 pub mod displace;
 pub mod effects;
+pub mod hanabi;
 pub mod host;
 pub mod lens;
 pub mod lighttree;

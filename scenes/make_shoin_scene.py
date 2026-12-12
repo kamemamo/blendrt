@@ -45,7 +45,9 @@
 # 同じ日の 21 時（新月で、日は 18° 沈んで薄明が終わるところ）に、紫陽花のまわりを飛ぶゲンジボタルを見る（灯は消してある）。nagaku も付けると、
 # 4 秒の長い露光で、蛍の飛んだ軌跡を写す（軌跡の明るさは露光の長さに反比例し、止まった物は比例して明るく写るので、長すぎると軌跡が埋もれる）。紫陽花と蛍は addon/blendrt/ha.py・hotaru.py の処理で置く。
 # 既定の出力は shoin_ajisai.blend・shoin_hotaru.blend（nagaku なら shoin_hotaru_nagaku.blend）
-# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo | tenmoku | yukiasa | yukiyo | momiji | sakura | yozakura | ajisai | hotaru [nagaku]]]
+# 段階 58: hanabi を付けると、夏の夜（2026 年 7 月 18 日 20 時半）に、広縁に低く構えて、庭の木立の上に開く花火を 2 秒の露光で写す。
+# 玉は尺玉（10 号）の変化菊と、5 号の牡丹・変化菊。星は addon/blendrt/hanabi.py の処理で飛ばす。既定の出力は shoin_hanabi.blend
+# 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo | tenmoku | yukiasa | yukiyo | momiji | sakura | yozakura | ajisai | hotaru [nagaku] | hanabi]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
 #   noita: 磨いた板と土壁の設定を入れない（hiroen・kinbyobu で、段階 39 までの素材と比べる）
@@ -76,9 +78,9 @@ yuki = yukiasa or yukiyo
 momiji = "momiji" in args
 sakura, yozakura = "sakura" in args, "yozakura" in args
 haru = sakura or yozakura
-ajisai, hotaru = "ajisai" in args, "hotaru" in args
+ajisai, hotaru, hanabi = "ajisai" in args, "hotaru" in args, "hanabi" in args
 nagaku = hotaru and "nagaku" in args
-natsu = ajisai or hotaru
+natsu = ajisai or hotaru or hanabi
 niwa_ki = momiji or haru or natsu        # もみじか桜の木を植えた庭（段階 54・55・56）
 # 庭石の型（段階 57）: iwa=ryoan（龍安寺にならった 15 石）|yama|ao|kawa|mae（前の形）。紅葉・桜・夏の庭の既定は ryoan、ほかは前の形。
 # 石灯籠は、紅葉・桜・夏の庭には置かない（toro=ari で前の雪見灯籠）。雪の庭は前のまま
@@ -88,8 +90,8 @@ iwa_kata = None if iwa_kata == "mae" else iwa_kata
 args = [a for a in args if not a.startswith(("toro=", "iwa="))]
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
-args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo", "tenmoku", "yukiasa", "yukiyo", "momiji", "sakura", "yozakura", "ajisai", "hotaru", "nagaku")]
-out_path = args[0] if args else os.path.join(here, "shoin_ajisai.blend" if ajisai else "shoin_hotaru_nagaku.blend" if nagaku else "shoin_hotaru.blend" if hotaru else "shoin_sakura.blend" if sakura else "shoin_yozakura.blend" if yozakura else "shoin_momiji.blend" if momiji else "shoin_yukiasa.blend" if yukiasa else "shoin_yukiyo.blend" if yukiyo else "shoin_tenmoku.blend" if tenmoku else "shoin_tsubo.blend" if tsubo else "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
+args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo", "tenmoku", "yukiasa", "yukiyo", "momiji", "sakura", "yozakura", "ajisai", "hotaru", "nagaku", "hanabi")]
+out_path = args[0] if args else os.path.join(here, "shoin_hanabi.blend" if hanabi else "shoin_ajisai.blend" if ajisai else "shoin_hotaru_nagaku.blend" if nagaku else "shoin_hotaru.blend" if hotaru else "shoin_sakura.blend" if sakura else "shoin_yozakura.blend" if yozakura else "shoin_momiji.blend" if momiji else "shoin_yukiasa.blend" if yukiasa else "shoin_yukiyo.blend" if yukiyo else "shoin_tenmoku.blend" if tenmoku else "shoin_tsubo.blend" if tsubo else "shoin_ikou.blend" if ikou else "shoin_chawan.blend" if chawan else "shoin_makie.blend" if makie else "shoin_raden.blend" if raden else "shoin_shokudai.blend" if shokudai else "shoin_hiroen.blend" if hiroen else "shoin_yugure.blend" if yugure else "shoin_tsukimi.blend" if tsukimi else "shoin_karakami.blend" if karakami else "shoin_kinbyobu.blend" if kinbyobu else "shoin_amaagari.blend" if amaagari else "shoin_yoru.blend" if yoru else "shoin.blend")
 use_washi = "nowashi" not in args[1:]
 use_igusa = "noigusa" not in args[1:]
 sozai = hiroen or kinbyobu or amaagari or ikou or tsubo or tenmoku or yuki or niwa_ki      # 段階 40 からの素材を使う場面
@@ -210,10 +212,10 @@ if use_ita:
     M_EN = principled("Engawa", (0.40, 0.23, 0.11), 0.45)
     blendrt(M_EN, use_ita=True, ita_dir=1, ita_width=0.24, ita_length=2 * KEN, ita_ring=0.003, ita_contrast=0.4, ita_polish=0.95, ita_path=0.8,
             ita_mura=0.5, ita_warp=math.radians(0.35), ita_yase=6e-6)
-    if niwa_ki:      # 長い年月に磨かれて、黒光りする板
+    if niwa_ki:      # 長い年月に磨かれて、黒光りする板（段階 58: 鏡のようには映さず、ぼんやりしたつやにした）
         M_EN.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.075, 0.036, 0.018, 1)
-        M_EN.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.08
-        blendrt(M_EN, ita_polish=1.0, ita_path=0.3, ita_mura=0.2, ita_warp=math.radians(0.15), ita_yase=1e-6)
+        M_EN.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.20
+        blendrt(M_EN, ita_polish=0.8, ita_path=0.3, ita_mura=0.4, ita_warp=math.radians(0.3), ita_yase=4e-6)
     blendrt(M_NOKI, use_ita=True, ita_dir=1, ita_width=0.3, ita_contrast=0.35, ita_polish=0.0)
     blendrt(M_TSUCHI, use_tsuchi=True)
     M_TSUCHI.node_tree.nodes["Principled BSDF"].inputs["Diffuse Roughness"].default_value = 1.0
@@ -701,6 +703,8 @@ def natsu_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
         o.location = (x, y, oka(x, y))
         kabu.append(o)
         print("紫陽花", k, "萼", o["blendrt_leaves"])
+    if hanabi:
+        hanabi_wo_utsu()
     if not hotaru:
         return
     # 蛍: 1.5 割は広縁の先の近い所、5 割は紫陽花のまわり（葉の上を、低く）、3.5 割は庭の上を飛ぶ。半分ほどは、明滅の消えている間で写らない
@@ -725,6 +729,30 @@ def natsu_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
         pts.append(Vector((x, y, z)))
     o = HO.hotaru_tobasu("Hotaru", pts, photons=3e10, period=2.0, on=1.0, exposure=4.0 if nagaku else 0.0, speed=0.3, seed=56)
     print("蛍", len(pts), "匹、明滅の山の輝度", o["blendrt_hotaru_cd_m2"], "cd/m²")
+
+
+def hanabi_wo_utsu():
+    """夏の夜の花火（段階 58）: 庭の木立の上に開く割物。2 秒の露光で、星の飛んだ道を写す"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("hanabi", os.path.join(here, "../addon/blendrt/hanabi.py"))
+    HB = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(HB)
+    # 方位と距離は、見る人（縁ぎわに座った所）から
+    for k, (az, dist, gou, kata, iro, shin, t0) in enumerate(HANABI):
+        a = math.radians(az)
+        h = HB.gou_size(gou)[0]
+        c = (W + EN - 1.2 + dist * math.cos(a), 2.4 + dist * math.sin(a), h)
+        o = HB.hanabi_utsu(f"Hanabi{k}", center=c, gou=gou, kata=kata, iro=iro, shin=shin, t0=t0, exposure=HANABI_ROKO, seed=580 + k)
+        print("花火", k, f"{gou} 号", kata, iro, "星", o["blendrt_hanabi_stars"], "平均の光度", round(o["blendrt_hanabi_cd"]), "cd、打ち出し", round(o["blendrt_hanabi_v0"]), "m/s")
+
+
+# 花火の玉: (方位 °（+x から +y へ）, 距離 m, 号数, 型, 親星の色, 芯の色, 露光を始める時刻（開いてからの秒）)
+HANABI = ((4.0, 700.0, 10, "kiku", ("aka", "midori"), ("ki",), 0.0),
+          (25.0, 450.0, 5, "botan", ("murasaki",), ("midori",), 0.3),
+          (-12.0, 480.0, 5, "kiku", ("ao", "daidai"), (), 0.2))
+HANABI_ROKO = 2.0       # 露光の時間（秒）
+HANABI_EV = 7.0
 
 
 def kagaribi(x, y, z0):
@@ -1247,6 +1275,9 @@ if not yoru:
     if ajisai:
         # 2026 年 6 月 15 日 8 時半の京都の日（高さ 43.7°、方位 90°）
         sky.sun_elevation, sky.sun_rotation = math.radians(43.7), math.radians(90.1)
+    if hanabi:
+        # 2026 年 7 月 18 日 20 時半の京都（日は 17° 沈み、細い月は沈んでいる）
+        blendrt(w, use_moon=True, moon_auto=True, use_twilight=True, year=2026, month=7, day=18, hour=20.5, utc_offset=9.0, latitude=34.98, longitude=135.71)
     if hotaru:
         # 同じ日の 21 時（蛍がいちばんよく飛ぶ 20 時 15 分〜21 時半のうち）: 新月で月はなく、日は 18° 沈んで薄明が終わるところ
         blendrt(w, use_moon=True, moon_auto=True, use_twilight=True, year=2026, month=6, day=15, hour=21.0, utc_offset=9.0, latitude=34.98, longitude=135.71)
@@ -2027,6 +2058,11 @@ if niwa_ki:
     cam.lens = 21.0
     co.location = (3.05, 2.62, 0.50)
     look = Vector((3.05 + 4, 2.62 + 4 * 0.10, 0.50 - 4 * 0.02))
+    if hanabi:
+        # 花火: 広縁に低く構えて、木立の上の空と、黒光りする板に映る花火を見る
+        cam.lens = 16.0
+        co.location = (W + EN - 1.2, 2.4, 0.30)
+        look = Vector((W + EN - 1.2 + 4, 2.4 + 4 * 0.10, 0.30 + 4 * 0.09))
 if yukiyo:
     # 庭の奥から、灯籠ごしに灯のともった障子を見る
     cam.lens = 23.0
@@ -2081,6 +2117,6 @@ if yozakura:
 if yukiyo:
     sc.view_settings.use_white_balance = True       # 月の光（4100 K）を、わずかに青い白にする
     sc.view_settings.white_balance_temperature = 4000.0
-sc.view_settings.exposure = -2.3 if sakura else -2.7 if ajisai else 19.5 if nagaku else 17.0 if hotaru else 7.8 if yozakura else -1.3 if momiji else -1.9 if yukiasa else 11.2 if yukiyo else -1.6 if ikou or tsubo or tenmoku else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
+sc.view_settings.exposure = HANABI_EV if hanabi else -2.3 if sakura else -2.7 if ajisai else 19.5 if nagaku else 17.0 if hotaru else 7.8 if yozakura else -1.3 if momiji else -1.9 if yukiasa else 11.2 if yukiyo else -1.6 if ikou or tsubo or tenmoku else -1.2 if makie else -1.7 if raden else 8.6 if shokudai else 11.0 if kinbyobu else 10.8 if amaagari else 7.8 if hiroen else 7.7 if yugure else 12.5 if tsukimi else 10.5 if yoru else -2.5
 
 bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=ikou or tsubo or tenmoku or yuki or niwa_ki)

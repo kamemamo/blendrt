@@ -192,6 +192,8 @@ pub struct Material {
     pub hana: Option<Hana>,
     /// 蛍の光（段階 56）: 発光のスペクトルを蛍の光にする（明るさは発光の RGB の輝度）
     pub hotaru: bool,
+    /// 花火の色（段階 58）: 0 でなし、1〜6 で発光のスペクトルを炎色反応の光にする（赤・緑・青・黄・橙・紫。明るさは発光の RGB の輝度）
+    pub hanabi: u32,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -873,6 +875,7 @@ impl Default for Material {
             ha: None,
             hana: None,
             hotaru: false,
+            hanabi: 0,
             raden: None,
             urushi: None,
             yu: None,
@@ -1023,6 +1026,7 @@ impl Material {
             ha: None,
             hana: None,
             hotaru: false,
+            hanabi: 0,
             raden: None,
             urushi: None,
             yu: None,
@@ -3924,8 +3928,11 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     }
     // 蛍の光（段階 56。アドオンの設定）: 発光のスペクトルを蛍の光にする
     m.hotaru = read_hotaru(ma);
+    // 花火の色（段階 58。アドオンの設定 hanabi_iro）
+    m.hanabi = if m.hotaru { 0 } else { read_hanabi(ma) };
     for l in &mut m.leaves {
         l.m.hotaru = m.hotaru;
+        l.m.hanabi = m.hanabi;
     }
     // 花びら（段階 55）: 葉の設定があれば、そちらを使う
     m.hana = if m.ha.is_none() { read_hana(ma) } else { None };
@@ -3953,6 +3960,17 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
 fn read_hotaru(ma: &View) -> bool {
     let Some(g) = idprop_group(ma, "blendrt") else { return false };
     idprop_children(&g).iter().find(|p| p.string("name").as_deref() == Some("use_hotaru")).and_then(idprop_number).is_some_and(|v| v != 0.0)
+}
+
+/// 花火の色（段階 58）: アドオンの設定 hanabi_iro（0 = なし、1〜6）
+fn read_hanabi(ma: &View) -> u32 {
+    let Some(g) = idprop_group(ma, "blendrt") else { return 0 };
+    let v = idprop_children(&g).iter().find(|p| p.string("name").as_deref() == Some("hanabi_iro")).and_then(idprop_number).unwrap_or(0.0);
+    if (1.0..=6.0).contains(&v) {
+        v as u32
+    } else {
+        0
+    }
 }
 
 fn read_spec_shape(ma: &View) -> u32 {

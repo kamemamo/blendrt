@@ -3239,6 +3239,13 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             g.mix[2] = (-1.0f32).to_bits();
             g.mix[3] = (hotaru_scale() * ey / emission[0]).to_bits();
         }
+        // 花火の色（段階 58）: 温度の代わりに −2 − 色の番号を入れる。シェーダーは発光の RGB の輝度 × 炎色反応のスペクトルの倍率にする
+        // （緑や青の発光は赤の値が 0 なので、蛍のように赤の値から明るさを出せない）
+        if m.hanabi > 0 && ey > 0.0 {
+            let iro = (m.hanabi - 1) as usize;
+            g.mix[2] = (-2.0f32 - iro as f32).to_bits();
+            g.mix[3] = crate::hanabi::scale(iro).to_bits();
+        }
         g.tex1[0] = emit_tex;
         if prog[1] > 0 {
             g.reg1[0] = m.emission_color.reg();
@@ -4324,6 +4331,23 @@ mod tests {
             let v: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| m[3 * c + r] * rgb[c]).sum());
             let s = &shape[69 * i..69 * i + 69];
             near(back(&|nm| lerp(s, 1, 0, nm / 5.0) * (0..3).map(|c| lerp(&b, 3, c, nm / 5.0) * v[c]).sum::<f64>()), rgb, "素材の形");
+        }
+        // 花火の色（段階 58）: シェーダーの帯の表は hanabi.rs と同じ。スペクトル × scale / D65 を RGB に戻すと、明るさ 1 の花火の色になる
+        {
+            let sh = super::SHADER.split("HANABI_BANDS[").nth(1).unwrap().split("= {").nth(1).unwrap().split("};").next().unwrap();
+            let v: Vec<f64> = sh.split(|c: char| "(), \n".contains(c)).filter_map(|t| t.strip_suffix('f')?.parse().ok()).collect();
+            let want: Vec<f64> =
+                crate::hanabi::BANDS.iter().flat_map(|b| b.iter().flat_map(|&(c, w, a)| [c, 2.354_820_045 / w, a])).collect();
+            assert_eq!(v.len(), want.len(), "花火の帯の数");
+            assert!(v.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5 * b.abs().max(1.0)), "花火の帯の表がシェーダーと違う");
+            for iro in 0..6 {
+                let k = crate::hanabi::scale(iro) as f64;
+                let got = back(&|nm| k * crate::hanabi::spec(iro, 380.0 + nm) / lerp(&d65, 1, 0, nm / 10.0));
+                let want = crate::hanabi::rgb(iro);
+                let y = 0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
+                assert!((y - 1.0).abs() < 5e-3, "花火の{}の明るさ {y}", crate::hanabi::IRO[iro]);
+                assert!((0..3).all(|c| (got[c] - want[c] as f64).abs() < 0.02 * want[c].abs().max(1.0) as f64), "花火の{}: {got:?}（{want:?}）", crate::hanabi::IRO[iro]);
+            }
         }
         // 蛍の光（段階 56）: スペクトル × hotaru_scale / D65 を RGB に戻すと、明るさ 1 の蛍の色（hotaru_rgb）になる
         {

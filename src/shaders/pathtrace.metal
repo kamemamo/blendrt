@@ -5070,10 +5070,65 @@ inline float3 wl_hotaru(Wl w, float k) {
     }
     return v;
 }
-// 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る）。
-// 温度が負なら蛍の光（段階 56）
+// 花火の色（段階 58）: 炎色反応の線と帯を、波長のガウスの和とする（hanabi.rs の BANDS と同じ表。.y は 1 / σ）。
+// iro は 0 赤（Sr）・1 緑（Ba）・2 青（Cu）・3 黄（Na）・4 橙（Ca）・5 紫（赤 0.8 と青 1.0）。k は明るさが 1 になる倍率（hanabi.rs の scale）
+constant float3 HANABI_BANDS[28] = {
+    float3(606.0f, 0.1811400f, 1.0f),
+    float3(620.0f, 0.3924700f, 0.55f),
+    float3(631.0f, 0.2943525f, 0.6f),
+    float3(643.0f, 0.3924700f, 0.5f),
+    float3(647.0f, 0.2354820f, 0.45f),
+    float3(669.0f, 0.2354820f, 0.35f),
+    float3(682.0f, 0.2354820f, 0.3f),
+    float3(513.0f, 0.5887050f, 0.8f),
+    float3(526.0f, 0.5887050f, 1.0f),
+    float3(531.5f, 0.7849400f, 0.8f),
+    float3(487.0f, 0.3924700f, 0.15f),
+    float3(549.0f, 0.3924700f, 0.1f),
+    float3(564.0f, 0.3924700f, 0.1f),
+    float3(420.0f, 0.2943525f, 0.6f),
+    float3(428.0f, 0.2943525f, 0.9f),
+    float3(435.0f, 0.2943525f, 1.0f),
+    float3(443.0f, 0.2943525f, 0.9f),
+    float3(452.0f, 0.2943525f, 0.7f),
+    float3(480.0f, 0.2354820f, 0.35f),
+    float3(498.0f, 0.1962350f, 0.15f),
+    float3(515.0f, 0.1962350f, 0.12f),
+    float3(526.0f, 0.2354820f, 0.1f),
+    float3(589.0f, 0.3924700f, 1.0f),
+    float3(589.6f, 0.3924700f, 0.5f),
+    float3(595.0f, 0.2943525f, 1.0f),
+    float3(605.5f, 0.4709640f, 0.9f),
+    float3(553.0f, 0.2943525f, 0.25f),
+    float3(620.0f, 0.2943525f, 0.2f),
+};
+constant uint HANABI_START[6] = {0u, 7u, 13u, 22u, 24u, 28u};
+inline float hanabi_bands(uint i, float lam) {
+    float v = 0.0f;
+    for (uint j = HANABI_START[i]; j < HANABI_START[i + 1u]; j++) {
+        float3 b = HANABI_BANDS[j];
+        float x = (lam - b.x) * b.y;
+        v += b.z * exp(-0.5f * x * x);
+    }
+    return v;
+}
+inline float3 wl_hanabi(Wl w, uint iro, float k) {
+    float3 v;
+    for (uint i = 0; i < 3u; i++) {
+        float sp = iro == 5u ? 0.8f * hanabi_bands(0u, w.lam[i]) + hanabi_bands(2u, w.lam[i]) : hanabi_bands(min(iro, 4u), w.lam[i]);
+        v[i] = k * sp / wl_tab10(WL_D65, w.lam[i]);
+    }
+    return v;
+}
+// 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る。
+// 花火の色は、e の輝度を明るさにする）。
+// 温度が −1 なら蛍の光（段階 56）、−2 以下なら花火の色（段階 58。−2 − 色の番号）
 inline float3 wl_emit(bool on, Wl w, uint2 bb, float3 e) {
-    if (FC_PLANCK && on && bb.x != 0u && as_type<float>(bb.x) < 0.0f) return wl_hotaru(w, e.x * as_type<float>(bb.y));
+    if (FC_PLANCK && on && bb.x != 0u && as_type<float>(bb.x) < 0.0f) {
+        float t = as_type<float>(bb.x);
+        if (t > -1.5f) return wl_hotaru(w, e.x * as_type<float>(bb.y));
+        return wl_hanabi(w, uint(-t - 1.5f), dot(e, float3(0.2126f, 0.7152f, 0.0722f)) * as_type<float>(bb.y));
+    }
     if (FC_PLANCK && on && bb.x != 0u) return wl_planck(w, as_type<float>(bb.x), e.x * as_type<float>(bb.y));
     return wl_c(on, w, e);
 }

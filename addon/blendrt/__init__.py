@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export, ha, hotaru, yuki
+from . import export, ha, hanabi, hotaru, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -1115,6 +1115,22 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         description="発光のスペクトルを、ゲンジボタルの光（緑みの黄。山は 560 nm）にする（段階 56。スペクトルで描くとき）。"
         "明るさは発光の色と強さの輝度で決まり、色は RGB で描くときにだけ使う",
         default=False,
+    )
+
+    hanabi_iro: EnumProperty(
+        name="花火の色",
+        description="発光のスペクトルを、花火の星の炎色反応の光にする（段階 58。スペクトルで描くとき）。"
+        "明るさは発光の色と強さの輝度で決まり、色は RGB で描くときにだけ使う",
+        items=[
+            ("NASHI", "なし", "ふつうの発光", 0),
+            ("AKA", "赤（ストロンチウム）", "SrOH・SrCl の帯（600〜690 nm）", 1),
+            ("MIDORI", "緑（バリウム）", "BaCl の帯（510〜535 nm）", 2),
+            ("AO", "青（銅）", "CuCl の帯（400〜460 nm）", 3),
+            ("KI", "黄（ナトリウム）", "Na の D 線（589 nm）", 4),
+            ("DAIDAI", "橙（カルシウム）", "CaCl の帯（590〜610 nm）", 5),
+            ("MURASAKI", "紫（ストロンチウムと銅）", "赤と青の帯を混ぜる", 6),
+        ],
+        default="NASHI",
     )
 
     use_ori: BoolProperty(
@@ -2780,6 +2796,23 @@ class OBJECT_OT_blendrt_ajisai(bpy.types.Operator):
 HOTARU_KATA = [("2", "西日本（2 秒）", ""), ("3", "境の地域（3 秒）", ""), ("4", "東日本（4 秒）", ""), ("1", "五島列島（1 秒）", "")]
 
 
+class MATERIAL_PT_blendrt_hanabi(BlendrtPanel, bpy.types.Panel):
+    bl_label = "花火の色（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(context.material.blendrt, "hanabi_iro")
+        layout.label(text="発光のスペクトルを、炎色反応の線と帯の光にします", icon="INFO")
+        layout.label(text="明るさは、発光の色と強さの輝度で決まります（1 = 683 cd/m²）")
+
+
 class OBJECT_OT_blendrt_hotaru(bpy.types.Operator):
     """選んだ物の上の空中に、光るゲンジボタルを置く。明るさは 1 回の明滅の光子の数から決め、長い露光では飛んだ軌跡にする"""
 
@@ -2849,11 +2882,50 @@ class OBJECT_PT_blendrt_hotaru(BlendrtPanel, bpy.types.Panel):
         self.layout.label(text="選んだ物の上の空中に、光る蛍を置きます", icon="INFO")
 
 
+HANABI_IRO = [("aka", "赤（ストロンチウム）", ""), ("midori", "緑（バリウム）", ""), ("ao", "青（銅）", ""), ("ki", "黄（ナトリウム）", ""),
+              ("daidai", "橙（カルシウム）", ""), ("murasaki", "紫（ストロンチウムと銅）", "")]
+HANABI_IRO2 = [("NASHI", "なし", "")] + HANABI_IRO
+
+
+class OBJECT_OT_blendrt_hanabi(bpy.types.Operator):
+    """3D カーソルの所に、割物の打ち上げ花火が開いた様子を置く。星は空気の中を飛び、炎色反応の光で燃える。長い露光では飛んだ道を写す"""
+
+    bl_idname = "object.blendrt_hanabi"
+    bl_label = "花火（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    gou: IntProperty(name="号数", description="玉の大きさ（3 号 = 直径 9 cm）。開いた直径は 3 号 60 m・5 号 170 m・10 号 320 m", default=5, min=2, max=10)
+    kata: EnumProperty(name="型", items=[("kiku", "菊（尾を引く）", ""), ("botan", "牡丹（尾なし）", "")], default="kiku")
+    iro: EnumProperty(name="親星の色", items=HANABI_IRO, default="aka")
+    iro2: EnumProperty(name="変わる色", description="燃える途中で変わる色（変化）", items=HANABI_IRO2, default="NASHI")
+    shin: EnumProperty(name="芯の色", description="内側に小さく開く芯", items=HANABI_IRO2, default="NASHI")
+    t0: FloatProperty(name="露光の始まり (秒)", description="開いてから、露光を始めるまで（露光が 0 なら、その瞬間）", default=0.0, min=0.0, soft_max=5.0)
+    exposure: FloatProperty(name="露光時間 (秒)", description="0 で一瞬。長くすると、星の飛んだ道を写す", default=2.0, min=0.0, soft_max=10.0)
+    cd_s_per_g: FloatProperty(name="光の量 (cd·s/g)", description="星 1 グラムが出す光の量（見積もり。マグネシウムを多く入れた信号弾は 3,000〜4,300）", default=1000.0, min=1.0, soft_max=5000.0)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        iro = (self.iro,) if self.iro2 == "NASHI" else (self.iro, self.iro2)
+        shin = () if self.shin == "NASHI" else (self.shin,)
+        o = hanabi.hanabi_utsu("Hanabi", tuple(context.scene.cursor.location), self.gou, self.kata, iro, shin, self.t0, self.exposure, self.cd_s_per_g,
+                               seed=self.seed, collection=context.collection)
+        if o is None:
+            self.report({"WARNING"}, "光っている星がありませんでした（露光の始まりが遅すぎます）")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"星 {o['blendrt_hanabi_stars']} 個の花火を置きました（星 1 つの平均の光度 {o['blendrt_hanabi_cd']:.0f} cd）")
+        return {"FINISHED"}
+
+
 def _ki_menu(self, context):
     if context.engine == ENGINE_ID:
         self.layout.operator("object.blendrt_momiji", icon="OUTLINER_OB_POINTCLOUD")
         self.layout.operator("object.blendrt_sakura", icon="OUTLINER_OB_POINTCLOUD")
         self.layout.operator("object.blendrt_ajisai", icon="OUTLINER_OB_POINTCLOUD")
+        self.layout.operator("object.blendrt_hanabi", icon="LIGHT_SUN")
 
 
 class OBJECT_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
@@ -3441,11 +3513,13 @@ classes = (
     MATERIAL_PT_blendrt_ha,
     MATERIAL_PT_blendrt_hana,
     MATERIAL_PT_blendrt_hotaru,
+    MATERIAL_PT_blendrt_hanabi,
     OBJECT_OT_blendrt_ochiba,
     OBJECT_OT_blendrt_momiji,
     OBJECT_OT_blendrt_sakura,
     OBJECT_OT_blendrt_ajisai,
     OBJECT_OT_blendrt_hotaru,
+    OBJECT_OT_blendrt_hanabi,
     OBJECT_PT_blendrt_ha,
     OBJECT_PT_blendrt_hotaru,
     MATERIAL_PT_blendrt_spectral,
