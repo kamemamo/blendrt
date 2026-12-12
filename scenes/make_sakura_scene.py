@@ -151,11 +151,11 @@ else:
             v.co.z = 0.12 * noise.noise(v.co * 0.5) + 0.015 * noise.noise(v.co * 3)
         g.data.materials.append(tsuchi)
         hana = H.hana_material("Hanabira")
-        t = H.sakura_ki("Sakura", seed=1, hana=hana, ki=ki, gaku=gaku, shibe=shibe, yaku=yaku)
+        t = H.sakura_ki("Sakura", seed=1, hana=hana, ki=ki, gaku=gaku, shibe=shibe, yaku=yaku, shizen=False)
         bpy.context.view_layer.update()
         print("花びら", t["blendrt_leaves"], "枝", len(t.children))
         chiru = H.hana_material("Chiru", hana_hiraki=0.9, hana_brown=0.05, hana_mura=0.5, hana_mura_size=0.2)
-        o = H.chirasu([g], [t], density=1500, size=0.016, kind=H.HANA, dry=0.25, bounds=(-4, 4, -4, 4), material=chiru, weight=H.under_trees([t]))
+        o = H.chirasu([g], [t], density=1500, size=0.016, kind=H.HANA, dry=0.25, bounds=(-4, 4, -4, 4), material=chiru, weight=H.under_trees([t]), shizen=False)
         print("散った花びら", o["blendrt_leaves"], len(o.data.polygons))
         c = bpy.data.cameras.new("Cam")
         c.lens = 30

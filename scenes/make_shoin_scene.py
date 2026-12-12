@@ -80,6 +80,12 @@ ajisai, hotaru = "ajisai" in args, "hotaru" in args
 nagaku = hotaru and "nagaku" in args
 natsu = ajisai or hotaru
 niwa_ki = momiji or haru or natsu        # もみじか桜の木を植えた庭（段階 54・55・56）
+# 庭石の型（段階 57）: iwa=ryoan（龍安寺にならった 15 石）|yama|ao|kawa|mae（前の形）。紅葉・桜・夏の庭の既定は ryoan、ほかは前の形。
+# 石灯籠は、紅葉・桜・夏の庭には置かない（toro=ari で前の雪見灯籠）。雪の庭は前のまま
+toro_kata = next((a[5:] for a in args if a.startswith("toro=")), "nashi" if niwa_ki else None)      # 木を植えた庭には、石灯籠を置かない
+iwa_kata = next((a[4:] for a in args if a.startswith("iwa=")), "ryoan" if niwa_ki else None)      # 木を植えた庭は、龍安寺にならった石組
+iwa_kata = None if iwa_kata == "mae" else iwa_kata
+args = [a for a in args if not a.startswith(("toro=", "iwa="))]
 yugure = "yugure" in args or hiroen
 yoru, tsukimi = "yoru" in args or karakami or kinbyobu, "tsukimi" in args or yugure
 args = [a for a in args if a not in ("yoru", "tsukimi", "yugure", "karakami", "hiroen", "kinbyobu", "amaagari", "shokudai", "raden", "makie", "chawan", "ikou", "tsubo", "tenmoku", "yukiasa", "yukiyo", "momiji", "sakura", "yozakura", "ajisai", "hotaru", "nagaku")]
@@ -827,10 +833,99 @@ def yuki_niwa():
         o.data.materials.append(ishi)
         return o
 
+    if iwa_kata:
+        spec = importlib.util.spec_from_file_location("ishi", os.path.join(here, "../addon/blendrt/ishi.py"))
+        I = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(I)
+        iwa_mae = iwa
+        mats = {}
+
+        def furu(m, scale, color, lo=0.40, hi=0.62):
+            """古びたむら: 大きな Noise で、地の色を暗い色（汚れ・地衣類）へ寄せる"""
+            nt = m.node_tree
+            b = nt.nodes["Principled BSDF"]
+            src = b.inputs["Base Color"].links[0].from_socket if b.inputs["Base Color"].links else None
+            tc, nz, r, mx = (nt.nodes.new(t) for t in ("ShaderNodeTexCoord", "ShaderNodeTexNoise", "ShaderNodeValToRGB", "ShaderNodeMix"))
+            mx.data_type = "RGBA"
+            nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = scale, 8.0
+            nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+            nt.links.new(nz.outputs["Fac"], r.inputs["Fac"])
+            r.color_ramp.elements[0].position, r.color_ramp.elements[1].position = lo, hi
+            nt.links.new(r.outputs["Color"], mx.inputs[0])
+            if src:
+                nt.links.new(src, mx.inputs[6])
+            else:
+                mx.inputs[6].default_value = b.inputs["Base Color"].default_value
+            mx.inputs[7].default_value = (*color, 1)
+            nt.links.new(mx.outputs[2], b.inputs["Base Color"])
+
+        def sozai(kind):
+            if kind not in mats:
+                if kind == "chert":         # チャート: 硬く、黒みのある灰色に、鉄さびの茶のすじ
+                    m = principled("Chert", (0.085, 0.082, 0.078), 0.6)
+                    nuno(m, 9.0, 0.0015, (0.20, 0.15, 0.11), 6.0)
+                    furu(m, 2.0, (0.16, 0.16, 0.14), 0.5, 0.7)
+                elif kind == "tanba":       # 丹波の山石: 茶色がかった灰色
+                    m = principled("Tanba", (0.16, 0.14, 0.12), 0.8)
+                    nuno(m, 7.0, 0.002, (0.26, 0.20, 0.14), 5.0)
+                    furu(m, 2.0, (0.08, 0.08, 0.065))
+                elif kind == "yama":        # 鞍馬石のような山石: 鉄さびの茶のむら
+                    m = principled("Yamaishi", (0.15, 0.13, 0.11), 0.85)
+                    nuno(m, 5.0, 0.0025, (0.30, 0.19, 0.10), 5.0)
+                    furu(m, 1.8, (0.07, 0.07, 0.055))
+                elif kind == "ao":          # 伊予や秩父の青石（緑泥片岩）
+                    m = principled("Aoishi", (0.10, 0.135, 0.125), 0.65)
+                    nuno(m, 12.0, 0.0015, (0.20, 0.25, 0.22), 6.0)
+                    furu(m, 2.2, (0.06, 0.075, 0.065))
+                else:                       # 川石（丸くなった御影石）
+                    m = principled("Kawaishi", (0.18, 0.18, 0.17), 0.8)
+                    nuno(m, 400.0, 0.0006, (0.29, 0.28, 0.265), 2.0)
+                    furu(m, 2.5, (0.09, 0.09, 0.08))
+                blendrt(m, spec_shape=0)
+                mats[kind] = m
+            return mats[kind]
+
+        def iwa(name, x, y, rx, ry, rz, sink, k, flat=None):
+            """景石を型の形にする。飛石（flat あり）は前の形のまま"""
+            if flat is not None:
+                return iwa_mae(name, x, y, rx, ry, rz, sink, k, flat)
+            # もみじの幹（10.9, 5.9）に食い込まないよう、主石と脇石を幹から離す
+            x, y = {"Iwa0": (10.3, 5.2), "Iwa1": (11.45, 6.5)}.get(name, (x, y))
+            lay = (0.25, 1.0, 0.1) if (iwa_kata == "ao" and rz > 0.5) else (0.0, 0.0, 1.0)
+            size = (rx * 0.95, ry * 0.95, rz * 0.95) if lay[2] < 0.5 else (rx, ry, rz)
+            if lay[2] < 0.5:
+                size = (rx * 0.75, ry * 0.5, rz * 1.15)          # 青石の主石は、層を立てた立石
+            v, f = I.iwa(iwa_kata, size, seed=k, layer=lay)
+            o = I.mesh(name, v, f, sozai(iwa_kata), (x, y, oka(x, y) - 0.02), sharp=40.0 if iwa_kata != "kawa" else 0)
+            o.rotation_euler = (0, 0, k * 1.7)
+            return o
+
     jimen = grid("Jimen", XE - 3.2, 24.0, -14.0, 20.0, 110, 140, oka, koke if niwa_ki else tsuchi)
     ishis = [iwa(f"Tobiishi{i}", x, y, r, r * 0.9, 0.22, 0.02, i, 0.09) for i, (x, y, r) in enumerate(((7.75, 2.75, 0.31), (8.38, 2.38, 0.28), (9.02, 2.62, 0.29), (9.66, 2.25, 0.27), (10.30, 2.55, 0.31)))]
     ishis.append(iwa("Kutsunugi", XE + 0.45, 2.85, 0.40, 0.85, 0.40, 0.02, 9, 0.28))
-    ishis += [iwa("Iwa0", 10.6, 5.5, 0.55, 0.42, 0.62, 0.1, 21), iwa("Iwa1", 11.35, 5.95, 0.36, 0.40, 0.30, 0.05, 22), iwa("Iwa2", 10.2, 0.2, 0.42, 0.5, 0.34, 0.06, 23), iwa("Iwa3", 12.8, 1.2, 0.6, 0.8, 0.5, 0.1, 24)]
+    if iwa_kata == "ryoan":
+        # 龍安寺の石庭にならう: 15 の石を、縁から見て左（+y、龍安寺の方丈から見た東）から 5・2・3・2・3 の 5 群に組む。
+        # 大きな 4 石はチャート（黒みのある山石）、細長い 2 石は丹波の山石、ほかの 9 石は緑色片岩（青石）。どれも低く、横に寝かせる。
+        # 群は奥行きを変えて不等辺の三角に置き、群の中の石も不等辺の三角に組む（龍安寺の石庭は、どこから見ても 1 つの石が隠れる）
+        kumi = (((11.0, 4.4), (("chert", 0.0, 0.0, 0.62, 0.45, 0.52, 0.3), ("chert", -0.58, 0.55, 0.36, 0.30, 0.27, 1.9), ("ao", 0.47, 0.66, 0.30, 0.24, 0.14, 0.7),
+                                ("ao", -0.36, -0.62, 0.28, 0.22, 0.11, 2.6), ("ao", 0.58, -0.36, 0.20, 0.17, 0.07, 1.2))),
+                ((8.9, 5.6), (("chert", 0.0, 0.0, 0.46, 0.36, 0.36, 0.9), ("ao", 0.36, -0.52, 0.25, 0.20, 0.10, 2.2))),
+                ((9.9, 3.35), (("tanba", 0.0, 0.0, 0.44, 0.24, 0.28, 1.4), ("ao", -0.46, 0.36, 0.22, 0.19, 0.10, 0.2), ("ao", 0.40, 0.46, 0.18, 0.15, 0.07, 2.9))),
+                ((11.7, 0.25), (("tanba", 0.0, 0.0, 0.58, 0.21, 0.24, 1.7), ("ao", -0.42, 0.50, 0.22, 0.18, 0.08, 0.6))),
+                ((8.6, 0.3), (("chert", 0.0, 0.0, 0.48, 0.40, 0.40, 2.4), ("ao", 0.50, 0.32, 0.30, 0.22, 0.12, 1.0), ("ao", -0.22, -0.56, 0.22, 0.20, 0.08, 0.4))))
+        n = 0
+        for (gx, gy), ishi_kumi in kumi:
+            for kind, dx, dy, rx, ry, rz, yaw in ishi_kumi:
+                # 群の石は寄せて組む（龍安寺の石は、群ごとに寄り添って据えられている）。青石も板にならないよう厚くする
+                x, y = gx + 0.72 * dx, gy + 0.72 * dy
+                rz *= 1.8 if kind == "ao" else 0.8        # どれも低く据える
+                v, f = I.iwa("yama" if kind != "ao" else "ao", (rx, ry, rz), seed=570 + n)
+                o = I.mesh(f"Iwa{n}", v, f, sozai(kind), (x, y, oka(x, y) - 0.02), sharp=40.0)
+                o.rotation_euler = (0, 0, yaw)
+                ishis.append(o)
+                n += 1
+    else:
+        ishis += [iwa("Iwa0", 10.6, 5.5, 0.55, 0.42, 0.62, 0.1, 21), iwa("Iwa1", 11.35, 5.95, 0.36, 0.40, 0.30, 0.05, 22), iwa("Iwa2", 10.2, 0.2, 0.42, 0.5, 0.34, 0.06, 23), iwa("Iwa3", 12.8, 1.2, 0.6, 0.8, 0.5, 0.1, 24)]
     # 雪見灯籠: 脚・中台・火袋・笠・宝珠
     tx, ty = 11.1, 4.35
     tz = oka(tx, ty)
@@ -852,6 +947,11 @@ def yuki_niwa():
         o = mesh(f"ToroAshi{k}", v, f, ishi, (tx, ty, tz))
         o.data.set_sharp_from_angle(angle=math.radians(35.0))
         toro.append(o)
+    if toro_kata == "nashi":
+        # 石灯籠を置かない（作ってから除くので、ほかの物の乱数の並びは変わらない）
+        for o in toro:
+            bpy.data.objects.remove(o)
+        toro = []
     # 四つ目垣
     kaki = []
 
@@ -881,10 +981,41 @@ def yuki_niwa():
         o.name = f"Karikomi{k}"
         for q in o.data.vertices:
             c = q.co.copy()
-            q.co = Vector((c.x * r, c.y * r, c.z * h)) * (1 + 0.10 * noise.noise(c * 2.0 + Vector((k * 9, 0, 0))) + 0.08 * noise.noise(c * 14.0) + 0.05 * noise.noise(c * 33.0))
+            if niwa_ki:
+                # 段階 57: 丸く刈った玉物（サツキやツツジ）は、地面から半球が出ているのではなく、上が少し平たい饅頭の形で、
+                # 裾は内へ丸く回りこむ（下の枝は日が当たらず葉が少ないので、地面の近くは幹が見えて暗い）。
+                # 球の中心を高さの 3 割に上げ、上下の半径を高さの 7 割にする（地面での幅は、いちばん広い所の 9 割ほど）。
+                # 表の葉は、あとで karikomi_ha で付ける。中の暗い所として、葉の層の厚さだけ小さくする
+                zz = c.z * 0.7 * h * (1.0 - 0.10 * max(c.z, 0.0))
+                q.co = Vector((c.x * r, c.y * r, zz + 0.3 * h)) * (1 + 0.05 * noise.noise(c * 1.4 + Vector((k * 9, 0, 0))) + 0.012 * noise.noise(c * 4.0)) - c * 0.03
+            else:
+                q.co = Vector((c.x * r, c.y * r, c.z * h)) * (1 + 0.10 * noise.noise(c * 2.0 + Vector((k * 9, 0, 0))) + 0.08 * noise.noise(c * 14.0) + 0.05 * noise.noise(c * 33.0))
         o.data.polygons.foreach_set("use_smooth", [True] * len(o.data.polygons))
         o.data.materials.append(ha)
         maru.append(o)
+    if niwa_ki:
+        # 刈り込みの表の葉（サツキのような、長さ 3 cm ほどの葉）
+        sys.modules["yuki"] = Y
+        spec = importlib.util.spec_from_file_location("ha", os.path.join(here, "../addon/blendrt/ha.py"))
+        A = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(A)
+        satsuki = A.ha_material("Satsuki", ha_kind=2, ha_turn=0.12 if momiji else 0.0, ha_ant=1.0, ha_layers=1.6, ha_size=0.03, ha_mura=0.25, ha_mura_size=0.3)
+        bpy.context.view_layer.update()
+        for k, o in enumerate(maru):
+            # 裾の下（地面から 8 cm）には葉を付けず、短い幹を何本か見せる
+            q = A.karikomi_ha(f"KarikomiHa{k}", o, satsuki, size=0.03, density=10000.0, depth=0.035, seed=57 + k, ground=o.location.z + 0.08)
+            print("刈り込み", k, "葉", q["blendrt_leaves"] if q else 0)
+            rk = random.Random(970 + k)
+            r0 = o.dimensions.x * 0.5
+            for j in range(7):
+                a, d = rk.uniform(0, 6.283), r0 * math.sqrt(rk.uniform(0.04, 0.45))
+                p0 = Vector((o.location.x + d * math.cos(a), o.location.y + d * math.sin(a), o.location.z - 0.05))
+                p1 = p0 + Vector((0.12 * d * math.cos(a) + rk.gauss(0, 0.03), 0.12 * d * math.sin(a) + rk.gauss(0, 0.03), 0.30))
+                bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=rk.uniform(0.010, 0.018), depth=(p1 - p0).length, location=(p0 + p1) / 2,
+                                                    rotation=(p1 - p0).to_track_quat("Z", "Y").to_euler())
+                m = bpy.context.object
+                m.name = f"KarikomiMiki{k}_{j}"
+                m.data.materials.append(ki)
 
     # 裸の木: 枝を 5 回分ける
     def eda(p, q, r0, r1, n, m, v, f):
@@ -947,8 +1078,54 @@ def yuki_niwa():
         o.data.materials.append(tooku)
         for q in o.data.vertices:
             p = q.co.copy()
-            q.co = p * (1 + 0.30 * noise.noise(p * 2.1 + Vector((i * 9, 0, 0))) + 0.22 * noise.noise(p * 5.0 + Vector((0, i * 7, 0))) + 0.17 * noise.noise(p * 12.0) + 0.10 * noise.noise(p * 26.0))
+            if niwa_ki:
+                # 段階 57: 樹冠を、葉のかたまり（大きなうねり）の上に葉を重ねた形にする。細かいでこぼこは、葉が作る
+                q.co = p * (0.92 + 0.30 * noise.noise(p * 2.1 + Vector((i * 9, 0, 0))) + 0.16 * noise.noise(p * 4.2 + Vector((0, i * 7, 0))))
+            else:
+                q.co = p * (1 + 0.30 * noise.noise(p * 2.1 + Vector((i * 9, 0, 0))) + 0.22 * noise.noise(p * 5.0 + Vector((0, i * 7, 0))) + 0.17 * noise.noise(p * 12.0) + 0.10 * noise.noise(p * 26.0))
         o.data.polygons.foreach_set("use_smooth", [True] * len(o.data.polygons))
+        if niwa_ki:
+            # 遠くから見た樹冠は、葉の付いた小枝のかたまり（房）の集まり。房の上は明るく、房のあいだは暗くすき間がある。
+            # 房（少し平たい小さな球）を樹冠の表に 60 個並べ、その表に大きめの葉（小枝の先の葉の束の代わり。木の高さ 3 m で 30 cm ほど）を
+            # 散らしてから、房を小さくして葉の下の暗い芯にする。CLI はインスタンスを展開するので、1 本 2 万三角形ほど（前と同じ）に抑える
+            import bmesh
+            rk = random.Random(5700 + i)
+            bm = bmesh.new()
+            bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.8)
+            bm.verts.index_update()
+            fusa = []
+            for _ in range(60):
+                d = Vector((rk.gauss(0, 1), rk.gauss(0, 1), rk.gauss(0, 1) * 0.8 + 0.25)).normalized()
+                rr = 0.92 + 0.30 * noise.noise(d * 2.1 + Vector((i * 9, 0, 0))) + 0.16 * noise.noise(d * 4.2 + Vector((0, i * 7, 0)))
+                g = rk.uniform(0.16, 0.32)
+                ret = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
+                m = Matrix.Translation(d * rr) @ Matrix.Rotation(rk.uniform(0, 6.3), 4, "Z") @ Matrix.Rotation(rk.gauss(0, 0.3), 4, "X") @ Matrix.Diagonal((g * rk.uniform(1.0, 1.4), g, g * 0.62, 1.0))
+                for vv in ret["verts"]:
+                    vv.co = m @ (vv.co * (1 + 0.12 * noise.noise(vv.co * 3.0 + d * 11)))
+                bm.verts.index_update()
+                fusa.append((d * rr, [vv.index for vv in ret["verts"]]))
+            for fa in bm.faces:
+                fa.smooth = True
+            bm.to_mesh(o.data)
+            bm.free()
+            o.location = (0, 0, 0)
+            bpy.context.view_layer.update()
+            sys.modules["yuki"] = Y
+            spec = importlib.util.spec_from_file_location("ha", os.path.join(here, "../addon/blendrt/ha.py"))
+            A = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(A)
+            lf = A.karikomi_ha(f"KodachiHa{i}", o, tooku, size=0.26, density=60.0, depth=0.08, seed=530 + i, tilt=0.9)
+            bm = bmesh.new()
+            bm.from_mesh(o.data)
+            bm.verts.ensure_lookup_table()
+            for c0, vs in fusa:
+                for k in vs:
+                    bm.verts[k].co = c0 + (bm.verts[k].co - c0) * 0.72
+            bm.from_mesh(lf.data)
+            bm.to_mesh(o.data)
+            bm.free()
+            print("遠くの木立", i, "葉", lf["blendrt_leaves"], "三角形", len(o.data.polygons))
+            bpy.data.objects.remove(lf)
         crowns.append(o.data)
         bpy.data.objects.remove(o)
     aki = []
@@ -1759,8 +1936,9 @@ elif yukiyo:
     l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 0.5 / LM, (1.0, 0.68, 0.35), 0.01
     blendrt(l, use_flame=True, flame_height=0.032, flame_width=0.010, flame_candela=0.5, flame_temperature=1850.0)
     o = bpy.data.objects.new("ToroHi", l)
-    o.location = (tx, ty, next(q for q in sc.collection.objects if q.name == "ToroChudai").location.z + 0.53)
-    sc.collection.objects.link(o)
+    if toro_kata != "nashi":
+        o.location = (tx, ty, next(q for q in sc.collection.objects if q.name == "ToroChudai").location.z + 0.53)
+        sc.collection.objects.link(o)
 elif yozakura:
     # 部屋の奥に行灯、庭に篝火 2 つと、雪見灯籠の火
     andon(2.35, 4.55, 0.055)
@@ -1771,8 +1949,9 @@ elif yozakura:
     l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 0.5 / LM, (1.0, 0.68, 0.35), 0.01
     blendrt(l, use_flame=True, flame_height=0.032, flame_width=0.010, flame_candela=0.5, flame_temperature=1850.0)
     o = bpy.data.objects.new("ToroHi", l)
-    o.location = (tx, ty, next(q for q in sc.collection.objects if q.name == "ToroChudai").location.z + 0.53)
-    sc.collection.objects.link(o)
+    if toro_kata != "nashi":
+        o.location = (tx, ty, next(q for q in sc.collection.objects if q.name == "ToroChudai").location.z + 0.53)
+        sc.collection.objects.link(o)
 elif amaagari:
     # 部屋に 2 つと、広縁の沓脱石のそばに 1 つ
     andon(2.75, 1.30, 0.055)

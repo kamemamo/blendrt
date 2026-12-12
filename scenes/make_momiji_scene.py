@@ -131,12 +131,12 @@ else:
         dai = H.ha_material("Daidai", ha_turn=0.8, ha_ant=4.0)
         ochi = H.ha_material("Ochiba", ha_turn=0.9, ha_brown=0.35, ha_mura=0.5, ha_mura_size=0.3)
         ochi.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.65
-        t = [H.momiji_ki("Momiji", seed=1, ha=aka, ki=ki), H.momiji_ki("Momiji2", height=3.8, seed=2, ha=dai, ki=ki)]
+        t = [H.momiji_ki("Momiji", seed=1, ha=aka, ki=ki, shizen=False), H.momiji_ki("Momiji2", height=3.8, seed=2, ha=dai, ki=ki, shizen=False)]
         t[1].location = (2.4, 2.0, 0)
         bpy.context.view_layer.update()
         for o in t:
             print("葉", o["blendrt_leaves"], "枝", len(o.children))
-        o = H.chirasu([g], t, density=220, bounds=(-4, 4, -4, 4), material=ochi)
+        o = H.chirasu([g], t, density=220, bounds=(-4, 4, -4, 4), material=ochi, shizen=False)
         print("落ち葉", o["blendrt_leaves"], len(o.data.polygons))
         c = bpy.data.cameras.new("Cam")
         c.lens = 32

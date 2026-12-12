@@ -35,8 +35,21 @@ def uv_of(p, i):
     return i % TILES + 0.02 + 0.48 * (p[0] + 1.0), i // TILES + 0.02 + 0.48 * (p[1] + 0.6)
 
 
-def outline(kind=MOMIJI, detail=1):
-    """葉の縁の点（付け根から見て、右まわりに 1 周）。detail 0 = 遠くの葉、1 = ふつう、2 = 近くの葉（縁のぎざぎざ）"""
+def outline(kind=MOMIJI, detail=1, rng=None):
+    """葉の縁の点（付け根から見て、右まわりに 1 周）。detail 0 = 遠くの葉、1 = ふつう、2 = 近くの葉（縁のぎざぎざ）。
+    rng があれば、1 枚ずつ形を少し変える（段階 57: 裂片の長さと向き、花びらの幅と先の切れこみ、左右の違い）"""
+    if rng is not None and kind in (HANA, AJISAI):
+        sx, sy, cut, lean = rng.uniform(0.86, 1.10), rng.uniform(0.94, 1.05), rng.uniform(-0.03, 0.05), rng.gauss(0, 0.05)
+        pts = outline(kind, detail)
+        out = []
+        for x, y in pts:
+            if kind == HANA and abs(x) < 1e-6 and y > 0.5:
+                y -= cut          # 先の切れこみの深さ
+            out.append((x * sx * (1.0 + lean * (1 if x > 0 else -1) * y), y * sy))
+        return out
+    if rng is not None and kind in (SAKURA, AJISAI_HA, ICHOU):
+        sx, lean = rng.uniform(0.85, 1.12), rng.gauss(0, 0.04)
+        return [(x * sx * (1.0 + lean * (1 if x > 0 else -1)), y * (1.0 + 0.03 * lean * x)) for x, y in outline(kind, detail)]
     if kind == ICHOU:
         n = (6, 12, 28)[detail]
         pts = [(0.0, 0.0)]
@@ -78,6 +91,10 @@ def outline(kind=MOMIJI, detail=1):
         return [(0.0, 0.0)] + [(-x, y) for x, y in half] + [(0.0, 1.06)] + [(x, y) for x, y in reversed(half)]
     pts = [(0.0, 0.0)]
     lobes = [(-LOBE[k][0], LOBE[k][1]) for k in (3, 2, 1)] + list(LOBE)
+    if rng is not None:
+        # 裂片ごとに長さと向きを変える（イロハモミジの葉は、裂片の長さが 1 枚ずつ違い、根元の 2 つは小さいか、ないこともある）
+        g = rng.uniform(0.85, 1.12)
+        lobes = [(a + rng.gauss(0, 0.05), l * g * rng.uniform(0.86, 1.1) * (rng.uniform(0.55, 1.0) if abs(a) > 2.0 else 1.0)) for a, l in lobes]
     for i, (a, l) in enumerate(lobes):
         d, s = (math.sin(a), math.cos(a)), (math.cos(a), -math.sin(a))
         w = 0.125 * l + 0.015
@@ -105,11 +122,17 @@ def under_trees(trees):
     return lambda x, y: max((math.exp(-((math.hypot(x - a, y - b) / q) ** 2)) for a, b, q in c), default=0.0)
 
 
+def iroiro(kind, detail, seed, n=8):
+    """形の少しずつ違う葉を n 枚（段階 57）。同じ形の葉ばかりだと、機械で作ったように見える"""
+    rng = random.Random(seed * 7919 + kind * 104729 + detail)
+    return [Leaf(kind, detail, rng) for _ in range(n)]
+
+
 class Leaf:
     """平らな葉の形: 頂点（葉の中の位置）と三角形。付け根から縁へ、輪を重ねて作る"""
 
-    def __init__(self, kind=MOMIJI, detail=1):
-        o = outline(kind, detail)[1:]
+    def __init__(self, kind=MOMIJI, detail=1, rng=None):
+        o = outline(kind, detail, rng)[1:]
         rings = (1.0,) if detail == 0 else (0.5, 1.0) if detail == 1 else (0.35, 0.68, 1.0)
         v, f, n = [(0.0, 0.0)], [], len(o)
         # 内側の輪は、縁のぎざぎざをならした形にする
@@ -149,8 +172,8 @@ class Leaf:
         z = rng.uniform(0.35, 0.7) * x * x + rng.uniform(0.04, 0.14) * y * y + 0.03 * np.sin(rng.uniform(0, 6.28) + 9.0 * x) * y
         return np.stack((x, y, z), 1)
 
-    def bend(self, rng, dry=0.0):
-        """曲げた葉の頂点（3 次元）。dry は乾いて縮れる強さ（0 = 木に付いた葉）"""
+    def bend(self, rng, dry=0.0, shizen=True):
+        """曲げた葉の頂点（3 次元）。dry は乾いて縮れる強さ（0 = 木に付いた葉）。shizen: 段階 57 の、乾いた葉の反りと丸まり"""
         x, y, r = self.v[:, 0], self.v[:, 1], self.r
         c = rng.uniform(-0.22, -0.05) if dry <= 0 else rng.uniform(-0.28, 0.55) * dry
         z = c * r * r + rng.uniform(0.05, 0.30) * self.fold
@@ -158,6 +181,10 @@ class Leaf:
             a, b = rng.uniform(0, 6.28), rng.uniform(0, 6.28)
             t = np.arctan2(x, y)
             z = z + dry * r * r * (0.20 * np.sin(2 * t + a) + 0.13 * np.sin(5 * t + b)) + dry * rng.uniform(-0.2, 0.2) * x * y
+        if dry > 0 and shizen:
+            # 段階 57: 乾いた葉は、裂片の先が反り上がり（爪のように）、中の脈に沿って丸まる。強さは 1 枚ずつ大きく違う
+            claw, roll = rng.uniform(-0.1, 0.75), rng.uniform(-0.1, 0.6) * rng.random()
+            z = z + dry * (claw * r ** 3 * (1.0 + 0.5 * np.sin(3 * t + b)) + roll * x * x)
         k = 1.0 - 0.35 * np.minimum(z * z, 0.5)
         return np.stack((x * k, y * k, z), 1)
 
@@ -210,13 +237,14 @@ def frame(n, rot):
 
 def chirasu(
     objects, others=(), density=250.0, size=0.055, kind=MOMIJI, detail=1, slope=60.0, wind=25.0, mura=0.6, mura_size=0.8, dry=0.6, bounds=None, seed=0, name="Ochiba", material=None,
-    collection=None, weight=None, maximum=400_000,
+    collection=None, weight=None, maximum=400_000, shizen=True,
 ):
     """objects の上に落ち葉を 1 枚ずつ散らしたメッシュのオブジェクトを作って返す（落ちる所がなければ None）。
 
     others: 葉をさえぎるだけの物。density: 平らで開けた所の枚数（枚/m²）。size: 葉の長さ（m）。slope: これより急な面には残らない（°）。
     wind: 落ちてくる向きの、真上からのばらつき（°）。mura: 吹き寄せのむら（0〜1）。dry: 乾いて縮れる強さ。bounds: 範囲（x0, x1, y0, y1）。
-    weight: 場所 (x, y) の枚数の倍率を返す関数（木からの距離など。0〜1）
+    weight: 場所 (x, y) の枚数の倍率を返す関数（木からの距離など。0〜1）。
+    shizen: 段階 57 の、自然に見せる工夫（葉の形を 1 枚ずつ変え、大きさのばらつきを広げ、寄り集まって落ち、乾いた葉を反らせる）。False で段階 56 までと同じ
     """
     dg = bpy.context.evaluated_depsgraph_get()
     v0, f0 = yuki.world_mesh(objects, dg)
@@ -235,12 +263,20 @@ def chirasu(
         raise ValueError(f"葉が多すぎます（{count} 枚）。枚数の密度を下げるか、範囲を狭くしてください")
     top = float(max(hi[2], v1[:, 2].max() if len(v1) else hi[2])) + 1.0
     rng = random.Random(seed)
-    leaf, b = Leaf(kind, detail), Build()
+    leaves, b = iroiro(kind, detail, seed) if shizen else [Leaf(kind, detail)], Build()
     down, cmin = Vector((0, 0, -1)), math.cos(math.radians(slope))
     cell, pile = 0.35 * size, {}
+    last = None
     for _ in range(count):
         x, y = rng.uniform(x0, x1), rng.uniform(y0, y1)
         u, r1, r2, spin, big, fl = rng.random(), rng.random(), rng.random(), rng.uniform(0, 2 * math.pi), rng.gauss(0, 0.16), rng.random()
+        # 段階 57: 葉は一様には落ちない。風に寄せられて、前の葉のそばに重なる（塊）。大きさも、小さな葉から大きな葉まで
+        leaf = leaves[0]
+        if shizen:
+            if last is not None and rng.random() < 0.4:
+                x, y = last[0] + rng.gauss(0, 1.3 * size), last[1] + rng.gauss(0, 1.3 * size)
+            big = big * 1.5 + (rng.uniform(-0.35, -0.15) if rng.random() < 0.15 else 0.0)
+            leaf = leaves[rng.randrange(len(leaves))]
         w = 1.0
         if mura > 0.0:
             q = 1.0 / mura_size
@@ -277,7 +313,7 @@ def chirasu(
         men = n         # 面の傾き。葉は、ここから少し傾けて置く
         n = (n + Vector((rng.gauss(0, 0.10), rng.gauss(0, 0.10), 0.0))).normalized()
         m = frame(n, spin)
-        pts = leaf.bend(rng, dry)
+        pts = leaf.bend(rng, dry, shizen)
         if fl < 0.42:       # 裏を上にして落ちた葉
             m = m @ Matrix(((-1, 0, 0), (0, 1, 0), (0, 0, -1)))
         pts = pts * L @ np.array(m).T
@@ -292,6 +328,7 @@ def chirasu(
         for k in keys:
             pile[k] = h + 0.011 * L * (1.0 + 2.0 * dry)
         b.add(leaf, pts)
+        last = (x, y)
     if not b.leaves:
         return None
     org = Vector((0.5 * (x0 + x1), 0.5 * (y0 + y1), float(lo[2])))
@@ -322,10 +359,10 @@ def tube(p, q, r0, r1, n, m, rng, v, f, bend=0.18, cap=False):
     return mid
 
 
-def eda_mesh(name, size, kind, detail, rng, ha, ki, leaves=26, reach=0.42):
+def eda_mesh(name, size, kind, detail, rng, ha, ki, leaves=26, reach=0.42, shizen=True):
     """小枝 1 本と、そこに付いた葉。原点から +X へ伸び、葉はほぼ水平に開く（もみじの枝の、段になった葉）"""
     v, f, b = [], [], Build()
-    leaf = Leaf(kind, detail)
+    katachi = iroiro(kind, detail, rng.randrange(1 << 30)) if shizen else [Leaf(kind, detail)]
     tips = []
     mid = tube(Vector((0, 0, 0)), Vector((reach, 0, -0.02)), 0.0032, 0.0012, 5, 4, rng, v, f)
     for k in range(5):
@@ -343,8 +380,15 @@ def eda_mesh(name, size, kind, detail, rng, ha, ki, leaves=26, reach=0.42):
         p = t[j].lerp(t[j + 1], u - j)
         d = (t[-1] - t[0]).normalized()
         a = math.atan2(d.y, d.x) + rng.choice((-1, 1)) * rng.uniform(0.2, 1.2)
-        L = size * max(rng.gauss(1.0, 0.16), 0.55)
-        n = Vector((rng.gauss(0, 0.22), rng.gauss(0, 0.22), 1.0))
+        if shizen:
+            # 段階 57: 小枝の先の葉ほど小さい（若い）。形は 1 枚ずつ違い、向きのばらつきも大きい
+            L = size * max(rng.gauss(1.0, 0.2), 0.5) * (1.12 - 0.3 * u / max(len(t) - 1, 1))
+            leaf = katachi[rng.randrange(len(katachi))]
+            n = Vector((rng.gauss(0, 0.30), rng.gauss(0, 0.30), 1.0))
+        else:
+            L = size * max(rng.gauss(1.0, 0.16), 0.55)
+            leaf = katachi[0]
+            n = Vector((rng.gauss(0, 0.22), rng.gauss(0, 0.22), 1.0))
         tip = Vector((math.cos(a), math.sin(a), 0)) * 0.35        # 先へ向かって垂れる
         m = frame(n + tip, a).to_4x4()
         m.translation = p + m.to_3x3() @ Vector((0, 0.5 * L, 0)) + Vector((0, 0, rng.uniform(-0.006, 0.006)))
@@ -371,9 +415,10 @@ def eda_mesh(name, size, kind, detail, rng, ha, ki, leaves=26, reach=0.42):
 
 
 def momiji_ki(name="Momiji", height=3.2, spread=1.0, size=0.055, kind=MOMIJI, detail=1, seed=0, ha=None, ki=None, density=1.0, kinds=6, collection=None, lean=(0.0, 0.0), levels=5,
-              eda=None, rise=0.05, droop=0.0):
+              eda=None, rise=0.05, droop=0.0, shizen=True):
     """葉の付いた木を作る。幹と枝のオブジェクトを返す（葉の枝は、その子のオブジェクト。メッシュは kinds 種類だけで、使い回す）。
-    eda: 小枝のメッシュを作る関数 (名前, rng, 小枝の長さ) → (メッシュ, 付いた枚数)。なければ葉の小枝。rise: 枝が上へ向かう強さ。droop: 小枝の垂れ（ラジアン）"""
+    eda: 小枝のメッシュを作る関数 (名前, rng, 小枝の長さ) → (メッシュ, 付いた枚数)。なければ葉の小枝。rise: 枝が上へ向かう強さ。droop: 小枝の垂れ（ラジアン）。
+    shizen: 段階 57 の、葉の形と大きさと向きのばらつき（False で段階 56 までと同じ）"""
     rng = random.Random(seed)
     col = collection or bpy.context.scene.collection
     v, f, ends = [], [], []
@@ -409,7 +454,7 @@ def momiji_ki(name="Momiji", height=3.2, spread=1.0, size=0.055, kind=MOMIJI, de
         made = [eda(f"{name}Hana{i}", rng, reach) for i in range(kinds)]
         meshes, per = [m for m, _ in made], [n for _, n in made]
     else:
-        meshes = [eda_mesh(f"{name}Ha{i}", size, kind, detail, rng, ha, ki, max(int(26 * density), 1), min(max(reach, 4 * size), 9 * size)) for i in range(kinds)]
+        meshes = [eda_mesh(f"{name}Ha{i}", size, kind, detail, rng, ha, ki, max(int(26 * density), 1), min(max(reach, 4 * size), 9 * size), shizen) for i in range(kinds)]
         per = [max(int(26 * density), 1)] * kinds
     total = 0
     for i, (p, d) in enumerate(ends):
@@ -426,15 +471,26 @@ def momiji_ki(name="Momiji", height=3.2, spread=1.0, size=0.055, kind=MOMIJI, de
     return trunk
 
 
-def hana_parts(L, rng, detail, leaf, b, v, f, mi, m, open_=1.0):
+def hana_parts(L, rng, detail, leaf, b, v, f, mi, m, open_=1.0, shizen=False):
     """花 1 つ（段階 55）: 花びら 5 枚（b に足す）と、萼筒・萼・雄しべ・葯・雌しべ（v・f・mi に足す。mi はマテリアルの番号: 1 萼, 2 雄しべ, 3 葯）。
-    m は花の向き（4×4。原点が花の中心、+Z が花の開く向き）。L は花びらの長さ。open_ は開き（1 = 満開で、花びらがほぼ平らに開く）"""
+    m は花の向き（4×4。原点が花の中心、+Z が花の開く向き）。L は花びらの長さ。open_ は開き（1 = 満開で、花びらがほぼ平らに開く）。
+    leaf は花びらの形（Leaf か、そのリスト。リストなら 1 枚ずつ選ぶ）。shizen: 段階 57 の、花ごとの咲き進みのずれと、散った花びら"""
     m = np.array(m)
     R, o = m[:3, :3], m[:3, 3]
     tw = lambda q: tuple(R @ np.asarray(q) + o)
     a0 = rng.uniform(0, 2 * math.pi)
-    lift = math.radians(rng.uniform(6.0, 16.0)) + (1.0 - open_) * 1.2
+    lifts = leaf if isinstance(leaf, list) else [leaf]
+    op, ochi = open_, set()
+    if shizen:
+        # 段階 57: 花ごとに咲き進みをずらし、満開を過ぎた花は、ときどき花びらが 1〜2 枚散っている
+        op = min(max(open_ - abs(rng.gauss(0.0, 0.12)) if open_ < 1.0 else open_ - 0.25 * rng.random() ** 3, 0.0), 1.0)
+    lift = math.radians(rng.uniform(6.0, 16.0)) + (1.0 - op) * 1.2
+    if shizen and open_ >= 1.0 and rng.random() < 0.10:
+        ochi = set(rng.sample(range(5), rng.choice((1, 1, 2))))
     for k in range(5):
+        if k in ochi:
+            continue
+        leaf = lifts[rng.randrange(len(lifts))] if len(lifts) > 1 else lifts[0]
         a = a0 + 2 * math.pi * k / 5
         d, sd = np.array((math.cos(a), math.sin(a), 0.0)), np.array((math.sin(a), -math.cos(a), 0.0))      # sd × d = +Z（花びらの表が花の内側を向く）
         t = lift + 0.06 * ((2 * k) % 5) / 4 + rng.gauss(0, 0.04)      # 重なる縁が離れるよう、1 枚ずつ少し起こす
@@ -490,11 +546,11 @@ def hana_parts(L, rng, detail, leaf, b, v, f, mi, m, open_=1.0):
     ribbon((0, 0, 0), (0, 0, 0.62 * L), 0.016 * L, 2)
 
 
-def sakura_eda(name, rng, reach, L=0.016, detail=1, clusters=11, hana=None, ki=None, gaku=None, shibe=None, yaku=None, open_=1.0):
+def sakura_eda(name, rng, reach, L=0.016, detail=1, clusters=11, hana=None, ki=None, gaku=None, shibe=None, yaku=None, open_=1.0, shizen=True):
     """花の付いた桜の小枝 1 本（段階 55）。原点から +X へ伸び、短い枝ごとに 2〜5 輪の花が付く（ソメイヨシノの散房花序）。
     返り値は（メッシュ, 花びらの枚数）"""
     v, f, mi, b = [], [], [], Build()
-    leaf = Leaf(HANA, detail)
+    leaf = iroiro(HANA, detail, rng.randrange(1 << 30)) if shizen else Leaf(HANA, detail)
     tips = [tube(Vector((0, 0, 0)), Vector((reach, 0, -0.03 * reach)), 0.004, 0.0015, 5, 4, rng, v, f)]
     for k in range(4):
         a = tips[0][1 + k]
@@ -520,7 +576,7 @@ def sakura_eda(name, rng, reach, L=0.016, detail=1, clusters=11, hana=None, ki=N
             face = (dd + Vector((rng.gauss(0, 0.35), rng.gauss(0, 0.35), rng.gauss(0.05, 0.3)))).normalized()
             M = frame(face, rng.uniform(0, 6.3)).to_4x4()
             M.translation = q + face * 0.42 * L
-            hana_parts(L, rng, detail, leaf, b, v, f, mi, M, open_)
+            hana_parts(L, rng, detail, leaf, b, v, f, mi, M, open_, shizen)
     me = b.mesh(name, hana)
     parts = bpy.data.meshes.new(name + "Eda")
     parts.from_pydata([tuple(x) for x in v], [], f)
@@ -543,10 +599,10 @@ def sakura_eda(name, rng, reach, L=0.016, detail=1, clusters=11, hana=None, ki=N
 
 
 def sakura_ki(name="Sakura", height=4.5, spread=1.25, size=0.016, detail=1, seed=0, hana=None, ki=None, gaku=None, shibe=None, yaku=None, density=1.0, kinds=6, collection=None,
-              lean=(0.0, 0.0), levels=5, open_=1.0):
+              lean=(0.0, 0.0), levels=5, open_=1.0, shizen=True):
     """花の付いた桜の木（段階 55。ソメイヨシノのように、横へ大きく広がり、小枝の先がやや垂れる）。幹と枝のオブジェクトを返す。
     hana: 花びらのマテリアル、ki: 幹、gaku: 萼と花柄、shibe: 雄しべ、yaku: 葯。花のメッシュは kinds 種類だけで、使い回す"""
-    eda = lambda nm, rng, reach: sakura_eda(nm, rng, min(max(reach, 18 * size), 36 * size), size, detail, max(int(11 * density), 1), hana, ki, gaku, shibe, yaku, open_)
+    eda = lambda nm, rng, reach: sakura_eda(nm, rng, min(max(reach, 18 * size), 36 * size), size, detail, max(int(11 * density), 1), hana, ki, gaku, shibe, yaku, open_, shizen)
     return momiji_ki(name, height, spread, size, HANA, detail, seed, None, ki, density, kinds, collection, lean, levels, eda=eda, rise=-0.04, droop=0.25)
 
 
@@ -732,6 +788,90 @@ def ajisai_kabu(name="Ajisai", height=1.2, width=1.4, kind=TEMARI, stems=16, siz
     body["blendrt_kabu"] = height
     body["blendrt_leaves"] = total
     return body
+
+
+def karikomi_ha(name, base, ha, size=0.03, density=10000.0, depth=0.03, seed=0, ground=None, collection=None, tilt=0.55):
+    """刈り込み（段階 57）: base（丸く刈った株の、なめらかな形のメッシュのオブジェクト）の表を、小さな葉で覆ったオブジェクトを作って返す。
+    サツキやツゲの刈り込みは、長さ 2〜3 cm の葉が表に何枚も重なってできている。葉は外を向き（ばらつき 30° ほど）、表から depth の厚さの中に入る。
+    size: 葉の長さ（m）、density: 表 1 m² あたりの枚数、ground: これより低い所（ワールドの z）には付けない、tilt: 葉の向きのばらつき。
+    遠くの木の樹冠にも使う（葉を大きめにして、tilt を大きくすると、すき間のある、ふわっとした縁になる）"""
+    rng = np.random.default_rng(seed)
+    me = base.data
+    mw = np.array(base.matrix_world)
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+    me.calc_loop_triangles()
+    tri = np.empty(len(me.loop_triangles) * 3, np.int64)
+    me.loop_triangles.foreach_get("vertices", tri)
+    tri = tri.reshape(-1, 3)
+    vn = np.zeros_like(co)
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    fn = np.cross(b - a, c - a)
+    for k in range(3):
+        np.add.at(vn, tri[:, k], fn)
+    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+    area = 0.5 * np.linalg.norm(fn, axis=1)
+    if ground is not None:
+        area = np.where((a[:, 2] + b[:, 2] + c[:, 2]) / 3.0 > ground, area, 0.0)
+    n = int(area.sum() * density)
+    if n == 0:
+        return None
+    t = rng.choice(len(tri), n, p=area / area.sum())
+    u, v = rng.random(n), rng.random(n)
+    flip = u + v > 1.0
+    u, v = np.where(flip, 1.0 - u, u), np.where(flip, 1.0 - v, v)
+    w = 1.0 - u - v
+    p = a[t] * w[:, None] + b[t] * u[:, None] + c[t] * v[:, None]
+    nr = vn[tri[t, 0]] * w[:, None] + vn[tri[t, 1]] * u[:, None] + vn[tri[t, 2]] * v[:, None]
+    nr /= np.linalg.norm(nr, axis=1, keepdims=True)
+    # 葉の向き: 外向きから傾け、先の向きは好きな向き
+    nl = nr + rng.normal(0.0, tilt, (n, 3))
+    nl /= np.linalg.norm(nl, axis=1, keepdims=True)
+    rot = rng.uniform(0.0, 2 * math.pi, n)
+    tt = np.stack((np.cos(rot), np.sin(rot), np.zeros(n)), 1)
+    tt -= nl * np.sum(tt * nl, 1, keepdims=True)
+    tt /= np.maximum(np.linalg.norm(tt, axis=1, keepdims=True), 1e-9)
+    ss = np.cross(tt, nl)
+    L = size * np.clip(rng.normal(1.0, 0.18, n), 0.55, 1.5)
+    p = p + nr * rng.uniform(-depth, 0.2 * depth, n)[:, None]
+    kinds = iroiro(SAKURA, 0, seed, 6)
+    pick = rng.integers(0, len(kinds), n)
+    vs, fs, uvs, off = [], [], [], 0
+    for k, leaf in enumerate(kinds):
+        idx = np.nonzero(pick == k)[0]
+        if not len(idx):
+            continue
+        lv = leaf.v
+        z = -0.12 * leaf.r ** 2 + 0.12 * leaf.fold          # 少し反らせ、脈で折る
+        q = lv[None, :, 0:1] * ss[idx, None, :] + lv[None, :, 1:2] * tt[idx, None, :] + z[None, :, None] * nl[idx, None, :]
+        q = q * L[idx, None, None] + (p[idx] - tt[idx] * (0.3 * L[idx])[:, None])[:, None, :]
+        m = len(lv)
+        vs.append(q.reshape(-1, 3))
+        fs.append((leaf.f[None, :, :] + (off + m * np.arange(len(idx)))[:, None, None]).reshape(-1, 3))
+        uv1 = np.stack((0.02 + 0.48 * (lv[:, 0] + 1.0), 0.02 + 0.48 * (lv[:, 1] + 0.6)), 1)[leaf.f]      # (面, 3, 2)
+        ids = idx.astype(np.float64)
+        tile = np.stack((ids % TILES, ids // TILES), 1)
+        uvs.append((uv1[None, :, :, :] + tile[:, None, None, :]).reshape(-1, 2))
+        off += m * len(idx)
+    v_all, f_all = np.concatenate(vs), np.concatenate(fs)
+    org = np.array(base.matrix_world.translation)
+    me2 = bpy.data.meshes.new(name)
+    me2.vertices.add(len(v_all))
+    me2.vertices.foreach_set("co", (v_all - org).astype(np.float32).ravel())
+    me2.loops.add(len(f_all) * 3)
+    me2.loops.foreach_set("vertex_index", f_all.astype(np.int32).ravel())
+    me2.polygons.add(len(f_all))
+    me2.polygons.foreach_set("loop_start", np.arange(0, len(f_all) * 3, 3, dtype=np.int32))
+    me2.polygons.foreach_set("use_smooth", np.ones(len(f_all), bool))
+    me2.uv_layers.new(name="UVMap").data.foreach_set("uv", np.concatenate(uvs).astype(np.float32).ravel())
+    me2.materials.append(ha)
+    me2.update(calc_edges=True)
+    o = bpy.data.objects.new(name, me2)
+    o.location = tuple(org)
+    o["blendrt_leaves"] = n
+    (collection or bpy.context.scene.collection).objects.link(o)
+    return o
 
 
 def hana_material(name="Hanabira", **kw):
