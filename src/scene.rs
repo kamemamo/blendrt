@@ -3059,11 +3059,33 @@ fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> ShareP
     if placed <= SMALL || placed * 4 <= unique * 5 {
         return SharePlan { of: vec![None; instances.len()], count: 0 };
     }
+    // 小さな形状は、持つ三角形が FLAT_BUDGET を超えない範囲で展開に戻す（増える分の少ないものから）。インスタンスは 1 つごとに
+    // たどる手間がかかり、小さな形状をたくさん置くと遅い（紅葉の書院の 728・2936 三角形の落ち葉 9000 個で描画が 3 割遅くなり、
+    // 展開に戻すと 5% に縮んだ。1 万〜3 万 7000 三角形の樹冠は展開に戻しても 2% しか速くならない）
+    const SMALL_MESH: usize = 5000;
+    const FLAT_BUDGET: usize = 30_000_000;
+    let mut held = solo + groups.iter().filter(|g| g.uses > 0).map(|g| g.tris).sum::<usize>();
+    let mut small: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].uses >= 2 && groups[g].tris < SMALL_MESH).collect();
+    small.sort_by_key(|&g| groups[g].tris * groups[g].uses);
+    let mut flat = vec![false; groups.len()];
+    for g in small {
+        let more = groups[g].tris * (groups[g].uses - 1);
+        if held + more > FLAT_BUDGET {
+            break;
+        }
+        held += more;
+        flat[g] = true;
+    }
+    if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+        for (g, gr) in groups.iter().enumerate().filter(|(_, g)| g.uses >= 2) {
+            eprintln!("使い回す形状: {} 三角形 × {} 回{}", gr.tris, gr.uses, if flat[g] { "（展開する）" } else { "" });
+        }
+    }
     // 2 回以上使う形状だけをインスタンスにする（1 回だけの物は展開した形状に入れる）
     let mut index: Vec<Option<usize>> = vec![None; groups.len()];
     let mut count = 0;
     for (g, gr) in groups.iter().enumerate() {
-        if gr.uses >= 2 {
+        if gr.uses >= 2 && !flat[g] {
             index[g] = Some(count);
             count += 1;
         }
