@@ -670,7 +670,7 @@ impl PyRenderer {
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
                     let alpha: Vec<f32> = p.combined.iter().map(|c| c[3]).collect();
-                    denoise::run(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal)?;
+                    denoise::run_keep(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.keep)?;
                     for (c, a) in p.combined.iter_mut().zip(alpha) {
                         c[3] = a;
                     }
@@ -761,7 +761,7 @@ impl PyRenderer {
         };
         let mut color = out.color;
         if mode != "off" {
-            denoise::run(mode, w, h, &mut color, &out.albedo, &out.normal)?;
+            denoise::run_keep(mode, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
         }
         blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
         Ok(color)

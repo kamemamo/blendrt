@@ -190,6 +190,8 @@ pub struct Material {
     pub ha: Option<Ha>,
     /// 花びら（段階 55。アドオンの設定）。葉と同じく、ほかの素材の設定があれば使わない
     pub hana: Option<Hana>,
+    /// 蛍の光（段階 56）: 発光のスペクトルを蛍の光にする（明るさは発光の RGB の輝度）
+    pub hotaru: bool,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -486,6 +488,8 @@ pub struct Hana {
     pub inner: f32,
     /// しおれ（褐色の色素。0〜1）
     pub brown: f32,
+    /// 紫陽花（段階 56）: デルフィニジン 3-グルコシドのうち Al³⁺ と結んだ割合（0 = 赤、1 = 青）。負なら紫陽花でない（桜などの花びら）
+    pub al: f32,
     /// 厚さ（mm）と、散乱の係数（1/mm）
     pub thick: f32,
     pub scatter: f32,
@@ -495,14 +499,16 @@ pub struct Hana {
 
 impl Default for Hana {
     fn default() -> Self {
-        Hana { ant: 0.8, ura: 0.5, hiraki: 0.5, moto: 1.0, mura: 0.35, mura_size: 0.3, inner: 0.35, brown: 0.0, thick: 0.12, scatter: 6.0, size: 0.016 }
+        Hana { ant: 0.8, ura: 0.5, hiraki: 0.5, moto: 1.0, mura: 0.35, mura_size: 0.3, inner: 0.35, brown: 0.0, al: -1.0, thick: 0.12, scatter: 6.0, size: 0.016 }
     }
 }
 
 impl Hana {
     /// GPU のマテリアルの値（葉と同じ場所。3 つ目の 2 番目の 3 が花びらの印）
     pub fn gpu(&self) -> [[f32; 4]; 3] {
-        [[self.ant, self.ura, self.hiraki, self.moto], [self.mura, self.mura_size, self.brown, self.thick], [self.size, 3.0, self.inner, self.scatter]]
+        // 紫陽花は、褐色の色素の代わりに 2 + Al³⁺ と結んだ割合を入れる（シェーダーの hana_rt）
+        let br = if self.al >= 0.0 { 2.0 + self.al.min(1.0) } else { self.brown };
+        [[self.ant, self.ura, self.hiraki, self.moto], [self.mura, self.mura_size, br, self.thick], [self.size, 3.0, self.inner, self.scatter]]
     }
 }
 
@@ -866,6 +872,7 @@ impl Default for Material {
             yuki: None,
             ha: None,
             hana: None,
+            hotaru: false,
             raden: None,
             urushi: None,
             yu: None,
@@ -1015,6 +1022,7 @@ impl Material {
             yuki: None,
             ha: None,
             hana: None,
+            hotaru: false,
             raden: None,
             urushi: None,
             yu: None,
@@ -3914,6 +3922,11 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     for l in &mut m.leaves {
         l.m.ha = m.ha;
     }
+    // 蛍の光（段階 56。アドオンの設定）: 発光のスペクトルを蛍の光にする
+    m.hotaru = read_hotaru(ma);
+    for l in &mut m.leaves {
+        l.m.hotaru = m.hotaru;
+    }
     // 花びら（段階 55）: 葉の設定があれば、そちらを使う
     m.hana = if m.ha.is_none() { read_hana(ma) } else { None };
     for l in &mut m.leaves {
@@ -3936,6 +3949,12 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
 }
 
 /// マテリアルのアドオンの設定（IDProperty "blendrt"）から分光反射率の形を読む（段階 35）。なければ 0
+/// 蛍の光（段階 56）: アドオンの設定 use_hotaru
+fn read_hotaru(ma: &View) -> bool {
+    let Some(g) = idprop_group(ma, "blendrt") else { return false };
+    idprop_children(&g).iter().find(|p| p.string("name").as_deref() == Some("use_hotaru")).and_then(idprop_number).is_some_and(|v| v != 0.0)
+}
+
 fn read_spec_shape(ma: &View) -> u32 {
     let Some(g) = idprop_group(ma, "blendrt") else { return 0 };
     idprop_children(&g)
@@ -4272,12 +4291,14 @@ fn read_ha(ma: &View) -> Option<Ha> {
 fn read_hana(ma: &View) -> Option<Hana> {
     let g = idprop_group(ma, "blendrt")?;
     let mut w = Hana::default();
-    let mut on = false;
+    let (mut on, mut aj, mut al) = (false, false, 1.0f32);
     for p in idprop_children(&g) {
         let Some(v) = idprop_number(&p) else { continue };
         let f = v as f32;
         match p.string("name").as_deref() {
             Some("use_hana") => on = v != 0.0,
+            Some("use_ajisai") => aj = v != 0.0,
+            Some("hana_al") => al = f,
             Some("hana_ant") => w.ant = f,
             Some("hana_ura") => w.ura = f,
             Some("hana_hiraki") => w.hiraki = f,
@@ -4304,6 +4325,7 @@ fn read_hana(ma: &View) -> Option<Hana> {
     w.thick = w.thick.clamp(0.01, 2.0);
     w.scatter = w.scatter.clamp(0.0, 100.0);
     w.size = w.size.max(1e-3);
+    w.al = if aj { al.clamp(0.0, 1.0) } else { -1.0 };
     on.then_some(w)
 }
 
@@ -4704,6 +4726,38 @@ fn vol_weight(cx: &Cx, s: u32) -> f32 {
         Some(v) => (v[0] + v[1] + v[2]).max(0.0) / 3.0,
         None => 1.0,
     }
+}
+
+/// 蛍の光（段階 56）の 1 nm あたりの放射輝度の形（シェーダーの wl_hotaru と同じ式。560 nm 付近の山がおよそ 22.6 × 2.2³）
+pub fn hotaru_spec(nm: f64) -> f64 {
+    let e = 1239.84 / nm;
+    let g = |e0: f64| (-0.5 * ((e - e0) / 0.1035).powi(2)).exp();
+    (22.6 * g(2.21400) + 9.9 * g(2.03921) + 5.2 * g(1.89578)) * e * e * e
+}
+
+/// 蛍の光の明るさを 1（∫ L ȳ dλ = 1）にする倍率（段階 56。planck_scale と同じ範囲と刻み）
+pub fn hotaru_scale() -> f32 {
+    let y: f64 = (0..69)
+        .map(|i| {
+            let w = if i == 0 || i == 68 { 2.5 } else { 5.0 };
+            w * nodes::CIE_COLOR_MATCH[i][1] as f64 * hotaru_spec(380.0 + 5.0 * i as f64)
+        })
+        .sum();
+    (1.0 / y) as f32
+}
+
+/// 明るさ 1 の蛍の光の色（リニアの Rec.709。段階 56）
+pub fn hotaru_rgb() -> V3 {
+    let k = hotaru_scale() as f64;
+    let mut xyz = [0.0f64; 3];
+    for i in 0..69 {
+        let w = if i == 0 || i == 68 { 2.5 } else { 5.0 };
+        let s = w * k * hotaru_spec(380.0 + 5.0 * i as f64);
+        for c in 0..3 {
+            xyz[c] += s * nodes::CIE_COLOR_MATCH[i][c] as f64;
+        }
+    }
+    std::array::from_fn(|r| (0..3).map(|c| XYZ_TO_REC709[r][c] as f64 * xyz[c]).sum::<f64>() as f32)
 }
 
 /// 黒体の光の明るさを 1（∫ L ȳ dλ = 1）にする倍率。L は 560 nm の値を 1 としたプランクの式で、シェーダーの wl_planck に渡す

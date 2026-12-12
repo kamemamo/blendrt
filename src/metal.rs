@@ -4,7 +4,7 @@
 use crate::lighttree;
 use crate::math::*;
 use crate::scene::{
-    blackbody_rec709, invert_affine, ha_ok, ita_ok, haku_ok, karakami_ok, nure_ok, ori_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
+    blackbody_rec709, hotaru_scale, invert_affine, ha_ok, ita_ok, haku_ok, karakami_ok, nure_ok, ori_ok, planck_scale, raden_ok, urushi_ok, yu_ok, Camera, Input, LightKind, Material, ObjLink, Scene, TexData, BSDF_DTRANS, BSDF_HAKU, BSDF_HAKU_SHIFT, BSDF_NURE, BSDF_RADEN, BSDF_METAL_CONDUCTOR, BSDF_WASHI, BSDF_IGUSA, BSDF_IGUSA_DIR_SHIFT, BSDF_ITA, BSDF_KARAKAMI, BSDF_TSUCHI, BSDF_SHAPE_SHIFT, BSDF_REFR_ONLY, BSDF_METAL_MASK, BSDF_TRANSLUCENT, OPD_NONE,
     PROG_GABOR, PROG_RT, PROG_SKY,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -739,6 +739,8 @@ pub struct Output {
     pub normal: Vec<[f32; 4]>,
     /// 桿体の明るさ（夜の目を使うときだけ。段階 37）
     pub rod: Vec<f32>,
+    /// カメラから直に見える蛍の光の輝度（色と同じ単位。蛍のない場面では空。段階 56）
+    pub keep: Vec<f32>,
 }
 
 /// F12 の描画結果のパス（どれも窓の大きさ、上の行から）
@@ -750,6 +752,8 @@ pub struct Passes {
     pub denoise_normal: Vec<[f32; 4]>,
     /// 桿体の明るさ（夜の目を使うときだけ）
     pub rod: Vec<f32>,
+    /// カメラから直に見える蛍の光の輝度（Output と同じ）
+    pub keep: Vec<f32>,
     /// 以下はデータパスを有効にしたときだけ（無ければ空）
     pub depth: Vec<f32>,
     pub mist: Vec<f32>,
@@ -2577,7 +2581,12 @@ impl Renderer {
                 *r += (0..3).map(|k| v[k] * crate::effects::ROD_RGB[k]).sum::<f32>() / n[3].max(1.0);
             }
         }
-        Output { rod, color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]) }
+        let keep = {
+            let aux = unsafe { std::slice::from_raw_parts(self.acc[3].contents().as_ptr() as *const [f32; 4], npx) };
+            let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
+            if aux.iter().any(|a| a[3] != 0.0) { aux.iter().zip(cnt).map(|(a, n)| a[3] / n[3].max(1.0)).collect() } else { Vec::new() }
+        };
+        Output { rod, color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]), keep }
     }
 
     /// 今の累積から F12 用のパスを読む
@@ -2596,6 +2605,7 @@ impl Renderer {
             albedo: out.albedo,
             denoise_normal: out.normal,
             rod: out.rod,
+            keep: out.keep,
             depth: Vec::new(),
             mist: Vec::new(),
             position: Vec::new(),
@@ -3222,6 +3232,12 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             let k = planck_scale(m.emission_temp) / blackbody_rec709(m.emission_temp)[0];
             g.mix[2] = m.emission_temp.to_bits();
             g.mix[3] = k.to_bits();
+        }
+        // 蛍の光（段階 56）: 温度の代わりに −1 を入れ、発光の赤の値 → 輝度 → 蛍のスペクトルの倍率
+        let ey = 0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2];
+        if m.hotaru && emission[0] > 0.0 && ey > 0.0 {
+            g.mix[2] = (-1.0f32).to_bits();
+            g.mix[3] = (hotaru_scale() * ey / emission[0]).to_bits();
         }
         g.tex1[0] = emit_tex;
         if prog[1] > 0 {
@@ -4308,6 +4324,15 @@ mod tests {
             let v: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| m[3 * c + r] * rgb[c]).sum());
             let s = &shape[69 * i..69 * i + 69];
             near(back(&|nm| lerp(s, 1, 0, nm / 5.0) * (0..3).map(|c| lerp(&b, 3, c, nm / 5.0) * v[c]).sum::<f64>()), rgb, "素材の形");
+        }
+        // 蛍の光（段階 56）: スペクトル × hotaru_scale / D65 を RGB に戻すと、明るさ 1 の蛍の色（hotaru_rgb）になる
+        {
+            let got = back(&|nm| crate::scene::hotaru_scale() as f64 * crate::scene::hotaru_spec(380.0 + nm) / lerp(&d65, 1, 0, nm / 10.0));
+            let want = crate::scene::hotaru_rgb();
+            let y = 0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
+            assert!((y - 1.0).abs() < 2e-3, "蛍の光の明るさ {y}");
+            assert!((0..3).all(|k| (got[k] - want[k] as f64).abs() < 0.01), "蛍の光: {got:?}（{want:?}）");
+            eprintln!("蛍の光の色 {want:?}");
         }
         // 黒体の光（段階 36）: プランクの式 × planck_scale / D65 を RGB に戻すと、明るさ 1 の黒体の色（Blender の近似式）になる
         use crate::scene::{blackbody_rec709, planck_scale};

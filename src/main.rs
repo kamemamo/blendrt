@@ -345,7 +345,7 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let w = sc.settings.width as usize;
     let h = sc.settings.height as usize;
     let mut color = out.color;
-    let used = denoise::run(&args.denoise, w, h, &mut color, &out.albedo, &out.normal)?;
+    let used = denoise::run_keep(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
     if let Some(u) = used {
         println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
     }

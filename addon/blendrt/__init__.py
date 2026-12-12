@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export, ha, yuki
+from . import export, ha, hotaru, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -388,15 +388,32 @@ HANA_RECIPE = {
 }
 
 
+# 紫陽花の見本（段階 56）: デルフィニジン 3-グルコシド（µg/cm²）, Al³⁺ と結んだ割合, 裏の色素, 厚さ（mm）。
+# 色素の量は、萼 1 g あたり 0.48 mg（Ito ほか 2019）を厚さ 0.2 mm の萼にしたもの。Al³⁺ の割合は、青い細胞で色素と同じ量、
+# 赤い細胞で 0.03 倍（同じ論文）
+AJISAI_RECIPE = {
+    "AJISAI_AO": (9.6, 1.0, 0.6, 0.2),
+    "AJISAI_MURASAKI": (9.6, 0.3, 0.6, 0.2),
+    "AJISAI_BENI": (9.6, 0.03, 0.6, 0.2),
+    "AJISAI_SHIRO": (0.0, 1.0, 0.6, 0.2),
+}
+
+
 def _hana_recipe(self, context):
     v = HANA_RECIPE.get(self.hana_recipe)
     if v:
+        self.use_ajisai = False
         self.hana_ant, self.hana_hiraki, self.hana_moto, self.hana_brown = v
+    v = AJISAI_RECIPE.get(self.hana_recipe)
+    if v:
+        self.use_ajisai = True
+        self.hana_ant, self.hana_al, self.hana_ura, self.hana_thick = v
+        self.hana_hiraki, self.hana_moto, self.hana_brown = 0.55, 0.0, 0.0
 
 
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
-    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪、段階 54: 葉）。
+    段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪、段階 54: 葉、段階 55: 花びら、段階 56: 紫陽花と蛍の光）。
     名前は CLI の scene.rs の read_washi・read_igusa・read_spec_shape・read_karakami・read_ita・read_tsuchi・read_haku・read_nure・read_raden・read_urushi・read_yu・read_ori・read_yuki・read_ha と同じ"""
 
     use_washi: BoolProperty(
@@ -1063,10 +1080,21 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
             ("CHIRU", "散った花びら", "地面や縁に散った花びら"),
             ("YAMAZAKURA", "山桜", "ほぼ白い花"),
             ("KOI", "濃い紅", "八重桜や寒緋桜のような濃い花"),
+            ("AJISAI_AO", "紫陽花の青", "酸性の土で育ち、色素がすべてアルミニウムと結んだ萼"),
+            ("AJISAI_MURASAKI", "紫陽花の紫", "色素の 3 割がアルミニウムと結んだ萼"),
+            ("AJISAI_BENI", "紫陽花の赤", "アルカリ性の土で育ち、アルミニウムがほとんどない萼（赤紫がかった桃色）"),
+            ("AJISAI_SHIRO", "紫陽花の白", "アントシアニンのない萼"),
         ],
         default="NONE",
         update=_hana_recipe,
     )
+    use_ajisai: BoolProperty(
+        name="紫陽花",
+        description="紫陽花の萼にする（段階 56）。色素（デルフィニジン 3-グルコシド）は表皮のすぐ下の層にあり、アルミニウムと結ぶと赤から青に変わる",
+        default=False,
+    )
+    hana_al: FloatProperty(
+        name="アルミニウム", description="色素のうち、アルミニウム（と助色素）と結んで青くなった割合。0 で赤、1 で青", subtype="FACTOR", default=1.0, min=0.0, max=1.0)
     hana_ant: FloatProperty(
         name="アントシアニン (µg/cm²)", description="満開のときの、花びらの表（内側）の表皮の量。0 で白、0.8 でソメイヨシノ、4 で濃い紅", default=0.8, min=0.0, max=50.0, soft_max=8.0, precision=2, step=10)
     hana_ura: FloatProperty(name="裏の色素", description="裏（外側）の表皮の色素の、表に対する割合", subtype="FACTOR", default=0.5, min=0.0, max=1.0)
@@ -1081,6 +1109,13 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     hana_mura_size: FloatProperty(name="むらの大きさ", subtype="DISTANCE", default=0.3, min=0.001, soft_max=5.0, precision=3)
     hana_inner: FloatProperty(name="花びらの中のむら", description="付け根の濃さと脈の、花びらごとの違い。0 で脈もなし", default=0.35, min=0.0, max=2.0, soft_max=1.0)
     hana_size: FloatProperty(name="花びらの長さ", description="脈を描く細かさを決める", subtype="DISTANCE", default=0.016, min=0.001, soft_max=0.1, precision=4)
+
+    use_hotaru: BoolProperty(
+        name="蛍の光",
+        description="発光のスペクトルを、ゲンジボタルの光（緑みの黄。山は 560 nm）にする（段階 56。スペクトルで描くとき）。"
+        "明るさは発光の色と強さの輝度で決まり、色は RGB で描くときにだけ使う",
+        default=False,
+    )
 
     use_ori: BoolProperty(
         name="織物",
@@ -2464,7 +2499,16 @@ class MATERIAL_PT_blendrt_hana(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "hana_hiraki", slider=True)
         col.prop(b, "hana_brown", slider=True)
         col = layout.column(align=True)
-        col.prop(b, "hana_ant")
+        row = layout.row()
+        row.prop(b, "use_ajisai")
+        sub = row.row()
+        sub.active = b.use_ajisai
+        sub.prop(b, "hana_al", slider=True)
+        col = layout.column(align=True)
+        if b.use_ajisai:
+            col.prop(b, "hana_ant", text="デルフィニジン (µg/cm²)")
+        else:
+            col.prop(b, "hana_ant")
         col.prop(b, "hana_ura", slider=True)
         col.prop(b, "hana_moto")
         col = layout.column(align=True)
@@ -2490,10 +2534,30 @@ def _hana_material(name, recipe, size=0.016):
         m = ha.hana_material(name)
         m["blendrt_hana"] = recipe
         m.blendrt.use_hana = True
-        if recipe in HANA_RECIPE:
+        if recipe in HANA_RECIPE or recipe in AJISAI_RECIPE:
             m.blendrt.hana_recipe = recipe
         m.blendrt.hana_size = size
     return m
+
+
+class MATERIAL_PT_blendrt_hotaru(BlendrtPanel, bpy.types.Panel):
+    bl_label = "蛍の光（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.material.blendrt, "use_hotaru", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="発光のスペクトルを、ゲンジボタルの光にします", icon="INFO")
+        layout.label(text="明るさは、発光の色と強さの輝度で決まります（1 = 683 cd/m²）")
+        layout.label(text="「蛍を飛ばす」で作ると、光子の数から強さを入れます")
 
 
 def _plain_material(key, name, color, rough):
@@ -2662,10 +2726,134 @@ class OBJECT_OT_blendrt_sakura(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class OBJECT_OT_blendrt_ajisai(bpy.types.Operator):
+    """3D カーソルの所に、花の咲いた紫陽花の株を作る"""
+
+    bl_idname = "object.blendrt_ajisai"
+    bl_label = "紫陽花（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    saki: EnumProperty(name="咲き方", items=[("TEMARI", "手毬咲き", "装飾花だけの、球の形の花房"), ("GAKU", "額咲き", "真ん中に小さな両性花が集まり、まわりを装飾花が囲む")], default="TEMARI")
+    iro: EnumProperty(name="色", items=[("AJISAI_AO", "青", ""), ("AJISAI_MURASAKI", "紫", ""), ("AJISAI_BENI", "赤", ""), ("AJISAI_SHIRO", "白", "")], default="AJISAI_AO")
+    height: FloatProperty(name="高さ", subtype="DISTANCE", default=1.2, min=0.2, soft_max=3.0)
+    width: FloatProperty(name="幅", subtype="DISTANCE", default=1.4, min=0.2, soft_max=4.0)
+    stems: IntProperty(name="花房の数", default=16, min=1, max=200)
+    density: FloatProperty(name="花の多さ", description="花房 1 つの装飾花の数（1 = 手毬咲きで 120 輪）", default=1.0, min=0.1, max=3.0)
+    size: FloatProperty(name="萼の長さ", subtype="DISTANCE", default=0.016, min=0.002, soft_max=0.05, precision=4)
+    detail: IntProperty(name="細かさ", description="0 = 遠くの株、1 = ふつう、2 = 近くの株", default=1, min=0, max=2)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        gaku = _hana_material("Ajisai", self.iro, self.size)
+        kasen = _hana_material("AjisaiKasen", self.iro + "_KASEN", self.size * 0.3)
+        if not kasen.get("blendrt_kasen"):
+            v = AJISAI_RECIPE[self.iro]
+            kasen.blendrt.use_ajisai = True
+            kasen.blendrt.hana_ant, kasen.blendrt.hana_al, kasen.blendrt.hana_ura, kasen.blendrt.hana_thick = 1.5 * v[0], v[1], 1.0, 0.3
+            kasen.blendrt.hana_hiraki, kasen.blendrt.hana_moto, kasen.blendrt.hana_inner = 0.55, 0.0, 0.0
+            kasen["blendrt_kasen"] = True
+        leaf = next((m for m in bpy.data.materials if m.get("blendrt_ha") == "AJISAI"), None)
+        if leaf is None:
+            leaf = ha.ha_material("AjisaiHa")
+            leaf["blendrt_ha"] = "AJISAI"
+            leaf.blendrt.ha_recipe = "AO"
+            leaf.blendrt.ha_kind = "SAKURA"
+            leaf.blendrt.ha_ant, leaf.blendrt.ha_layers, leaf.blendrt.ha_size = 1.0, 1.8, 0.13
+        kuki = _plain_material("kuki", "AjisaiKuki", (0.13, 0.17, 0.07), 0.6)
+        col = bpy.data.collections.new("Ajisai")
+        context.collection.children.link(col)
+        o = ha.ajisai_kabu("Ajisai", self.height, self.width, ha.TEMARI if self.saki == "TEMARI" else ha.GAKU, self.stems, self.size, 0.16, self.detail, self.seed,
+                           gaku, leaf, kuki, kasen, kasen, self.density, collection=col)
+        o.location = context.scene.cursor.location
+        for q in context.selected_objects:
+            q.select_set(False)
+        o.select_set(True)
+        context.view_layer.objects.active = o
+        self.report({"INFO"}, f"紫陽花を作りました（萼 {o['blendrt_leaves']} 枚）")
+        return {"FINISHED"}
+
+
+HOTARU_KATA = [("2", "西日本（2 秒）", ""), ("3", "境の地域（3 秒）", ""), ("4", "東日本（4 秒）", ""), ("1", "五島列島（1 秒）", "")]
+
+
+class OBJECT_OT_blendrt_hotaru(bpy.types.Operator):
+    """選んだ物の上の空中に、光るゲンジボタルを置く。明るさは 1 回の明滅の光子の数から決め、長い露光では飛んだ軌跡にする"""
+
+    bl_idname = "object.blendrt_hotaru"
+    bl_label = "蛍を飛ばす（Utsuroi）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    count: IntProperty(name="蛍の数", description="消えている蛍も数える", default=40, min=1, max=100000)
+    low: FloatProperty(name="低い所", subtype="DISTANCE", default=0.2, min=0.0, soft_max=5.0)
+    high: FloatProperty(name="高い所", subtype="DISTANCE", default=2.0, min=0.0, soft_max=10.0)
+    photons: FloatProperty(name="光子の数 (×10¹⁰)", description="1 回の明滅で出る光子の数。1〜10 という見積もり（Silver 2026）", default=3.0, min=0.01, soft_max=100.0)
+    kata: EnumProperty(name="明滅の間隔", items=HOTARU_KATA, default="2")
+    on: FloatProperty(name="光っている割合", description="1 周期のうち、光っている時間の割合（見積もり）", subtype="FACTOR", default=0.5, min=0.05, max=1.0)
+    exposure: FloatProperty(name="露光時間 (秒)", description="0 で一瞬。長くすると、飛んだ軌跡を写す", default=0.0, min=0.0, soft_max=30.0)
+    speed: FloatProperty(name="飛ぶ速さ (m/s)", default=0.3, min=0.01, soft_max=2.0)
+    seed: IntProperty(name="乱数の種", default=0, min=0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and context.object is not None and context.object.type == "MESH"
+
+    def execute(self, context):
+        import random
+
+        ob = context.object
+        dg = context.evaluated_depsgraph_get()
+        me = ob.evaluated_get(dg).to_mesh()
+        me.calc_loop_triangles()
+        mw = ob.matrix_world
+        tris = [[mw @ me.vertices[i].co for i in t.vertices] for t in me.loop_triangles]
+        area = [((b - a).cross(c - a)).length * 0.5 for a, b, c in tris]
+        ob.evaluated_get(dg).to_mesh_clear()
+        if not tris or sum(area) <= 0:
+            self.report({"WARNING"}, "面がありません")
+            return {"CANCELLED"}
+        rng = random.Random(self.seed)
+        pts = []
+        for t in rng.choices(tris, weights=area, k=self.count):
+            u, w = rng.random(), rng.random()
+            if u + w > 1:
+                u, w = 1 - u, 1 - w
+            p = t[0] + (t[1] - t[0]) * u + (t[2] - t[0]) * w
+            p.z += self.low + (max(self.high, self.low) - self.low) * rng.random() ** 1.5      # 低い所に多い
+            pts.append(p)
+        period = float(self.kata)
+        col = bpy.data.collections.new("Hotaru")
+        context.collection.children.link(col)
+        o = hotaru.hotaru_tobasu("Hotaru", pts, self.photons * 1e10, period, self.on * period, self.exposure, self.speed, self.seed, col)
+        if o is None:
+            self.report({"WARNING"}, "光っている蛍がいませんでした")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"蛍を {self.count} 匹置きました（明滅の山の輝度 {o['blendrt_hotaru_cd_m2']:.3g} cd/m²）")
+        return {"FINISHED"}
+
+
+class OBJECT_PT_blendrt_hotaru(BlendrtPanel, bpy.types.Panel):
+    bl_label = "蛍（Utsuroi）"
+    bl_context = "object"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type == "MESH" and super().poll(context)
+
+    def draw(self, context):
+        self.layout.operator("object.blendrt_hotaru", icon="LIGHT_POINT")
+        self.layout.label(text="選んだ物の上の空中に、光る蛍を置きます", icon="INFO")
+
+
 def _ki_menu(self, context):
     if context.engine == ENGINE_ID:
         self.layout.operator("object.blendrt_momiji", icon="OUTLINER_OB_POINTCLOUD")
         self.layout.operator("object.blendrt_sakura", icon="OUTLINER_OB_POINTCLOUD")
+        self.layout.operator("object.blendrt_ajisai", icon="OUTLINER_OB_POINTCLOUD")
 
 
 class OBJECT_PT_blendrt_ha(BlendrtPanel, bpy.types.Panel):
@@ -3252,10 +3440,14 @@ classes = (
     OBJECT_PT_blendrt_yuki,
     MATERIAL_PT_blendrt_ha,
     MATERIAL_PT_blendrt_hana,
+    MATERIAL_PT_blendrt_hotaru,
     OBJECT_OT_blendrt_ochiba,
     OBJECT_OT_blendrt_momiji,
     OBJECT_OT_blendrt_sakura,
+    OBJECT_OT_blendrt_ajisai,
+    OBJECT_OT_blendrt_hotaru,
     OBJECT_PT_blendrt_ha,
+    OBJECT_PT_blendrt_hotaru,
     MATERIAL_PT_blendrt_spectral,
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,

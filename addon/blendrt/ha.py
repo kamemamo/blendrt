@@ -1,5 +1,6 @@
 """紅葉の木と落ち葉（段階 54）: もみじ・いちょう・桜の葉の形を作り、木に付けたり、選んだ面の上に 1 枚ずつ散らしたりする。
 段階 55: 桜の花びら（HANA）と、花の付いた桜の木（sakura_ki）。花びらの色はマテリアルの「花びら（Utsuroi）」が決める。
+段階 56: 紫陽花の萼（AJISAI）と葉（AJISAI_HA）、手毬咲きと額咲きの花房（ajisai_hanabusa）、株（ajisai_kabu）。
 
 葉の色はマテリアルの「葉（Utsuroi）」が色素の量から決める。葉ごとの違いと葉脈のために、UV の整数の部分を葉の番号、小数の部分を葉の中の
 位置にする（uv_of。シェーダーの ha_surface と同じ）。scenes/make_shoin_scene.py・make_momiji_scene.py もこのファイルを読み込んで使う。
@@ -21,9 +22,11 @@ except ImportError:     # シーンを作るスクリプトから、ファイル
 
 # もみじの裂片（付け根から）の向き（ラジアン）と長さ。シェーダーの HA_LOBE と同じ
 LOBE = ((0.0, 1.0), (0.663, 0.93), (1.309, 0.76), (2.059, 0.44))
-MOMIJI, ICHOU, SAKURA, HANA = 0, 1, 2, 3
+MOMIJI, ICHOU, SAKURA, HANA, AJISAI, AJISAI_HA = 0, 1, 2, 3, 4, 5
 # 桜の花びらの右半分の縁（付け根から先へ）。先の真ん中に切れこみがある（ソメイヨシノの花びらは長さ 1.5〜1.8 cm、幅はその 8 割ほど）
 HANA_HALF = ((0.05, 0.0), (0.11, 0.08), (0.19, 0.2), (0.28, 0.37), (0.35, 0.55), (0.375, 0.70), (0.345, 0.84), (0.26, 0.94), (0.15, 0.99), (0.065, 0.995), (0.02, 0.975))
+# 紫陽花の萼（装飾花の花びらに見えるもの）の右半分の縁。長さ 1.5 cm ほどの、丸みのある菱形（段階 56）
+AJISAI_HALF = ((0.04, 0.0), (0.13, 0.09), (0.25, 0.22), (0.36, 0.38), (0.43, 0.54), (0.44, 0.68), (0.39, 0.81), (0.28, 0.92), (0.14, 0.985))
 TILES = 4096
 
 
@@ -42,6 +45,22 @@ def outline(kind=MOMIJI, detail=1):
             r = 0.97 - 0.10 * t * t - 0.38 * math.exp(-((t / 0.06) ** 2)) + (0.025 * math.sin(k * 2.4) if detail else 0.0)
             pts.append((r * math.sin(1.12 * t), r * math.cos(1.12 * t)))
         return pts
+    if kind == AJISAI:
+        h = list(AJISAI_HALF)
+        if detail == 0:
+            h = h[1::2]
+        elif detail == 2:
+            h = [h[0]] + [tuple(w * a[c] + (1 - w) * b[c] for c in (0, 1)) for a, b in zip(h, h[1:]) for w in (0.75, 0.25)] + [h[-1]]
+        return [(0.0, 0.0)] + [(-x, y) for x, y in h] + [(0.0, 1.0)] + [(x, y) for x, y in reversed(h)]
+    if kind == AJISAI_HA:
+        # 紫陽花の葉: 幅の広い卵形で、縁に鋸歯（長さ 10〜15 cm）
+        n = (5, 10, 28)[detail]
+        half = []
+        for k in range(1, n):
+            u = k / n
+            w = 0.70 * math.sin(math.pi * u ** 0.8) ** 0.8 * (1.0 - 0.25 * u)
+            half.append((w * 0.5 * (1.0 + (0.06 * (-1) ** k if detail == 2 else 0.0)), u))
+        return [(0.0, 0.0)] + [(-x, y) for x, y in half] + [(0.0, 1.05)] + [(x, y) for x, y in reversed(half)]
     if kind == HANA:
         h = list(HANA_HALF)
         if detail == 0:
@@ -104,7 +123,7 @@ class Leaf:
                 f += [(a, a + 1, a + n + 1), (a, a + n + 1, a + n)]
         # 柄
         w, q = 0.016, len(v)
-        if detail and kind != HANA:
+        if detail and kind not in (HANA, AJISAI):
             v += [(-w, 0.0), (w, 0.0), (-w * 0.8, -0.55), (w * 0.8, -0.55)]
             f += [(q, q + 2, q + 3), (q, q + 3, q + 1)]
         self.v, self.f, self.kind = np.array(v), np.array(f, np.int32), kind
@@ -114,7 +133,7 @@ class Leaf:
         s = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
         self.f[s < 0] = self.f[s < 0][:, [0, 2, 1]]
         # 葉脈から離れるほど大きい数（裂片を脈で折る）
-        self.fold = np.abs(self.v[:, 0]) if kind in (SAKURA, HANA) else np.zeros(len(v))
+        self.fold = np.abs(self.v[:, 0]) if kind in (SAKURA, HANA, AJISAI, AJISAI_HA) else np.zeros(len(v))
         if kind == MOMIJI:
             d = np.full(len(v), 9.0)
             for a, _ in LOBE:
@@ -529,6 +548,190 @@ def sakura_ki(name="Sakura", height=4.5, spread=1.25, size=0.016, detail=1, seed
     hana: 花びらのマテリアル、ki: 幹、gaku: 萼と花柄、shibe: 雄しべ、yaku: 葯。花のメッシュは kinds 種類だけで、使い回す"""
     eda = lambda nm, rng, reach: sakura_eda(nm, rng, min(max(reach, 18 * size), 36 * size), size, detail, max(int(11 * density), 1), hana, ki, gaku, shibe, yaku, open_)
     return momiji_ki(name, height, spread, size, HANA, detail, seed, None, ki, density, kinds, collection, lean, levels, eda=eda, rise=-0.04, droop=0.25)
+
+
+def tama(c, r, v, f, n=6):
+    """中心 c・半径 r の、面の少ない球（紫陽花の真花のつぼみ）"""
+    o = len(v)
+    v.append((c[0], c[1], c[2] - r))
+    for i in range(1, 3):
+        a = math.pi * i / 3 - 0.5 * math.pi
+        v += [(c[0] + r * math.cos(a) * math.cos(2 * math.pi * k / n), c[1] + r * math.cos(a) * math.sin(2 * math.pi * k / n), c[2] + r * math.sin(a)) for k in range(n)]
+    v.append((c[0], c[1], c[2] + r))
+    f += [(o, o + 1 + (k + 1) % n, o + 1 + k) for k in range(n)]
+    f += [(o + 1 + k, o + 1 + (k + 1) % n, o + 1 + n + (k + 1) % n, o + 1 + n + k) for k in range(n)]
+    f += [(o + 1 + n + k, o + 1 + n + (k + 1) % n, o + 1 + 2 * n) for k in range(n)]
+
+
+def ajisai_parts(L, rng, leaf, b, v, f, mi, m, open_=1.0):
+    """紫陽花の装飾花 1 つ（段階 56）: 萼 4 枚（ときに 3 枚・5 枚。b に足す）と、真ん中の小さな真花（v・f・mi に足す。マテリアルの番号 2）。
+    m は花の向き（4×4。原点が花の中心、+Z が花の開く向き）。L は萼の長さ"""
+    m = np.array(m)
+    R, o = m[:3, :3], m[:3, 3]
+    n = rng.choice((4, 4, 4, 4, 4, 3, 5))
+    a0 = rng.uniform(0, 2 * math.pi)
+    lift = math.radians(rng.uniform(4.0, 20.0)) + (1.0 - open_) * 1.0
+    for k in range(n):
+        a = a0 + 2 * math.pi * k / n + rng.gauss(0, 0.08)
+        d, sd = np.array((math.cos(a), math.sin(a), 0.0)), np.array((math.sin(a), -math.cos(a), 0.0))
+        t = lift + 0.05 * (k % 2) + rng.gauss(0, 0.05)
+        tip = d * math.cos(t) + np.array((0, 0, 1.0)) * math.sin(t)
+        nr = np.cross(sd, tip)
+        P = np.stack((sd, tip, nr), 1)
+        Ls = L * (1.0 + 0.12 * ((k % 2) - 0.5)) * rng.uniform(0.9, 1.1)      # 向かい合う 2 枚ずつ、大きさが少し違う
+        pts = leaf.cup(rng) * np.array((1.0, 1.0, 0.5)) * Ls @ P.T + d * 0.04 * L
+        b.add(leaf, pts @ R.T + o)
+    vv, ff = [], []
+    tama((0.0, 0.0, 0.05 * L), 0.09 * L, vv, ff, 5)
+    k0 = len(v)
+    v += [tuple(R @ np.asarray(q) + o) for q in vv]
+    f += [tuple(i + k0 for i in q) for q in ff]
+    mi += [2] * len(ff)
+
+
+TEMARI, GAKU = 0, 1
+
+
+def ajisai_hanabusa(name, rng, kind=TEMARI, L=0.015, detail=1, density=1.0, gaku=None, kuki=None, shin=None, kasen=None, open_=1.0):
+    """紫陽花の花房 1 つ（段階 56）。原点が花房の付け根で、+Z へ開く。kind: TEMARI = 手毬咲き（装飾花だけの球）、GAKU = 額咲き
+    （真ん中に小さな両性花が集まり、まわりを装飾花が囲む）。マテリアル: 0 萼、1 花柄、2 装飾花の真花、3 両性花。返り値は（メッシュ, 萼の枚数）"""
+    v, f, mi, b = [], [], [], Build()
+    leaf = Leaf(AJISAI, detail)
+    if kind == TEMARI:
+        # 半径 5 L の球の上 105° までに、装飾花を黄金角で並べる（直径 15 cm ほどの花房に、重なり合う 120 輪ほど）
+        R0 = 5.0 * L
+        c = np.array((0.0, 0.0, 0.62 * R0))
+        n = max(int(120 * density), 8)
+        lim = 1.0 - math.cos(math.radians(105.0))
+        for i in range(n):
+            z = 1.0 - lim * (i + 0.5) / n
+            th = i * 2.39996 + rng.gauss(0, 0.15)
+            s = math.sqrt(max(1.0 - z * z, 0.0))
+            d = np.array((s * math.cos(th), s * math.sin(th), z))
+            p = c + d * R0 * rng.uniform(0.9, 1.05)
+            if detail and z < 0.25:     # 下の方の花は花柄が見える
+                tube(Vector((0, 0, 0)), Vector(p - d * 0.3 * L), 0.0008, 0.0006, 2, 3, rng, v, f, 0.2)
+                mi += [1] * (len(f) - len(mi))
+            face = Vector(d) + Vector((rng.gauss(0, 0.25), rng.gauss(0, 0.25), rng.gauss(0, 0.25)))
+            M = frame(face, rng.uniform(0, 6.3)).to_4x4()
+            M.translation = Vector(p)
+            ajisai_parts(L * rng.uniform(0.85, 1.15), rng, leaf, b, v, f, mi, M, open_)
+    else:
+        # 両性花: 半径 4 L の、ゆるく盛り上がった円盤に、直径 3〜5 mm のつぼみを並べる
+        Rf = 4.0 * L
+        n = max(int((260 if detail else 90) * density), 10)
+        for i in range(n):
+            r = Rf * math.sqrt((i + 0.5) / n)
+            th = i * 2.39996
+            z = 0.22 * Rf * (1.0 - (r / Rf) ** 2) + 0.4 * L
+            k0 = len(f)
+            tama((r * math.cos(th) + rng.gauss(0, 0.06 * L), r * math.sin(th) + rng.gauss(0, 0.06 * L), z + rng.gauss(0, 0.05 * L)), 0.13 * L * rng.uniform(0.8, 1.2), v, f, 5 if detail else 4)
+            mi += [3] * (len(f) - k0)
+        # まわりの装飾花（8〜12 輪）は、少し長い花柄の先で外向きに開く
+        m = rng.randint(8, 12)
+        for i in range(m):
+            th = 2 * math.pi * (i + rng.uniform(-0.2, 0.2)) / m
+            r = Rf * rng.uniform(1.05, 1.3)
+            p = Vector((r * math.cos(th), r * math.sin(th), rng.uniform(0.3, 0.9) * L))
+            tube(Vector((0.3 * r * math.cos(th), 0.3 * r * math.sin(th), 0.0)), p, 0.0009, 0.0007, 3, 3, rng, v, f, 0.2)
+            mi += [1] * (len(f) - len(mi))
+            face = Vector((0, 0, 1.0)) + Vector((math.cos(th), math.sin(th), 0.0)) * rng.uniform(0.25, 0.6) + Vector((rng.gauss(0, 0.12), rng.gauss(0, 0.12), 0))
+            M = frame(face, rng.uniform(0, 6.3)).to_4x4()
+            M.translation = p
+            ajisai_parts(L * rng.uniform(1.15, 1.4), rng, leaf, b, v, f, mi, M, open_)
+    me = b.mesh(name, gaku)
+    parts = bpy.data.meshes.new(name + "Jiku")
+    parts.from_pydata([tuple(x) for x in v], [], f)
+    import bmesh
+
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    n0 = len(bm.faces)
+    bm.from_mesh(parts)
+    bm.faces.ensure_lookup_table()
+    for q, k in zip(bm.faces[n0:], mi):
+        q.material_index = k
+        q.smooth = True
+    bm.to_mesh(me)
+    bm.free()
+    bpy.data.meshes.remove(parts)
+    for x in (kuki, shin, kasen):
+        me.materials.append(x)
+    return me, b.leaves
+
+
+def ajisai_kabu(name="Ajisai", height=1.2, width=1.4, kind=TEMARI, stems=16, size=0.016, leaf_size=0.16, detail=1, seed=0, gaku=None, ha=None, kuki=None, shin=None, kasen=None,
+                density=1.0, kinds=4, collection=None, open_=1.0):
+    """紫陽花の株（段階 56）。根元から何本も立つ茎の先に花房を付け、その下に大きな葉を十字対生に 4〜6 対付ける。花の付かない、
+    葉だけの茎も同じ数ほど立てる（株を葉で埋める）。
+    茎と葉のオブジェクトを返す（花房は、その子のオブジェクト。花房のメッシュは kinds 種類だけで、使い回す）。
+    gaku: 萼のマテリアル、ha: 葉、kuki: 茎と花柄、shin: 装飾花の真花、kasen: 額咲きの両性花"""
+    rng = random.Random(seed)
+    col = collection or bpy.context.scene.collection
+    v, f, b = [], [], Build()
+    leaf = Leaf(AJISAI_HA, detail)
+    tips = []
+    nha = int(0.9 * stems)
+    for i in range(stems + nha):
+        hana = i < stems
+        a = 2 * math.pi * (i + rng.uniform(-0.3, 0.3)) / (stems if hana else max(nha, 1)) + (0.0 if hana else 0.4)
+        rb = 0.12 * width * math.sqrt(rng.random())
+        p = Vector((rb * math.cos(a), rb * math.sin(a), -0.05))
+        rt = 0.5 * width * (0.25 + 0.75 * math.sqrt(rng.random())) * (1.0 if hana else 0.9)
+        q = Vector((rt * math.cos(a), rt * math.sin(a), height * (0.72 + 0.28 * (1.0 - (rt / (0.5 * width)) ** 2)) * rng.uniform(0.92, 1.05) * (1.0 if hana else rng.uniform(0.6, 0.85))))
+        mid = tube(p, q, 0.006, 0.0035, 7, 5, rng, v, f, 0.12)
+        if hana:
+            tips.append((q, (q - mid[-3]).normalized()))
+        # 葉: 茎の上の方に、十字対生で 4〜6 対。上の対ほど小さい。葉だけの茎は、先にも 1 対
+        rot = rng.uniform(0, math.pi)
+        us = (0.3, 0.42, 0.54, 0.66, 0.78, 0.88) if hana else (0.45, 0.6, 0.74, 0.86, 0.97)
+        for j, u in enumerate(us[len(us) - rng.choice((4, 5, 6) if hana else (3, 4, 5)):]):
+            k = u * (len(mid) - 1)
+            c = mid[int(k)].lerp(mid[min(int(k) + 1, len(mid) - 1)], k - int(k))
+            sd = (mid[-1] - mid[0]).normalized()
+            for g in (0, 1):
+                ang = rot + j * 0.5 * math.pi + g * math.pi + rng.gauss(0, 0.2)
+                out = Vector((math.cos(ang), math.sin(ang), 0.0))
+                Ls = leaf_size * (1.15 - 0.3 * u) * max(rng.gauss(1.0, 0.12), 0.6)
+                n = Vector((0, 0, 1.0)) + out * rng.uniform(0.3, 0.8) + Vector((rng.gauss(0, 0.2), rng.gauss(0, 0.2), 0))
+                tip = out * 0.5 - sd * 0.1
+                M = frame(n + tip, ang).to_4x4()
+                M.translation = c + out * 0.006 + M.to_3x3() @ Vector((0, 0.5 * Ls, 0)) * 0.9
+                b.add(leaf, leaf.bend(rng) * Ls, M)
+    me = b.mesh(name, ha)
+    tw = bpy.data.meshes.new(name + "Kuki")
+    tw.from_pydata(v, [], f)
+    import bmesh
+
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    n0 = len(bm.faces)
+    bm.from_mesh(tw)
+    bm.faces.ensure_lookup_table()
+    for q in bm.faces[n0:]:
+        q.material_index = 1
+        q.smooth = True
+    bm.to_mesh(me)
+    bm.free()
+    bpy.data.meshes.remove(tw)
+    me.materials.append(kuki)
+    body = bpy.data.objects.new(name, me)
+    col.objects.link(body)
+    made = [ajisai_hanabusa(f"{name}Hanabusa{i}", rng, kind, size, detail, density, gaku, kuki, shin, kasen, open_) for i in range(kinds)]
+    total = 0
+    for i, (q, d) in enumerate(tips):
+        j = rng.randrange(kinds)
+        o = bpy.data.objects.new(f"{name}Hanabusa{i}", made[j][0])
+        total += made[j][1]
+        s = rng.uniform(0.85, 1.15)
+        up = (d + Vector((0, 0, 1.2))).normalized()
+        R = up.to_track_quat("Z", "Y").to_matrix().to_4x4()
+        o.matrix_world = Matrix.Translation(q) @ R @ Matrix.Rotation(rng.uniform(0, 6.3), 4, "Z") @ Matrix.Diagonal((s, s, s, 1))
+        o.parent = body
+        col.objects.link(o)
+    body["blendrt_kabu"] = height
+    body["blendrt_leaves"] = total
+    return body
 
 
 def hana_material(name="Hanabira", **kw):

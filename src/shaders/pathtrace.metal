@@ -4483,15 +4483,35 @@ inline float3 hana_add(float3 a, float2 l) {
     float d = 1.0f / (1.0f - a.y * l.x);
     return float3(a.x + a.z * a.z * l.x * d, l.x + l.y * l.y * a.y * d, a.z * l.y * d);
 }
+// 紫陽花の萼（段階 56）: デルフィニジン 3-グルコシド 1 µg/cm² の吸収係数（自然対数）。赤い形（λmax 531 nm、ε 5400 /M/cm）と、
+// Al³⁺ とアシルキナ酸と結んだ青い形（λmax 580 nm、ε 19400 /M/cm）を、Al³⁺ と結んだ割合 al で混ぜる（λmax と ε は Ito ほか 2018 の
+// 0.1 mM の溶液の値。分子量 465）。帯の形は波数のガウスで、半値幅（赤 3600 /cm、青 4200 /cm）は見積もり
+inline float ajisai_k(float lam, float al) {
+    float v = 1e7f / lam;
+    float dr = (v - 1e7f / 531.0f) * (2.3548f / 3600.0f), db = (v - 1e7f / 580.0f) * (2.3548f / 4200.0f);
+    return (1.0f - al) * 0.02674f * exp(-0.5f * dr * dr) + al * 0.09606f * exp(-0.5f * db * db);
+}
 inline float2 hana_rt(float lam, float4 pg, float sd) {
     float x = clamp((lam - 380.0f) * 0.1f, 0.0f, 34.0f);
     uint i = min(uint(x), 33u);
     x -= float(i);
     float4 k = mix(HA_TAB[i].k, HA_TAB[i + 1u].k, x);
     float2 nw = mix(HA_TAB[i].n, HA_TAB[i + 1u].n, x);
-    float bg = 2.0f * (nw.y * pg.z + pg.w * k.w);       // 色素のほかの吸収は、厚さに沿って一様
     float rs = 1.0f - ha_t40(nw.x);
     float3 a = float3(rs, rs, 1.0f - rs);
+    if (pg.w >= 2.0f) {
+        // 紫陽花: 色素は表皮のすぐ下の層（2 層目）の細胞にあり、表皮には色がない（Ito ほか 2019）。pg.w = 2 + Al³⁺ と結んだ割合
+        float bg = 2.0f * nw.y * pg.z, kk = 2.0f * ajisai_k(lam, saturate(pg.w - 2.0f));
+        float2 ep = hana_km(HANA_EP * bg, HANA_EP * sd);
+        a = hana_add(a, ep);
+        a = hana_add(a, hana_km(kk * pg.x + HANA_EP * bg, HANA_EP * sd));
+        a = hana_add(a, hana_km((1.0f - 4.0f * HANA_EP) * bg, (1.0f - 4.0f * HANA_EP) * sd));
+        a = hana_add(a, hana_km(kk * pg.y + HANA_EP * bg, HANA_EP * sd));
+        a = hana_add(a, ep);
+        a = hana_add(a, float2(rs, 1.0f - rs));
+        return a.xz;
+    }
+    float bg = 2.0f * (nw.y * pg.z + pg.w * k.w);       // 色素のほかの吸収は、厚さに沿って一様
     a = hana_add(a, hana_km(2.0f * k.z * pg.x + HANA_EP * bg, HANA_EP * sd));
     a = hana_add(a, hana_km((1.0f - 2.0f * HANA_EP) * bg, (1.0f - 2.0f * HANA_EP) * sd));
     a = hana_add(a, hana_km(2.0f * k.z * pg.y + HANA_EP * bg, HANA_EP * sd));
@@ -4519,7 +4539,7 @@ inline void hana_surface(thread Surf& sf, thread Hit& h, float3 q, float4 g1, fl
     if (front) sf.coat_alpha = max(sf.coat_alpha, 0.36f);    // 内側（上の表皮）は円すいの細胞で、艶がない
     sf.flags = (sf.flags & SF_NO_BUMP_CORR) | SF_DTRANS | SF_HA;
     sf.T = float3(front ? a : a2, front ? a2 : a, g2.w / 0.25f);
-    sf.aniso_rot = max(br, 0.0f); sf.sheen_r = -sd;
+    sf.aniso_rot = g2.z >= 2.0f ? g2.z : max(br, 0.0f); sf.sheen_r = -sd;   // 2 以上は紫陽花（2 + Al³⁺ と結んだ割合）
     float3 R, T;
     ha_rgb(float4(sf.T, sf.aniso_rot), sf.sheen_r, fine, R, T);
     ha_set(sf, R, T);
@@ -5037,8 +5057,23 @@ inline float3 wl_light(bool on, Wl w, uint2 bb, float3 c) {
     if (FC_PLANCK && on && bb.x != 0u) c *= wl_planck(w, as_type<float>(bb.x), as_type<float>(bb.y));
     return c;
 }
-// 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る）
+// 蛍の光（段階 56）: ゲンジボタルのルシフェラーゼの発光（Wang ほか 2013、pH 8.0）を、光子のエネルギーの軸の 3 つのガウス
+// （560・608・654 nm、量子収率 22.6・9.9・5.2%）の和とする。幅は、生きた蛍の発光の半値幅 61 nm に緑の山を合わせた（σ 0.1035 eV）。
+// 光子の数のスペクトルを、エネルギーの比 E³ で 1 nm あたりの放射輝度にし、D65 で割る。k は明るさが 1 になる倍率（scene.rs の hotaru_scale）
+inline float3 wl_hotaru(Wl w, float k) {
+    float3 v;
+    for (uint i = 0; i < 3u; i++) {
+        float e = 1239.84f / w.lam[i];
+        float g1 = (e - 2.21400f) * (1.0f / 0.1035f), g2 = (e - 2.03921f) * (1.0f / 0.1035f), g3 = (e - 1.89578f) * (1.0f / 0.1035f);
+        float sp = 22.6f * exp(-0.5f * g1 * g1) + 9.9f * exp(-0.5f * g2 * g2) + 5.2f * exp(-0.5f * g3 * g3);
+        v[i] = k * sp * e * e * e / wl_tab10(WL_D65, w.lam[i]);
+    }
+    return v;
+}
+// 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る）。
+// 温度が負なら蛍の光（段階 56）
 inline float3 wl_emit(bool on, Wl w, uint2 bb, float3 e) {
+    if (FC_PLANCK && on && bb.x != 0u && as_type<float>(bb.x) < 0.0f) return wl_hotaru(w, e.x * as_type<float>(bb.y));
     if (FC_PLANCK && on && bb.x != 0u) return wl_planck(w, as_type<float>(bb.x), e.x * as_type<float>(bb.y));
     return wl_c(on, w, e);
 }
@@ -7478,6 +7513,7 @@ inline void render_impl(
     bool blocked;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
     float tmin;
     float3 L;
+    float3 L_pt;        // カメラから直に見える蛍の光（段階 56。デノイズで消さないように、別に数える）
     VolStack vs;            // いま中にいるボリューム
     float3 thr;
     float3 aov_albedo, aov_normal;
@@ -7541,8 +7577,14 @@ inline void render_impl(
                 if (FC_ROD && U.eye.x > 0.0f && all(isfinite(L))) rod = wl_on ? dot(L, wl_rod(wl)) : dot(L, ROD_RGB);
                 if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
                 if (!all(isfinite(L))) L = 0.0f;
+                float pt = 0.0f;
+                if (FC_PLANCK && any(L_pt != 0.0f)) {
+                    if (wl_on) L_pt = wl.dn * L_pt;
+                    pt = dot(L_pt, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (!isfinite(pt) || all(L == 0.0f)) pt = 0.0f;
+                }
                 acc_color[pix] += float4(L, 1.0f);
-                acc_aux[pix] += float4(alpha_out, mist_acc, rod, 0.0f);
+                acc_aux[pix] += float4(alpha_out, mist_acc, rod, pt);
                 if (data_on) {
                     uint npx = WW * WH;
                     acc_data[pix] += d_normal;
@@ -7639,6 +7681,7 @@ inline void render_impl(
             tmin = U.cam_fwd.w / max(dot(rd, U.cam_fwd.xyz), 1e-3f);
 
             L = 0.0f;
+            L_pt = 0.0f;
             vs.n = 0u;
             vs.thit = U.misc.x;
             if (FC_VOL && U.vol.y != 0u && !blocked) {
@@ -8132,6 +8175,7 @@ inline void render_impl(
             }
             float3 ce = clamp_wl(thr * sf.emission * w, limit_hit, wl_on, wl);
             L += ce;
+            if (FC_PLANCK && prev_pdf <= 0.0f && gm.mix.z != 0u && as_type<float>(gm.mix.z) < 0.0f) L_pt += ce;
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, wl_o(wl_on, wl, ce));
         }
 

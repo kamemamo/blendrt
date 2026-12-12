@@ -35,6 +35,44 @@ pub fn run(
     }
 }
 
+/// デノイズ（段階 56）。keep は、カメラから直に見える蛍の光の輝度（色と同じ単位。空なら run と同じ）。
+/// 画素より小さい光の点は、デノイズでノイズとみなされ、まわりにならされて消える（蛍の画素の明るさが 1/10 ほどになった）。
+/// そこで画素の色のうち蛍の光の割合（輝度の比）を分けておき、残りだけをデノイズしてから足し戻す
+pub fn run_keep(
+    mode: &str,
+    w: usize,
+    h: usize,
+    color: &mut [[f32; 4]],
+    albedo: &[[f32; 4]],
+    normal: &[[f32; 4]],
+    keep: &[f32],
+) -> Result<Option<String>> {
+    if keep.len() != color.len() || matches!(mode, "off" | "none") {
+        return run(mode, w, h, color, albedo, normal);
+    }
+    let f: Vec<f32> = color
+        .iter()
+        .zip(keep)
+        .map(|(c, k)| {
+            let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            if *k > 0.0 && y > 0.0 { (k / y).clamp(0.0, 1.0) } else { 0.0 }
+        })
+        .collect();
+    let pts: Vec<[f32; 3]> = color.iter().zip(&f).map(|(c, f)| [c[0] * f, c[1] * f, c[2] * f]).collect();
+    for (c, f) in color.iter_mut().zip(&f) {
+        for k in 0..3 {
+            c[k] *= 1.0 - f;
+        }
+    }
+    let r = run(mode, w, h, color, albedo, normal)?;
+    for (c, p) in color.iter_mut().zip(&pts) {
+        for k in 0..3 {
+            c[k] += p[k];
+        }
+    }
+    Ok(r)
+}
+
 // ----------------------------------------------------------------------------
 // OIDN（dlopen）
 // ----------------------------------------------------------------------------
