@@ -415,10 +415,12 @@ def eda_mesh(name, size, kind, detail, rng, ha, ki, leaves=26, reach=0.42, shize
 
 
 def momiji_ki(name="Momiji", height=3.2, spread=1.0, size=0.055, kind=MOMIJI, detail=1, seed=0, ha=None, ki=None, density=1.0, kinds=6, collection=None, lean=(0.0, 0.0), levels=5,
-              eda=None, rise=0.05, droop=0.0, shizen=True):
+              eda=None, rise=0.05, droop=0.0, shizen=True, shu=None, ha_wari=0.5, ha_kazu=1000):
     """葉の付いた木を作る。幹と枝のオブジェクトを返す（葉の枝は、その子のオブジェクト。メッシュは kinds 種類だけで、使い回す）。
     eda: 小枝のメッシュを作る関数 (名前, rng, 小枝の長さ) → (メッシュ, 付いた枚数)。なければ葉の小枝。rise: 枝が上へ向かう強さ。droop: 小枝の垂れ（ラジアン）。
-    shizen: 段階 57 の、葉の形と大きさと向きのばらつき（False で段階 56 までと同じ）"""
+    shizen: 段階 57 の、葉の形と大きさと向きのばらつき（False で段階 56 までと同じ）。
+    shu: 段階 61 の、育ち方から作る幹と枝（IROHA・SOMEI。sodatsu を参照）。None なら段階 60 までと同じ形。ha_wari は、先の細い枝の
+    途中に葉の小枝を付ける割合"""
     rng = random.Random(seed)
     col = collection or bpy.context.scene.collection
     v, f, ends = [], [], []
@@ -440,10 +442,17 @@ def momiji_ki(name="Momiji", height=3.2, spread=1.0, size=0.055, kind=MOMIJI, de
             e.normalize()
             wakare(q if k == 0 else mid[rng.randrange(len(mid) // 2, len(mid) - 1)], e, l * rng.uniform(0.62, 0.84), r * (0.68 if k == 0 else 0.5), g - 1)
 
-    l0 = height * 0.30
-    wakare(Vector((0, 0, -0.08)), Vector((*lean, 1.0)).normalized(), l0, height * 0.026, levels)
+    uv = None
+    if shu:
+        v, f, uv, ends = sodatsu(shu, height, spread, rng, lean, ha_wari=ha_wari, ha_kazu=ha_kazu)
+    else:
+        l0 = height * 0.30
+        wakare(Vector((0, 0, -0.08)), Vector((*lean, 1.0)).normalized(), l0, height * 0.026, levels)
     me = bpy.data.meshes.new(name)
     me.from_pydata(v, [], f)
+    if uv:
+        lay = me.uv_layers.new(name="UVMap")
+        lay.data.foreach_set("uv", [x for q in uv for c in q for x in c])
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
     if ki:
         me.materials.append(ki)
@@ -599,11 +608,484 @@ def sakura_eda(name, rng, reach, L=0.016, detail=1, clusters=11, hana=None, ki=N
 
 
 def sakura_ki(name="Sakura", height=4.5, spread=1.25, size=0.016, detail=1, seed=0, hana=None, ki=None, gaku=None, shibe=None, yaku=None, density=1.0, kinds=6, collection=None,
-              lean=(0.0, 0.0), levels=5, open_=1.0, shizen=True):
+              lean=(0.0, 0.0), levels=5, open_=1.0, shizen=True, shu=None, ha_wari=0.5, ha_kazu=1000):
     """花の付いた桜の木（段階 55。ソメイヨシノのように、横へ大きく広がり、小枝の先がやや垂れる）。幹と枝のオブジェクトを返す。
     hana: 花びらのマテリアル、ki: 幹、gaku: 萼と花柄、shibe: 雄しべ、yaku: 葯。花のメッシュは kinds 種類だけで、使い回す"""
-    eda = lambda nm, rng, reach: sakura_eda(nm, rng, min(max(reach, 18 * size), 36 * size), size, detail, max(int(11 * density), 1), hana, ki, gaku, shibe, yaku, open_, shizen)
-    return momiji_ki(name, height, spread, size, HANA, detail, seed, None, ki, density, kinds, collection, lean, levels, eda=eda, rise=-0.04, droop=0.25)
+    # 段階 61（shu）: 花の小枝は 29 cm まで（ソメイヨシノの枝が一年に伸びる長さは、中年の木で 30 cm 未満、老木で 5〜10 cm）
+    eda = lambda nm, rng, reach: sakura_eda(nm, rng, min(max(reach, 18 * size), (18 if shu else 36) * size), size, detail, max(int(11 * density), 1), hana, ki, gaku, shibe, yaku,
+                                            open_, shizen)
+    return momiji_ki(name, height, spread, size, HANA, detail, seed, None, ki, density, kinds, collection, lean, levels, eda=eda, rise=-0.04, droop=0.25, shu=shu,
+                     ha_wari=ha_wari, ha_kazu=ha_kazu)
+
+
+# ---------------------------------------------------------------------------
+# 段階 61: 育ち方から作る幹と枝（momiji_ki・sakura_ki の shu）と、種類と樹齢から決める樹皮（juhi_material）
+# ---------------------------------------------------------------------------
+IROHA, SOMEI = "iroha", "somei"      # イロハモミジ、ソメイヨシノ
+DELTA = 2.0          # ダ・ヴィンチの規則（親の直径^Δ = 子の直径^Δ の和）の指数。実測は 1.8〜2.3
+NE_N = 5             # 根張りで張り出す根の数（見積もり）
+# 重さでたわむ強さ。曲がり（rad/m）= TAWAMI·ℓ²/(2r²)·水平の度合い。ℓ は先までの長さ、r は半径（パイプモデルで重さ ∝ r²、
+# 曲げにくさ ∝ r⁴）。太い横枝（r 10 cm、先まで 3.5 m）が先までに 0.3 rad ほど下がる大きさ（見積もり）
+TAWAMI = 1.3e-4
+OKIAGARI = 0.4       # あて材で起き上がる強さ（たわみに対する割合。起き上がりはたわみより弱い。アンズの枝の測定）
+HIKARI = 0.12        # 光の方へ曲がる強さ（rad/m。見積もり）。伸びている若い枝ほど強く、太い枝は 1/(1 + r/2 cm) に弱める
+
+
+class _Eda:
+    """枝 1 本（付け根から先まで）。kids: [(t, 方位, 開き, _Eda)]。t は付け根から先までの割合、方位は親の枝のまわりの角、
+    開きは親の枝の向きからの角（ラジアン）"""
+    __slots__ = ("L", "kids", "N", "reach")
+
+    def __init__(self, L):
+        self.L, self.kids = L, []
+
+
+def _kazoeru(e):
+    """枝先の数 N と、付け根から一番遠い枝先までの長さ reach"""
+    e.kids.sort(key=lambda k: k[0])
+    n = 0 if any(t >= 0.999 for t, *_ in e.kids) else 1
+    reach = e.L if n else 0.0
+    for t, _, _, k in e.kids:
+        a, b = _kazoeru(k)
+        n += a
+        reach = max(reach, t * e.L + b)
+    e.N, e.reach = n, reach
+    return n, reach
+
+
+def _iroha(rng, H, spread):
+    """イロハモミジ: 葉も芽も対生で、枝の先に頂芽がなく、2 つの仮頂芽が伸びて二股に分かれていく。次の芽の対は 90° 回る
+    （十字対生）。片方が育たないと、一本のまま、くの字に曲がって続く。幹は低い所で 2〜3 本に分かれる"""
+    def fork(L, gen, az):
+        e = _Eda(L)
+        if gen <= 0:
+            return e
+        az2 = az + math.pi / 2 + rng.gauss(0, 0.25)
+        a = rng.uniform(0.25, 0.5) * spread
+        if rng.random() < 0.28:
+            e.kids.append((1.0, az2 + rng.choice((0.0, math.pi)), a * 0.55, fork(L * rng.uniform(0.76, 0.88), gen - 1, az2)))
+        else:
+            e.kids.append((1.0, az2, a * rng.uniform(0.5, 0.9), fork(L * rng.uniform(0.72, 0.84), gen - 1, az2)))
+            e.kids.append((1.0, az2 + math.pi, a * rng.uniform(0.8, 1.25), fork(L * rng.uniform(0.58, 0.74), gen - 1 - (rng.random() < 0.3), az2)))
+        if gen <= 4:      # 節の側芽から出た短い枝（葉の付く小枝の束）
+            for tt in (0.45, 0.8):
+                if rng.random() < 0.55:
+                    s = rng.choice((0.0, math.pi))
+                    e.kids.append((tt, az + s + rng.gauss(0, 0.3), rng.uniform(0.8, 1.2), fork(L * rng.uniform(0.3, 0.45), min(gen - 2, 2), az + s)))
+        return e
+
+    root = _Eda(H * rng.uniform(0.12, 0.18))
+    n = rng.choice((2, 3, 3))
+    az0 = rng.uniform(0, 2 * math.pi)
+    for i in range(n):
+        az = az0 + 2 * math.pi * i / n + rng.gauss(0, 0.3)
+        root.kids.append((1.0, az, rng.uniform(0.3, 0.55), fork(H * rng.uniform(0.2, 0.25), 7, az)))
+    for _ in range(rng.choice((0, 1, 1, 2))):      # 低い所の横枝
+        root.kids.append((rng.uniform(0.5, 0.85), rng.uniform(0, 2 * math.pi), rng.uniform(0.8, 1.1), fork(H * 0.17, 5, 0.0)))
+    return root
+
+
+def _somei(rng, H, spread):
+    """ソメイヨシノ: 葉は互生。短い幹（高さの 2 割ほど）から 3〜5 本の太い枝が斜め上（鉛直から 25〜45°）へ立ち上がり、何度も二股・三股に
+    分かれて、中くらいの太さの枝が樹冠いっぱいに広がる。外側の枝先が横に張り出して垂れ、横に広いドームになる（丹波篠山の一本桜などの写真から）。
+    側枝は互い違い（開度 144°）に出て、太い枝にも細い枝にも、途中に花の付く短い枝が並ぶ"""
+    def eda(L, gen, az):
+        e = _Eda(L)
+        if gen <= 0:
+            return e
+        az2 = az + 2.513 + rng.gauss(0, 0.4)
+        n = 3 if rng.random() < 0.2 else 2
+        for i in range(n):
+            if i == 0:      # 太い方の続き
+                e.kids.append((1.0, az2, rng.uniform(0.08, 0.3), eda(L * rng.uniform(0.74, 0.88), gen - 1, az2)))
+            else:
+                e.kids.append((1.0, az2 + 2 * math.pi * i / n, rng.uniform(0.35, 0.7), eda(L * rng.uniform(0.55, 0.78), gen - 1 - (rng.random() < 0.3), az2)))
+        if gen <= 3:        # 途中の互生の短い枝
+            for tt in (0.35, 0.7):
+                if rng.random() < 0.6:
+                    e.kids.append((tt, az + rng.uniform(0, 2 * math.pi), rng.uniform(0.7, 1.1), eda(L * rng.uniform(0.25, 0.4), min(gen - 2, 1), az)))
+        else:               # 太い枝の途中にも、互い違いに短い枝が並ぶ（写真では、長い横枝も元から先まで小枝と花に包まれる）
+            a = az + rng.uniform(0, 2 * math.pi)
+            for tt in (0.15, 0.32, 0.5, 0.68, 0.85):
+                a += 2.513 + rng.gauss(0, 0.3)
+                if rng.random() < 0.75:
+                    e.kids.append((tt + rng.uniform(-0.05, 0.05), a, rng.uniform(0.8, 1.3), eda(min(L * rng.uniform(0.3, 0.45), 0.7), 2, a)))
+        return e
+
+    root = _Eda(H * rng.uniform(0.17, 0.23))
+    n = rng.choice((3, 4, 4, 5))
+    az0 = rng.uniform(0, 2 * math.pi)
+    for i in range(n):
+        az = az0 + 2 * math.pi * i / n + rng.gauss(0, 0.3)
+        root.kids.append((rng.uniform(0.85, 1.0), az, rng.uniform(0.45, 0.8) * spread / 1.5, eda(H * rng.uniform(0.2, 0.24), 6, az)))
+    return root
+
+
+def _ss(x, a, b):
+    t = min(max((x - a) / (b - a), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def sodatsu(shu, H, spread, rng, lean=(0.0, 0.0), r_base=None, ha_wari=0.5, ha_kazu=1000):
+    """育ち方から幹と枝の形を作る。返り値は (頂点, 面, 面の角ごとの UV, 葉を付ける所 [(位置, 向き)])。
+    1. 種類ごとの分かれ方で、枝の長さと分かれる向き（親に対する角）の木（_Eda）を作る。
+    2. 太さはダ・ヴィンチの規則で、枝先から付け根へ足していく（どの枝先も同じ太さ）。
+    3. 形は付け根から順に伸ばす。向きは一歩ごとに、重さでたわみ（太さと先までの長さから）、あて材で少し起き上がり、光の方へ曲がる。
+    4. 根元は張り出し（根元の直径は幹の約 1.2 倍。11 種 288 本の測定）、細い枝の付け根はふくらむ（ブランチカラー）。
+    UV の U は、整数の部分が半径（mm）、小数の部分が枝のまわりの角（0〜1）、V は付け根からの長さ（m）。樹皮の素材が読む。
+    葉の小枝を付ける所は、段階 60 までの木と同じくらいの数（ha_kazu）に間引く（葉と花の三角形の数をそろえるため）"""
+    root = (_somei if shu == SOMEI else _iroha)(rng, H, spread)
+    N, _ = _kazoeru(root)
+    rb = r_base or H * (0.036 if shu == SOMEI else 0.024)
+    r_tip = rb / N ** (1.0 / DELTA)
+    up = Vector((0, 0, 1))
+    lean_v = Vector((lean[0], lean[1], 0.0))
+    ne = [(rng.uniform(0, 2 * math.pi), rng.uniform(0.6, 1.2)) for _ in range(NE_N)]
+    nphase = rng.uniform(0, 50)
+    UNERI = 0.35 if shu == SOMEI else 0.25      # 枝のうねり（rad/m。節ごとの芽の向きや、枯れた先の代わりに伸びた枝で曲がる。見積もり）
+    v, f, uv, ends, saki = [], [], [], [], []
+
+    def radius(e, s):
+        acc = 0.0 if any(t >= 0.999 for t, *_ in e.kids) else 1.0
+        for t, _, _, k in e.kids:
+            if t * e.L > s * e.L - 1e-9:
+                rk = r_tip * k.N ** (1.0 / DELTA)
+                acc += k.N * _ss((t - s) * e.L, -1.5 * rk, 1.5 * rk) if t < 0.999 else k.N
+        return r_tip * max(acc, 1e-6) ** (1.0 / DELTA)
+
+    def rot(a, b):
+        """a から b へ回す最小の回転"""
+        return a.rotation_difference(b).to_matrix() if (a - b).length > 1e-9 else Matrix.Identity(3)
+
+    def nobasu(e, p, d, tv, vv, collar, z0, trunk):
+        """枝 e を p から向き d（まわりの基準 tv）で伸ばし、管にする。先で一番太い続きの枝（二股の太い方、単軸の続き）は、
+        継ぎ目ができないよう、同じ管のまま伸ばす"""
+        r0 = radius(e, 0.0)
+        m = 32 if trunk else max(5, min(24, round(2 * math.pi * r0 / 0.02)))
+        rings, pend = [], []
+        x = 0.0           # 管の付け根からの長さ
+        first = True
+        while True:
+            ds = min(max(1.6 * radius(e, 0.0), 0.035), 0.22)
+            n = max(2, math.ceil(e.L / ds))
+            main = max((k for k in e.kids if k[0] >= 0.999), key=lambda k: k[3].N, default=None)
+            ki, i0, nxt = 0, len(rings), None
+            for i in range(n + 1):
+                s = i / n
+                r = radius(e, min(s, 0.9999))
+                b = d.cross(tv)
+                if i > 0 or first:
+                    rings.append((p.copy(), d.copy(), tv.copy(), b, r, vv + s * e.L, x + s * e.L))
+                while ki < len(e.kids) and e.kids[ki][0] <= s + 1e-9:
+                    t, az, ang, k = e.kids[ki]
+                    ki += 1
+                    # 付く所の位置と向き（前の輪と今の輪の間）
+                    kd = d * math.cos(ang) + (tv * math.cos(az) + b * math.sin(az)) * math.sin(ang)
+                    if t < 0.999 or ang > 0.4:
+                        # 下や樹冠の内側を向いた側枝は、日陰で育たず落ちる（自然落枝）。残るのは上・外を向いた芽の枝なので、そちらへ向ける
+                        q = Vector((p.x, p.y, 0.0))
+                        inner = -kd.dot(q.normalized()) if q.length > 0.3 else 0.0
+                        if kd.z < -0.25 or inner > 0.45:
+                            az += math.pi
+                            kd = d * math.cos(ang) + (tv * math.cos(az) + b * math.sin(az)) * math.sin(ang)
+                    kd.normalize()
+                    if main is not None and k is main[3]:
+                        nxt = kd
+                        continue
+                    kt = (d - kd * kd.dot(d))
+                    kt = kt.normalized() if kt.length > 1e-6 else tv.copy()
+                    rk = radius(k, 0.0)
+                    pend.append((k, p.copy(), kd, kt, vv + s * e.L, (r, 0.35) if rk < 0.5 * r else (0.0, 0.18)))
+                if i == n:
+                    break
+                ell = max(e.reach - s * e.L, 0.0)
+                hz = math.hypot(d.x, d.y)
+                down = Vector((0, 0, -1)) - d * (-d.z)
+                sag = min(TAWAMI * ell * ell / (2 * r * r) * hz, 2.0) * (1.0 - OKIAGARI)
+                q = Vector((p.x, p.y, 0.0))
+                li = up + q.normalized() * min(q.length, 1.5) * 0.6 + lean_v * 2.0
+                li = li - d * d.dot(li)
+                if p.z < 0.5 and d.z < 0:      # 地面に着くほど垂れた枝は、地面に支えられる
+                    sag = -1.5
+                un = noise.noise_vector(p * 1.6 + Vector((nphase, nphase * 0.7, 0.0)))
+                un = un - d * d.dot(un)
+                nd = d + (down * sag + li * (HIKARI / (1.0 + r / 0.02)) + un * UNERI
+                          + Vector((rng.gauss(0, 1), rng.gauss(0, 1), rng.gauss(0, 1))) * (0.12 / (1.0 + r / 0.01))) * (e.L / n)
+                nd.normalize()
+                tv = (rot(d, nd) @ tv).normalized()
+                p = p + d * (e.L / n)
+                d = nd
+            # 葉を付ける所: 先の細い枝の先と途中。ソメイヨシノの花は、2 年目より古い枝の短い枝（短枝）にも付くので、もう少し太い枝の途中にも付ける
+            if e.N <= (8 if shu == SOMEI else 3):
+                for j, (p_, d_, *_r) in enumerate(rings[i0:]):
+                    if main is None and j == len(rings) - i0 - 1:
+                        saki.append((p_, d_))
+                    elif rng.random() < ha_wari:
+                        ends.append((p_, d_))
+            if main is None:
+                break
+            # 続きの枝へ: 節で向きが変わる（折れの半分ずつを節の前後に振り分けて、角をなだらかにする）
+            x += e.L
+            vv += e.L
+            nd = (d + nxt).normalized()
+            tv = (rot(d, nxt) @ tv).normalized()
+            p0, _, _, b_, r_, v_, x_ = rings[-1]
+            rings[-1] = (p0, nd, (rot(d, nd) @ rings[-1][2]).normalized(), nd.cross((rot(d, nd) @ rings[-1][2]).normalized()), r_, v_, x_)
+            d = nxt
+            e = main[3]
+            first = False
+        # 管にする
+        o = len(v)
+        for p_, d_, t_, b_, r_, v_, x_ in rings:
+            hz = math.hypot(d_.x, d_.y)
+            upp = up - d_ * d_.dot(up)
+            upp = upp.normalized() if upp.length > 1e-6 else t_
+            el = 0.06 * hz             # 横枝は縦に長い楕円（あて材が上側にでき、年輪が偏る）
+            # 付け根のふくらみ: 細い枝はブランチカラー（親の中の分は隠れる）。同じくらいの太さの二股は、継ぎ目を少し太らせる
+            mul = 1.0 + collar[1] * math.exp(-max(x_ - collar[0], 0.0) / (1.5 * r_))
+            h = p_.z - z0
+            for k in range(m):
+                th = 2 * math.pi * k / m
+                rad = t_ * math.cos(th) + b_ * math.sin(th)
+                g = mul
+                if trunk:              # 根張り: 根元が太り、根が張り出す
+                    lobe = sum(a * math.exp(-((math.atan2(math.sin(th - c), math.cos(th - c))) / 0.38) ** 2) for c, a in ne)
+                    g *= 1.0 + 0.2 * math.exp(-max(h, 0.0) / 0.35) + 0.55 * math.exp(-max(h, 0.0) / 0.16) * lobe
+                if shu == IROHA and r_ > 0.03:   # 幹がやや溝状に波打つ
+                    g *= 1.0 + 0.035 * _ss(r_, 0.03, 0.08) * math.sin(7 * th + 3.0 * noise.noise(p_ * 1.3 + Vector((nphase, 0, 0))))
+                w = rad + upp * (rad.dot(upp) * el)
+                v.append(tuple(p_ + w * (r_ * g)))
+        for i in range(len(rings) - 1):
+            K = round(rings[i][4] * 1000.0)
+            for k in range(m):
+                f.append((o + i * m + k, o + i * m + (k + 1) % m, o + (i + 1) * m + (k + 1) % m, o + (i + 1) * m + k))
+                u0, u1 = k / m, (k + 1) / m if k + 1 < m else 0.99999
+                uv.append(((K + u0, rings[i][5]), (K + u1, rings[i][5]), (K + u1, rings[i + 1][5]), (K + u0, rings[i + 1][5])))
+        # 先をとじる
+        p_, d_, t_, b_, r_, v_, _ = rings[-1]
+        K = round(r_ * 1000.0)
+        c0 = len(v) - m
+        for j, a in enumerate((0.5, 0.85, 1.0)):
+            for k in range(m):
+                th = 2 * math.pi * k / m
+                rr = r_ * math.cos(a * math.pi / 2)
+                v.append(tuple(p_ + d_ * r_ * math.sin(a * math.pi / 2) + (t_ * math.cos(th) + b_ * math.sin(th)) * rr))
+            for k in range(m):
+                f.append((c0 + k, c0 + (k + 1) % m, c0 + m + (k + 1) % m, c0 + m + k))
+                u0, u1 = k / m, (k + 1) / m if k + 1 < m else 0.99999
+                uv.append(((K + u0, v_), (K + u1, v_), (K + u1, v_), (K + u0, v_)))
+            c0 += m
+        for k, kp, kd, kt, kv, cr in pend:
+            nobasu(k, kp, kd, kt, kv, cr, z0, False)
+
+    d0 = Vector((lean[0], lean[1], 1.0)).normalized()
+    t0 = d0.cross(Vector((1, 0, 0))).normalized()
+    nobasu(root, Vector((0, 0, -0.15)), d0, t0, 0.0, (0.0, 0.0), 0.0, True)
+    # 枝先には必ず葉か花の小枝を付ける（間引くと、何も付かない枝先が突き出す）。残りの数だけ途中の所から選ぶ
+    if len(saki) > ha_kazu:
+        saki = rng.sample(saki, ha_kazu)
+    ends = saki + rng.sample(ends, min(len(ends), ha_kazu - len(saki)))
+    return v, f, uv, ends
+
+
+# 樹皮の色（線形の反射率）。落葉樹の樹皮の可視光の反射率は平均 0.21（0.07〜0.40。Majasalmi と Bright 2019）だが、白いカバノキを
+# 含む平均なので、灰褐色のモミジとサクラは 0.06〜0.13 にする（見積もり）
+JUHI = {
+    SOMEI: dict(waka=(0.135, 0.10, 0.09), hagare=(0.20, 0.185, 0.175), furu=(0.06, 0.05, 0.045), suji=(0.16, 0.125, 0.10), hime=(0.045, 0.032, 0.028),
+                koeda=(0.11, 0.065, 0.055)),
+    IROHA: dict(waka=(0.10, 0.10, 0.075), naka=(0.13, 0.125, 0.11), suji=(0.075, 0.07, 0.062), aka=(0.17, 0.035, 0.03), midori=(0.055, 0.10, 0.035)),
+}
+KIGOKE = (0.17, 0.20, 0.19)      # ウメノキゴケ（灰色がかった水色）。石の葉状地衣と同じ
+
+
+def juhi_material(name, shu, kita=(0.0, 1.0, 0.0), seed=0):
+    """種類と樹齢（枝の太さ）から決める樹皮（段階 61）。sodatsu の UV（U の整数の部分が半径 mm、小数の部分がまわりの角、
+    V が付け根からの長さ m）を読む。UV のない小枝（葉の小枝のメッシュ）は半径 0 として、当年枝の色にする。
+    ソメイヨシノ: 若い枝は赤みのある灰色でつやがあり、横長の皮目（幅 2〜3 mm）が並ぶ。皮目は細い枝のときにでき、幹が太るにつれて
+    横に引き伸ばされる（直径 4 cm で 8〜10 mm、7 cm で 15 mm。セイヨウミザクラの記載）ので、まわりの角に対して決める。
+    太ると横に薄くはがれ、灰色でつやのある面が出る。老木（半径 7〜16 cm から）は黒っぽくゴツゴツし、出っ張りに縦の明るい筋が入る。
+    イロハモミジ: 当年枝は日の当たる側が赤く、日陰の側が緑。若い幹はなめらかな灰褐色で、太ると淡い灰色に縦の細い筋が入る。
+    太い所の北側と根元には、地衣類（ウメノキゴケ）と苔が付く"""
+    J = JUHI[shu]
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    bs = N["Principled BSDF"]
+
+    def node(t, **kw):
+        n = N.new(t)
+        for k, v in kw.items():
+            setattr(n, k, v)
+        return n
+
+    def inp(sock, v):
+        if isinstance(v, (int, float)):
+            sock.default_value = v
+        elif isinstance(v, tuple):
+            sock.default_value = (*v, 1.0) if len(v) == 3 and sock.type == "RGBA" else v
+        else:
+            L.new(v, sock)
+
+    def M(op, x, y=0.0, z=None):
+        n = node("ShaderNodeMath", operation=op)
+        inp(n.inputs[0], x)
+        inp(n.inputs[1], y)
+        if z is not None:
+            inp(n.inputs[2], z)
+        return n.outputs[0]
+
+    def rng(x, a, b, c=0.0, d=1.0):
+        n = node("ShaderNodeMapRange", clamp=True)
+        inp(n.inputs["Value"], x)
+        n.inputs["From Min"].default_value, n.inputs["From Max"].default_value = a, b
+        n.inputs["To Min"].default_value, n.inputs["To Max"].default_value = c, d
+        return n.outputs["Result"]
+
+    def mix(fac, a, b):
+        n = node("ShaderNodeMix", data_type="RGBA", clamp_result=True)
+        inp(n.inputs[0], fac)
+        inp(n.inputs[6], a)
+        inp(n.inputs[7], b)
+        return n.outputs[2]
+
+    def vec(x, y, z):
+        n = node("ShaderNodeCombineXYZ")
+        for i, a in enumerate((x, y, z)):
+            inp(n.inputs[i], a)
+        return n.outputs[0]
+
+    def scaled(p, s, off=(0.0, 0.0, 0.0)):
+        n = node("ShaderNodeVectorMath", operation="MULTIPLY_ADD")
+        L.new(p, n.inputs[0])
+        n.inputs[1].default_value = s
+        n.inputs[2].default_value = off
+        return n.outputs[0]
+
+    def noise(p, detail=3.0, r=0.55):
+        n = node("ShaderNodeTexNoise")
+        n.inputs["Scale"].default_value, n.inputs["Detail"].default_value, n.inputs["Roughness"].default_value = 1.0, detail, r
+        L.new(p, n.inputs["Vector"])
+        return n.outputs["Fac"]
+
+    # --- 枝の上の座標: 半径 r（m）、まわりの角、付け根からの長さ ---
+    uvs = node("ShaderNodeSeparateXYZ")
+    L.new(node("ShaderNodeTexCoord").outputs["UV"], uvs.inputs[0])
+    U, V = uvs.outputs["X"], uvs.outputs["Y"]
+    K = M("FLOOR", U)
+    r = M("MULTIPLY", K, 0.001)
+    ang = M("MULTIPLY", M("SUBTRACT", U, K), 2 * math.pi)
+    RC, SV = 2.9, 125.0      # まわりに 18 個（2π·2.9）、縦は 8 mm ごと（皮目の並び）
+    P = vec(M("MULTIPLY", M("COSINE", ang), RC), M("MULTIPLY", M("SINE", ang), RC), M("MULTIPLY", V, SV))
+    tc = node("ShaderNodeTexCoord")
+    Po = scaled(tc.outputs["Object"], (1.0, 1.0, 1.0), (seed * 7.1, seed * 3.3, seed * 1.9))
+    hz = node("ShaderNodeSeparateXYZ")
+    L.new(tc.outputs["Object"], hz.inputs[0])
+    hz = hz.outputs["Z"]
+    geo = node("ShaderNodeNewGeometry")
+    sz = node("ShaderNodeSeparateXYZ")
+    L.new(geo.outputs["Normal"], sz.inputs[0])
+    nz = sz.outputs["Z"]
+    dk = node("ShaderNodeVectorMath", operation="DOT_PRODUCT")
+    L.new(geo.outputs["Normal"], dk.inputs[0])
+    dk.inputs[1].default_value = kita
+    kn = dk.outputs["Value"]
+    h = 0.0                   # 凹凸の高さ（m）
+    rough = 0.5
+
+    if shu == SOMEI:
+        mid = rng(r, 0.012, 0.045)                     # はがれが出てくる
+        furu = rng(r, 0.07, 0.16)                      # 老木の肌
+        c = mix(rng(r, 0.0005, 0.004), J["koeda"], J["waka"])
+        # 横にはがれた帯（縦 1〜4 cm、まわりに 5〜15 cm）
+        hg = noise(scaled(P, (0.16, 0.16, 0.55), (seed * 3.0, 0.0, 0.0)), 3.0, 0.5)
+        hagare = M("MULTIPLY", rng(hg, 0.55, 0.6), M("MULTIPLY", mid, M("SUBTRACT", 1.0, M("MULTIPLY", furu, 0.7))))
+        fuchi = M("MULTIPLY", rng(M("ABSOLUTE", M("SUBTRACT", hg, 0.55)), 0.012, 0.0), M("MULTIPLY", mid, 0.7))
+        c = mix(hagare, c, J["hagare"])
+        c = mix(fuchi, c, J["hime"])
+        # 老木: 縦の割れ目と、出っ張りの明るい筋
+        tt = noise(scaled(P, (2.0, 2.0, 0.07), (0.0, seed * 2.0, 0.0)), 4.0, 0.6)
+        ware = M("MULTIPLY", rng(M("ABSOLUTE", M("SUBTRACT", tt, 0.5)), 0.05, 0.0), furu)
+        c = mix(furu, c, J["furu"])
+        c = mix(M("MULTIPLY", rng(tt, 0.6, 0.72), M("MULTIPLY", furu, 0.8)), c, J["suji"])
+        c = mix(M("MULTIPLY", ware, 0.8), c, tuple(x * 0.4 for x in J["furu"]))
+        # 皮目: まわりの角に対して決めた点のまわりの、横長の楕円。直径 9 cm を過ぎると伸びるのが遅くなり、老木では消える
+        vo = node("ShaderNodeTexVoronoi", feature="F1")
+        vo.inputs["Scale"].default_value = 1.0
+        L.new(P, vo.inputs["Vector"])
+        dd = node("ShaderNodeVectorMath", operation="SUBTRACT")
+        L.new(P, dd.inputs[0])
+        L.new(vo.outputs["Position"], dd.inputs[1])
+        ds = node("ShaderNodeSeparateXYZ")
+        L.new(dd.outputs[0], ds.inputs[0])
+        a = M("MULTIPLY", 0.65, M("MINIMUM", 1.0, M("DIVIDE", 0.045, M("MAXIMUM", r, 0.001))))
+        q = M("ADD", M("DIVIDE", M("ADD", M("POWER", ds.outputs["X"], 2.0), M("POWER", ds.outputs["Y"], 2.0)), M("POWER", a, 2.0)),
+              M("DIVIDE", M("POWER", ds.outputs["Z"], 2.0), 0.12 ** 2))
+        hime = M("MULTIPLY", rng(q, 1.0, 0.6), M("MULTIPLY", rng(r, 0.002, 0.006), rng(r, 0.16, 0.09)))
+        hime = M("MULTIPLY", hime, M("SUBTRACT", 1.0, M("MULTIPLY", hagare, 0.6)))
+        c = mix(hime, c, J["hime"])
+        h = M("ADD", M("MULTIPLY", hime, 0.0005), M("MULTIPLY", hagare, 0.0004))
+        h = M("SUBTRACT", h, M("MULTIPLY", ware, 0.006))
+        h = M("MULTIPLY_ADD", M("MULTIPLY", tt, furu), 0.004, h)
+        rough = M("ADD", 0.38, M("MULTIPLY", M("MAXIMUM", furu, M("MULTIPLY", hime, 0.6)), 0.47))
+        rough = M("SUBTRACT", rough, M("MULTIPLY", hagare, 0.08))
+    else:
+        # 当年枝: 日の当たる側（上・南）が赤、日陰が緑
+        hi = rng(M("ADD", nz, M("MULTIPLY", kn, -0.5)), -0.3, 0.6)
+        koeda = mix(hi, J["midori"], J["aka"])
+        c = mix(rng(r, 0.003, 0.012), koeda, J["waka"])
+        c = mix(rng(r, 0.012, 0.04), c, J["naka"])
+        # 縦の細い筋（まわりに数 mm ごと）と、太い所の浅い割れ
+        st = noise(scaled(P, (6.0, 6.0, 0.08), (seed * 2.0, 0.0, 0.0)), 3.0, 0.5)
+        suji = M("MULTIPLY", rng(st, 0.55, 0.68), rng(r, 0.025, 0.07))
+        c = mix(M("MULTIPLY", suji, 0.7), c, J["suji"])
+        big = noise(scaled(Po, (3.0, 3.0, 1.0)), 3.0, 0.5)
+        c = mix(M("MULTIPLY", rng(big, 0.4, 0.7), rng(r, 0.03, 0.1, 0.0, 0.35)), c, tuple(x * 0.7 for x in J["naka"]))
+        h = M("MULTIPLY", st, M("MULTIPLY", rng(r, 0.025, 0.1), 0.0012))
+        rough = M("ADD", 0.42, M("MULTIPLY", rng(r, 0.01, 0.06), 0.2))
+
+    # --- 地衣類（ウメノキゴケ）: 太い所（半径 4 cm から）に、北側ほど多く。差し渡しは 10 cm ほどまで、縁は裂片で出入りする ---
+    def chii(scale, p_on, rmax, seed2):
+        q = node("ShaderNodeVectorMath", operation="MULTIPLY_ADD")
+        nn = node("ShaderNodeTexNoise")
+        nn.inputs["Scale"].default_value, nn.inputs["Detail"].default_value = 60.0, 3.0
+        L.new(Po, nn.inputs["Vector"])
+        L.new(nn.outputs["Color"], q.inputs[0])
+        q.inputs[1].default_value = (0.012,) * 3
+        L.new(scaled(Po, (1.0, 1.0, 1.0), (seed2 * 3.1, seed2 * 1.7, 0.0)), q.inputs[2])
+        vo = node("ShaderNodeTexVoronoi", feature="F1")
+        vo.inputs["Scale"].default_value = scale
+        L.new(q.outputs[0], vo.inputs["Vector"])
+        dist = M("DIVIDE", vo.outputs["Distance"], scale)
+        u = node("ShaderNodeSeparateColor")
+        L.new(vo.outputs["Color"], u.inputs[0])
+        on = M("LESS_THAN", u.outputs[0], p_on)
+        rad = M("MULTIPLY", rmax, M("MULTIPLY_ADD", u.outputs[1], 0.8, 0.2))
+        return M("MULTIPLY", rng(M("SUBTRACT", rad, dist), -0.001, 0.001), on)
+
+    futo = rng(r, 0.035, 0.09)
+    p_on = M("MULTIPLY", futo, M("MULTIPLY_ADD", rng(kn, -0.6, 0.6), 0.45, 0.1))
+    if shu == IROHA:
+        p_on = M("MULTIPLY", p_on, 1.3)          # カエデの樹皮は塩基に富み、地衣類が付きやすい（ノルウェーカエデの値）
+    kg = chii(9.0, p_on, 0.05, 1)
+    kg2 = chii(25.0, M("MULTIPLY", p_on, 0.8), 0.015, 2)
+    kg = M("MAXIMUM", kg, kg2)
+    kgc = mix(rng(noise(scaled(Po, (80.0, 80.0, 80.0)), 3.0, 0.6), 0.35, 0.65), tuple(x * 0.75 for x in KIGOKE), KIGOKE)
+    c = mix(kg, c, kgc)
+    # --- 苔: 根元（地面から 40 cm ほど）の北側と、根の張り出しの上 ---
+    koke_f = M("MULTIPLY", rng(hz, 0.45, 0.0), rng(M("ADD", kn, M("MULTIPLY", nz, 0.6)), -0.4, 0.5))
+    kn_n = noise(scaled(Po, (14.0, 14.0, 14.0)), 5.0, 0.6)
+    koke = rng(M("SUBTRACT", M("MULTIPLY_ADD", koke_f, 0.5, 0.25), kn_n), -0.01, 0.01)
+    c = mix(koke, c, (0.045, 0.065, 0.015))
+    c = mix(M("MULTIPLY", rng(hz, 0.04, -0.02), 0.8), c, (0.08, 0.06, 0.04))     # 根元の土
+    L.new(c, bs.inputs["Base Color"])
+    h = M("MULTIPLY_ADD", M("MAXIMUM", kg, koke), 0.0008, h)
+    bump = node("ShaderNodeBump")
+    bump.inputs["Strength"].default_value, bump.inputs["Distance"].default_value = 1.0, 1.0
+    L.new(h, bump.inputs["Height"])
+    L.new(bump.outputs["Normal"], bs.inputs["Normal"])
+    L.new(M("MAXIMUM", rough, M("MULTIPLY", M("MAXIMUM", kg, koke), 0.95)), bs.inputs["Roughness"])
+    return m
 
 
 def tama(c, r, v, f, n=6):

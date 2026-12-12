@@ -716,6 +716,8 @@ def momiji_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
     spec.loader.exec_module(A)
     iro = {"Aka": dict(ha_turn=0.94, ha_ant=20.0), "Daidai": dict(ha_turn=0.92, ha_ant=4.0), "Irozuki": dict(ha_turn=0.72, ha_ant=14.0)}
     iro = {k: A.ha_material(k, ha_mura=0.22, ha_mura_size=0.9, ha_layers=1.25, **v) for k, v in iro.items()}
+    ki = A.juhi_material("MomijiKihada", A.IROHA)      # 段階 61: 育ち方から作る幹と、種類と樹齢から決める樹皮
+    blendrt(ki, spec_shape=WOOD)
     if "nosuke" in args[1:]:
         for (k, m), c in zip(iro.items(), ((0.248, 0.063, 0.043), (0.329, 0.169, 0.044), (0.091, 0.052, 0.040))):    # 葉の式の反射率（むらのないとき）
             m.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*c, 1)
@@ -724,7 +726,7 @@ def momiji_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
     for k, (x, y, h, c, lean) in enumerate(((10.9, 5.9, 4.6, "Aka", (-0.10, -0.15)), (12.7, 2.3, 5.2, "Daidai", (-0.05, 0.05)), (10.3, -0.9, 4.7, "Aka", (-0.12, 0.10)),
                                            (14.2, -2.6, 5.4, "Irozuki", (0.0, 0.1)), (15.2, 5.4, 5.8, "Aka", (0.0, -0.1)), (9.0, -3.4, 5.0, "Aka", (0.02, 0.22)), (15.8, 1.6, 5.6, "Irozuki", (0.0, 0.0)),
                                            (12.6, 9.4, 5.2, "Daidai", (0.0, -0.1)), (15.5, 10.5, 5.6, "Aka", (0.0, 0.0)))):
-        o = A.momiji_ki(f"Momiji{k}", height=h, size=0.058, detail=1 if x < 12 else 0, seed=k + 11, ha=iro[c], ki=ki, density=0.9, lean=lean)
+        o = A.momiji_ki(f"Momiji{k}", height=h, size=0.058, detail=1 if x < 12 else 0, seed=k + 11, ha=iro[c], ki=ki, density=0.9, lean=lean, shu=A.IROHA)
         o.location = (x, y, oka(x, y))
         trees.append(o)
         print("もみじ", k, "葉", o["blendrt_leaves"])
@@ -744,6 +746,11 @@ def momiji_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
         print("落ち葉", nm, o and o["blendrt_leaves"], "枚")
 
 
+# 桜 1 本に花の小枝を付ける所の数（段階 61）。ソメイヨシノは太い枝が何度も分かれて樹冠いっぱいに広がるので、1000 か所では枝が透ける。
+# 段階 59 から CLI は使い回す小枝をインスタンスで置くので、増やしても GPU に持つ三角形はほとんど増えない
+HANA_KAZU = 2500
+
+
 def sakura_wo_ueru(Y, oka, jimen, ishis, toro, kaki, maru, XE):
     """満開の桜を植え、散った花びらを置く（段階 55）"""
     import importlib.util
@@ -752,8 +759,8 @@ def sakura_wo_ueru(Y, oka, jimen, ishis, toro, kaki, maru, XE):
     spec = importlib.util.spec_from_file_location("ha", os.path.join(here, "../addon/blendrt/ha.py"))
     A = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(A)
-    # ソメイヨシノ: 黒みのある灰色の樹皮。萼と花柄は赤茶、雄しべは白から淡い紅、葯は黄
-    ki = principled("SakuraKi", (0.070, 0.058, 0.054), 0.75)
+    # ソメイヨシノ: 樹皮は種類と樹齢から決める（段階 61）。萼と花柄は赤茶、雄しべは白から淡い紅、葯は黄
+    ki = A.juhi_material("SakuraKihada", A.SOMEI)
     blendrt(ki, spec_shape=WOOD)
     gaku = principled("Gaku", (0.20, 0.045, 0.035), 0.5)
     shibe = A.hana_material("Shibe", hana_ant=1.2, hana_ura=1.0, hana_moto=0.0, hana_inner=0.0, hana_thick=0.08, hana_size=0.009)
@@ -762,7 +769,7 @@ def sakura_wo_ueru(Y, oka, jimen, ishis, toro, kaki, maru, XE):
     trees = []
     for k, (x, y, h, sp, lean, det) in enumerate(((10.3, 5.7, 5.4, 1.7, (-0.25, -0.10), 1), (12.4, -0.2, 5.8, 1.6, (-0.10, 0.12), 1), (15.6, 8.6, 6.2, 1.5, (0.0, -0.1), 0),
                                                   (16.2, 2.6, 6.0, 1.5, (0.0, 0.0), 0), (15.0, -4.6, 5.6, 1.5, (0.0, 0.1), 0))):
-        o = A.sakura_ki(f"Sakura{k}", height=h, spread=sp, detail=det, seed=k + 55, hana=hana, ki=ki, gaku=gaku, shibe=shibe, yaku=yaku, density=1.5, lean=lean)
+        o = A.sakura_ki(f"Sakura{k}", height=h, spread=sp, detail=det, seed=k + 55, hana=hana, ki=ki, gaku=gaku, shibe=shibe, yaku=yaku, density=1.5, lean=lean, shu=A.SOMEI, ha_kazu=HANA_KAZU)
         o.location = (x, y, oka(x, y))
         trees.append(o)
         print("桜", k, "花びら", o["blendrt_leaves"])
@@ -796,10 +803,12 @@ def natsu_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
     # 青もみじ: 紅葉の庭と同じ木を、夏の緑の葉で
     iro = {"Ao": dict(ha_turn=0.0, ha_ant=1.5), "AoKi": dict(ha_turn=0.22, ha_ant=1.0)}
     iro = {k: A.ha_material(k, ha_mura=0.22, ha_mura_size=0.9, ha_layers=1.25, **v) for k, v in iro.items()}
+    ki = A.juhi_material("MomijiKihada", A.IROHA)
+    blendrt(ki, spec_shape=WOOD)
     for k, (x, y, h, c, lean) in enumerate(((10.9, 5.9, 4.6, "Ao", (-0.10, -0.15)), (12.7, 2.3, 5.2, "AoKi", (-0.05, 0.05)), (10.3, -0.9, 4.7, "Ao", (-0.12, 0.10)),
                                            (14.2, -2.6, 5.4, "AoKi", (0.0, 0.1)), (15.2, 5.4, 5.8, "Ao", (0.0, -0.1)), (9.0, -3.4, 5.0, "Ao", (0.02, 0.22)), (15.8, 1.6, 5.6, "AoKi", (0.0, 0.0)),
                                            (12.6, 9.4, 5.2, "Ao", (0.0, -0.1)), (15.5, 10.5, 5.6, "Ao", (0.0, 0.0)))):
-        o = A.momiji_ki(f"Momiji{k}", height=h, size=0.058, detail=1 if x < 12 else 0, seed=k + 11, ha=iro[c], ki=ki, density=0.9, lean=lean)
+        o = A.momiji_ki(f"Momiji{k}", height=h, size=0.058, detail=1 if x < 12 else 0, seed=k + 11, ha=iro[c], ki=ki, density=0.9, lean=lean, shu=A.IROHA)
         o.location = (x, y, oka(x, y))
         print("青もみじ", k, "葉", o["blendrt_leaves"])
     # 紫陽花: 萼の色は、土のアルミニウムで決まる（アドオンの見本と同じ値）
