@@ -465,6 +465,120 @@ def nuno(m, scale, dist, color=None, detail=6.0):
         nt.links.new(r.outputs["Color"], b.inputs["Base Color"])
 
 
+def koke_jimen(m):
+    """苔の地面（段階 60）。平らな面に色のまだらを付けただけだと、フェルトか人工芝に見えるので、苔の茎の先が作る細かな粒、
+    株（クッション）の盛り上がり、種類ごとのまだら、苔の切れ目の土を、色と陰影（バンプ）で重ねる。形は動かさない（地面を細かく
+    割ると三角形が増え、桜の書院が上限を超える）。値はどれも見積もり:
+      - 茎の先: スギゴケ・ハイゴケの茎は 3〜5 mm おきに立ち、先は明るく、間は暗い影になる（茎の間隔は写真から見積もり）
+      - 株: 20〜30 cm の盛り上がりが 1〜2 cm。盛り上がった所は日が当たって明るい
+      - 種類: 濃い緑のスギゴケと、黄緑のハイゴケ（日向で黄色くなる）が 1 m ほどのまだらに分かれる
+      - 切れ目: 苔の薄い所に土が少し出る（1 割ほど）
+    縁から見る角度では茎の先が光を返すので、細かい毛のような光沢（Sheen）を少し付ける"""
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    b = N["Principled BSDF"]
+
+    def node(t, **kw):
+        n = N.new(t)
+        for k, v in kw.items():
+            setattr(n, k, v)
+        return n
+
+    def inp(sock, v):
+        if isinstance(v, (int, float)):
+            sock.default_value = v
+        elif isinstance(v, tuple):
+            sock.default_value = (*v, 1.0) if len(v) == 3 and sock.type == "RGBA" else v
+        else:
+            L.new(v, sock)
+
+    def math_(op, x, y=0.0, z=None):
+        n = node("ShaderNodeMath", operation=op)
+        inp(n.inputs[0], x)
+        inp(n.inputs[1], y)
+        if z is not None:
+            inp(n.inputs[2], z)
+        return n.outputs[0]
+
+    def rng(x, a, c, lo=0.0, hi=1.0):
+        n = node("ShaderNodeMapRange", clamp=True)
+        inp(n.inputs["Value"], x)
+        n.inputs["From Min"].default_value, n.inputs["From Max"].default_value = a, c
+        n.inputs["To Min"].default_value, n.inputs["To Max"].default_value = lo, hi
+        return n.outputs["Result"]
+
+    def mix(fac, a, c):
+        n = node("ShaderNodeMix", data_type="RGBA", clamp_result=True)
+        inp(n.inputs[0], fac)
+        inp(n.inputs[6], a)
+        inp(n.inputs[7], c)
+        return n.outputs[2]
+
+    tc = node("ShaderNodeTexCoord")
+    P = tc.outputs["Object"]
+
+    def noise(scale, detail=4.0, r=0.55):
+        n = node("ShaderNodeTexNoise")
+        n.inputs["Scale"].default_value, n.inputs["Detail"].default_value, n.inputs["Roughness"].default_value = scale, detail, r
+        L.new(P, n.inputs["Vector"])
+        return n.outputs["Fac"]
+
+    # 茎の先（3〜5 mm おき）と、その中の葉先（1 mm ほど）
+    v = node("ShaderNodeTexVoronoi", feature="F1")
+    v.inputs["Scale"].default_value = 240.0
+    v.inputs["Randomness"].default_value = 0.9
+    L.new(P, v.inputs["Vector"])
+    saki = rng(v.outputs["Distance"], 0.55, 0.05)                  # 茎の真上で 1
+    hasaki = noise(900.0, 2.0, 0.6)
+    # 株（クッション）: 丸い盛り上がりが寄り集まり、間は曲がった細い溝になる。ノイズから 0.5 を引いた絶対値（billow）は、
+    # 丸い頂と V 字の谷を作るので、それを 25 cm と 8 cm の大きさで重ねる
+    def billow(scale, seed):
+        n = node("ShaderNodeTexNoise")
+        n.inputs["Scale"].default_value, n.inputs["Detail"].default_value, n.inputs["Roughness"].default_value = scale, 2.0, 0.5
+        q = node("ShaderNodeVectorMath", operation="ADD")
+        L.new(P, q.inputs[0])
+        q.inputs[1].default_value = (seed * 3.1, seed * 1.7, 0.0)
+        L.new(q.outputs[0], n.inputs["Vector"])
+        return math_("ABSOLUTE", math_("SUBTRACT", n.outputs["Fac"], 0.5))
+    b1, b2 = billow(4.0, 1.3), billow(12.0, 4.7)
+    kabu = math_("MULTIPLY_ADD", b1, 1.3, math_("MULTIPLY", b2, 0.7))    # 0〜1 ほど
+    mizo = math_("MULTIPLY", rng(b1, 0.035, 0.0), rng(noise(2.6, 3.0, 0.6), 0.45, 0.6))   # 大きな株の境の溝（半分ほど）
+    shu = noise(0.9, 5.0, 0.6)                                       # 種類のまだら
+    kire = noise(1.7, 6.0, 0.65)                                     # 苔の切れ目
+    sugi, hai = (0.020, 0.042, 0.009), (0.075, 0.082, 0.014)
+    c = mix(rng(shu, 0.42, 0.58), sugi, hai)
+    c = mix(math_("MULTIPLY", mizo, 0.8), c, tuple(x * 0.35 for x in sugi))        # 株の境の溝は暗い
+    c = mix(rng(kabu, 0.4, 0.0, 0.0, 0.4), c, tuple(x * 0.6 for x in sugi))        # 低い所は影と湿りで暗い
+    # 茎の先は明るく、間は暗い
+    lit = math_("MULTIPLY_ADD", saki, 0.9, 0.45)
+    lit = math_("MULTIPLY_ADD", hasaki, 0.25, math_("SUBTRACT", lit, 0.12))
+    cm = node("ShaderNodeVectorMath", operation="SCALE")
+    L.new(c, cm.inputs[0])
+    L.new(lit, cm.inputs["Scale"])
+    c = cm.outputs[0]
+    # 枯れた茶色の点と、苔の切れ目の土
+    c = mix(math_("MULTIPLY", rng(noise(12.0, 3.0, 0.6), 0.66, 0.72), 0.7), c, (0.055, 0.045, 0.022))
+    tsuchi = math_("MULTIPLY", rng(kire, 0.66, 0.72), rng(saki, 0.7, 0.2, 0.55, 1.0))
+    c = mix(tsuchi, c, (0.075, 0.058, 0.040))
+    L.new(c, b.inputs["Base Color"])
+    # 凹凸（バンプ。形は動かさない）: 株の盛り上がり 2 cm ほど、小さな塊 4 mm ほど、株の境の溝と苔の切れ目は低く、茎の先 2 mm
+    ko = noise(14.0, 3.0, 0.6)
+    h = math_("MULTIPLY_ADD", kabu, 0.022, math_("MULTIPLY", ko, 0.004))
+    h = math_("SUBTRACT", h, math_("MULTIPLY", mizo, 0.008))
+    h = math_("SUBTRACT", h, math_("MULTIPLY", rng(kire, 0.6, 0.72), 0.012))
+    h = math_("MULTIPLY_ADD", saki, math_("MULTIPLY", math_("SUBTRACT", 1.0, tsuchi), 0.002), h)
+    bp = node("ShaderNodeBump")
+    bp.inputs["Strength"].default_value, bp.inputs["Distance"].default_value = 1.0, 1.0
+    L.new(h, bp.inputs["Height"])
+    L.new(bp.outputs["Normal"], b.inputs["Normal"])
+    # 苔は茎と葉が重なり合っていて、なめらかな面のように空を映さない。浅い角度での映り込み（フレネル）を弱くする
+    b.inputs["Roughness"].default_value = 1.0
+    b.inputs["Specular IOR Level"].default_value = 0.15
+    b.inputs["Sheen Weight"].default_value = 0.12
+    b.inputs["Sheen Roughness"].default_value = 0.45
+    b.inputs["Sheen Tint"].default_value = (0.45, 0.65, 0.2, 1.0)
+
+
 def amaagari_niwa():
     """雨上がりの庭（段階 42）: 濡れた土と水たまり、苔の盛り上がり、沓脱石から続く飛石、軒先の雨落ちの小石"""
     rng = random.Random(42)
@@ -815,7 +929,7 @@ def yuki_niwa():
         blendrt(m, spec_shape=shape)
     if niwa_ki:      # 地面を苔にする
         koke = principled("Koke", (0.045, 0.062, 0.012), 0.9)
-        nuno(koke, 60.0, 0.010, (0.11, 0.135, 0.028), 4.0)
+        koke_jimen(koke)
         blendrt(koke, spec_shape=LEAF)
         nuno(ha, 70.0, 0.03, (0.07, 0.11, 0.035), 4.0)
         nuno(ishi, 55.0, 0.0018, (0.34, 0.335, 0.32))
@@ -887,6 +1001,21 @@ def yuki_niwa():
             mx.inputs[7].default_value = (*color, 1)
             nt.links.new(mx.outputs[2], b.inputs["Base Color"])
 
+        # 段階 60: 石は来歴（岩石・採り方・庭に据えてからの年数）から形と表面を決める（ishi.raireki・ishi.sozai_raireki）
+        NEN = 120.0
+        RAIREKI = {"chert": ("chert", "yama"), "tanba": ("kurama", "yama"), "yama": ("kurama", "yama"), "ao": ("ao", "yama"), "kawa": ("kakou", "kawa")}
+
+        def raireki_ishi(name, kind, size, seed, loc, yaw):
+            gan, tori = RAIREKI[kind]
+            key = ("r", gan, tori)
+            if key not in mats:
+                mats[key] = I.sozai_raireki(f"{gan.capitalize()}{tori.capitalize()}", gan, tori, NEN, kita=(0.0, 1.0, 0.0), seed=len(mats))
+                blendrt(mats[key], spec_shape=0)
+            v, f, at = I.raireki(gan, tori, size, seed=seed)
+            o = I.mesh(name, v, f, mats[key], loc, sharp=0, attrs=at)
+            o.rotation_euler = (0, 0, yaw)
+            return o
+
         def sozai(kind):
             if kind not in mats:
                 if kind == "chert":         # チャート: 硬く、黒みのある灰色に、鉄さびの茶のすじ
@@ -916,7 +1045,17 @@ def yuki_niwa():
         def iwa(name, x, y, rx, ry, rz, sink, k, flat=None):
             """景石を型の形にする。飛石（flat あり）は前の形のまま"""
             if flat is not None:
-                return iwa_mae(name, x, y, rx, ry, rz, sink, k, flat)
+                # 飛石・沓脱石（段階 60）: 飛石は天端の平らな御影石の川石、沓脱石は石切り場で割った鞍馬石。天端は踏まれて
+                # 地衣類が付かない。飛石は地面から 6 cm（利休）
+                gan, tori = ("kurama", "wari") if name == "Kutsunugi" else ("kakou", "kawa")
+                key = ("tobi", gan)
+                if key not in mats:
+                    mats[key] = I.sozai_raireki(f"Tobi{gan.capitalize()}", gan, tori, NEN, kita=(0.0, 1.0, 0.0), fumu=True, seed=9 + len(mats))
+                    blendrt(mats[key], spec_shape=0)
+                v, f, at = I.raireki(gan, tori, (rx, ry, 0.06 if name != "Kutsunugi" else flat - 0.01), seed=590 + k, tilt=0.0)
+                o = I.mesh(name, v, f, mats[key], (x, y, oka(x, y)), sharp=0, attrs=at)
+                o.rotation_euler = (0, 0, k * 2.3)
+                return o
             # もみじの幹（10.9, 5.9）に食い込まないよう、主石と脇石を幹から離す
             x, y = {"Iwa0": (10.3, 5.2), "Iwa1": (11.45, 6.5)}.get(name, (x, y))
             lay = (0.25, 1.0, 0.1) if (iwa_kata == "ao" and rz > 0.5) else (0.0, 0.0, 1.0)
@@ -947,9 +1086,7 @@ def yuki_niwa():
                 # 群の石は寄せて組む（龍安寺の石は、群ごとに寄り添って据えられている）。青石も板にならないよう厚くする
                 x, y = gx + 0.72 * dx, gy + 0.72 * dy
                 rz *= 1.8 if kind == "ao" else 0.8        # どれも低く据える
-                v, f = I.iwa("yama" if kind != "ao" else "ao", (rx, ry, rz), seed=570 + n)
-                o = I.mesh(f"Iwa{n}", v, f, sozai(kind), (x, y, oka(x, y) - 0.02), sharp=40.0)
-                o.rotation_euler = (0, 0, yaw)
+                o = raireki_ishi(f"Iwa{n}", kind, (rx, ry, rz), 570 + n, (x, y, oka(x, y) - 0.02), yaw)
                 ishis.append(o)
                 n += 1
     else:
@@ -1002,6 +1139,9 @@ def yuki_niwa():
             a, c = ka.lerp(kb, k / 13), ka.lerp(kb, (k + 1.02) / 13)
             saki(Vector((a.x - 0.028, a.y, oka(a.x, a.y) + z)), Vector((c.x - 0.028, c.y, oka(c.x, c.y) + z)), 0.014)
     # 刈り込み
+    # 刈ったあとに伸びた枝の長さの平均（m）と、伸びた枝先の割合。サツキは花の後（6 月）に刈り、秋まで「刈り込みの線条美」が
+    # 見られる（大池寺）ので、秋には少しだけ伸びた枝が出ているとする（値は見積もり。伸びる長さの資料は見つからず）
+    KARI_NOBI, KARI_NOBI_WARI = 0.025, 0.15
     maru = []
     for k, (x, y, r, h) in enumerate(((9.9, 6.6, 0.75, 0.72), (11.9, 7.2, 1.0, 1.0), (9.1, -1.1, 0.80, 0.75), (10.9, -1.9, 1.05, 1.0), (12.4, 3.1, 0.65, 0.55), (6.75, -2.2, 0.75, 0.85), (6.7, L + 1.3, 0.6, 0.7))):
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6, radius=1.0, location=(x, y, oka(x, y)))
@@ -1031,7 +1171,9 @@ def yuki_niwa():
         bpy.context.view_layer.update()
         for k, o in enumerate(maru):
             # 裾の下（地面から 8 cm）には葉を付けず、短い幹を何本か見せる
-            q = A.karikomi_ha(f"KarikomiHa{k}", o, satsuki, size=0.03, density=10000.0, depth=0.035, seed=57 + k, ground=o.location.z + 0.08)
+            # 段階 60: 葉は枝先ごとに輪で付き、刈ったあとに伸びた枝が面から出る。刈った面はうねる
+            q = A.karikomi_ha(f"KarikomiHa{k}", o, satsuki, size=0.03, density=10000.0, depth=0.035, seed=57 + k, ground=o.location.z + 0.08,
+                              fusa=6, nobi=KARI_NOBI, nobi_wari=KARI_NOBI_WARI, kobu=0.012, kobu_size=0.12)
             print("刈り込み", k, "葉", q["blendrt_leaves"] if q else 0)
             rk = random.Random(970 + k)
             r0 = o.dimensions.x * 0.5
@@ -1099,8 +1241,8 @@ def yuki_niwa():
     fuyu = dict(yuki_density=120.0, yuki_grain=0.2)
     if use_yuki:
         blendrt(tooku, use_yuki=True, yuki_mode=1, yuki_depth=0.06, yuki_slope=math.radians(62.0), yuki_mura=0.8, yuki_mura_size=0.35, **fuyu)
-    crowns = []
-    for i in range(3):
+    def kanmuri(i, ha_size, ha_density, ha_fusa, name):
+        """樹冠のメッシュ（大きさ 1 ほど）。ha_fusa を 1 以上にすると、葉を枝先ごとの輪で付ける（karikomi_ha）"""
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6, radius=1.0, location=(0, 0, -50))
         o = bpy.context.object
         o.data.materials.append(tooku)
@@ -1142,7 +1284,7 @@ def yuki_niwa():
             spec = importlib.util.spec_from_file_location("ha", os.path.join(here, "../addon/blendrt/ha.py"))
             A = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(A)
-            lf = A.karikomi_ha(f"KodachiHa{i}", o, tooku, size=0.26, density=60.0, depth=0.08, seed=530 + i, tilt=0.9)
+            lf = A.karikomi_ha(f"{name}Ha{i}", o, tooku, size=ha_size, density=ha_density, depth=0.08, seed=530 + i, tilt=0.9, fusa=ha_fusa)
             bm = bmesh.new()
             bm.from_mesh(o.data)
             bm.verts.ensure_lookup_table()
@@ -1152,10 +1294,14 @@ def yuki_niwa():
             bm.from_mesh(lf.data)
             bm.to_mesh(o.data)
             bm.free()
-            print("遠くの木立", i, "葉", lf["blendrt_leaves"], "三角形", len(o.data.polygons))
+            print(name, i, "葉", lf["blendrt_leaves"], "三角形", len(o.data.polygons))
             bpy.data.objects.remove(lf)
-        crowns.append(o.data)
+        me = o.data
         bpy.data.objects.remove(o)
+        return me
+
+    # 段階 60: 葉を 1 割減らす（60 → 54 枚/m²）。庭石と刈り込みの三角形が増え、桜の書院が GPU のメモリに収まらなくなったため
+    crowns = [kanmuri(i, 0.26, 54.0, 0, "Kodachi") for i in range(3)]
     aki = []
     if haru:        # 遠くの木立に、山桜と、色の淡い新芽の木を混ぜる
         for i, c in enumerate(((0.36, 0.28, 0.28), (0.30, 0.25, 0.22), (0.10, 0.12, 0.035))):

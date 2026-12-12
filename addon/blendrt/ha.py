@@ -790,11 +790,55 @@ def ajisai_kabu(name="Ajisai", height=1.2, width=1.4, kind=TEMARI, stems=16, siz
     return body
 
 
-def karikomi_ha(name, base, ha, size=0.03, density=10000.0, depth=0.03, seed=0, ground=None, collection=None, tilt=0.55):
+def _edasaki(p, nr, size, depth, rng, fusa, nobi, nobi_wari, kobu, kobu_size, seed):
+    """刈り込みの枝先（段階 60）: 刈った面の下の枝先ごとに、葉を輪のように fusa 枚集めて付ける。刈ったあとに伸びた枝は
+    面から外へ出て、先に葉の輪、途中に互い違いの葉を付ける。(葉の中心, 先の向き, 葉の面の向き) を返す"""
+    m = len(p)
+    if kobu > 0.0:                                     # 刈り込みばさみの面のうねり
+        ofs = np.array([noise.noise(Vector(q / kobu_size) + Vector((seed * 7.1, 0, 0))) for q in p])
+        p = p + nr * (kobu * ofs)[:, None]
+    p = p + nr * rng.uniform(-depth, 0.1 * depth, m)[:, None]
+    ax = nr + rng.normal(0.0, 0.3, (m, 3))
+    ax /= np.linalg.norm(ax, axis=1, keepdims=True)
+    ln = np.where(rng.random(m) < nobi_wari, rng.exponential(nobi, m), 0.0)
+    ln = np.minimum(ln, 4.0 * nobi) if nobi > 0 else ln
+    tip = p + ax * ln[:, None]
+    # 枝先の葉の輪: 枝の軸から 50〜80° 開く
+    k = fusa
+    ii = np.repeat(np.arange(m), k)
+    th = np.radians(rng.uniform(50.0, 80.0, m * k))
+    ph = (np.tile(np.arange(k), m) + rng.uniform(-0.3, 0.3, m * k)) * (2 * math.pi / k) + np.repeat(rng.uniform(0, 2 * math.pi, m), k)
+    pts, dirs, axs = [tip[ii]], [None], [ax[ii]]
+    # 伸びた枝の途中の葉（1.5 cm ごとに、互い違い）
+    js = [(i, t) for i in np.nonzero(ln > 0.02)[0] for t in np.arange(0.015, ln[i] - 0.01, 0.015)]
+    if js:
+        ji = np.array([j[0] for j in js])
+        jt = np.array([j[1] for j in js])
+        pts.append(p[ji] + ax[ji] * jt[:, None])
+        axs.append(ax[ji])
+        ii = np.concatenate((ii, ji))
+        th = np.concatenate((th, np.radians(rng.uniform(40.0, 70.0, len(ji)))))
+        ph = np.concatenate((ph, jt / 0.015 * math.pi + rng.uniform(-0.4, 0.4, len(ji))))
+    P0, A = np.concatenate(pts), np.concatenate(axs)
+    e1 = np.cross(A, np.array((0.0, 0.0, 1.0)))
+    e1 = np.where(np.linalg.norm(e1, axis=1, keepdims=True) < 1e-3, np.array((1.0, 0.0, 0.0)), e1)
+    e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
+    e2 = np.cross(A, e1)
+    tt = A * np.cos(th)[:, None] + (e1 * np.cos(ph)[:, None] + e2 * np.sin(ph)[:, None]) * np.sin(th)[:, None]
+    nl = A - tt * np.sum(A * tt, 1, keepdims=True)
+    nl /= np.maximum(np.linalg.norm(nl, axis=1, keepdims=True), 1e-9)
+    L = size * np.clip(rng.normal(1.0, 0.18, len(P0)), 0.55, 1.5)
+    return P0 + tt * (0.55 * L)[:, None], tt, nl, L
+
+
+def karikomi_ha(name, base, ha, size=0.03, density=10000.0, depth=0.03, seed=0, ground=None, collection=None, tilt=0.55,
+                fusa=0, nobi=0.0, nobi_wari=0.0, kobu=0.0, kobu_size=0.15):
     """刈り込み（段階 57）: base（丸く刈った株の、なめらかな形のメッシュのオブジェクト）の表を、小さな葉で覆ったオブジェクトを作って返す。
     サツキやツゲの刈り込みは、長さ 2〜3 cm の葉が表に何枚も重なってできている。葉は外を向き（ばらつき 30° ほど）、表から depth の厚さの中に入る。
     size: 葉の長さ（m）、density: 表 1 m² あたりの枚数、ground: これより低い所（ワールドの z）には付けない、tilt: 葉の向きのばらつき。
-    遠くの木の樹冠にも使う（葉を大きめにして、tilt を大きくすると、すき間のある、ふわっとした縁になる）"""
+    遠くの木の樹冠にも使う（葉を大きめにして、tilt を大きくすると、すき間のある、ふわっとした縁になる）。
+    fusa（段階 60）を 1 以上にすると、葉を 1 枚ずつではなく枝先ごとに fusa 枚の輪で付ける（density は葉の枚数のまま）。
+    nobi: 刈ったあとに伸びた枝の長さの平均（m）、nobi_wari: 伸びた枝先の割合、kobu: 刈った面のうねりの大きさ（m）"""
     rng = np.random.default_rng(seed)
     me = base.data
     mw = np.array(base.matrix_world)
@@ -814,7 +858,7 @@ def karikomi_ha(name, base, ha, size=0.03, density=10000.0, depth=0.03, seed=0, 
     area = 0.5 * np.linalg.norm(fn, axis=1)
     if ground is not None:
         area = np.where((a[:, 2] + b[:, 2] + c[:, 2]) / 3.0 > ground, area, 0.0)
-    n = int(area.sum() * density)
+    n = int(area.sum() * density / max(fusa, 1))
     if n == 0:
         return None
     t = rng.choice(len(tri), n, p=area / area.sum())
@@ -825,16 +869,22 @@ def karikomi_ha(name, base, ha, size=0.03, density=10000.0, depth=0.03, seed=0, 
     p = a[t] * w[:, None] + b[t] * u[:, None] + c[t] * v[:, None]
     nr = vn[tri[t, 0]] * w[:, None] + vn[tri[t, 1]] * u[:, None] + vn[tri[t, 2]] * v[:, None]
     nr /= np.linalg.norm(nr, axis=1, keepdims=True)
-    # 葉の向き: 外向きから傾け、先の向きは好きな向き
-    nl = nr + rng.normal(0.0, tilt, (n, 3))
-    nl /= np.linalg.norm(nl, axis=1, keepdims=True)
-    rot = rng.uniform(0.0, 2 * math.pi, n)
-    tt = np.stack((np.cos(rot), np.sin(rot), np.zeros(n)), 1)
-    tt -= nl * np.sum(tt * nl, 1, keepdims=True)
-    tt /= np.maximum(np.linalg.norm(tt, axis=1, keepdims=True), 1e-9)
-    ss = np.cross(tt, nl)
-    L = size * np.clip(rng.normal(1.0, 0.18, n), 0.55, 1.5)
-    p = p + nr * rng.uniform(-depth, 0.2 * depth, n)[:, None]
+    if fusa >= 1:
+        p, tt, nl, L = _edasaki(p, nr, size, depth, rng, fusa, nobi, nobi_wari, kobu, kobu_size, seed)
+        n = len(p)
+        ss = np.cross(tt, nl)
+        p = p + tt * (0.3 * L)[:, None]               # 下で引く分を戻す（葉の中心は _edasaki が決めた）
+    else:
+        # 葉の向き: 外向きから傾け、先の向きは好きな向き
+        nl = nr + rng.normal(0.0, tilt, (n, 3))
+        nl /= np.linalg.norm(nl, axis=1, keepdims=True)
+        rot = rng.uniform(0.0, 2 * math.pi, n)
+        tt = np.stack((np.cos(rot), np.sin(rot), np.zeros(n)), 1)
+        tt -= nl * np.sum(tt * nl, 1, keepdims=True)
+        tt /= np.maximum(np.linalg.norm(tt, axis=1, keepdims=True), 1e-9)
+        ss = np.cross(tt, nl)
+        L = size * np.clip(rng.normal(1.0, 0.18, n), 0.55, 1.5)
+        p = p + nr * rng.uniform(-depth, 0.2 * depth, n)[:, None]
     kinds = iroiro(SAKURA, 0, seed, 6)
     pick = rng.integers(0, len(kinds), n)
     vs, fs, uvs, off = [], [], [], 0
