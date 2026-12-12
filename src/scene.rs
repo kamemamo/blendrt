@@ -1,6 +1,7 @@
 //! .blend からレンダリング用のシーンを組み立てる。
 //!
-//! 出力はワールド座標に展開した三角形と、マテリアル・テクスチャ・ライト・カメラ・ワールド。
+//! 出力はワールド座標に展開した三角形（同じ形状を多く使い回す場面では、使い回す形状をローカル座標で 1 回だけ持ち
+//! インスタンスで置く。段階 59）と、マテリアル・テクスチャ・ライト・カメラ・ワールド。
 //! Blender の「評価済み」データではなく保存されているメッシュを読み、
 //! 主なモディファイア（scene/modifiers.rs）は自前でかける。
 
@@ -1559,6 +1560,11 @@ impl Scene {
         true
     }
 
+    /// 持っている形状の三角形の数（使い回す形状は 1 回だけ数える）
+    pub fn mesh_tri_count(&self) -> usize {
+        self.meshes.iter().filter_map(|m| m.geo.as_ref()).map(|g| g.tri_count()).sum()
+    }
+
     /// 置かれている三角形の数（形状を使い回すものは数えない）
     pub fn tri_count(&self) -> usize {
         self.instances
@@ -2076,32 +2082,35 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     });
 
     // --- メッシュ・ライト ---
+    // 段階 59: 同じ形状を使い回すオブジェクト（リンク複製・コレクションインスタンス）は、使い回しで三角形が大きく増える
+    // ときだけ、形状をローカル座標で 1 回だけ持ち、GPU のインスタンスで置く。それ以外はワールド座標の 1 つの形状に展開する
+    let share = plan_sharing(&mut ld, &instances);
+    let mut shared: Vec<Option<Geometry>> = (0..share.count).map(|_| None).collect();
+    let mut placed: Vec<SceneInstance> = Vec::new();
+    let mut placed_names: Vec<String> = Vec::new();
     let mut geo = Geometry::default();
     let mut objects = Vec::new();
     let mut lights = Vec::new();
     let mut object_count = 0;
     let mut obj_names: Vec<String> = Vec::new();
-    for (ob, m) in &instances {
+    for (i, (ob, m)) in instances.iter().enumerate() {
         let ty = ob.i32_or("type", -1);
         match ty {
             OB_MESH => {
                 object_count += 1;
+                let p = object_props(ob);
+                if let Some(g) = share.of[i] {
+                    if let Some(slots) = add_shared_instance(&mut ld, ob, &mut shared[g]) {
+                        let (random, pass_index, color, terminator) = p;
+                        placed.push(SceneInstance { mesh: 1 + g, matrix: *m, materials: slots, random, pass_index, link: ObjLink::default(), color, terminator });
+                        placed_names.push(ob.id_name());
+                    }
+                    continue;
+                }
                 let oi = objects.len() as u32;
                 if let Some((tex_loc, tex_size, has_uv)) = add_mesh_object(&mut ld, ob, m, &mut geo, oi) {
-                    objects.push(ObjectInfo {
-                        matrix: *m,
-                        tex_loc,
-                        tex_size,
-                        random: object_random_id(&ob.id_name()),
-                        pass_index: ob.i32_or("index", 0).max(0) as u32,
-                        has_uv,
-                        link: ObjLink::default(),
-                        color: ob.f32s::<4>("col").or_else(|| ob.f32s::<4>("color")).unwrap_or([1.0; 4]),
-                        terminator: [
-                            ob.f32_or("shadow_terminator_geometry_offset", TERMINATOR_DEFAULT[0]),
-                            ob.f32_or("shadow_terminator_shading_offset", TERMINATOR_DEFAULT[1]),
-                        ],
-                    });
+                    let (random, pass_index, color, terminator) = p;
+                    objects.push(ObjectInfo { matrix: *m, tex_loc, tex_size, random, pass_index, has_uv, link: ObjLink::default(), color, terminator });
                     obj_names.push(ob.id_name());
                 }
             }
@@ -2132,9 +2141,14 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         }
     }
     if !defs.is_empty() {
-        let names: Vec<&str> = obj_names.iter().map(|s| s.as_str()).collect();
+        let names: Vec<&str> = obj_names.iter().chain(&placed_names).map(|s| s.as_str()).collect();
         let t = resolve_links(&defs, &names, &mut ld.warnings);
         for (o, n) in objects.iter_mut().zip(&obj_names) {
+            if let Some(l) = t.get(n) {
+                o.link = *l;
+            }
+        }
+        for (o, n) in placed.iter_mut().zip(&placed_names) {
             if let Some(l) = t.get(n) {
                 o.link = *l;
             }
@@ -2153,15 +2167,21 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None },
     };
 
-    if geo.tri_count() == 0 {
+    let shared: Vec<Geometry> = shared.into_iter().map(Option::unwrap_or_default).collect();
+    if geo.tri_count() == 0 && placed.iter().all(|p| shared[p.mesh - 1].tri_count() == 0) {
         bail!("レンダリングできる三角形がありません");
     }
 
-    // CLI はワールド座標に展開した 1 つの形状をそのまま置く（スロット番号 = マテリアル番号）
+    // CLI はワールド座標に展開した形状を単位行列で置き（スロット番号 = マテリアル番号）、その後に使い回す形状の
+    // インスタンスを置く。識別子は 0（レンダラーが裏で合わせ直さないように）
     let nmat = ld.materials.len().max(1) as u32;
+    let mut meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
+    meshes.extend(shared.into_iter().map(|g| SceneMesh { key: 0, geo: Some(g) }));
+    let mut scene_instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
+    scene_instances.extend(placed);
     Ok(Scene {
-        meshes: vec![SceneMesh { key: 0, geo: Some(geo) }],
-        instances: vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }],
+        meshes,
+        instances: scene_instances,
         objects,
         keep_textures: false,
         materials: ld.materials,
@@ -2915,15 +2935,7 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
         return None;
     }
     let slots = object_slots(ld, ob, &me);
-    // マテリアルの Attribute / Color Attribute ノードが読む属性
-    let mut wanted: Vec<String> = Vec::new();
-    for &si in &slots {
-        for n in &ld.materials[si as usize].attrs {
-            if !wanted.contains(n) {
-                wanted.push(n.clone());
-            }
-        }
-    }
+    let wanted = wanted_attrs(ld, &slots);
     let pm = evaluated_mesh(ld, ob, &wanted, 0)?;
     if pm.nf() == 0 {
         return None;
@@ -2944,6 +2956,139 @@ fn add_mesh_object<'a>(ld: &mut Loader<'a>, ob: &View<'a>, m: &M4, geo: &mut Geo
     // テクスチャ空間（モディファイアをかける前のメッシュのもの。Blender の評価後のメッシュと同じ）
     let (loc, size) = pm.texspace.unwrap_or_else(|| texspace_of(pm.pos.iter().copied()));
     Some((loc, size, pm.uv.is_some()))
+}
+
+/// マテリアルの Attribute / Color Attribute ノードが読む属性
+fn wanted_attrs(ld: &Loader, slots: &[u32]) -> Vec<String> {
+    let mut wanted: Vec<String> = Vec::new();
+    for &si in slots {
+        for n in &ld.materials[si as usize].attrs {
+            if !wanted.contains(n) {
+                wanted.push(n.clone());
+            }
+        }
+    }
+    wanted
+}
+
+/// オブジェクトごとの値（Object Info の Random、パスインデックス、色、Shadow Terminator）
+fn object_props(ob: &View) -> (u32, u32, [f32; 4], [f32; 2]) {
+    (
+        object_random_id(&ob.id_name()),
+        ob.i32_or("index", 0).max(0) as u32,
+        ob.f32s::<4>("col").or_else(|| ob.f32s::<4>("color")).unwrap_or([1.0; 4]),
+        [ob.f32_or("shadow_terminator_geometry_offset", TERMINATOR_DEFAULT[0]), ob.f32_or("shadow_terminator_shading_offset", TERMINATOR_DEFAULT[1])],
+    )
+}
+
+/// 形を動かすマテリアル（変位・窯）か。形を動かす形状は、置いた所のオブジェクトで動かすので使い回さない
+fn deforms(m: &Material) -> bool {
+    let kama = |m: &Material| m.yu.is_some_and(|y| y.kama.is_some());
+    m.disp.is_some() || kama(m) || m.leaves.iter().any(|l| kama(&l.m))
+}
+
+/// 三角形に分けたときの数（n 角形は n - 2 個）
+fn tri_estimate(pm: &mesh::PolyMesh) -> usize {
+    (0..pm.nf()).map(|f| pm.face(f).len().saturating_sub(2)).sum()
+}
+
+/// 同じ形状になるオブジェクトの印（段階 59）。モディファイアが無ければメッシュのデータ、あればオブジェクト
+/// （コレクションインスタンスで同じオブジェクトが何度も置かれるとき）と、読む属性で決まる
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ShareKey {
+    Mesh(usize, Vec<String>),
+    Object(usize, Vec<String>),
+}
+
+/// 形状の使い回し方（段階 59）
+struct SharePlan {
+    /// オブジェクト（load の instances と同じ並び）ごとの、使い回す形状の番号。None はワールド座標に展開する
+    of: Vec<Option<usize>>,
+    /// 使い回す形状の数
+    count: usize,
+}
+
+/// 使い回す形状を決める（段階 59）。使い回しで増える三角形が少ないとき（置いた三角形が 400 万以下か、
+/// 使い回しを除いた数の 1.25 倍以下。Scene::flatten と同じ）は、すべて展開する（BLAS を直接たどれて 2 割ほど速い）。
+/// マテリアルは今までと同じ順に読む（オブジェクトの順に object_slots を呼ぶ）
+fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> SharePlan {
+    const SMALL: usize = 4_000_000;
+    struct Group {
+        tris: usize,
+        uses: usize,
+        /// 使い回せる（適応的な細分化やブーリアンで決まるマテリアルが無い）
+        ok: bool,
+    }
+    let mut keys: HashMap<ShareKey, usize> = HashMap::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut of: Vec<Option<usize>> = vec![None; instances.len()];
+    let mut solo = 0usize;
+    for (i, (ob, _)) in instances.iter().enumerate() {
+        if ob.i32_or("type", -1) != OB_MESH {
+            continue;
+        }
+        let Some(me) = ob.deref("data") else { continue };
+        if me.type_name() != "Mesh" {
+            continue;
+        }
+        let slots = object_slots(ld, ob, &me);
+        let wanted = wanted_attrs(ld, &slots);
+        let deform = slots.iter().any(|&s| deforms(&ld.materials[s as usize]));
+        let key = if modifiers::has_render(ob) { ShareKey::Object(ob.off, wanted.clone()) } else { ShareKey::Mesh(me.off, wanted.clone()) };
+        let gi = match keys.get(&key) {
+            Some(&g) => g,
+            None => {
+                let (tris, ok) = match evaluated_mesh(ld, ob, &wanted, 0) {
+                    Some(pm) => (tri_estimate(&pm), pm.adaptive.is_none() && pm.slots.is_none() && pm.nf() > 0),
+                    None => (0, false),
+                };
+                groups.push(Group { tris, uses: 0, ok });
+                keys.insert(key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        if deform || !groups[gi].ok {
+            solo += groups[gi].tris;
+        } else {
+            groups[gi].uses += 1;
+            of[i] = Some(gi);
+        }
+    }
+    let unique = solo + groups.iter().filter(|g| g.uses > 0).map(|g| g.tris).sum::<usize>();
+    let placed = solo + groups.iter().map(|g| g.uses * g.tris).sum::<usize>();
+    if placed <= SMALL || placed * 4 <= unique * 5 {
+        return SharePlan { of: vec![None; instances.len()], count: 0 };
+    }
+    // 2 回以上使う形状だけをインスタンスにする（1 回だけの物は展開した形状に入れる）
+    let mut index: Vec<Option<usize>> = vec![None; groups.len()];
+    let mut count = 0;
+    for (g, gr) in groups.iter().enumerate() {
+        if gr.uses >= 2 {
+            index[g] = Some(count);
+            count += 1;
+        }
+    }
+    SharePlan { of: of.into_iter().map(|g| g.and_then(|g| index[g])).collect(), count }
+}
+
+/// 使い回す形状のオブジェクトを 1 つ置く（段階 59）。形状がまだ無ければ、このオブジェクトのメッシュから
+/// ローカル座標で作る（tri_material はスロット番号）。置けたらスロットごとのマテリアル番号を返す
+fn add_shared_instance<'a>(ld: &mut Loader<'a>, ob: &View<'a>, shared: &mut Option<Geometry>) -> Option<Vec<u32>> {
+    let me = ob.deref("data")?;
+    let slots = object_slots(ld, ob, &me);
+    if shared.is_none() {
+        let wanted = wanted_attrs(ld, &slots);
+        let pm = evaluated_mesh(ld, ob, &wanted, 0)?;
+        let nslot = pm.face_mat.iter().copied().max().unwrap_or(0) + 1;
+        let ids: Vec<u32> = (0..nslot).collect();
+        let mut g = Geometry::default();
+        pm.emit(&mut g, &identity(), &ids, 0);
+        g.tri_object.clear();
+        g.has_uv = pm.uv.is_some();
+        g.texspace = Some(pm.texspace.unwrap_or_else(|| texspace_of(pm.pos.iter().copied())));
+        *shared = Some(g);
+    }
+    Some(slots)
 }
 
 /// geo の start 以降の三角形に MikkTSpace のタンジェントを付ける（角ごと。Cycles と同じく

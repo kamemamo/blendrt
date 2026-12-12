@@ -261,6 +261,16 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
         sc.lights.len(),
         load_s
     );
+    if sc.instances.len() > 1 {
+        let own = sc.meshes[0].geo.as_ref().map_or(0, |g| g.tri_count());
+        println!(
+            "インスタンス: {} 個（使い回す形状 {} 個、{} 三角形）。持つ三角形は展開した分と合わせて {}",
+            sc.instances.len() - 1,
+            sc.meshes.len() - 1,
+            sc.mesh_tri_count() - own,
+            sc.mesh_tri_count()
+        );
+    }
     println!(
         "出力: {}x{}, {} spp, 表示変換 {}{}",
         s.width,
@@ -303,7 +313,7 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let mut r = metal::Renderer::new(sc)?;
     r.prepare()?;
     let t_build = t0.elapsed();
-    println!("GPU: {}（準備 {:.2} 秒）", r.device_name(), t_build.as_secs_f64());
+    println!("GPU: {}（準備 {:.2} 秒、メモリ {:.2} GB）", r.device_name(), t_build.as_secs_f64(), r.gpu_bytes() as f64 / 1e9);
 
     let t1 = Instant::now();
     let out = r.render(sc.settings.samples, |done, total| {

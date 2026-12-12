@@ -1264,6 +1264,11 @@ impl Renderer {
         self.current_pipeline().map(|_| ())
     }
 
+    /// いま GPU に確保しているメモリ（バイト。加速構造・形状・テクスチャ・画像のバッファなど）
+    pub fn gpu_bytes(&self) -> usize {
+        self.device.currentAllocatedSize()
+    }
+
     /// 置かれている三角形の数
     pub fn triangle_count(&self) -> usize {
         self.triangles

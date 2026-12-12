@@ -21,6 +21,11 @@ const MOD_NODES: i32 = 57;
 /// eModifierMode_Render
 const MODE_RENDER: i32 = 1 << 1;
 
+/// 描画で効くモディファイアがあるか（段階 59: 無ければ、同じメッシュのオブジェクトと形状を使い回せる）
+pub fn has_render(ob: &View) -> bool {
+    ob.listbase("modifiers").into_iter().any(|md| md.sub("modifier").unwrap_or(md).i32_or("mode", 0) & MODE_RENDER != 0)
+}
+
 /// オブジェクトのモディファイアを順にかける。読めないものは警告して飛ばす
 pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, pm: &mut PolyMesh, wanted: &[String], depth: u32) {
     let name = ob.id_name();
