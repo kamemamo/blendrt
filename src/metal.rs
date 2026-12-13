@@ -1527,7 +1527,7 @@ impl Renderer {
         // ボリューム（段階 8）。影の光線はボリュームの境界やボリュームの中を通るので、アルファと同じ遅い経路にする
         let obj_volumes = sc.materials.iter().any(|m| m.volume.is_some());
         let world_volume = w.volume.is_some();
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32];
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1];
         match &w.volume {
             Some(v) => {
                 u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.99, 0.99)];

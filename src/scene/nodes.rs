@@ -80,6 +80,8 @@ pub const OPD_CONST: u32 = 1 << 31;
 pub const OPD_NONE: u32 = u32::MAX;
 const CH_SHIFT: u32 = 28;
 const IDX_MASK: u32 = (1 << 28) - 1;
+/// 命令の語 0 の最上位ビット: バンプのためだけの命令（段階 70。拡散で跳ね返った後の点では飛ばす）
+pub const INST_BUMP_ONLY: u32 = 1 << 31;
 
 /// プログラムが使う機能（GPU 側で準備が要るもの）
 pub const PROG_BUMP: u32 = 1;
@@ -223,6 +225,29 @@ impl Builder {
             }
         }
         let insts: Vec<&PInst> = self.insts.iter().zip(&keep).filter(|(_, k)| **k).map(|(i, _)| i).collect();
+        // 段階 70: バンプのためだけの命令（高さの 3 点と、Bump の強さ・距離）に印を付ける。拡散で跳ね返った後の点では
+        // バンプを省き、印の付いた命令を飛ばす。Bump の命令が読む引数を、入力の法線（7 番目）だけとして読まれる値をたどり直す
+        let mut need2 = vec![false; self.nval as usize];
+        for &o in outputs {
+            if is_val(o) {
+                need2[idx(o)] = true;
+            }
+        }
+        let mut bump_only = vec![false; insts.len()];
+        for (i, ins) in insts.iter().enumerate().rev() {
+            if !ins.dst.iter().any(|&d| d != OPD_NONE && need2[d as usize]) {
+                bump_only[i] = true;
+                continue;
+            }
+            let is_bump = ins.op & 0xff == OP_BUMP;
+            for (k, a) in ins.args.iter().enumerate() {
+                if let Arg::O(o) = *a {
+                    if is_val(o) && (!is_bump || k == 6) {
+                        need2[idx(o)] = true;
+                    }
+                }
+            }
+        }
         // 最後に読まれる命令（None = 読まれない、usize::MAX = 最後まで残す）
         let mut last: Vec<Option<usize>> = vec![None; self.nval as usize];
         for (i, ins) in insts.iter().enumerate() {
@@ -246,7 +271,8 @@ impl Builder {
         let mut code = Vec::with_capacity(insts.len());
         for (i, ins) in insts.iter().enumerate() {
             let mut w = [OPD_NONE; INST_WORDS];
-            w[0] = ins.op;
+            debug_assert!(ins.op & INST_BUMP_ONLY == 0);
+            w[0] = ins.op | if bump_only[i] { INST_BUMP_ONLY } else { 0 };
             for (k, a) in ins.args.iter().enumerate() {
                 w[3 + k] = match *a {
                     Arg::O(o) => remap(o, &phys),

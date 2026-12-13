@@ -188,6 +188,12 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         name="学習した向きの割合", description="拡散の面で、次の向きを覚えた分布から選ぶ確率。残りは素材の反射のしかたから選ぶ",
         default=0.75, min=0.05, max=0.9, subtype="FACTOR")
 
+    # ---- 拡散の後のバンプ（段階 70） ----
+    bump_all: BoolProperty(
+        name="拡散の後もバンプ", description="拡散で跳ね返った後に当たった点でも、バンプ（細かな凹凸の向き）を計算する。"
+        "切ると、その点ではバンプを省いて速く描く（ぼけた光では凹凸の向きはほとんど見えない）。カメラから直接見える所と、鏡に映る所はいつも計算する",
+        default=False)
+
 
 def post_settings(scene):
     """描いた後にかける効果（Renderer.set_post の引数）"""
@@ -1894,6 +1900,7 @@ class RENDER_PT_blendrt_light_paths(BlendrtPanel, bpy.types.Panel):
 
         col = layout.column()
         col.prop(cycles, "volume_step_rate", text="ボリュームの刻み")
+        col.prop(context.scene.blendrt, "bump_all")
 
         col = layout.column(align=True)
         col.prop(cycles, "sample_clamp_direct", text="クランプ 直接光")

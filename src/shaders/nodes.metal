@@ -1211,9 +1211,13 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
     device const uint* code = S.prog_code + prog.x * 16u;
     device const float4* K = S.prog_consts + prog.z;
     device const GObject& O = S.objects[C.obj];
+    // 段階 70: 拡散で 1 回でも跳ね返った後の点では、バンプを省く（細かな凹凸の向きは、ぼけた光ではほとんど見えない）。
+    // バンプのためだけの命令（語 0 の最上位ビット）を飛ばし、Bump は入力の法線を返す。U.misc.w の bit1 で毎回計算する
+    bool nobump = C.depth.y > 0u && (U.misc.w & 2u) == 0u;
     for (uint pc = 0; pc < prog.y; pc++) {
         device const uint* w = code + pc * 16u;
-        uint op = w[0] & 0xffu, mode = w[0] >> 8;
+        if (nobump && (w[0] & 0x80000000u) != 0u) continue;
+        uint op = w[0] & 0xffu, mode = (w[0] >> 8) & 0x7fffffu;
         uint d0 = min(w[1], MAX_REGS - 1u);
         #define A(k) nd_fetch(R, K, w[3 + (k)])
         #define AF(k) A(k).x
@@ -1517,6 +1521,7 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
                 break;
             }
             case OP_BUMP: {
+                if (nobump) { r = float4(AV(6), 0.0f); break; }
                 float strength = max(AF(0), 0.0f), scale = AF(1), fw = AF(2);
                 float hc = AF(3), hx = AF(4), hy = AF(5);
                 float3 n = AV(6);

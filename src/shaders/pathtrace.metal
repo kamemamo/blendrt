@@ -3207,7 +3207,8 @@ inline Surf eval_surface_base(constant Scene& s, constant Uniforms& U, thread Hi
     if (hp) {
         // バンプのフィルタ幅（高さを求める前にずらす量が要る）
         float fw = 0.0f;
-        if ((m.prog.w & PROG_BUMP) != 0u) {
+        // 段階 70: 拡散の後でバンプを省く点では、ずらす量も要らない（run_prog と同じ条件）
+        if ((m.prog.w & PROG_BUMP) != 0u && !(pi.depth.y > 0u && (U.misc.w & 2u) == 0u)) {
             fw = 0.1f;
             device const uint* code = s.prog_code + m.prog.x * 16u;
             for (uint pc = 0; pc < m.prog.y; pc++) {

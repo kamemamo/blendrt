@@ -450,6 +450,7 @@ def light_fx_settings(scene):
         guide=guide_setting(b),   # 光の来る向きの学習（段階 43）
         time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋・炎のゆらぎ
         frame_len=scene.render.fps_base / scene.render.fps,
+        bump_all=b.bump_all,   # 拡散の後でもバンプを計算する（段階 70）
     )
 
 
