@@ -64,6 +64,7 @@ FEATURE(FC_ORI, 34)    // 織物（段階 49）
 FEATURE(FC_YUTEKI, 35) // 油滴と曜変の斑点（段階 51）
 FEATURE(FC_YUKI, 36)   // 雪（段階 53）
 FEATURE(FC_HA, 37)   // 葉（段階 54）
+FEATURE(FC_KEMURI, 38) // 煙（段階 66）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -291,6 +292,8 @@ struct Scene {
     device const float4*        maki_blob;  // 薪の火（段階 63）の塊: 4 つずつ（maki_line の説明）
     device const float4*        maki_chunk; // MAKI_CHUNK 個ずつの塊に 3 つ: 囲む球（中心, 半径）, まとめたガウスの中心, （明るさの和, 1/σ², 正規化の係数）
     device const float*         maki_cdf;   // 塊を選ぶ確率の累積（ライトごとに 0〜1）
+    device const float4*        smoke_puff; // 煙（段階 66）の塊: 2 つずつ（中心, σ / 550 nm の光を弱める断面積 m², 0, 0, 0）
+    device const float4*        smoke_chunk;// [0].x 球の数（uint のビット）/ [1] 全体を囲む球 / [2..] 32 個ずつを囲む球（中心, 半径）
 };
 
 // ---------------------------------------------------------------------------
@@ -4852,6 +4855,98 @@ inline float fog_tr(constant Uniforms& U, float3 o, float3 d, float tmax) {
     return exp(-U.fog.x * (sp.y - sp.x));
 }
 
+// 煙（段階 66、maki.rs の smoke）: 丸いガウスの塊の和の媒質。消散係数は Σ e G(x)（G は正規化したガウス）で、光線に沿った
+// 積分は式で解ける（誤差関数）。光は灰色（波長によらない）で、散乱の割合と位相関数の g は一定
+constant uint SMOKE_CHUNK = 32u;
+constant float SMOKE_ALBEDO = 0.6f;   // maki.rs の SMOKE_ALBEDO
+constant float SMOKE_G = 0.6f;        // maki.rs の SMOKE_G
+inline float smoke_erf(float x) {
+    float a = abs(x), t = 1.0f / (1.0f + 0.3275911f * a);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);
+    return x < 0.0f ? -y : y;
+}
+inline float smoke_phi(float x) { return 0.5f + 0.5f * smoke_erf(x * 0.70710678f); }
+// 誤差関数の逆（Giles 2010 の単精度の近似）
+inline float smoke_erfinv(float x) {
+    float w = -log(max((1.0f - x) * (1.0f + x), 1e-30f)), p;
+    if (w < 5.0f) {
+        w -= 2.5f;
+        p = 2.81022636e-08f; p = 3.43273939e-07f + p * w; p = -3.5233877e-06f + p * w; p = -4.39150654e-06f + p * w;
+        p = 0.00021858087f + p * w; p = -0.00125372503f + p * w; p = -0.00417768164f + p * w; p = 0.246640727f + p * w;
+        p = 1.50140941f + p * w;
+    } else {
+        w = sqrt(w) - 3.0f;
+        p = -0.000200214257f; p = 0.000100950558f + p * w; p = 0.00134934322f + p * w; p = -0.00367342844f + p * w;
+        p = 0.00573950773f + p * w; p = -0.0076224613f + p * w; p = 0.00943887047f + p * w; p = 1.00167406f + p * w;
+        p = 2.83297682f + p * w;
+    }
+    return p * x;
+}
+// 球（中心, 半径）と、光線の区間 t0〜t1 が重なるか
+inline bool smoke_sphere(float4 c, float3 o, float3 d, float t0, float t1) {
+    float3 q = c.xyz - o;
+    float tq = dot(q, d);
+    float3 P = q - tq * d;
+    return dot(P, P) <= c.w * c.w && tq + c.w >= t0 && tq - c.w <= t1;
+}
+// 塊 i が光線の区間 t0〜t1 に与える光学的厚さ。tp・s は、塊の中心に一番近い光線上の点と σ（選んだ点を戻すのに使う）
+inline float smoke_one(constant Scene& S, uint i, float3 o, float3 d, float t0, float t1, thread float& tp, thread float& s) {
+    float4 a = S.smoke_puff[2u * i];
+    float e = S.smoke_puff[2u * i + 1u].x;
+    if (e <= 0.0f) return 0.0f;
+    // 原点を、中心に一番近い光線上の点へずらしてから求める（遠くからでも桁が落ちない）
+    float3 D = o - a.xyz;
+    tp = -dot(D, d);
+    float3 P = D + tp * d;
+    s = a.w;
+    float is2 = 1.0f / (s * s), q = dot(P, P) * is2;
+    if (q > 16.0f) return 0.0f;
+    return e * 0.15915494f * is2 * exp(-0.5f * q) * (smoke_phi((t1 - tp) / s) - smoke_phi((t0 - tp) / s));
+}
+// 光線の区間 t0〜t1 の光学的厚さ
+inline float smoke_tau(constant Scene& S, float3 o, float3 d, float t0, float t1) {
+    uint nc = as_type<uint>(S.smoke_chunk[0].x);
+    if (nc == 0u || !(t1 > t0) || !smoke_sphere(S.smoke_chunk[1], o, d, t0, t1)) return 0.0f;
+    float tau = 0.0f;
+    for (uint ci = 0; ci < nc; ci++) {
+        if (!smoke_sphere(S.smoke_chunk[2u + ci], o, d, t0, t1)) continue;
+        for (uint j = 0; j < SMOKE_CHUNK; j++) {
+            float tp, s;
+            tau += smoke_one(S, ci * SMOKE_CHUNK + j, o, d, t0, t1, tp, s);
+        }
+    }
+    return tau;
+}
+// 区間の中の点を、消散係数に比例して選ぶ（塊を区間の光学的厚さの割合で 1 つの乱数で選び、その塊の光線に沿った正規分布から
+// 区間で切り詰めて選ぶ）。選んだ点の pdf は 消散係数 / 区間の光学的厚さ。返すのは区間の光学的厚さ（0 なら選んでいない）
+inline float smoke_pick(constant Scene& S, float3 o, float3 d, float t0, float t1, float2 u, thread float& t) {
+    uint nc = as_type<uint>(S.smoke_chunk[0].x);
+    if (nc == 0u || !(t1 > t0) || !smoke_sphere(S.smoke_chunk[1], o, d, t0, t1)) return 0.0f;
+    float W = 0.0f, r = u.x, ctp = 0.0f, cs = 1.0f;
+    for (uint ci = 0; ci < nc; ci++) {
+        if (!smoke_sphere(S.smoke_chunk[2u + ci], o, d, t0, t1)) continue;
+        for (uint j = 0; j < SMOKE_CHUNK; j++) {
+            float tp, s;
+            float w = smoke_one(S, ci * SMOKE_CHUNK + j, o, d, t0, t1, tp, s);
+            if (!(w > 0.0f)) continue;
+            W += w;
+            float p = w / W;
+            if (r < p) {
+                r /= p;
+                ctp = tp;
+                cs = s;
+            } else {
+                r = (r - p) / (1.0f - p);
+            }
+        }
+    }
+    if (!(W > 0.0f)) return 0.0f;
+    float a = smoke_phi((t0 - ctp) / cs), b = smoke_phi((t1 - ctp) / cs);
+    float v = clamp(a + u.y * (b - a), 1e-7f, 1.0f - 1e-7f);
+    t = clamp(ctp + cs * 1.41421356f * smoke_erfinv(2.0f * v - 1.0f), t0, t1);
+    return W;
+}
+
 // Henyey-Greenstein の位相関数で次の向きを選ぶ（rd は今の進む向き。g > 0 ならそのまま前へ進みやすい）
 inline float3 sample_hg(float3 rd, float g, float2 u) {
     float c;
@@ -5642,6 +5737,7 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      uint2 tgt = uint2(0xffffffffu)) {
     float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
     if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o.p, d, tmax);
+    if (FC_KEMURI && max3(v) > 0.0f) v *= exp(-smoke_tau(s, o.p, d, 0.0f, tmax));
     return v;
 }
 
@@ -5868,7 +5964,9 @@ inline float maki_pdf(constant Scene& S, GLight L, float3 o, float3 d) {
         float sA = sqrt(gk.y), m = -dd;
         float g = gk.x * gk.z * exp(-0.5f * qm) * 2.5066283f / sA;
         float z = m * sA;
-        p += g * ((m * m + 1.0f / gk.y) * maki_phi(z) + (m / sA) * 0.39894228f * exp(-0.5f * z * z));
+        // (m² + σ²)Φ(z) + mσφ(z) は負にならないが、塊が光線の後ろの遠く（z ≪ 0）では float の引き算で小さな負になることがある
+        // （段階 66 で直した。煙の散乱の見積もりが負の確率で割り、−10¹⁵ ほどの値が出た）
+        p += g * max((m * m + 1.0f / gk.y) * maki_phi(z) + (m / sA) * 0.39894228f * exp(-0.5f * z * z), 0.0f);
     }
     return p;
 }
@@ -5992,7 +6090,9 @@ inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2
         ls.wi = dv / ls.dist;
         ls.pdf = maki_pdf(S, L, x, ls.wi);
         device const float4* B = S.maki_blob + 4u * bi;
-        ls.Li = flame_intensity(L) / d2;
+        // 光度 / 距離² は、選んだ点のすぐ近く（煙の中や、炎の中の薪）で値が跳ねる。本当の光の場は塊のガウスに広がった発光で、
+        // 塊の中でも有限なので、距離² に塊の太さ² を足す（段階 66。塊から太さより離れた所ではほとんど変わらない）
+        ls.Li = flame_intensity(L) / (d2 + 1.0f / B[2].x);
         if (FC_SPEC) {
             ls.bb = uint2(as_type<uint>(B[2].z), as_type<uint>(-B[2].w));
         } else {
@@ -6675,10 +6775,12 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
 }
 
 // 霧・ボリュームの中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数（異方性 g）を掛けたもの。
-// vs は p のある媒質（影レイがボリュームを抜ける透過率に使う）
+// vs は p のある媒質（影レイがボリュームを抜ける透過率に使う）。スペクトルで描くとき（wl_on）は、面の光源サンプリングと同じく
+// 光源の色温度・煤の光（wl_light）、環境（wl_env）、発光面（emit_tri_wl）を 3 つの波長の値にする（段階 66 で直した。
+// それまでは光源の色を掛けておらず、黒体の光源の光が D65 の白になっていた）
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Uniforms& U, Accel accel, float3 p, float3 rd,
-                               thread Sampler& sp, PathInfo pi, float g, thread const VolStack& vs, LgOut lg) {
+                               thread Sampler& sp, PathInfo pi, float g, thread const VolStack& vs, LgOut lg, bool wl_on, Wl wl) {
     float3 c = 0.0f;
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
@@ -6694,10 +6796,11 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         LightSample ls;
         float2 ulg = sp.next();
         if (!sample_light(S, Lt, p, float3(0.0f), ulg, ls)) continue;
+        ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
         if (max3(vis) <= 0.0f) continue;
         float ph = hg_phase(dot(rd, ls.wi), g);
-        float3 cl = ph * ls.Li * vis / ((ls.pdf == 0.0f ? 1.0f : ls.pdf) * n_light_inv);
+        float3 cl = ph * ls.Li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * n_light_inv);
         c += cl;
         if (FC_LG && lg.n > 0u) lg.add_s(Lt.ext.y, cl);
     }
@@ -6713,7 +6816,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             float ph = hg_phase(dot(rd, wi), g);
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
             if (max3(vis) > 0.0f) {
-                float3 ce = ph * env_eval(S, U, wi) * vis * power_heuristic(pe, ph) / pe;
+                float3 ce = ph * wl_env(S, U, wl_on, wl, wi) * vis * power_heuristic(pe, ph) / pe;
                 c += ce;
                 if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
             }
@@ -6723,7 +6826,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float pp = hg_phase(dot(rd, wp), g);
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wp, INFINITY, vs);
         if (max3(vis) > 0.0f) {
-            float3 ce = env_eval(S, U, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
+            float3 ce = wl_env(S, U, wl_on, wl, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
             c += ce;
             if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
         }
@@ -6736,7 +6839,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         if (lt_pick<Inst>(S, p, float3(0.0f), true, 64u, us, ul, ep)) {
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ep.wi, ep.dist, vs, ep.sm, ep.tgt);
             if (max3(vis) > 0.0f) {
-                float3 le = ep.tri ? emit_tri_le<Inst>(S, U, ep.ts, pi) : ep.Le;
+                float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
                 float3 ce = hg_phase(dot(rd, ep.wi), g) * le * vis / ep.pdf;
                 c += ce;
                 if (FC_LG && lg.n > 0u) lg.add_s(ep.lg, ce);
@@ -6754,7 +6857,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 uint eo = obj_of(S, ts.inst, ts.tri);
                 float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ts.wi, ts.dist, vs, S.objects[eo].mask.zw, uint2(ts.inst, ts.tri));
                 if (max3(vis) > 0.0f) {
-                    float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_le<Inst>(S, U, ts, pi) * vis / pl;
+                    float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl) * vis / pl;
                     c += ce;
                     if (FC_LG && lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
                 }
@@ -8022,6 +8125,7 @@ inline void render_impl(
                 float tf = clamp(dot(Lt.pos.xyz - ro, rd), 0.0f, best);
                 if (FC_FOG && U.fog.x > 0.0f) c *= fog_tr(U, ro, rd, tf);
                 if (FC_VOL && (U.vol_wa.w > 0.0f || vs.n > 0u)) c *= vol_tr(S, U, vs, ro, rd, tf, 0.5f);
+                if (FC_KEMURI) c *= exp(-smoke_tau(S, ro, rd, seg0, tf));
                 c = clamp_wl(c, limit_hit, wl_on, wl);
                 L += c;
                 if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, c));
@@ -8072,7 +8176,7 @@ inline void render_impl(
                 LgOut lgm = lgo;
                 lgm.scale = thr * vm.f.c.s * vm.f.T / vm.f_pdf;
                 lgm.limit = limit;
-                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm);
+                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm, wl_on, wl);
                 L += clamp_wl(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit, wl_on, wl);
             }
             if (analog) {
@@ -8142,7 +8246,7 @@ inline void render_impl(
                 LgOut lgm = lgo;
                 lgm.scale = thr * (1.0f - T) * U.fog_color.xyz;
                 lgm.limit = limit;
-                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi, U.fog.z, vs, lgm);
+                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi, U.fog.z, vs, lgm, wl_on, wl);
                 L += clamp_wl(thr * (1.0f - T) * U.fog_color.xyz * ins, limit, wl_on, wl);
                 if (uf2.y < 1.0f - T) {
                     // 区間の中で散乱した（切り詰めた指数分布の点）
@@ -8174,6 +8278,30 @@ inline void render_impl(
                     rd = wi;
                     continue;
                 }
+            }
+        }
+
+        // 煙（段階 66）: 区間の中で消散係数に比例して選んだ点で、1 回散乱した直接光を見積もって足し、区間の透過率を掛ける。
+        // 薄い煙（光学的厚さ 0.1 ほど）なので、2 回目からの散乱は追わない
+        if (FC_KEMURI && !blocked) {
+            if (term_after) {
+                thr *= exp(-smoke_tau(S, ro, rd, seg0, best));
+            } else {
+                float ts;
+                float W = smoke_pick(S, ro, rd, seg0, best, sp.next(), ts);
+                // 煙の薄い区間（ほとんどの光線は、煙の塊のすそをかすめるだけ）では、直接光の見積もりを確率 W / 0.05 でだけ行い、
+                // 行ったときはその確率で割る（偏らない。影の光線を飛ばす数が減る）
+                float q = min(W / 0.05f, 1.0f);
+                if (W > 0.0f && sp.next().x < q) {
+                    float k = exp(-smoke_tau(S, ro, rd, seg0, ts)) * SMOKE_ALBEDO * W / q;
+                    PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
+                    LgOut lgm = lgo;
+                    lgm.scale = thr * k;
+                    lgm.limit = limit;
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * ts, rd, sp, fpi, SMOKE_G, vs, lgm, wl_on, wl);
+                    L += clamp_wl(thr * k * ins, limit, wl_on, wl);
+                }
+                thr *= exp(-W);
             }
         }
 
@@ -8614,7 +8742,7 @@ inline void render_impl(
             // 環境光を光源サンプリングするのを待つしかなかった分を、こちらからも数える（その分と MIS で分ける）。
             // 次の面で光源サンプリングができる（バウンスの上限に達していない）ときだけ
             // （ボリューム・霧・アルファはシーンにあるかで決める。関数定数で決めると、汎用のパイプラインと絵が変わる）
-            tl_here = FC_TL && !(FC_VOL && (U.vol.y != 0u || U.vol_wa.w > 0.0f)) && !(FC_FOG && U.fog.x > 0.0f) &&
+            tl_here = FC_TL && !(FC_VOL && (U.vol.y != 0u || U.vol_wa.w > 0.0f)) && !(FC_FOG && U.fog.x > 0.0f) && !FC_KEMURI &&
                       !(FC_ALPHA && (U.misc.w & 1u) != 0u) && !links && !ph_on && U.tl.x > 0u &&
                       !smooth_only && bc.p[L_SSS] == 0.0f &&
                       bounce < U.bounces.x && nd < U.bounces.y && ng < U.bounces.z && nt < U.bounces.w;

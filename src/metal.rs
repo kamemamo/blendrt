@@ -324,7 +324,7 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 30],
+    ptrs: [u64; 32],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -434,7 +434,8 @@ const FC_ORI: u64 = 1 << 34; // 織物（段階 49）
 const FC_YUTEKI: u64 = 1 << 35; // 油滴と曜変の斑点（段階 51）
 const FC_YUKI: u64 = 1 << 36; // 雪（段階 53）
 const FC_HA: u64 = 1 << 37; // 葉（段階 54）
-const FC_COUNT: usize = 38;
+const FC_KEMURI: u64 = 1 << 38; // 煙（段階 66）
+const FC_COUNT: usize = 39;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -1150,6 +1151,9 @@ impl Renderer {
         if u.tl[2] & 4 != 0 {
             f |= FC_FLICK;
         }
+        if u.tl[2] & 8 != 0 {
+            f |= FC_KEMURI;
+        }
         if u.tl[2] & 2 != 0 {
             f |= FC_PLANCK;
         }
@@ -1600,7 +1604,8 @@ impl Renderer {
         star_sigma(&mut u);
         u.tl[2] = glights.iter().any(|l| l.pos[3] >= 4.0) as u32
             | (glights.iter().any(|l| l.ext[2] != 0 || (fx.spectral && l.pos[3] == 5.0)) as u32) << 1
-            | (glights.iter().any(|l| l.pos[3] == 4.0 && l.v[3] > 0.0) as u32) << 2;
+            | (glights.iter().any(|l| l.pos[3] == 4.0 && l.v[3] > 0.0) as u32) << 2
+            | (!maki.smoke_puff.is_empty() as u32) << 3;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
@@ -1645,6 +1650,7 @@ impl Renderer {
         light_keys.sort_unstable();
         // 薪の火の塊は時刻で変わる
         light_keys.push(bytes_of(&maki.blob).to_vec());
+        light_keys.push(bytes_of(&maki.smoke_puff).to_vec());
         let snap = Snapshot {
             insts: inst_keys,
             mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
@@ -1969,6 +1975,8 @@ impl Renderer {
             new_buffer(device, &f.maki.blob)?,
             new_buffer(device, &f.maki.gpu_chunks())?,
             new_buffer(device, &f.maki.cdf)?,
+            new_buffer(device, &f.maki.smoke_puff)?,
+            new_buffer(device, &f.maki.smoke_chunk)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -3739,9 +3747,64 @@ struct MakiData {
     /// まとめたガウスの（明るさの和, 1/σ², 正規化の係数）。chunk の後ろに足して GPU に送る
     chunk_g: Vec<[f32; 4]>,
     cdf: Vec<f32>,
+    /// 煙（段階 66）の塊（ワールド）。build_lights の最後に smoke_gpu で並べる
+    puffs: Vec<crate::maki::Puff>,
+    /// シェーダーの smoke_puff: 塊 1 つに float4 が 2 つ（中心, σ / 断面積, 0, 0, 0）
+    smoke_puff: Vec<[f32; 4]>,
+    /// シェーダーの smoke_chunk: [0] = (球の数（uint のビット）, 0, 0, 0)、[1] = 全体を囲む球、[2..] = 32 個ずつを囲む球
+    smoke_chunk: Vec<[f32; 4]>,
 }
 
 impl MakiData {
+    /// 煙の塊を、近いものが同じ組に入るように並べ（モートン順）、32 個ずつを囲む球を作る
+    fn smoke_gpu(&mut self) {
+        const N: usize = 32;
+        let mut b: Vec<crate::maki::Puff> = self.puffs.iter().copied().filter(|p| p.e > 0.0).collect();
+        self.smoke_chunk = vec![[f32::from_bits(0), 0.0, 0.0, 0.0], [0.0; 4]];
+        self.smoke_puff.clear();
+        if b.is_empty() {
+            return;
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for x in &b {
+            for i in 0..3 {
+                lo[i] = lo[i].min(x.c[i]);
+                hi[i] = hi[i].max(x.c[i]);
+            }
+        }
+        let spread = |mut v: u64| {
+            v = (v | (v << 16)) & 0x0300_00ff;
+            v = (v | (v << 8)) & 0x0300_f00f;
+            v = (v | (v << 4)) & 0x030c_30c3;
+            (v | (v << 2)) & 0x0924_9249
+        };
+        let q = |c: [f32; 3], i: usize| (((c[i] - lo[i]) / (hi[i] - lo[i]).max(1e-6)) * 1023.0).clamp(0.0, 1023.0) as u64;
+        b.sort_by_key(|x| spread(q(x.c, 0)) | spread(q(x.c, 1)) << 1 | spread(q(x.c, 2)) << 2);
+        while b.len() % N != 0 {
+            b.push(crate::maki::Puff { c: b[b.len() - 1].c, s: 0.01, e: 0.0 });
+        }
+        // 4σ より離れた塊は数えない（シェーダーの smoke_one の q > 16）
+        let dist = |a: [f32; 3], c: [f32; 3]| ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2) + (a[2] - c[2]).powi(2)).sqrt();
+        let mut all = Vec::new();
+        for ch in b.chunks(N) {
+            let live: Vec<&crate::maki::Puff> = ch.iter().filter(|x| x.e > 0.0).collect();
+            let n = live.len() as f32;
+            let c: [f32; 3] = std::array::from_fn(|i| live.iter().map(|x| x.c[i]).sum::<f32>() / n);
+            let r = live.iter().map(|x| dist(x.c, c) + 4.0 * x.s).fold(0.0f32, f32::max);
+            self.smoke_chunk.push([c[0], c[1], c[2], r]);
+            all.push([c[0], c[1], c[2], r]);
+        }
+        let n = all.len() as f32;
+        let c: [f32; 3] = std::array::from_fn(|i| all.iter().map(|x| x[i]).sum::<f32>() / n);
+        let r = all.iter().map(|x| dist([x[0], x[1], x[2]], c) + x[3]).fold(0.0f32, f32::max);
+        self.smoke_chunk[0][0] = f32::from_bits(all.len() as u32);
+        self.smoke_chunk[1] = [c[0], c[1], c[2], r];
+        for x in &b {
+            self.smoke_puff.push([x.c[0], x.c[1], x.c[2], x.s]);
+            self.smoke_puff.push([x.e, 0.0, 0.0, 0.0]);
+        }
+    }
+
     /// シェーダーの maki_chunk: 球 1 つに float4 が 3 つ（囲む球, ガウスの中心, ガウスの係数）
     fn gpu_chunks(&self) -> Vec<[f32; 4]> {
         (0..self.chunk_g.len()).flat_map(|i| [self.chunk[2 * i], self.chunk[2 * i + 1], self.chunk_g[i]]).collect()
@@ -3877,6 +3940,8 @@ fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
                 let up = nz([-l.dir[0], -l.dir[1], -l.dir[2]]);
                 let fire = crate::maki::fire(&f, f.sources, fx.time as f64, 0.5 * fx.frame_len as f64, l.pos, up, nz(l.axis_u), nz(l.axis_v));
                 let (c0, nc) = maki.push(&fire);
+                // 煙（段階 66）
+                maki.puffs.extend(crate::maki::smoke(&f, f.sources, fx.time as f64, l.pos, up, nz(l.axis_u), nz(l.axis_v)));
                 gl.pos = [fire.center[0], fire.center[1], fire.center[2], 5.0];
                 gl.dir[3] = fire.radius;
                 gl.u = [f32::from_bits(c0), f32::from_bits(nc), 0.0, 0.0];
@@ -3904,6 +3969,7 @@ fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
         }
         glights.push(gl);
     }
+    maki.smoke_gpu();
     (glights, maki)
 }
 

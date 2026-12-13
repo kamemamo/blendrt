@@ -86,6 +86,21 @@ const GAS_RHO: f64 = 0.45;
 /// 重力の加速度（m/s²）
 const GRAVITY: f64 = 9.81;
 
+/// 煙（段階 66）: 薪 1 g が燃えて出る煙の粒（PM2.5）の量（g/g）。焚き火台の試験で 0.002、AP-42 の屋外の薪で 0.012（EPA）の間の見積もり
+const SMOKE_YIELD: f64 = 0.008;
+/// 薪の有効な燃焼熱（kJ/g。見積もり）
+const WOOD_HEAT: f64 = 15.0;
+/// 煙の粒 1 g あたりの、550 nm の光を弱める断面積（m²/g）。煤（全体の 1 割ほど）は 8.7（Mulholland）、残りの有機物の粒は 4 ほどとした見積もり
+const SMOKE_MEE: f64 = 4.5;
+/// 煙の粒の、散乱の割合（アルベド）と、前へ散らす度合い（HG の g）と、弱め方の波長の指数（オングストローム指数）。見積もり
+pub const SMOKE_ALBEDO: f32 = 0.6;
+pub const SMOKE_G: f32 = 0.6;
+pub const SMOKE_ANGSTROM: f32 = 1.3;
+/// 煙の塊を出す数（1 秒あたり）と、追う時間（秒）と、時間の刻み（秒）
+const SMOKE_RATE: f64 = 400.0;
+const SMOKE_LIFE: f64 = 2.0;
+const SMOKE_DT: f64 = 0.01;
+
 /// 塊 1 つ（ワールドの座標）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Blob {
@@ -224,6 +239,8 @@ struct Flow {
     z_plume: f64,
     /// wind の最初の時刻
     t0: f64,
+    /// 発熱（kW）
+    q: f64,
 }
 
 impl Flow {
@@ -263,7 +280,7 @@ impl Flow {
         let steps = ((t1 - t0) / DT).ceil() as usize + 2;
         let wind = (0..steps).map(|i| crate::honoo::air(f, t0 + i as f64 * DT)).collect();
         let sway = std::array::from_fn(|_| [SWAY * (0.6 + 0.8 * r.u()), f_puff * (0.35 + 0.3 * r.u()), 2.0 * PI * r.u()]);
-        Flow { l, u_int, z_cont, f_puff, c_puff: 0.6 * u_int, eddies, wind, z0: 0.0, sway, rv: 0.5 * d, z_plume: 0.2 * q.powf(0.4), t0 }
+        Flow { l, u_int, z_cont, f_puff, c_puff: 0.6 * u_int, eddies, wind, z0: 0.0, sway, rv: 0.5 * d, z_plume: 0.2 * q.powf(0.4), t0, q }
     }
 
     fn vel(&self, p: [f64; 3], t: f64, step: usize) -> [f64; 3] {
@@ -415,6 +432,66 @@ fn glow(s: f64) -> f64 {
 }
 
 /// 時刻 time（秒）、露光時間 shutter（秒）の薪の火。base はライトの原点（火床の真ん中）、up・(eu, ev) は上と横の向き
+/// 煙の塊 1 つ（ワールドの座標）。消散係数の場は e × 正規化した丸いガウス（1/m³）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Puff {
+    pub c: V3,
+    /// 広がり（ガウスの標準偏差、m）
+    pub s: f32,
+    /// 550 nm の光を弱める断面積（m²）
+    pub e: f32,
+}
+
+/// 煙（段階 66、ライトのローカル座標からワールドへ）。炎の先が燃え尽きる所（炎の塊と同じ高さの分け方で、脈打ちとともに
+/// 変わる）から煙の塊を出し、火の粉と同じ空気の流れ（炎と煙の柱・乱れ・風）で運ぶ。塊の広がりは煙の柱の半径とともに
+/// 大きくなる（まわりの空気を引き込んで薄まる）。煙の量は 発熱 ÷ 燃焼熱 × 煙の粒の量 で、脈打ちとともに増減する
+pub fn smoke(f: &Flame, sources: u32, time: f64, base: V3, up: V3, eu: V3, ev: V3) -> Vec<Puff> {
+    let (l, d) = (f.height as f64, f.width as f64);
+    if f.smoke <= 0.0 {
+        return Vec::new();
+    }
+    let mut flow = Flow::new(f, time - SMOKE_LIFE, time);
+    let mut r = Rng::new(f.seed as u64, 2);
+    let src = if f.n_logs > 0 { log_sites(f, &mut r) } else { disk_sites(sources, d, &mut r) };
+    flow.z0 = src.iter().map(|s| s.p[2]).sum::<f64>() / src.len() as f64;
+    let z0 = flow.z0;
+    // 1 秒あたりの煙の粒の量（g/s）を塊に分ける
+    let per = SMOKE_YIELD * f.smoke as f64 * flow.q / WOOD_HEAT / SMOKE_RATE * SMOKE_MEE;
+    let to_world =
+        |p: [f64; 3]| -> V3 { std::array::from_fn(|i| base[i] + (eu[i] as f64 * p[0] + ev[i] as f64 * p[1] + up[i] as f64 * p[2]) as f32) };
+    let (n0, n1) = (((time - SMOKE_LIFE) * SMOKE_RATE).floor() as i64, (time * SMOKE_RATE).floor() as i64);
+    let mut out = Vec::new();
+    for n in n0..=n1 {
+        let tb = n as f64 / SMOKE_RATE;
+        if tb > time {
+            continue;
+        }
+        let mut r = Rng::new(f.seed as u64 ^ 0x7f4a7c159e3779b9, n as u64);
+        // 燃え尽きる高さ（炎の塊と同じ分け方）の近く、軸のまわりから出る
+        let zb = z0 + l * (1.0 + BURN_PUFF * (2.0 * PI * flow.f_puff * tb).sin()) * (BURN_SPREAD * r.n()).exp().clamp(0.4, 1.8);
+        let mut p = [0.35 * flow.rv * r.n(), 0.35 * flow.rv * r.n(), zb];
+        // 炎の先がちぎれて離れる時に多く出る
+        let m = 1.0 + 0.5 * (2.0 * PI * flow.f_puff * tb).sin();
+        let mut t = tb;
+        while t < time {
+            let h = SMOKE_DT.min(time - t);
+            let v = flow.gas(p, t);
+            for i in 0..3 {
+                p[i] += v[i] * h;
+            }
+            t += h;
+        }
+        let age = (time - tb) / SMOKE_LIFE;
+        // 追うのをやめる前の 3 割で薄めて消す（上の方ではもう十分に薄い）
+        // 炎の先を離れてから 0.15 秒かけて濃くなる（炎の中の煤はまだ燃えていて、煙になるのは炎を出てから）
+        let fade = (1.0 - smooth((age - 0.7) / 0.3)) * smooth((time - tb) / 0.15);
+        let z = (p[2] - z0).max(0.0);
+        let sg = 0.45 * (flow.rv + 0.12 * z);
+        out.push(Puff { c: to_world(p), s: sg as f32, e: (per * m * fade) as f32 });
+    }
+    out
+}
+
 pub fn fire(f: &Flame, sources: u32, time: f64, shutter: f64, base: V3, up: V3, eu: V3, ev: V3) -> Fire {
     let (l, d) = (f.height as f64, f.width as f64);
     let t_end = time + 0.5 * shutter;
@@ -778,6 +855,34 @@ mod tests {
         let f0 = Flame { sparks: 0.0, ..f };
         let fi = fire(&f0, 7, 3.0, 1.0 / 48.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         assert!(fi.blobs.iter().all(|b| !b.gray));
+    }
+
+    /// 煙: 煙の柱を横に抜ける光学的厚さ（いくつかの時刻の平均）が、炎の上で 0.02〜1（薄い煙）。0 にすると出ない
+    #[test]
+    fn smoke_depth() {
+        let f = flame();
+        let tau = |ps: &[Puff], z: f32| -> f64 {
+            // y の向きに、軸 (0, 0, z) を通る直線
+            ps.iter()
+                .map(|p| {
+                    let (dx, dz) = (p.c[0] as f64, (p.c[2] - z) as f64);
+                    let s = p.s as f64;
+                    p.e as f64 / (2.0 * PI * s * s) * (-(dx * dx + dz * dz) / (2.0 * s * s)).exp()
+                })
+                .sum()
+        };
+        for z in [0.8f32, 1.2, 1.8, 2.5] {
+            let m: f64 = [2.0, 2.4, 2.8, 3.2]
+                .iter()
+                .map(|&t| tau(&smoke(&f, 7, t, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), z))
+                .sum::<f64>()
+                / 4.0;
+            eprintln!("高さ {z} m: 煙の柱を横に抜ける光学的厚さ {m:.3}");
+            assert!(m > 0.005 && m < 1.0);
+        }
+        let ps = smoke(&f, 7, 3.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        eprintln!("塊 {} 個, 一番高い所 {:.2} m", ps.len(), ps.iter().map(|p| p.c[2]).fold(0.0f32, f32::max));
+        assert!(smoke(&Flame { smoke: 0.0, ..f }, 7, 3.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_empty());
     }
 
     /// 同じ時刻なら同じ炎、時刻が違えば違う炎
