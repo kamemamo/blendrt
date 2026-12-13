@@ -169,7 +169,7 @@ struct GTexture {
 };
 
 struct GLight {
-    float4 pos;         // xyz 位置, w 種類 (0 点, 1 サン, 2 スポット, 3 エリア, 4 炎)
+    float4 pos;         // xyz 位置, w 種類 (0 点, 1 サン, 2 スポット, 3 エリア, 4 炎, 5 薪の火。段階 63)
     float4 dir;         // xyz 照射方向, w 半径
     float4 u;           // xyz U 軸（全長）, w 楕円フラグ
     float4 v;           // xyz V 軸（全長）, w 面積
@@ -288,6 +288,9 @@ struct Scene {
     device const uint2*         tl_tri;     // 三角形 → (最初のセル, 1 辺の分け方の数)。GInstance.emit.z から
     device const float*         sky_spec;   // 波長ごとの空の表（段階 35）: [行（0 = 真下）256][列 256（左半分）][波長 18]
     device const float*         night;      // 月夜の空（段階 37）: 大気光 69 | 月の模様 512² | 星の升目の始まり | 星（向き・RGB）
+    device const float4*        maki_blob;  // 薪の火（段階 63）の塊: 4 つずつ（maki_line の説明）
+    device const float4*        maki_chunk; // MAKI_CHUNK 個ずつの塊を囲む球（中心, 半径）
+    device const float*         maki_cdf;   // 塊を選ぶ確率の累積（ライトごとに 0〜1）
 };
 
 // ---------------------------------------------------------------------------
@@ -5051,10 +5054,23 @@ inline float3 wl_planck(Wl w, float T, float k) {
     }
     return v;
 }
+// 煤の光（段階 63）: 黒体 × 煤の放射率（λ^−1.39、Hottel。560 nm で 1）/ D65。k は明るさが 1 になる倍率（maki.rs の soot_scale）
+inline float3 wl_soot(Wl w, float T, float k) {
+    float3 v;
+    float e0 = exp(14387768.8f / (560.0f * T)) - 1.0f;
+    for (uint i = 0; i < 3u; i++) {
+        float x = 560.0f / w.lam[i], x2 = x * x;
+        v[i] = k * x2 * x2 * x * pow(x, 1.39f) * e0 / ((exp(14387768.8f / (w.lam[i] * T)) - 1.0f) * wl_tab10(WL_D65, w.lam[i]));
+    }
+    return v;
+}
 // ライトの光 c（RGB）を 3 つの波長の値にする。黒体のライトでは c は温度の色を掛ける前の値。bb は GLight の ext.zw
 inline float3 wl_light(bool on, Wl w, uint2 bb, float3 c) {
     c = wl_c(on, w, c);
-    if (FC_PLANCK && on && bb.x != 0u) c *= wl_planck(w, as_type<float>(bb.x), as_type<float>(bb.y));
+    if (FC_PLANCK && on && bb.x != 0u) {
+        float k = as_type<float>(bb.y);
+        c *= k < 0.0f ? wl_soot(w, as_type<float>(bb.x), -k) : wl_planck(w, as_type<float>(bb.x), k);
+    }
     return c;
 }
 // 蛍の光（段階 56）: ゲンジボタルのルシフェラーゼの発光（Wang ほか 2013、pH 8.0）を、光子のエネルギーの軸の 3 つのガウス
@@ -5724,6 +5740,7 @@ struct LightSample {
     float  dist;
     float3 Li;
     float  pdf;     // 立体角 pdf（0 = デルタ光源）
+    uint2  bb;      // 黒体の温度と倍率（ふつうは GLight の ext.zw。薪の火では選んだ塊の煤の光で、倍率が負）
 };
 
 inline float spot_atten(GLight L, float3 to_point) {
@@ -5820,9 +5837,86 @@ inline float2 flame_line(GLight L, float3 o, float3 d, float t0, float t1) {
 // 炎の光度（向きによらない）
 inline float3 flame_intensity(GLight L) { return L.strength.xyz * (PI * L.dir.w * L.dir.w); }
 
+// 薪の火（段階 63）: 燃えるガスの塊（maki.rs）の集まり。塊は、動いた向き a に伸びたガウス形の発光（光を遮らない）。
+// 塊 1 つは float4 が 4 つ: [0] 中心, 明るさの割合 f（ライトで和が 1）/ [1] a, 1/σ∥² − 1/σ⊥² / [2] 1/σ⊥², 1/((2π)^1.5 σ⊥² σ∥),
+// 温度, 煤の光の倍率 / [3] 明るさ 1 の RGB, σ∥。ライトの u.x・u.y に、最初の球の番号と球の数（どちらも uint のビット）
+constant uint MAKI_CHUNK = 32u;
+// 誤差関数（Abramowitz–Stegun 7.1.26。誤差 1.5e−7）と標準正規分布の累積
+inline float maki_erf(float x) {
+    float a = abs(x), t = 1.0f / (1.0f + 0.3275911f * a);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);
+    return x < 0.0f ? -y : y;
+}
+inline float maki_phi(float x) { return 0.5f + 0.5f * maki_erf(x * 0.70710678f); }
+struct MakiLine {
+    float3 e;       // 区間 t0〜t1 の Σ f ∫ G dt × 色（RGB、スペクトルなら 3 つの波長の値）。× 光度で放射輝度
+    float  pt2;     // o から先すべての Σ f ∫ G t² dt（塊を選んで点を選んだときの、向きの立体角の pdf）
+};
+// 点 o から d の向きの直線。ガウスの直線に沿った積分は式で解ける（q(t) = A t² + 2 B t + C）。5σ より離れた塊は数えない
+inline MakiLine maki_line(constant Scene& S, GLight L, float3 o, float3 d, float t0, float t1, bool wl_on, Wl w) {
+    MakiLine r;
+    r.e = 0.0f;
+    r.pt2 = 0.0f;
+    float3 oc = L.pos.xyz - o;
+    float tc = dot(oc, d), R = L.dir.w;
+    if (dot(oc, oc) - tc * tc > R * R || tc + R < 0.0f) return r;
+    uint c0 = as_type<uint>(L.u.x), nc = as_type<uint>(L.u.y);
+    bool want_e = t1 > t0;
+    for (uint ci = 0; ci < nc; ci++) {
+        float4 ch = S.maki_chunk[c0 + ci];
+        float3 q = ch.xyz - o;
+        float tq = dot(q, d);
+        if (dot(q, q) - tq * tq > ch.w * ch.w || tq + ch.w < 0.0f) continue;
+        uint b0 = (c0 + ci) * MAKI_CHUNK;
+        for (uint j = 0; j < MAKI_CHUNK; j++) {
+            device const float4* B = S.maki_blob + 4u * (b0 + j);
+            float4 x0 = B[0];
+            if (x0.w <= 0.0f) continue;
+            float4 x1 = B[1], x2 = B[2];
+            float3 D = o - x0.xyz;
+            float ad = dot(x1.xyz, d), aD = dot(x1.xyz, D);
+            float A = x2.x + x1.w * ad * ad;
+            float Bq = x2.x * dot(D, d) + x1.w * aD * ad;
+            float C = x2.x * dot(D, D) + x1.w * aD * aD;
+            float qm = C - Bq * Bq / A;
+            if (qm > 25.0f) continue;
+            float sA = sqrt(A), m = -Bq / A;
+            float g = x0.w * x2.y * exp(-0.5f * qm) * 2.5066283f / sA;
+            float z = m * sA;
+            r.pt2 += g * ((m * m + 1.0f / A) * maki_phi(z) + (m / sA) * 0.39894228f * exp(-0.5f * z * z));
+            if (want_e) {
+                float lin = g * (maki_phi((t1 - m) * sA) - maki_phi((t0 - m) * sA));
+                if (lin > 0.0f) r.e += lin * (wl_on ? wl_soot(w, x2.z, x2.w) : B[3].xyz);
+            }
+        }
+    }
+    return r;
+}
+// 塊を明るさの割合で選び、その中の点を選ぶ。bi は選んだ塊の番号
+inline float3 maki_point(constant Scene& S, GLight L, float2 u, thread uint& bi) {
+    uint first = as_type<uint>(L.u.x) * MAKI_CHUNK, n = as_type<uint>(L.u.y) * MAKI_CHUNK;
+    uint lo = first, hi = first + n - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (u.x < S.maki_cdf[mid]) hi = mid; else lo = mid + 1u;
+    }
+    bi = lo;
+    device const float4* B = S.maki_blob + 4u * lo;
+    // 残りの 3 つの乱数は、2 つの乱数のビットをかき混ぜて作る（flame_point と同じ）
+    uint h = hash_u(hash_combine(hash_u(as_type<uint>(u.x)), as_type<uint>(u.y)));
+    float u3 = float(h >> 8) * 0x1p-24f, u4 = float(hash_u(h ^ 0x68bc21ebu) >> 8) * 0x1p-24f, u5 = float(hash_u(h ^ 0x02e5be93u) >> 8) * 0x1p-24f;
+    float r1 = sqrt(-2.0f * log(max(1.0f - u.y, 1e-7f))), r2 = sqrt(-2.0f * log(max(1.0f - u4, 1e-7f)));
+    float n1 = r1 * cos(2.0f * PI * u3), n2 = r1 * sin(2.0f * PI * u3), n3 = r2 * cos(2.0f * PI * u5);
+    float3 a = B[1].xyz, t, b;
+    make_frame(a, t, b);
+    float sp = rsqrt(B[2].x);
+    return B[0].xyz + sp * (n1 * t + n2 * b) + B[3].w * n3 * a;
+}
+
 // n: 受ける点の法線（0 = 向きを問わない。ボリュームと透過のある面）。球の光源の中にいるときだけ使う
-inline bool sample_light(GLight L, float3 x, float3 n, float2 u, thread LightSample& ls) {
+inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2 u, thread LightSample& ls) {
     int type = int(L.pos.w);
+    ls.bb = L.ext.zw;
     if (type == 1) {
         // サン
         float3 axis = -L.dir.xyz;
@@ -5864,6 +5958,27 @@ inline bool sample_light(GLight L, float3 x, float3 n, float2 u, thread LightSam
         ls.pdf = flame_line(L, x, ls.wi, 0.0f, INFINITY).y;
         ls.Li = flame_intensity(L) / d2;
         // 縁をかすめて求積が 0 になる向きは、反射で当たる側も 0 なので、pdf = 0（重み 1）のままこちらだけで数える
+        if (ls.pdf > 0.0f) ls.Li *= ls.pdf;
+        return true;
+    }
+    if (FC_FLAME && type == 5) {
+        // 薪の火: 塊を選び、その中の点を選ぶ。色は選んだ塊の煤の光（どの塊を選んでも偏らない）
+        uint bi;
+        float3 dv = maki_point(S, L, u, bi) - x;
+        float d2 = dot(dv, dv);
+        if (d2 <= 1e-12f) return false;
+        ls.dist = sqrt(d2);
+        ls.wi = dv / ls.dist;
+        Wl w0;
+        ls.pdf = maki_line(S, L, x, ls.wi, 0.0f, 0.0f, false, w0).pt2;
+        device const float4* B = S.maki_blob + 4u * bi;
+        ls.Li = flame_intensity(L) / d2;
+        if (FC_SPEC) {
+            ls.bb = uint2(as_type<uint>(B[2].z), as_type<uint>(-B[2].w));
+        } else {
+            ls.Li *= B[3].xyz;
+            ls.bb = uint2(0u);
+        }
         if (ls.pdf > 0.0f) ls.Li *= ls.pdf;
         return true;
     }
@@ -6513,7 +6628,7 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
     device const GLtEmitter& E = S.lt_emit[e];
     if (E.info.x == 0u) {
         LightSample ls;
-        if (!sample_light(S.lights[E.info.y], P, trans ? float3(0.0f) : N, ul, ls)) return false;
+        if (!sample_light(S, S.lights[E.info.y], P, trans ? float3(0.0f) : N, ul, ls)) return false;
         ep.wi = ls.wi;
         ep.dist = ls.dist * 0.9999f;
         ep.Le = ls.Li;
@@ -6523,7 +6638,7 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
         ep.sm = S.lights[E.info.y].link.zw;
         ep.tgt = uint2(0xffffffffu);
         ep.lg = S.lights[E.info.y].ext.y;
-        ep.bb = S.lights[E.info.y].ext.zw;
+        ep.bb = ls.bb;
         return true;
     }
     if (!emit_tri_point<Inst>(S, E.info.y, P, ul, ep.ts)) return false;
@@ -6558,7 +6673,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         GLight Lt = S.lights[first + k];
         LightSample ls;
         float2 ulg = sp.next();
-        if (!sample_light(Lt, p, float3(0.0f), ulg, ls)) continue;
+        if (!sample_light(S, Lt, p, float3(0.0f), ulg, ls)) continue;
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
         if (max3(vis) <= 0.0f) continue;
         float ph = hg_phase(dot(rd, ls.wi), g);
@@ -7496,11 +7611,11 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     uint count = lt_l ? U.lt.z : nlights;
     for (uint k = 0; k < count; k++) {
         GLight Lt = S.lights[k];
-        if (Lt.pos.w != 1.0f && !(FC_FLAME && Lt.pos.w == 4.0f)) continue;
+        if (Lt.pos.w != 1.0f && !(FC_FLAME && Lt.pos.w >= 4.0f)) continue;
         LightSample ls;
         float2 ul = float2(fract(ue2.x + 0.6180340f * float(k + 1u)), fract(ue2.y + 0.7548777f * float(k + 1u)));
-        if (!sample_light(Lt, hy.p, float3(0.0f), ul, ls)) continue;
-        ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
+        if (!sample_light(S, Lt, hy.p, float3(0.0f), ul, ls)) continue;
+        ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
         pb = gd_mix(gd_cdf, gsl, ggy, ls.wi, pb);
@@ -7840,7 +7955,7 @@ inline void render_impl(
                     uint4 lk = S.lights[i].link;
                     if (!mask_has(lk.xy, prev_recv) || !all(lk.zw == 0xffffffffu)) continue;
                 }
-                if (FC_FLAME && S.lights[i].pos.w == 4.0f) continue;   // 炎は下で（光線を止めない）
+                if (FC_FLAME && S.lights[i].pos.w >= 4.0f) continue;   // 炎は下で（光線を止めない）
                 if (hit_light(S.lights[i], ro - rd * back, rd, back + best, prev_n, th, le, pl) && th > lit0 * 1.000002f) {
                     th_best = th; best = th - back; le_best = le; pdf_best = pl * n_light_inv; best_i = i;
                 }
@@ -7861,11 +7976,19 @@ inline void render_impl(
             bool mis = prev_pdf > 0.0f;
             for (uint i = 0; i < nlights; i++) {
                 GLight Lt = S.lights[i];
-                if (Lt.pos.w != 4.0f) continue;
+                if (Lt.pos.w < 4.0f) continue;
                 if (links && mis && (!mask_has(Lt.link.xy, prev_recv) || !all(Lt.link.zw == 0xffffffffu))) continue;
                 // 光源サンプリングの pdf は直前に反射した点から見たもの（途中で透明な面を抜けていてもよいように、そこから測る）
                 float off = mis ? max(dot(ro - prev_p, rd), 0.0f) : 0.0f;
-                float2 fl = flame_line(Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best);
+                float2 fl;
+                float3 col = 1.0f;   // 薪の火（段階 63）: 塊ごとの色を足し合わせたもの（÷ fl.x）
+                if (Lt.pos.w == 5.0f) {
+                    MakiLine ml = maki_line(S, Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best, wl_on, wl);
+                    fl = float2(max3(ml.e) > 0.0f ? 1.0f : 0.0f, ml.pt2);
+                    col = ml.e;
+                } else {
+                    fl = flame_line(Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best);
+                }
                 if (fl.x <= 0.0f) continue;
                 float w = 1.0f;
                 if (mis && prev_nee) {
@@ -7873,7 +7996,7 @@ inline void render_impl(
                     if (lt_l) pl = Lt.ext.x != 0xffffffffu ? fl.y * lt_pdf(S, Lt.ext.x, prev_p, prev_n, prev_recv) : 0.0f;
                     w = power_heuristic(prev_pdf, pl);
                 }
-                float3 c = thr * wl_light(wl_on, wl, Lt.ext.zw, flame_intensity(Lt)) * (fl.x * w);
+                float3 c = thr * wl_light(wl_on, wl, Lt.ext.zw, flame_intensity(Lt)) * col * (fl.x * w);
                 // 炎までの霧・ボリュームで減る分
                 float tf = clamp(dot(Lt.pos.xyz - ro, rd), 0.0f, best);
                 if (FC_FOG && U.fog.x > 0.0f) c *= fog_tr(U, ro, rd, tf);
@@ -8356,11 +8479,11 @@ inline void render_impl(
                     uint gs = nlights > 8u && !lt_l ? 3u : 3u + min(k, 7u);
                     float gq = gl_on ? gd_nee(U, gd_cdf, gslot, gs, thr, gd_I) : 1.0f;
                     if (gq < 1.0f && fract(ugl + 0.6180340f * float(gs)) >= gq) continue;
-                    if (!sample_light(Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
-                    ls.Li = wl_light(wl_on, wl, Lt.ext.zw, ls.Li);
+                    if (!sample_light(S, Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
+                    ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
-                    if (is_yuki(sf.flags) && sss_pass == 0u && (Lt.pos.w == 1.0f ? Lt.spot.w < 1e-4f : Lt.pos.w != 3.0f && Lt.pos.w != 4.0f && Lt.dir.w < 0.014f * ls.dist)) f += yuki_glint(bc, sf, wo, ls.wi);
+                    if (is_yuki(sf.flags) && sss_pass == 0u && (Lt.pos.w == 1.0f ? Lt.spot.w < 1e-4f : Lt.pos.w != 3.0f && Lt.pos.w < 4.0f && Lt.dir.w < 0.014f * ls.dist)) f += yuki_glint(bc, sf, wo, ls.wi);
                     pb = gd_mix(gd_cdf, gslot, gg, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
                     RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
@@ -8375,7 +8498,7 @@ inline void render_impl(
                         float mw = all(Lt.link.zw == 0xffffffffu) ? power_heuristic(pl, pb) : 1.0f;
                         c = f * ls.Li * vis * mw / pl;
                     }
-                    float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w == 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl) / gq;
+                    float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w >= 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl) / gq;
                     if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, gs, thr, cc, gq);
                     L += cc;
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, cc));
@@ -8847,6 +8970,13 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             if (!ph_sample_dir(U, tg, L.pos.xyz, L.dir.w, u1, d, pd)) return;
             flux = flame_intensity(L) / pd;
             o = flame_point(L, u2);
+        } else if (FC_FLAME && type == 5) {
+            // 薪の火: 塊を選んで、その中の点から（光子は RGB）
+            float pd;
+            if (!ph_sample_dir(U, tg, L.pos.xyz, L.dir.w, u1, d, pd)) return;
+            uint bi;
+            o = maki_point(S, L, u2, bi);
+            flux = flame_intensity(L) * S.maki_blob[4u * bi + 3u].xyz / pd;
         } else {
             // 点・スポット: 放射強度（半径ありは放射輝度 × πr²）/ 向きの pdf。半径ありは向きに垂直な円盤から出す
             float r = max(L.dir.w, 0.0f);
@@ -9015,7 +9145,7 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
         for (uint i = 0; i < U.dims.w; i++) {
             GLight Lt = S.lights[i];
             LightSample ls;
-            if (Lt.pos.w != 4.0f || !sample_light(Lt, p, float3(0.0f), float2(probe_u(h ^ 0x9e3779b9u), probe_u(h ^ 0x7f4a7c15u)), ls)) continue;
+            if (Lt.pos.w < 4.0f || !sample_light(S, Lt, p, float3(0.0f), float2(probe_u(h ^ 0x9e3779b9u), probe_u(h ^ 0x7f4a7c15u)), ls)) continue;
             float c = dot(N, ls.wi);
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, ls.wi, ls.dist * 0.9999f, vs);
             if (max3(vis) > 0.0f) sum += luminance(ls.Li * vis) * abs(c) / (ls.pdf > 0.0f ? ls.pdf : 1.0f);

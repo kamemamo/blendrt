@@ -1100,12 +1100,18 @@ pub struct Flame {
     pub seed: u32,
     /// 今の時刻の形（Scene::set_time が決める）
     pub pose: crate::honoo::Pose,
+    /// 薪の火（段階 63）: 燃えるガスの塊の集まりで描く。太さは火床の径、高さは炎の高さ（50% の高さ）、sources は燃えている薪の数
+    pub maki: bool,
+    pub sources: u32,
+    /// 薪の置き方: 1 本ずつ、ライトのローカル座標の両端と半径（m）。燃えるガスは薪の表面から出る
+    pub logs: [[f32; 7]; crate::maki::MAX_LOGS],
+    pub n_logs: u32,
 }
 
 impl Default for Flame {
     /// 和ろうそくの炎（光度は 1 m で 1.12 lx という測定値から。形と色温度は、ろうそくのおよその値）
     fn default() -> Self {
-        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0, flicker: 0.0, draught: 0.0, seed: 0, pose: Default::default() }
+        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0, flicker: 0.0, draught: 0.0, seed: 0, pose: Default::default(), maki: false, sources: crate::maki::SOURCES_DEFAULT, logs: [[0.0; 7]; crate::maki::MAX_LOGS], n_logs: 0 }
     }
 }
 
@@ -2288,6 +2294,20 @@ fn idprop_rgb(p: &View) -> Option<[f32; 3]> {
     }
 }
 
+/// 実数の配列の設定（長さは問わない）
+fn idprop_floats(p: &View) -> Vec<f32> {
+    if p.i32_or("type", -1) != 5 {
+        return vec![];
+    }
+    let n = p.i32_or("len", 0).max(0) as usize;
+    let Some(b) = p.sub("data").and_then(|d| d.deref_bytes("pointer")) else { return vec![] };
+    match p.i32_or("subtype", -1) {
+        2 => b.chunks_exact(4).take(n).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        8 => b.chunks_exact(8).take(n).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
+        _ => vec![],
+    }
+}
+
 fn idprop_number(p: &View) -> Option<f64> {
     let d = p.sub("data")?;
     let val = d.i32("val")?;
@@ -2580,6 +2600,14 @@ fn read_flame(la: &View) -> Option<Flame> {
     let (mut on, mut flicker_on) = (false, false);
     let (mut flicker, mut draught) = FLICKER_DEFAULT;
     for p in idprop_children(&g) {
+        if p.string("name").as_deref() == Some("maki_logs") {
+            let v = idprop_floats(&p);
+            for (i, c) in v.chunks_exact(7).take(crate::maki::MAX_LOGS).enumerate() {
+                f.logs[i] = std::array::from_fn(|k| c[k]);
+                f.n_logs = i as u32 + 1;
+            }
+            continue;
+        }
         let Some(v) = idprop_number(&p) else { continue };
         match p.string("name").as_deref() {
             Some("use_flame") => on = v != 0.0,
@@ -2590,6 +2618,8 @@ fn read_flame(la: &View) -> Option<Flame> {
             Some("use_flicker") => flicker_on = v != 0.0,
             Some("flame_flicker") => flicker = v as f32,
             Some("flame_draught") => draught = v as f32,
+            Some("use_maki") => f.maki = v != 0.0,
+            Some("maki_sources") => f.sources = (v as i64).clamp(1, 64) as u32,
             _ => {}
         }
     }
@@ -2629,6 +2659,10 @@ pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) 
             draught: f.draught.clamp(0.0, 5.0),
             seed: crate::honoo::seed(&name),
             pose: Default::default(),
+            maki: f.maki,
+            sources: f.sources,
+            logs: f.logs,
+            n_logs: f.n_logs,
         };
         kind = LightKind::Flame(f);
         s.strength = [f.candela / LUMINOUS_EFFICACY; 3]; // 光度（W/sr）

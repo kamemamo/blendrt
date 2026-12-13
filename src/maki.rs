@@ -1,0 +1,532 @@
+//! 薪の火（段階 63）: 篝火・焚き火の炎を、燃えるガスの塊（パーティクル）の集まりで表す。
+//!
+//! 薪の炎は、割った薪の 1 本ずつから燃えるガスが立ち、浮力で加速しながら昇り、まわりの空気を引き込んで軸へ寄る。そのため、
+//! 根元は別々でも上へ行くほどまとまり、先は出たり消えたりする（McCaffrey 1979 の 3 つの領域: いつも燃えている所・出たり消えたり
+//! する所・熱い煙の柱）。ここでは、燃えるガスの小さな塊を、薪の何か所かから次々に出し、次の流れで動かす。
+//!
+//! - 上向きの速さ: いつも燃えている所では高さの平方根に比例し、出たり消えたりする所では一定（McCaffrey の式の形。係数は見積もり）
+//! - 軸へ寄る流れ: 引き込まれる空気で、半径が高さとともに縮む（寄る速さは見積もり）
+//! - 脈打ち: 根元にできる大きな渦が、f = 1.5 / √D（D は火床の径）で昇っていく（パフィング）。上向きの速さを波で変え、
+//!   連続の式から決まる横向きの流れを足す
+//! - 乱れ: 渦の大きさが火床の径の 1/4〜1.5 倍の、発散のない流れ（コルモゴロフの −5/3 乗のスペクトル）を、流れとともに上へ運ぶ
+//! - 風: 部屋や庭の空気の流れ（honoo.rs の段階 44 と同じ）
+//!
+//! 塊は、燃え尽きる高さ（中央値が炎の高さ L = 50% の高さ。Heskestad の炎の高さの定義）まで昇ると暗くなって消える。温度は根元から
+//! 先へ下がり、明るさは煤の量 × 煤の光（黒体 × 放射率 λ^−1.39、Hottel）で決める。シャッターが開いている間に動いた分は、
+//! 塊を動いた向きに伸ばしたガウス形で表す（写真の上へ流れる筋）。
+use crate::math::V3;
+use crate::scene::{Flame, XYZ_TO_REC709, cie_color_match};
+use std::f64::consts::PI;
+
+/// シェーダーで、まとめて箱を調べる塊の数
+pub const CHUNK: usize = 32;
+/// 煤の放射率の波長の指数（見える光の範囲。Hottel 1954）
+pub const SOOT_ALPHA: f64 = 1.39;
+/// 薪の置き方を書かないときの、燃えている所の数の既定
+pub const SOURCES_DEFAULT: u32 = 7;
+/// 薪の本数の上限
+pub const MAX_LOGS: usize = 16;
+/// 薪 1 本の上の、炎が立つ所の数
+const SITES_PER_LOG: usize = 4;
+/// 同時に光っている塊の数の目安
+const ALIVE: f64 = 8000.0;
+/// 塊を動かす時間の刻み（秒）
+const DT: f64 = 1.0 / 500.0;
+/// 塊が生きていられる時間の上限（秒）
+const LIFE_MAX: f64 = 1.5;
+/// いつも燃えている所の速さの係数（m/s を √m で割ったもの）と、出たり消えたりする所の速さの係数（m/s を kW^(1/5) で割ったもの）。
+/// McCaffrey の相関の値（原典の PDF は読んでいないので、手元の値）
+const K_CONT: f64 = 6.84;
+const K_INT: f64 = 1.93;
+/// 軸へ寄る速さ: 半径が e 分の 1 になる高さを、炎の高さのこの倍とする（見積もり）
+const NECK: f64 = 1.6;
+/// 脈打ちの、上向きの速さの変わる割合（見積もり）
+const PUFF: f64 = 0.5;
+/// 炎の上の首振りの速さ（出たり消えたりする所の上向きの速さに対する割合。見積もり）
+const SWAY: f64 = 0.15;
+/// 乱れの速さ（出たり消えたりする所の上向きの速さに対する標準偏差の割合。見積もり）
+const TURB: f64 = 0.28;
+/// 燃え尽きる高さのばらつき（ln の標準偏差。見積もり）
+const BURN_SPREAD: f64 = 0.15;
+/// 燃え尽きる高さが、脈打ちとともに変わる割合（見積もり）
+const BURN_PUFF: f64 = 0.3;
+/// 先の温度の、根元に対する割合（見積もり）
+const TIP_COOL: f64 = 0.78;
+
+/// 塊 1 つ（ワールドの座標）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Blob {
+    /// 露光の間の真ん中の位置
+    pub c: V3,
+    /// 動いた向き（単位ベクトル）
+    pub a: V3,
+    /// 向きに垂直な広がりと、向きに沿った広がり（ガウスの標準偏差、m）
+    pub s_perp: f32,
+    pub s_par: f32,
+    /// 明るさ（Y）の割合（炎全体で 1）
+    pub w: f32,
+    /// 温度（K）
+    pub t: f32,
+}
+
+/// 薪の火のライト 1 つ分の塊（CHUNK の倍数に、明るさ 0 の塊で埋めてある）と、CHUNK ごとの球（中心, 半径）
+pub struct Fire {
+    pub blobs: Vec<Blob>,
+    pub chunks: Vec<[f32; 4]>,
+    /// 全体を囲む球
+    pub center: V3,
+    pub radius: f32,
+}
+
+fn hash(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// 決まった乱数の列
+struct Rng(u64);
+impl Rng {
+    fn new(a: u64, b: u64) -> Rng {
+        Rng(hash(a.wrapping_mul(0x9e3779b97f4a7c15) ^ hash(b.wrapping_add(0x632be59bd9b4e019))))
+    }
+    fn u(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        (hash(self.0) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn n(&mut self) -> f64 {
+        let (a, b) = (self.u().max(1e-300), self.u());
+        (-2.0 * a.ln()).sqrt() * (2.0 * PI * b).cos()
+    }
+}
+
+/// 煤の光の明るさ（Y）を 1 にする倍率。シェーダーの wl_soot と同じ式（560 nm の値を 1 にした放射率 × プランクの式）
+pub fn soot_scale(t: f32) -> f32 {
+    (1.0 / soot_xyz(t as f64)[1]) as f32
+}
+
+fn soot_spec(t: f64, nm: f64) -> f64 {
+    const C2: f64 = 14387768.8;
+    let e0 = (C2 / (560.0 * t)).exp_m1();
+    (560.0 / nm).powf(5.0 + SOOT_ALPHA) * e0 / (C2 / (nm * t)).exp_m1()
+}
+
+fn soot_xyz(t: f64) -> [f64; 3] {
+    // 380〜720 nm の台形則（5 nm。planck_scale と同じ範囲と刻み）
+    let mut xyz = [0.0; 3];
+    for i in 0..69 {
+        let nm = 380.0 + 5.0 * i as f64;
+        let w = if i == 0 || i == 68 { 2.5 } else { 5.0 };
+        let s = w * soot_spec(t, nm);
+        let c = cie_color_match(i);
+        for k in 0..3 {
+            xyz[k] += s * c[k] as f64;
+        }
+    }
+    xyz
+}
+
+/// 明るさ 1 の煤の光の色（リニアの Rec.709）
+pub fn soot_rgb(t: f32) -> V3 {
+    let xyz = soot_xyz(t as f64);
+    let k = 1.0 / xyz[1];
+    std::array::from_fn(|r| (0..3).map(|c| XYZ_TO_REC709[r][c] as f64 * xyz[c] * k).sum::<f64>() as f32)
+}
+
+/// 乱れの渦 1 つ: u = (k × a) cos(k·x' + φ)。x' は流れとともに上へ動く座標
+struct Eddy {
+    k: [f64; 3],
+    ka: [f64; 3],
+    ph: f64,
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// 薪の火の流れ（ライトのローカル座標。原点が火床の真ん中、+Z が上）
+struct Flow {
+    l: f64,
+    u_int: f64,
+    z_cont: f64,
+    f_puff: f64,
+    c_puff: f64,
+    eddies: Vec<Eddy>,
+    /// 風（時刻 t0 から DT ごと）
+    wind: Vec<[f64; 2]>,
+    /// 燃えている面の高さ（炎の高さと流れの高さはここから測る）
+    z0: f64,
+    /// 炎の上の首振り（x・y）: 振幅（上向きの速さに対する割合）, 周波数, 位相
+    sway: [[f64; 3]; 2],
+    /// 脈打ちの渦の輪の半径
+    rv: f64,
+}
+
+impl Flow {
+    fn new(f: &Flame, t0: f64, t1: f64) -> Flow {
+        let (l, d) = (f.height as f64, f.width as f64);
+        // 炎の高さから発熱（kW）: Heskestad の L = 0.235 Q^(2/5) − 1.02 D を逆に解く
+        let q = ((l + 1.02 * d) / 0.235).powf(2.5);
+        let u_int = K_INT * q.powf(0.2);
+        let z_cont = (u_int / K_CONT).powi(2);
+        let f_puff = 1.5 / d.max(0.02).sqrt();
+        let mut r = Rng::new(f.seed as u64, 1);
+        // 乱れ: 波長 D/4〜1.5D を対数で 16 本。1 本ずつの速さの振幅は k^(−1/3)（エネルギーのスペクトル k^(−5/3) の対数の刻み）
+        let n = 16;
+        let (k0, k1) = (2.0 * PI / (1.5 * d), 2.0 * PI / (0.25 * d));
+        let mut eddies: Vec<Eddy> = (0..n)
+            .map(|i| {
+                let km = k0 * ((k1 / k0).ln() * (i as f64 + r.u()) / n as f64).exp();
+                let dir = loop {
+                    let v = [r.n(), r.n(), r.n()];
+                    let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    if s > 1e-6 {
+                        break v.map(|x| x / s);
+                    }
+                };
+                let a = [r.n(), r.n(), r.n()];
+                let k = dir.map(|x| x * km);
+                let ka = cross(k, a);
+                let s = (ka[0] * ka[0] + ka[1] * ka[1] + ka[2] * ka[2]).sqrt().max(1e-12);
+                let amp = km.powf(-1.0 / 3.0);
+                Eddy { k, ka: ka.map(|x| x / s * amp), ph: 2.0 * PI * r.u() }
+            })
+            .collect();
+        // 標準偏差を TURB × u_int にする（cos の 2 乗の平均は 1/2、3 方向の和を 1 方向あたりに直す）
+        let var: f64 = eddies.iter().map(|e| 0.5 * (e.ka[0] * e.ka[0] + e.ka[1] * e.ka[1] + e.ka[2] * e.ka[2])).sum::<f64>() / 3.0;
+        let k = TURB * u_int / var.sqrt().max(1e-12);
+        eddies.iter_mut().for_each(|e| e.ka = e.ka.map(|x| x * k));
+        let steps = ((t1 - t0) / DT).ceil() as usize + 2;
+        let wind = (0..steps).map(|i| crate::honoo::air(f, t0 + i as f64 * DT)).collect();
+        let sway = std::array::from_fn(|_| [SWAY * (0.6 + 0.8 * r.u()), f_puff * (0.35 + 0.3 * r.u()), 2.0 * PI * r.u()]);
+        Flow { l, u_int, z_cont, f_puff, c_puff: 0.6 * u_int, eddies, wind, z0: 0.0, sway, rv: 0.5 * d }
+    }
+
+    fn vel(&self, p: [f64; 3], t: f64, step: usize) -> [f64; 3] {
+        let z = (p[2] - self.z0).max(0.0) + 0.02;
+        let (w0, dw0) = if z < self.z_cont { (K_CONT * z.sqrt(), 0.5 * K_CONT / z.sqrt()) } else { (self.u_int, 0.0) };
+        // 脈打ち: 上向きの速さを、上へ進む波で変える。横向きの流れは、軸対称の連続の式 u_r = −(r/2) ∂w/∂z から
+        let kz = 2.0 * PI * self.f_puff / self.c_puff;
+        let th = 2.0 * PI * self.f_puff * t - kz * z;
+        let m = 1.0 + PUFF * th.sin();
+        let w = w0 * m;
+        // 脈打ちの渦が横へ押す流れは、渦の輪（火床の半径ほど）の外では弱まる（式のままでは、軸から離れるほど強くなり、炎が横に
+        // どこまでも広がってしまう）
+        let r2 = p[0] * p[0] + p[1] * p[1];
+        let ring = 1.0 / (1.0 + r2 / (self.rv * self.rv));
+        let dw = dw0 * m - w0 * PUFF * kz * th.cos() * ring;
+        // 軸へ寄る流れ: 引き込まれる空気が炎を細くするのは、いつも燃えている所（根元）だけ。その上の出たり消えたりする所では、
+        // 上向きの速さが一定になり、炎は寄らずに、大きな渦で崩れて横へ広がる
+        let neck = 1.0 - smooth((z / self.z_cont - 0.7) / 0.8);
+        let inflow = w0 / (NECK * self.l) * neck;
+        let ur = -0.5 * dw - inflow;
+        let mut v = [p[0] * ur, p[1] * ur, w];
+        // 炎の上の首振り: 炎の上半分は、脈打ちの半分ほどの速さで、大きく横に振れる（火床の径ほどの渦が、流れとともに昇る）
+        let up = smooth(z / self.l);
+        for (k, sw) in self.sway.iter().enumerate() {
+            let a = sw[0] * self.u_int * up * (2.0 * PI * sw[1] * (t - z / self.c_puff) + sw[2]).sin();
+            v[k] += a;
+        }
+        // 乱れ: 根元では弱く、上で強い
+        let g = 0.3 + 0.6 * up;
+        let zr = p[2] - self.z0 - 0.7 * self.u_int * t;
+        for e in &self.eddies {
+            let c = (e.k[0] * p[0] + e.k[1] * p[1] + e.k[2] * zr + e.ph).cos() * g;
+            for i in 0..3 {
+                v[i] += e.ka[i] * c;
+            }
+        }
+        let wd = self.wind[step.min(self.wind.len() - 1)];
+        v[0] += wd[0];
+        v[1] += wd[1];
+        v
+    }
+}
+
+/// 炎の立つ所
+#[derive(Clone, Copy)]
+struct Site {
+    p: [f64; 3],
+    w: f64,
+    f: f64,
+    ph: f64,
+    along: [f64; 3],
+}
+
+/// 薪の置き方がないとき: 火床の径の 45% の円の中に n か所
+fn disk_sites(n: u32, d: f64, r: &mut Rng) -> Vec<Site> {
+    (0..n.max(1))
+        .map(|_| {
+            let (rr, a) = (0.45 * d * r.u().sqrt(), 2.0 * PI * r.u());
+            Site { p: [rr * a.cos(), rr * a.sin(), 0.03], w: 0.3 + 0.7 * r.u(), f: 0.2 + 0.6 * r.u(), ph: 2.0 * PI * r.u(), along: [0.0; 3] }
+        })
+        .collect()
+}
+
+/// 薪の表面: 木は、熱を受けて分解したガスが表面から出て燃える。よく燃えるのは、上を向いた面（炎に照らされる）と、火床の
+/// 真ん中に近い所（まわりの薪と炎から熱を受ける）。薪 1 本に SITES_PER_LOG か所、表面の点をこの重みで選ぶ
+fn log_sites(f: &Flame, r: &mut Rng) -> Vec<Site> {
+    let d = f.width as f64;
+    let mut out = Vec::new();
+    for lg in &f.logs[..f.n_logs as usize] {
+        let p0 = [lg[0] as f64, lg[1] as f64, lg[2] as f64];
+        let p1 = [lg[3] as f64, lg[4] as f64, lg[5] as f64];
+        let rad = lg[6] as f64;
+        let ax = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt().max(1e-6);
+        let a = ax.map(|x| x / len);
+        // 軸に垂直な 2 つの向き
+        let h = if a[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let e1 = {
+            let c = cross(a, h);
+            let n = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            c.map(|x| x / n)
+        };
+        let e2 = cross(a, e1);
+        let mut got = 0;
+        for _ in 0..400 {
+            if got == SITES_PER_LOG {
+                break;
+            }
+            let (t, th) = (r.u(), 2.0 * PI * r.u());
+            let n: [f64; 3] = std::array::from_fn(|i| e1[i] * th.cos() + e2[i] * th.sin());
+            let p: [f64; 3] = std::array::from_fn(|i| p0[i] + ax[i] * t + n[i] * rad);
+            let rho = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let w = (0.25 + 0.75 * n[2]).max(0.0) * (-(rho / (0.7 * d)).powi(2)).exp();
+            if r.u() < w {
+                out.push(Site { p, w: 0.3 + 0.7 * r.u(), f: 0.2 + 0.6 * r.u(), ph: 2.0 * PI * r.u(), along: a });
+                got += 1;
+            }
+        }
+    }
+    if out.is_empty() { disk_sites(SOURCES_DEFAULT, d, r) } else { out }
+}
+
+/// 0〜1 になめらかに上がる
+fn smooth(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// 煤の明るさの、燃え尽きる高さに対する割合 s での形: 根元の 15% で増え、70% から先は消えていく
+fn glow(s: f64) -> f64 {
+    if s <= 0.0 {
+        0.0
+    } else if s < 0.15 {
+        let x = s / 0.15;
+        x * x * (3.0 - 2.0 * x)
+    } else if s < 0.6 {
+        1.0
+    } else if s < 1.05 {
+        0.5 + 0.5 * (PI * (s - 0.6) / 0.45).cos()
+    } else {
+        0.0
+    }
+}
+
+/// 時刻 time（秒）、露光時間 shutter（秒）の薪の火。base はライトの原点（火床の真ん中）、up・(eu, ev) は上と横の向き
+pub fn fire(f: &Flame, sources: u32, time: f64, shutter: f64, base: V3, up: V3, eu: V3, ev: V3) -> Fire {
+    let (l, d) = (f.height as f64, f.width as f64);
+    let t_end = time + 0.5 * shutter;
+    let t_start = time - LIFE_MAX;
+    let flow = Flow::new(f, t_start, t_end);
+    // 炎の立つ所（位置, 強さ, ゆっくり変わる速さ, 位相, 薪の軸の向き）。強さは時刻とともにゆっくり変わる
+    let mut r = Rng::new(f.seed as u64, 2);
+    let src = if f.n_logs > 0 { log_sites(f, &mut r) } else { disk_sites(sources, d, &mut r) };
+    let mut flow = flow;
+    // 燃えている面の高さ: 炎の立つ所の高さの平均（Heskestad の炎の高さは、燃えている面から測る）
+    flow.z0 = src.iter().map(|s| s.p[2]).sum::<f64>() / src.len() as f64;
+    let z0 = flow.z0;
+    // 1 秒あたりに出す塊の数: 根元から炎の高さまで昇る時間 + 消えていく分を、生きている時間とする
+    let t_up = 2.0 * (flow.z_cont.min(l)).sqrt() / K_CONT + (l - flow.z_cont).max(0.0) / flow.u_int;
+    // 薪の強さで間引く割合の平均（強さ 0.3〜1 の平均 0.65 × ゆっくりした変化の平均 0.6）で割る
+    let rate = ALIVE / (1.3 * t_up).max(0.05) / (0.65 * 0.6);
+    let t0 = f.temperature as f64;
+    let y0 = 1.0 / soot_scale(t0 as f32) as f64;
+    let (n0, n1) = ((t_start * rate).floor() as i64, (time * rate).floor() as i64);
+    let to_world =
+        |p: [f64; 3]| -> V3 { std::array::from_fn(|i| base[i] + (eu[i] as f64 * p[0] + ev[i] as f64 * p[1] + up[i] as f64 * p[2]) as f32) };
+    let mut out = Vec::new();
+    for n in n0..=n1 {
+        let tb = n as f64 / rate;
+        if tb > time {
+            continue;
+        }
+        let mut r = Rng::new(f.seed as u64 ^ 0x5bd1e995, n as u64);
+        let Site { p: sp0, w: sw, f: sf, ph: sp, along } = src[(r.u() * src.len() as f64) as usize % src.len()];
+        // 薪の燃え方はゆっくり変わる（0.2〜0.8 Hz）
+        let strength = sw * (0.6 + 0.4 * (2.0 * PI * sf * tb + sp).sin());
+        if r.u() > strength {
+            continue;
+        }
+        // 燃え尽きる高さは、生まれたときの脈打ちの向きでそろう（同じ時に出た塊はまとまって消え、炎の先がちぎれて離れる）
+        let zb = z0 + l * (1.0 + BURN_PUFF * (2.0 * PI * flow.f_puff * tb).sin()) * (BURN_SPREAD * r.n()).exp().clamp(0.4, 1.8);
+        // 炎の立つ所のまわり（薪の軸に沿って広く、横は狭く）から出る
+        let (ja, jn) = (0.04 * r.n(), [0.01 * r.n(), 0.01 * r.n(), 0.01 * r.u()]);
+        let mut p: [f64; 3] = std::array::from_fn(|i| sp0[i] + along[i] * ja + jn[i]);
+        let z_birth = p[2];
+        let s0 = 0.025 * d;
+        let mut t = tb;
+        let mut step = ((tb - t_start) / DT).max(0.0) as usize;
+        let ta = time - 0.5 * shutter;
+        let mut p_open = if tb >= ta { Some(p) } else { None };
+        let mut p_now = None;
+        let mut alive = true;
+        while t < t_end {
+            if p_open.is_none() && t >= ta {
+                p_open = Some(p);
+            }
+            if p_now.is_none() && t >= time {
+                p_now = Some(p);
+            }
+            let v = flow.vel(p, t, step);
+            for i in 0..3 {
+                p[i] += v[i] * DT;
+            }
+            t += DT;
+            step += 1;
+            if (p[2] - z_birth) / (zb - z_birth).max(1e-3) > 1.15 && t < time {
+                alive = false;
+                break;
+            }
+        }
+        if !alive {
+            continue;
+        }
+        let pn = p_now.unwrap_or(p);
+        let po = p_open.unwrap_or(pn);
+        let s = (pn[2] - z_birth).max(0.0) / (zb - z_birth).max(1e-3);
+        let g = glow(s);
+        if g <= 1e-4 {
+            continue;
+        }
+        let temp = t0 * (1.0 - (1.0 - TIP_COOL) * s.min(1.15).powi(2));
+        let y = 1.0 / soot_scale(temp as f32) as f64 / y0;
+        let sigma = s0 + 0.02 * (pn[2] - z_birth).max(0.0);
+        // 露光の間に動いた分: 一様に動く線分を、分散が同じガウスにする
+        let mv = [p[0] - po[0], p[1] - po[1], p[2] - po[2]];
+        let ml = (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt();
+        let a = if ml > 1e-9 { mv.map(|x| x / ml) } else { [0.0, 0.0, 1.0] };
+        let mid = [0.5 * (p[0] + po[0]), 0.5 * (p[1] + po[1]), 0.5 * (p[2] + po[2])];
+        let aw = to_world(a);
+        let aw: V3 = std::array::from_fn(|i| aw[i] - base[i]);
+        out.push(Blob {
+            c: to_world(mid),
+            a: aw,
+            s_perp: sigma as f32,
+            s_par: (sigma * sigma + ml * ml / 12.0).sqrt() as f32,
+            w: (g * y) as f32,
+            t: temp as f32,
+        });
+    }
+    finish(out, base, f)
+}
+
+/// 明るさを合わせて 1 にし、近い塊が同じ CHUNK に入るように並べ、CHUNK ごとの球を作る
+fn finish(mut b: Vec<Blob>, base: V3, f: &Flame) -> Fire {
+    let sum: f64 = b.iter().map(|x| x.w as f64).sum();
+    if b.is_empty() || sum <= 0.0 {
+        // 何も光っていない時刻: 真ん中に小さな塊を 1 つ置く（光度は保つ）
+        b = vec![Blob { c: base, a: [0.0, 0.0, 1.0], s_perp: 0.02, s_par: 0.02, w: 1.0, t: f.temperature }];
+    } else {
+        b.iter_mut().for_each(|x| x.w = (x.w as f64 / sum) as f32);
+    }
+    // モートン順
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for x in &b {
+        for i in 0..3 {
+            lo[i] = lo[i].min(x.c[i]);
+            hi[i] = hi[i].max(x.c[i]);
+        }
+    }
+    let key = |c: V3| -> u64 {
+        let q = |i: usize| (((c[i] - lo[i]) / (hi[i] - lo[i]).max(1e-6)) * 1023.0).clamp(0.0, 1023.0) as u64;
+        let spread = |mut v: u64| {
+            v = (v | (v << 16)) & 0x0300_00ff;
+            v = (v | (v << 8)) & 0x0300_f00f;
+            v = (v | (v << 4)) & 0x030c_30c3;
+            (v | (v << 2)) & 0x0924_9249
+        };
+        spread(q(0)) | spread(q(1)) << 1 | spread(q(2)) << 2
+    };
+    b.sort_by_key(|x| key(x.c));
+    while b.len() % CHUNK != 0 {
+        b.push(Blob { c: b[b.len() - 1].c, a: [0.0, 0.0, 1.0], s_perp: 1e-3, s_par: 1e-3, w: 0.0, t: f.temperature });
+    }
+    let reach = |x: &Blob| 5.0 * x.s_perp.max(x.s_par);
+    let dist = |a: V3, c: V3| ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2) + (a[2] - c[2]).powi(2)).sqrt();
+    let chunks: Vec<[f32; 4]> = b
+        .chunks(CHUNK)
+        .map(|ch| {
+            let live: Vec<&Blob> = ch.iter().filter(|x| x.w > 0.0).collect();
+            let n = live.len().max(1) as f32;
+            let c: V3 = std::array::from_fn(|i| live.iter().map(|x| x.c[i]).sum::<f32>() / n);
+            let r = live.iter().map(|x| dist(x.c, c) + reach(x)).fold(0.0f32, f32::max);
+            [c[0], c[1], c[2], r]
+        })
+        .collect();
+    let live: Vec<&Blob> = b.iter().filter(|x| x.w > 0.0).collect();
+    let n = live.len() as f32;
+    let center: V3 = std::array::from_fn(|i| live.iter().map(|x| x.c[i]).sum::<f32>() / n);
+    let radius = live.iter().map(|x| dist(x.c, center) + reach(x)).fold(0.0f32, f32::max);
+    Fire { blobs: b, chunks, center, radius }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flame() -> Flame {
+        Flame { height: 0.6, width: 0.3, candela: 450.0, temperature: 1900.0, seed: crate::honoo::seed("Kagaribi"), ..Default::default() }
+    }
+
+    /// 煤の光の明るさが 1 で、黒体より少し青い（同じ温度で赤と青の比が小さい）
+    #[test]
+    fn soot_color() {
+        for t in [1200.0f32, 1500.0, 1900.0] {
+            let c = soot_rgb(t);
+            let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            assert!((y - 1.0).abs() < 2e-3, "{t} K の明るさ {y}");
+            let bb = crate::scene::blackbody_rec709(t);
+            eprintln!("{t} K 煤 {c:?} 黒体 {bb:?}");
+            assert!(c[0] / c[1].max(1e-6) < bb[0] / bb[1].max(1e-6));
+        }
+    }
+
+    /// 塊の数・明るさの和・形（上へ行くほど軸に寄る）
+    #[test]
+    fn fire_shape() {
+        let f = flame();
+        let fi = fire(&f, 7, 3.0, 1.0 / 48.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let live: Vec<&Blob> = fi.blobs.iter().filter(|b| b.w > 0.0).collect();
+        let sum: f32 = live.iter().map(|b| b.w).sum();
+        eprintln!("塊 {} 個, 球 {:?} 半径 {}", live.len(), fi.center, fi.radius);
+        assert!(live.len() > 1000 && live.len() < 15000);
+        assert!((sum - 1.0).abs() < 1e-3);
+        assert_eq!(fi.blobs.len() % CHUNK, 0);
+        // 明るさで重みを付けた高さの平均は、炎の高さの 2〜7 割
+        let zm: f32 = live.iter().map(|b| b.w * b.c[2]).sum();
+        eprintln!("明るさの高さの平均 {zm}");
+        assert!(zm > 0.12 && zm < 0.42);
+        // 上の出たり消えたりする所では、炎は寄らずに崩れて広がるが、横へ流れ出してはいない（根元の 3 倍まで）
+        let rad = |lo: f32, hi: f32| {
+            let s: Vec<&&Blob> = live.iter().filter(|b| b.c[2] >= lo && b.c[2] < hi).collect();
+            let w: f32 = s.iter().map(|b| b.w).sum();
+            s.iter().map(|b| b.w * (b.c[0] * b.c[0] + b.c[1] * b.c[1]).sqrt()).sum::<f32>() / w.max(1e-9)
+        };
+        let (r0, r1) = (rad(0.0, 0.15), rad(0.35, 0.7));
+        eprintln!("軸からの距離 根元 {r0} 上 {r1}");
+        assert!(r1 < 3.0 * r0);
+    }
+
+    /// 同じ時刻なら同じ炎、時刻が違えば違う炎
+    #[test]
+    fn fire_repeat() {
+        let f = flame();
+        let g = |t: f64| fire(&f, 7, t, 0.02, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let (a, b, c) = (g(2.0), g(2.0), g(2.1));
+        assert_eq!(a.blobs.len(), b.blobs.len());
+        assert!(a.blobs.iter().zip(&b.blobs).all(|(x, y)| x.c == y.c && x.w == y.w));
+        assert!(a.blobs.len() != c.blobs.len() || a.blobs.iter().zip(&c.blobs).any(|(x, y)| x.c != y.c));
+    }
+}

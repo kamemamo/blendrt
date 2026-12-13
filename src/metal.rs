@@ -324,7 +324,7 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SceneTable {
-    ptrs: [u64; 27],
+    ptrs: [u64; 30],
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -645,6 +645,8 @@ struct Frame {
     prog_code: Vec<[u32; crate::scene::INST_WORDS]>,
     prog_consts: Vec<[f32; 4]>,
     glights: Vec<GLight>,
+    /// 薪の火（段階 63）の塊
+    maki: MakiData,
     /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
     direct: bool,
     /// マテリアルが使う機能（FC_*）
@@ -1490,7 +1492,7 @@ impl Renderer {
         }
 
         // --- ライト ---
-        let mut glights = build_lights(sc);
+        let (mut glights, maki) = build_lights(sc);
         let nlights = glights.len() as u32;
         // 点・スポット・エリアが 8 個より多ければライトツリーで選ぶ（8 個までは毎回全部サンプルする）。
         // そのときはサンを先頭に並べる（サンはいつも全部サンプルする）
@@ -1587,7 +1589,7 @@ impl Renderer {
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         // 向きの学習の割合が負なら「自動」（段階 52）: 光が小さな所から何度も跳ねて届く、障子（透ける面）か炎のある場面だけで使う
-        let guide_on = fx.guide >= 0.0 || glights.iter().any(|l| l.pos[3] == 4.0) || {
+        let guide_on = fx.guide >= 0.0 || glights.iter().any(|l| l.pos[3] >= 4.0) || {
             let tl = translucent_mats(&gmats);
             slots.iter().any(|&k| tl.get(k as usize).copied().unwrap_or(false))
         };
@@ -1596,7 +1598,8 @@ impl Renderer {
         u.tl[1] = fx.spectral as u32;
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
         star_sigma(&mut u);
-        u.tl[2] = glights.iter().any(|l| l.pos[3] == 4.0) as u32 | (glights.iter().any(|l| l.ext[2] != 0) as u32) << 1
+        u.tl[2] = glights.iter().any(|l| l.pos[3] >= 4.0) as u32
+            | (glights.iter().any(|l| l.ext[2] != 0 || (fx.spectral && l.pos[3] == 5.0)) as u32) << 1
             | (glights.iter().any(|l| l.pos[3] == 4.0 && l.v[3] > 0.0) as u32) << 2;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
@@ -1640,6 +1643,8 @@ impl Renderer {
         inst_keys.sort_unstable();
         let mut light_keys: Vec<Vec<u8>> = glights.iter().map(|l| bytes_of(std::slice::from_ref(l)).to_vec()).collect();
         light_keys.sort_unstable();
+        // 薪の火の塊は時刻で変わる
+        light_keys.push(bytes_of(&maki.blob).to_vec());
         let snap = Snapshot {
             insts: inst_keys,
             mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
@@ -1682,6 +1687,7 @@ impl Renderer {
             prog_code,
             prog_consts,
             glights,
+            maki,
             direct,
             mat_feats,
         });
@@ -1960,6 +1966,9 @@ impl Renderer {
             new_buffer(device, &tl.tri)?,
             self.sky_spec.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
             self.night.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
+            new_buffer(device, &f.maki.blob)?,
+            new_buffer(device, &f.maki.chunk)?,
+            new_buffer(device, &f.maki.cdf)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -3693,8 +3702,8 @@ fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
     let avg = (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
     let mask = l.link[0] as u64 | (l.link[1] as u64) << 32;
     match l.pos[3] as i32 {
-        // 炎（4）は高さの半分を半径とする球として扱う
-        0 | 2 | 4 => {
+        // 炎（4）は高さの半分を半径とする球、薪の火（5。段階 63）は塊を囲む球として扱う
+        0 | 2 | 4 | 5 => {
             // 放射強度 I（半径ありは放射輝度 × πr²）
             let r = l.dir[3];
             let energy = if r > 0.0 { avg * PI * r * r } else { avg };
@@ -3721,9 +3730,47 @@ fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
     }
 }
 
+/// 薪の火（段階 63）の塊を GPU に並べたもの（シェーダーの maki_blob・maki_chunk・maki_cdf）
+#[derive(Default)]
+struct MakiData {
+    blob: Vec<[f32; 4]>,
+    chunk: Vec<[f32; 4]>,
+    cdf: Vec<f32>,
+}
+
+impl MakiData {
+    /// 1 つのライトの塊を足し、最初の球の番号と球の数を返す
+    fn push(&mut self, fire: &crate::maki::Fire) -> (u32, u32) {
+        let c0 = self.chunk.len() as u32;
+        self.chunk.extend_from_slice(&fire.chunks);
+        let mut acc = 0.0f64;
+        let total: f64 = fire.blobs.iter().map(|b| b.w as f64).sum();
+        for b in &fire.blobs {
+            let (sp, sa) = (b.s_perp.max(1e-5), b.s_par.max(1e-5));
+            let norm = 1.0 / ((2.0 * std::f32::consts::PI).powf(1.5) * sp * sp * sa);
+            let rgb = crate::maki::soot_rgb(b.t).map(|c| c.max(0.0));
+            self.blob.push([b.c[0], b.c[1], b.c[2], b.w]);
+            self.blob.push([b.a[0], b.a[1], b.a[2], 1.0 / (sa * sa) - 1.0 / (sp * sp)]);
+            self.blob.push([1.0 / (sp * sp), norm, b.t, crate::maki::soot_scale(b.t)]);
+            self.blob.push([rgb[0], rgb[1], rgb[2], sa]);
+            acc += b.w as f64;
+            self.cdf.push(if b.w > 0.0 { (acc / total) as f32 } else { (acc / total).max(1.0) as f32 });
+        }
+        // 最後の明るさのある塊を 1 にそろえる（後ろの埋めた塊も 1）
+        if let Some(i) = fire.blobs.iter().rposition(|b| b.w > 0.0) {
+            let base = self.cdf.len() - fire.blobs.len();
+            for v in &mut self.cdf[base + i..] {
+                *v = 1.0;
+            }
+        }
+        (c0, fire.chunks.len() as u32)
+    }
+}
+
 /// ライトを GPU の形にする（Cycles と同じ単位換算）
-fn build_lights(sc: &Scene) -> Vec<GLight> {
+fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
     let mut glights = Vec::new();
+    let mut maki = MakiData::default();
     for l in &sc.lights {
         let mut gl = GLight { ext: [u32::MAX, l.link.lightgroup, 0, 0], link: mask_words(&l.link), ..Default::default() };
         // 色温度（段階 36）: スペクトルで描くときは温度を渡してシェーダーがプランクの式で求める。RGB なら温度の色を掛ける
@@ -3782,6 +3829,26 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
                 let k = 1.0 / (std::f32::consts::PI * area);
                 gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
             }
+            LightKind::Flame(f) if f.maki => {
+                // 薪の火（段階 63）: 塊を、今の時刻と露光時間で動かして並べる。色は塊ごとの煤の光なので、ライトは色のない光度にする
+                let fx = &sc.settings.light_fx;
+                let nz = |v: V3| {
+                    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+                    v.map(|x| x / n)
+                };
+                let up = nz([-l.dir[0], -l.dir[1], -l.dir[2]]);
+                let fire = crate::maki::fire(&f, f.sources, fx.time as f64, 0.5 * fx.frame_len as f64, l.pos, up, nz(l.axis_u), nz(l.axis_v));
+                let (c0, nc) = maki.push(&fire);
+                gl.pos = [fire.center[0], fire.center[1], fire.center[2], 5.0];
+                gl.dir[3] = fire.radius;
+                gl.u = [f32::from_bits(c0), f32::from_bits(nc), 0.0, 0.0];
+                gl.v = [0.0; 4];
+                gl.ext[2] = 0;
+                gl.ext[3] = 0;
+                let s = l.strength;
+                let k = 1.0 / (std::f32::consts::PI * fire.radius * fire.radius);
+                gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
+            }
             LightKind::Flame(f) => {
                 // ライトの原点が根元、ローカルの +Z（dir の逆）が上。位置は炎の真ん中にして、高さの半分を半径とする球の形で渡す
                 // ゆらぎ（段階 44）: 高さと光度に倍率を掛け、軸の曲がりを u.yzw（h² の係数）と v（h の係数, w ずれの上限）に入れる
@@ -3799,7 +3866,7 @@ fn build_lights(sc: &Scene) -> Vec<GLight> {
         }
         glights.push(gl);
     }
-    glights
+    (glights, maki)
 }
 
 /// 環境テクスチャの重点マップ（w×h の正距円筒、行 0 が上、向きの空間）。Cycles の shade_background_pixels と

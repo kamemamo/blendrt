@@ -14,6 +14,7 @@ pub mod hanabi;
 pub mod host;
 pub mod lens;
 pub mod lighttree;
+pub mod maki;
 pub mod math;
 #[cfg(target_os = "macos")]
 pub mod metal;

@@ -93,6 +93,14 @@ fn air_waves(f: &Flame, axis: u64) -> Vec<Wave> {
     waves(((f.seed as u64) << 8) | (3 + axis), 64, 0.02, 12.0, var, |f| if f < 0.3 { 1.0 } else { (f / 0.3).powf(-5.0 / 3.0) })
 }
 
+/// 時刻 time（秒）の、部屋や庭の空気の流れの水平の 2 成分（m/s。薪の火の段階 63 で使う）
+pub fn air(f: &Flame, time: f64) -> [f64; 2] {
+    if f.draught <= 0.0 {
+        return [0.0; 2];
+    }
+    std::array::from_fn(|k| air_waves(f, k as u64).iter().map(|Wave(a, w, ph)| a * (w * time + ph).cos()).sum())
+}
+
 /// 時刻 time（秒）の炎。shutter（秒）は露光時間で、その間の平均を取る
 pub fn pose(f: &Flame, time: f64, shutter: f64) -> Pose {
     let mut p = Pose::default();
