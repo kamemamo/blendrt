@@ -299,8 +299,24 @@ pub struct Ita {
     pub mura: f32,
     /// うねり（板の反りと、かんなと足でできた波。ラジアン）
     pub warp: f32,
-    /// 目やせ（晩材が早材より浮く高さ。m）
+    /// 目やせ（晩材が早材より浮く高さ。m）。風化して早材が削れた板（段階 69）では 0.3〜1 mm
     pub yase: f32,
+    /// 風化（段階 69）: 浮いた晩材の頂の色抜け（日と足で灰色に抜ける。0 = なし、1 = 抜けきる）
+    pub bleach: f32,
+    /// 谷（削れた早材）にたまる汚れと陰り（0 = なし、1 = 谷が光を 7 割吸う）
+    pub dirt: f32,
+    /// 節の数（1 m² あたり）
+    pub knots: f32,
+    /// 板と板のすき間の幅（m。0 なら 0.3 mm。角の丸みは、すき間の 4 倍か 1.5 mm の大きい方）
+    pub gap: f32,
+    /// 雨の風化（段階 69）: 雨と跳ね返りの当たる所が、日の光で崩れた木の表が流されて銀灰色になる割合（0〜1）
+    pub ame: f32,
+    /// 雨の当たる高さの上の端（ワールドの Z。m）。ここから ame_fade だけ下で、色の変わり方がいっぱいになる
+    pub ame_top: f32,
+    /// 雨の当たる所と当たらない所の境のぼかしの幅（m）
+    pub ame_fade: f32,
+    /// 干割れ（段階 69）: 面ごと・1 m あたりの、繊維に沿った割れの数
+    pub ware: f32,
 }
 
 impl Default for Ita {
@@ -319,6 +335,14 @@ impl Default for Ita {
             mura: 0.5,
             warp: 0.4f32.to_radians(),
             yase: 5e-6,
+            bleach: 0.0,
+            dirt: 0.0,
+            knots: 0.0,
+            gap: 0.0,
+            ame: 0.0,
+            ame_top: 0.0,
+            ame_fade: 0.5,
+            ware: 0.0,
         }
     }
 }
@@ -4753,6 +4777,14 @@ fn read_ita(ma: &View) -> Option<Ita> {
             Some("ita_mura") => w.mura = f,
             Some("ita_warp") => w.warp = f,
             Some("ita_yase") => w.yase = f,
+            Some("ita_bleach") => w.bleach = f,
+            Some("ita_dirt") => w.dirt = f,
+            Some("ita_knots") => w.knots = f,
+            Some("ita_gap") => w.gap = f,
+            Some("ita_ame") => w.ame = f,
+            Some("ita_ame_top") => w.ame_top = f,
+            Some("ita_ame_fade") => w.ame_fade = f,
+            Some("ita_ware") => w.ware = f,
             _ => {}
         }
     }
@@ -4767,7 +4799,14 @@ fn read_ita(ma: &View) -> Option<Ita> {
     w.path = w.path.max(0.0);
     w.mura = w.mura.clamp(0.0, 1.0);
     w.warp = w.warp.clamp(0.0, 0.2);
-    w.yase = w.yase.clamp(0.0, 0.001);
+    w.yase = w.yase.clamp(0.0, 0.002);
+    w.bleach = w.bleach.clamp(0.0, 1.0);
+    w.dirt = w.dirt.clamp(0.0, 1.0);
+    w.knots = w.knots.clamp(0.0, 50.0);
+    w.gap = w.gap.clamp(0.0, 0.01);
+    w.ame = w.ame.clamp(0.0, 1.0);
+    w.ame_fade = w.ame_fade.max(0.01);
+    w.ware = w.ware.clamp(0.0, 20.0);
     on.then_some(w)
 }
 

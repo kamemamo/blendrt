@@ -601,8 +601,48 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     )
     ita_yase: FloatProperty(
         name="目やせ",
-        description="堅い晩材が早材より浮く高さ。映り込みが木目の筋に分かれる。古い板ほど大きい。0 でなし",
-        subtype="DISTANCE", default=5e-6, min=0.0, max=0.001, soft_max=0.0001, precision=6,
+        description="堅い晩材が早材より浮く高さ。映り込みが木目の筋に分かれる。古い板ほど大きい。雨と足で早材が削れた縁板では 0.3〜1 mm。0 でなし",
+        subtype="DISTANCE", default=5e-6, min=0.0, max=0.002, soft_max=0.001, precision=6,
+    )
+    ita_bleach: FloatProperty(
+        name="風化の色抜け",
+        description="浮いた晩材の頂が、日と足で灰色に抜ける割合（段階 69）。0 でなし",
+        default=0.0, min=0.0, max=1.0,
+    )
+    ita_dirt: FloatProperty(
+        name="谷の汚れ",
+        description="削れた早材の谷にたまる汚れと陰り（段階 69）。1 で谷が光を 7 割吸う。0 でなし",
+        default=0.0, min=0.0, max=1.0,
+    )
+    ita_knots: FloatProperty(
+        name="節",
+        description="1 m² あたりの節の数（段階 69）。まわりの年輪が節をよけて曲がる。0 でなし",
+        default=0.0, min=0.0, soft_max=20.0, max=50.0,
+    )
+    ita_gap: FloatProperty(
+        name="すき間",
+        description="板と板のすき間の幅（段階 69）。0 なら 0.3 mm。角は、すき間の 4 倍か 1.5 mm の大きい方の丸みに削れる",
+        subtype="DISTANCE", default=0.0, min=0.0, max=0.01, soft_max=0.006, precision=4,
+    )
+    ita_ame: FloatProperty(
+        name="雨の風化",
+        description="雨と跳ね返りの当たる所が、日の光で崩れた木の表が流されて銀灰色になる割合（段階 69）。0 でなし",
+        default=0.0, min=0.0, max=1.0,
+    )
+    ita_ame_top: FloatProperty(
+        name="雨の上の端",
+        description="雨の当たる高さの上の端（ワールドの Z）。軒の下で雨が当たらなくなる高さ",
+        subtype="DISTANCE", default=0.0,
+    )
+    ita_ame_fade: FloatProperty(
+        name="雨の境のぼかし",
+        description="雨の当たる所と当たらない所の境のぼかしの幅",
+        subtype="DISTANCE", default=0.5, min=0.01, soft_max=2.0,
+    )
+    ita_ware: FloatProperty(
+        name="干割れ",
+        description="面ごと・1 m あたりの、繊維に沿った割れの数（段階 69）。乾いて縮むと、芯持ちの柱の面に割れが入る。0 でなし",
+        default=0.0, min=0.0, soft_max=3.0, max=20.0,
     )
 
     use_tsuchi: BoolProperty(
@@ -2051,6 +2091,15 @@ class MATERIAL_PT_blendrt_ita(BlendrtPanel, bpy.types.Panel):
         col = layout.column(align=True)
         col.prop(b, "ita_warp")
         col.prop(b, "ita_yase")
+        col.prop(b, "ita_bleach")
+        col.prop(b, "ita_dirt")
+        col.prop(b, "ita_knots")
+        col.prop(b, "ita_gap")
+        col = layout.column(align=True)
+        col.prop(b, "ita_ame")
+        col.prop(b, "ita_ame_top")
+        col.prop(b, "ita_ame_fade")
+        col.prop(b, "ita_ware")
         layout.label(text="不透明な面だけに効きます", icon="INFO")
 
 

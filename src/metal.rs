@@ -182,7 +182,8 @@ struct GMaterial {
     /// 透き漆（段階 46。BSDF_RADEN で ita[1][2] が 3 以上）: 厚さ × 濃さ（µm）, 角の幅（m）, 角に残る割合, むら | 粒の大きさ（m）, 傾き,
     /// 3 粉なし 4 丸粉 5 梨地粉, 覆う割合 | 研ぎ出し, 霞, 金属, 濃さ。
     /// 釉薬（段階 47。ita[1][2] が 6）: 厚さ（mm）, 角の幅（m）, 角に残る割合, むら | 濃さ, 濁り（1/mm）, 6, 散乱の波長の指数 |
-    /// 貫入の間隔（m）, 太さ（m）, 染まり方, 金属。kara = 釉際の Z, 波（m）, 溜まり, 黄み（1/mm）。kara2 = 柚肌
+    /// 貫入の間隔（m）, 太さ（m）, 染まり方, 金属。kara = 釉際の Z, 波（m）, 溜まり, 黄み（1/mm）。kara2 = 柚肌。
+    /// 板の風化（段階 69）: kara = 晩材の頂の色抜け, 谷の汚れ, 節の数（1/m²）, すき間（m）。kara2 = 雨の風化, その上の端の Z, ぼかし（m）, 干割れの数（1/m）
     ita: [[f32; 4]; 3],
     /// 雪（段階 53。tex1[3] の bit 6 のとき）: 厚さ X, 吸収の長さ（m）, 煤の吸収（1/m）, きらめきの面の面積（m²） | 傾きの限りの余弦
     /// （-2 = 全体が雪）, むら, むらの大きさ（m）, ざらつき
@@ -3548,6 +3549,9 @@ fn pack_bsdf(m: &Material, prog: [u32; 4], mut flags: i32) -> GMaterial {
             bsdf_flags |= BSDF_ITA | (g.dir << BSDF_IGUSA_DIR_SHIFT);
             flags |= 4;
             ita = [[g.width, g.length, g.ring, g.contrast], [g.fiber, g.spread, g.figure, g.polish], [g.path, g.mura, g.warp, g.yase]];
+            // 風化（段階 69）: 板は唐紙と一緒に使わないので、その場所に入れる
+            kara = [g.bleach, g.dirt, g.knots, g.gap];
+            kara2 = [g.ame, g.ame_top, g.ame_fade, g.ware];
         } else if let Some(g) = m.tsuchi {
             bsdf_flags |= BSDF_TSUCHI;
             flags |= 4;

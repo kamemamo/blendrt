@@ -213,10 +213,14 @@ if use_ita:
     M_EN = principled("Engawa", (0.40, 0.23, 0.11), 0.45)
     blendrt(M_EN, use_ita=True, ita_dir=1, ita_width=0.24, ita_length=2 * KEN, ita_ring=0.003, ita_contrast=0.4, ita_polish=0.95, ita_path=0.8,
             ita_mura=0.5, ita_warp=math.radians(0.35), ita_yase=6e-6)
-    if niwa_ki:      # 長い年月に磨かれて、黒光りする板（段階 58: 鏡のようには映さず、ぼんやりしたつやにした）
-        M_EN.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.075, 0.036, 0.018, 1)
-        M_EN.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.20
-        blendrt(M_EN, ita_polish=0.8, ita_path=0.3, ita_mura=0.4, ita_warp=math.radians(0.3), ita_yase=4e-6)
+    if niwa_ki:
+        # 庭に開いた縁は、雨と日と足で風化した板（段階 69。桂離宮の縁を見本に）: 柔らかい早材が削れて 0.8 mm ほどの谷になり、
+        # 堅い晩材の頂は色が抜けて白っぽい線に、谷は汚れと雨で赤茶に濃い。年輪は広く（7 mm）、節があり、すき間は 3 mm。つやはない
+        M_EN.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.25, 0.115, 0.075, 1)
+        M_EN.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.7
+        blendrt(M_EN, ita_width=0.25, ita_ring=0.007, ita_contrast=0.5, ita_fiber=0.1, ita_polish=0.2, ita_path=0.0, ita_mura=0.3,
+                ita_warp=math.radians(0.3), ita_yase=0.0008, ita_figure=math.radians(0.5), ita_bleach=0.8, ita_dirt=1.0, ita_knots=2.0,
+                ita_gap=0.003)
     blendrt(M_NOKI, use_ita=True, ita_dir=1, ita_width=0.3, ita_contrast=0.35, ita_polish=0.0)
     blendrt(M_TSUCHI, use_tsuchi=True)
     M_TSUCHI.node_tree.nodes["Principled BSDF"].inputs["Diffuse Roughness"].default_value = 1.0
@@ -228,10 +232,23 @@ if use_ita:
             blendrt(c, use_ita=True, ita_dir=axis, ita_width=0.0, ita_ring=ring, ita_contrast=0.35, ita_polish=polish, ita_warp=math.radians(0.2))
             NAGAME[m.name].append(c)
 
+# 縁の外の柱（段階 69。桂離宮の古書院を見本に）: 庭に開いた縁では、軒の下で赤茶に焼けた古い桧にする。浮いた晩材は少し色が抜け、
+# 谷は濃い。地面から 30 cm ほどは雨の跳ね返りで灰色になり、面には干割れがある
+M_HASHIRA_EN = None
+if use_ita and niwa_ki:
+    M_HASHIRA_EN = principled("HashiraEn", (0.15, 0.08, 0.05), 0.65)
+    blendrt(M_HASHIRA_EN, use_ita=True, ita_dir=2, ita_width=0.0, ita_ring=0.004, ita_contrast=0.4, ita_fiber=0.1, ita_polish=0.1,
+            ita_mura=0.3, ita_warp=math.radians(0.2), ita_yase=0.0003, ita_bleach=0.1, ita_dirt=0.6, ita_ame=0.7, ita_ame_top=GROUND + 0.45,
+            ita_ame_fade=0.35, ita_ware=0.6)
+    # 縁の板の木口を隠す縁框（縁の外の端に沿う、同じ古い桧の角材の面）
+    M_KAMACHI_EN = M_HASHIRA_EN.copy()
+    M_KAMACHI_EN.name = "KamachiEn"
+    blendrt(M_KAMACHI_EN, ita_dir=1, ita_ware=0.3)
+
 # 分光反射率の形（段階 35。スペクトルで描くときだけ効く。番号はアドオンの spec_shape と同じ）
 WASHI, IGUSA, WOOD, EARTH, LEAF = 1, 2, 3, 4, 5
 for m, shape in ((M_WASHI, WASHI), (M_FUSUMA, WASHI), (M_TATAMI, IGUSA), (M_WOOD, WOOD), (M_KUMIKO, WOOD), (M_CEIL, WOOD),
-                 (M_EN, WOOD), (M_NOKI, WOOD), (M_TSUCHI, EARTH), (M_GROUND, LEAF), *((m, WOOD) for v in NAGAME.values() for m in v)):
+                 (M_EN, WOOD), (M_NOKI, WOOD), *(((M_HASHIRA_EN, WOOD), (M_KAMACHI_EN, WOOD)) if M_HASHIRA_EN else ()), (M_TSUCHI, EARTH), (M_GROUND, LEAF), *((m, WOOD) for v in NAGAME.values() for m in v)):
     blendrt(m, spec_shape=shape)
 if "rgb" not in args[1:]:
     blendrt(sc, use_spectral=True)
@@ -240,10 +257,16 @@ if "rgb" not in args[1:]:
 # ---------------------------------------------------------------------------
 # 形
 # ---------------------------------------------------------------------------
-def box(name, x0, x1, y0, y1, z0, z1, mat):
-    """軸に沿った直方体"""
-    v = [(x, y, z) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
-    f = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+def box(name, x0, x1, y0, y1, z0, z1, mat, ito=0.0):
+    """軸に沿った直方体。ito > 0 なら、縦（Z）の 4 つの角を ito の幅で 45° に落とす（柱の糸面）"""
+    if ito > 0.0:
+        c = ito
+        ring = [(x0 + c, y0), (x1 - c, y0), (x1, y0 + c), (x1, y1 - c), (x1 - c, y1), (x0 + c, y1), (x0, y1 - c), (x0, y0 + c)]
+        v = [(x, y, z) for z in (z0, z1) for (x, y) in ring]
+        f = [tuple(range(7, -1, -1)), tuple(range(8, 16))] + [(i, (i + 1) % 8, 8 + (i + 1) % 8, 8 + i) for i in range(8)]
+    else:
+        v = [(x, y, z) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
+        f = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
     me = bpy.data.meshes.new(name)
     me.from_pydata(v, [], f)
     me.update()
@@ -284,7 +307,17 @@ for ix in range(2):
         k += 1
 if sozai:
     box("YukaHeya", -0.2, W, -0.2, L + 0.2, -0.3, 0.0, M_WOOD)
-    box("Yuka", W, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
+    if M_HASHIRA_EN is None:
+        box("Yuka", W, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
+    else:
+        # 庭に開いた縁（段階 69。桂離宮の古書院の縁を見本に）: 厚さ 4 cm の縁板を、外の端の縁框（12 cm 角の古い桧）に載せる。
+        # 縁の下は吹き放しで、束と柱だけが見える
+        box("Yuka", W, W + EN + 0.08, -0.2, L + 0.2, -0.04, 0.0, M_EN)
+        box("EnKamachi", W + EN + 0.08, W + EN + 0.2, -0.2, L + 0.2, -0.12, 0.0, M_KAMACHI_EN)
+        for j in range(5):
+            y = -0.2 + j * (L + 0.4) / 4
+            box(f"EnTsuka{j}", W + EN + 0.09, W + EN + 0.19, min(max(y, -0.15), L + 0.05), min(max(y, -0.15), L + 0.05) + 0.1,
+                GROUND, -0.12, M_HASHIRA_EN)
 else:
     box("Yuka", -0.2, W + EN + 0.2, -0.2, L + 0.2, -0.3, 0.0, M_EN)
 
@@ -293,7 +326,11 @@ P = 0.06
 posts = [(x, y) for x in (0.0, W) for y in (0.0, KEN, 2 * KEN, L)] + [(x, y) for x in (KEN,) for y in (0.0, L)]
 posts += [(W + EN, y) for y in (0.0, KEN, 2 * KEN, L)]
 for i, (x, y) in enumerate(posts):
-    box(f"Hashira{i}", x - P, x + P, y - P, y + P, GROUND if x > W + 1 else 0.0, H if x <= W else 2.55, M_WOOD)
+    if x > W + 1 and M_HASHIRA_EN is not None:
+        # 縁の外の柱（段階 69）: 風化した桧に、3 mm の糸面
+        box(f"Hashira{i}", x - P, x + P, y - P, y + P, GROUND, 2.55, M_HASHIRA_EN, ito=0.003)
+    else:
+        box(f"Hashira{i}", x - P, x + P, y - P, y + P, GROUND if x > W + 1 else 0.0, H if x <= W else 2.55, M_WOOD)
 
 # 天井（竿縁天井: 板と、x の向きに通る竿縁）
 quad("Tenjo", [(0, 0, H), (0, L, H), (W, L, H), (W, 0, H)], M_CEIL)
@@ -356,7 +393,7 @@ NOKI = 0.9 if tsukimi else 1.3      # 軒の出（月見では、部屋の中か
 quad("Noki", [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + NOKI, L + 1.0, 2.35), (W + EN + NOKI, -1.0, 2.35)] if tsukimi else
      [(W + EN + 0.1, -1.0, 2.55), (W + EN + 0.1, L + 1.0, 2.55), (W + EN + 1.3, L + 1.0, 2.25), (W + EN + 1.3, -1.0, 2.25)], M_NOKI)
 box("Yane", W, W + EN + NOKI, -1.0, L + 1.0, 2.6, 2.7, M_NOKI)
-box("EnGeta", W + EN - 0.05, W + EN + 0.12, -0.2, L + 0.2, -0.3, -0.18, M_WOOD)
+box("EnGeta", W + EN - 0.05, W + EN + 0.08, -0.2, L + 0.2, -0.3, -0.18, M_KAMACHI_EN if M_HASHIRA_EN else M_WOOD)
 # 広縁の両端は壁で閉じる
 quad("EnKabeS", [(W, -0.2, 0), (W, -0.2, 2.55), (W + EN + 0.1, -0.2, 2.55), (W + EN + 0.1, -0.2, 0)], M_TSUCHI)
 quad("EnKabeN", [(W, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 0), (W + EN + 0.1, L + 0.2, 2.55), (W, L + 0.2, 2.55)], M_TSUCHI)

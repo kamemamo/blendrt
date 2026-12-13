@@ -3290,7 +3290,10 @@ inline float4 hash4(uint h) {   // 0〜1 の乱数 4 つ
 // 磨いた板（段階 40）: 木目の軸に沿った v、並びの向き u、面の外向き d のオブジェクトの座標から、板の割り付け・年輪・繊維の向き・
 // 磨かれ方を決める。板ごとに、丸太の芯の場所（板の下のどこか）を乱数で決め、芯からの距離で年輪を作るので、芯の真上の板は板目、
 // 芯が横にはずれた板は柾目になる。芯の線は板の長さに沿ってゆるく曲がっていて、その傾きがそのまま繊維の傾きになる
-inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 on, float4 g1, float4 g2, float4 g3) {
+// g4（段階 69。GMaterial の kara）: x 浮いた晩材の頂の色抜け, y 谷の汚れ, z 節の数（1/m²）, w すき間（m。0 なら 0.3 mm）
+// g5（段階 69。GMaterial の kara2）: x 雨の風化, y その上の端（ワールドの Z）, z ぼかしの幅（m）, w 干割れの数（面ごと・1/m）
+inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O, float3 q, float3 on, float4 g1, float4 g2, float4 g3, float4 g4,
+                        float4 g5) {
     float3 an = abs(on);
     uint nax = an.x >= an.y && an.x >= an.z ? 0u : an.y >= an.z ? 1u : 2u;
     uint tax = (sf.flags >> 12) & 3u;
@@ -3315,16 +3318,45 @@ inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O,
     }
     float4 r1 = hash4(hb), r2 = hash4(hash_u(hb ^ 0x5bd1e995u));
     float seed = 64.0f * r2.w;
-    // 芯の線: 板の面から 3〜25 cm 下、左右に ±25 cm。杢が 3° のとき、長さに沿って 2 mm ほどゆれ、1 m で 10 mm ずつ近づく
-    // （幹の細り。ゆれより大きいので、板目の筋は輪に閉じずに山の形になる）。杢が 0 ならまっすぐな材
-    float wv = g2.z * 19.0985932f;
+    // 芯の線: 板の面から 3〜25 cm 下、左右に ±25 cm。長さに沿って 2 mm ほどゆれ、1 m で 10 mm ずつ近づく
+    // （幹の細り。ゆれより大きいので、板目の筋は輪に閉じずに山の形になる）。段階 68 までは杢に比例させていたが（杢 3° でこの大きさ）、
+    // 段階 69 で杢と切り離した（杢は繊維の向きのゆれだけ。杢を下げても板目の山は残る）
+    float wv = 1.0f;
     float a1 = 2.0f * PI * (xv / 1.7f + r1.z), a2 = 2.0f * PI * (xv / 2.3f + r1.w);
     float taper = r2.x < 0.5f ? 0.010f * wv : -0.010f * wv;
     float cx = (r1.y - 0.5f) * 0.5f + 0.004f * wv * sin(a1), cz = -sg * (0.03f + 0.22f * r1.x) + 0.002f * wv * sin(a2) + taper * xv;
     float dcx = 0.0147840f * wv * cos(a1), dcz = 0.0054636f * wv * cos(a2) + taper;
     float rx = x - cx, rz = d - cz;
     float r = max(length(float2(rx, rz)), 1e-4f);
+    // 節（段階 69）: 枝が板を斜めに横切った所。板の長さ 0.4 m ごとに 1 つの候補を、数の割合で置く。枝の断面は木目の向きに
+    // 1.3〜2.8 倍伸びた楕円で、中は枝の年輪。まわりの幹の年輪は、節をよけて盛り上がる（芯からの距離を節の近くで足す）
+    float kc = 0.0f, kd = 0.0f, kr = 1.0f, kn = 0.0f;   // kn: 節の近さ（色抜けを弱める）
+    float2 kdir = 0.0f;
+    if (g4.z > 0.0f && !end) {
+        const float LC = 0.4f;
+        float bw = g1.x > 0.0f ? g1.x : 0.12f;
+        float jc = floor(v / LC);
+        for (int j = -1; j <= 1; j++) {
+            float c = jc + float(j);
+            float4 rk = hash4(hash_u(hb ^ uint(int(c)) * 0x27d4eb2fu ^ 0x165667b1u));
+            if (rk.w >= g4.z * bw * LC) continue;
+            float4 rk2 = hash4(hash_u(hb ^ uint(int(c)) * 0x9e3779b1u));
+            float rad = 0.005f + 0.012f * rk.z, el = 1.3f + 1.5f * rk2.x;
+            float2 dk = float2(x - (rk.x - 0.5f) * 0.8f * bw, (v - (c + rk.y) * LC) / el);
+            float dl2 = length(dk);
+            float b = exp(-sqr(dl2 / (2.5f * rad)));
+            r += 1.6f * rad * b;
+            kn = max(kn, b);
+            if (dl2 < rad) {
+                float c1 = 1.0f - dl2 / rad;
+                if (c1 > kc) { kc = c1; kd = dl2; kr = rad; kdir = dk / max(dl2, 1e-6f); }
+            }
+        }
+    }
     float yr = (r + 0.002f * perlin_2d(x * 14.0f + seed, v * 0.9f)) / g1.z;
+    // 年輪のくねり（段階 69）: 幹の表面の小さなでこぼこは年ごとに積み重なるので、隣り合う年輪は同じようにくねる。芯からの距離
+    // （8 cm ほどで変わる）と長さ（50 cm ほどの波）で決め、年輪の幅の半分ほど動かす
+    if (g4.x > 0.0f || g4.z > 0.0f) yr += 0.6f * perlin_2d(r * 12.0f + seed, v * 2.0f) + 0.15f * perlin_2d(r * 30.0f - seed, v * 5.0f);
     yr += 0.9f * perlin_2d(yr * 0.17f + seed, 3.7f);   // 年ごとの幅のむら
     float t = fract(yr);
     // 早材（淡く柔らかい）から晩材（濃く堅い）へゆっくり移り、年の境目で急に戻る
@@ -3332,10 +3364,69 @@ inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O,
     float yh = float(hash_u(hb ^ uint(int(floor(yr)))) >> 8) * (1.0f / 16777216.0f);
     float up = s1 * s1 * (3.0f - 2.0f * s1), dn = 1.0f - s2 * s2 * (3.0f - 2.0f * s2), am = 0.6f + 0.6f * yh;
     float late = am * up * dn;
+    float hgt = up * dn;   // 晩材の浮き（0 早材の谷 〜 1 晩材の頂）
+    if (kc > 0.0f) {
+        // 節の中: 枝の年輪（細い）。堅く浮き、濃い
+        float tk = fract(kd / (0.35f * g1.z));
+        float ck = saturate((tk - 0.6f) / 0.3f);
+        late = mix(late, 0.8f + 0.4f * ck, saturate(kc * 4.0f));
+        hgt = mix(hgt, 1.0f, saturate(kc * 4.0f));
+    }
     float streak = perlin_2d(x * 1300.0f + seed, v * 18.0f);   // 繊維の束の筋（0.8 mm × 5 cm）
     // 色: 光の通る道のりの長さ（ベースカラーの指数）を変える
     float e = 1.0f + g1.w * (1.1f * (late - 0.27f) + 0.3f * (r2.y - 0.5f) + 0.12f * streak);
+    if (kn > 0.0f) e *= 1.0f + 0.4f * kn + 1.2f * saturate(kc * 4.0f);   // 節は脂を含んで濃く、まわりも少し濃い
     sf.base = pow(clamp(sf.base, 1e-4f, 1.0f), max(e, 0.05f));
+    // 風化（段階 69）: 浮いた晩材の頂は日と足で色が抜けて灰色に寄り（光の道のりを短く、色を少し灰色へ）、削れた早材の谷には
+    // 汚れがたまって暗くなる。節は抜けない。頂は、年輪が面と浅く交わる板目の山でも、晩材の筋の中ほどの細い線（面の上で 0.7 mm
+    // ほど）だけ: 早材が削れると晩材は段になって残り、日と足が当たるのはその角だけなので。年輪の数（yr）の面の上の勾配から、
+    // 0.7 mm が年輪の何割にあたるかを出す
+    if (g4.x > 0.0f) {
+        float lb = dot(sf.base, float3(0.2126f, 0.7152f, 0.0722f));
+        float3 bc = mix(pow(sf.base, 0.22f), float3(pow(lb, 0.22f)), 0.2f);
+        float gy = length(float2(rx, rx * dcx + rz * dcz)) / (r * g1.z);   // |∇yr|（1/m）
+        float hw = clamp(0.001f * gy, 0.04f, 0.3f);
+        float s = (1.0f - smoothstep(0.4f * hw, hw, abs(t - 0.86f))) * smoothstep(0.3f, 0.7f, hgt);
+        sf.base = mix(sf.base, bc, g4.x * s * (1.0f - 0.7f * kn));
+    }
+    // 谷: 汚れと、雨のしみ込んだ色の濃さ（光の道のりを長くして赤みを増す）
+    if (g4.y > 0.0f) {
+        // 汚れは足の当たらない所、雨の溜まる所で濃い。水は繊維に沿って染みるので、むらは木目の向きに長い（幅 3〜8 cm、長さ 50 cm ほど）
+        float dm = saturate(0.8f + 0.5f * perlin_2d(u * 14.0f + seed, v * 1.2f) + 0.3f * perlin_2d(u * 35.0f - seed, v * 3.0f));
+        float vy = g4.y * (1.0f - hgt) * dm;
+        sf.base = pow(sf.base, 1.0f + 0.8f * vy) * (1.0f - 0.75f * vy);
+    }
+    // 雨の風化（段階 69）: 日の光（紫外線）でリグニンが崩れた表の薄い層を、雨と跳ね返りが流すと、セルロースの繊維が残って
+    // 銀灰色になる。年輪の筋は残り、浮いた晩材の方が少し濃い。軒の下で雨の当たらない所は、赤茶のまま
+    if (g5.x > 0.0f) {
+        float a = g5.x * (1.0f - smoothstep(g5.y - g5.z, g5.y, h.p.z));
+        a *= saturate(0.85f + 0.4f * perlin_2d(u * 9.0f + seed, v * 1.1f));
+        float3 gc = float3(0.17f, 0.155f, 0.14f) * (1.05f - 0.3f * hgt + 0.08f * streak);
+        sf.base = mix(sf.base, gc, saturate(a));
+    }
+    // 干割れ（段階 69）: 芯持ちの材が乾いて縮むと、面の真ん中あたりに繊維に沿って割れが入る。面ごと、長さ 1 m ごとに 1 つの
+    // 候補を数の割合で置く。割れは長さ 0.4〜1.2 m、口の幅は 1〜3.5 mm で両端ほど細い。中は暗く、口のまわりは割れへ落ち込む
+    float wslope = 0.0f;
+    bool in_ware = false;
+    if (g5.w > 0.0f && !end) {
+        uint fid = hb ^ (nax * 2u + (sg > 0.0f ? 1u : 0u)) * 0x632be5abu;
+        float jc = floor(v);
+        for (int j = -1; j <= 1; j++) {
+            float c = jc + float(j);
+            float4 rw = hash4(hash_u(fid ^ uint(int(c)) * 0x85ebca6bu ^ 0x3c6ef372u));
+            if (rw.w >= g5.w) continue;
+            float4 rw2 = hash4(hash_u(fid ^ uint(int(c)) * 0xc2b2ae35u));
+            float L = 0.4f + 0.8f * rw.y, v0 = c + rw.z * (1.0f - 0.3f * L);
+            float tt = (v - v0) / L;
+            if (tt <= 0.0f || tt >= 1.0f) continue;
+            float cu = (rw.x - 0.5f) * 0.05f + 0.002f * perlin_2d(v * 4.0f + rw2.x * 50.0f, 7.3f);
+            float wd = (0.0005f + 0.00125f * rw2.y) * sqrt(sin(PI * tt));
+            float dd = abs(x - cu);
+            if (dd < wd) in_ware = true;
+            else if (dd < 3.0f * wd) wslope += sign(x - cu) * 0.25f * (1.0f - (dd - wd) / (2.0f * wd));
+        }
+        if (in_ware) sf.base *= 0.06f;
+    }
     if (end) { sf.flags &= ~SF_ITA; sf.film_t = 0.0f; sf.film_ior = 0.0f; return; }
     // 磨かれ方: 人の通る所（オブジェクトの原点の線から g3.x まで）ほど、また堅い晩材ほど、なめらかになる
     float path = g3.x > 0.0f ? exp(-u * u / (g3.x * g3.x)) : 1.0f;
@@ -3347,14 +3438,23 @@ inline void ita_surface(thread Surf& sf, thread Hit& h, device const GObject& O,
     float sv = g3.z * (0.5f * (r1.z - 0.5f) + 0.3f * perlin_2d(u * 9.0f - seed, v * 2.1f));
     float dl = am * (6.0f * s1 * (1.0f - s1) / 0.47f * dn - up * 6.0f * s2 * (1.0f - s2) / 0.08f) / g1.z;
     float ys = g3.w * dl / r;
+    if (kc > 0.0f) {
+        // 節の中は、枝の芯へ向かって丸く盛り上がる（高さ 目やせ × (1 − (d/半径)²)）
+        float w = saturate(kc * 4.0f);
+        ys *= 1.0f - w;
+        su -= w * g3.w * 2.0f * kd / (kr * kr) * kdir.x;
+    }
     su += ys * rx;
     sv -= ys * (rx * dcx + rz * dcz);
-    // 板の角の丸み（1.5 mm）と、板と板のすき間（0.3 mm）
+    // 板の角の丸み（1.5 mm か、すき間の 4 倍）と、板と板のすき間（0.3 mm か g4.w）
+    float gw = g4.w > 0.0f ? g4.w : 0.0003f, rc = max(0.0015f, 4.0f * gw);
     float gap = min(ex, ev);
-    if (ex < 0.0015f) su -= sign(x) * sqr(1.0f - ex / 0.0015f);
-    if (ev < 0.0015f) sv -= sign(xv) * sqr(1.0f - ev / 0.0015f);
+    if (ex < rc) su -= sign(x) * sqr(1.0f - ex / rc);
+    if (ev < rc) sv -= sign(xv) * sqr(1.0f - ev / rc);
     float k = g2.x;
-    if (gap < 0.0003f) { sf.base *= 0.1f; rough = 1.0f; k = 0.0f; }
+    if (gap < gw) { sf.base *= 0.1f; rough = 1.0f; k = 0.0f; }
+    su += wslope;
+    if (in_ware) { rough = 1.0f; k = 0.0f; }
     rough = clamp(rough, 0.02f, 1.0f);
     sf.alpha_r = max(rough * rough, ALPHA_MIN);
     float3 et = 0.0f, eu = 0.0f, en = 0.0f;
@@ -4666,7 +4766,7 @@ inline Surf eval_surface(constant Scene& s, constant Uniforms& U, thread Hit& h,
         device const GObject& O = s.objects[(M.flags & 1u) != 0u ? M.src[h.tri] : I.emit.y];
         float3 q = obj_point(O, h.p), on = obj_normal(O, h.ng);
         if ((sf.flags & SF_ITA) != 0u) {
-            ita_surface(sf, h, O, q, on, m.ita, m.ita2, m.ita3);
+            ita_surface(sf, h, O, q, on, m.ita, m.ita2, m.ita3, m.kara, m.kara2);
         } else {
             float3 an = abs(on), eu = float3(1.0f, 0.0f, 0.0f), ev = float3(0.0f, 0.0f, 1.0f);
             float2 p = q.xz;
