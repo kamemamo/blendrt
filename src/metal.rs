@@ -3780,10 +3780,16 @@ impl MakiData {
         for b in &fire.blobs {
             let (sp, sa) = (b.s_perp.max(1e-5), b.s_par.max(1e-5));
             let norm = 1.0 / ((2.0 * std::f32::consts::PI).powf(1.5) * sp * sp * sa);
-            let rgb = crate::maki::soot_rgb(b.t).map(|c| c.max(0.0));
+            // 火の粉は灰色体の光（段階 65）。シェーダーには、倍率の符号で知らせる（負なら灰色体、プランクの式の倍率）
+            let (rgb, k) = if b.gray {
+                (crate::maki::gray_rgb(b.t), -crate::scene::planck_scale(b.t))
+            } else {
+                (crate::maki::soot_rgb(b.t), crate::maki::soot_scale(b.t))
+            };
+            let rgb = rgb.map(|c| c.max(0.0));
             self.blob.push([b.c[0], b.c[1], b.c[2], b.w]);
             self.blob.push([b.a[0], b.a[1], b.a[2], 1.0 / (sa * sa) - 1.0 / (sp * sp)]);
-            self.blob.push([1.0 / (sp * sp), norm, b.t, crate::maki::soot_scale(b.t)]);
+            self.blob.push([1.0 / (sp * sp), norm, b.t, k]);
             self.blob.push([rgb[0], rgb[1], rgb[2], sa]);
             acc += b.w as f64;
             self.cdf.push(if b.w > 0.0 { (acc / total) as f32 } else { (acc / total).max(1.0) as f32 });

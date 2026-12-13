@@ -5862,7 +5862,9 @@ inline float maki_pdf(constant Scene& S, GLight L, float3 o, float3 d) {
         if (gk.x <= 0.0f) continue;
         float3 D = o - gc.xyz;
         float dd = dot(D, d);
-        float qm = gk.y * max(dot(D, D) - dd * dd, 0.0f);
+        // 軸からのずれは、|D|² − dd² でなく、ずれのベクトルから求める（遠くからでは大きな数どうしの引き算で桁が落ちる）
+        float3 P = D - dd * d;
+        float qm = gk.y * dot(P, P);
         float sA = sqrt(gk.y), m = -dd;
         float g = gk.x * gk.z * exp(-0.5f * qm) * 2.5066283f / sA;
         float z = m * sA;
@@ -5890,17 +5892,22 @@ inline MakiLine maki_line(constant Scene& S, GLight L, float3 o, float3 d, float
             float4 x0 = B[0];
             if (x0.w <= 0.0f) continue;
             float4 x1 = B[1], x2 = B[2];
-            float3 D = o - x0.xyz;
+            // 光線の原点を、塊の中心に一番近い光線上の点 o + tp d へずらしてから求める（段階 65）。o のままでは、細い塊（火の粉。
+            // 1/σ² が 10⁶ ほど）を遠くから見ると、qm = C − B²/A が大きな数どうしの引き算になり、桁が落ちて負の大きな値になった
+            float3 D0 = o - x0.xyz;
+            float tp = -dot(D0, d);
+            float3 D = D0 + tp * d;
             float ad = dot(x1.xyz, d), aD = dot(x1.xyz, D);
-            float A = x2.x + x1.w * ad * ad;
+            float A = max(x2.x + x1.w * ad * ad, min(x2.x, x2.x + x1.w));
             float Bq = x2.x * dot(D, d) + x1.w * aD * ad;
             float C = x2.x * dot(D, D) + x1.w * aD * aD;
-            float qm = C - Bq * Bq / A;
+            float qm = max(C - Bq * Bq / A, 0.0f);
             if (qm > 25.0f) continue;
-            float sA = sqrt(A), m = -Bq / A;
+            float sA = sqrt(A), m = tp - Bq / A;
             float g = x0.w * x2.y * exp(-0.5f * qm) * 2.5066283f / sA;
             float lin = g * (maki_phi((t1 - m) * sA) - maki_phi((t0 - m) * sA));
-            if (lin > 0.0f) r.e += lin * (wl_on ? wl_soot(w, x2.z, x2.w) : B[3].xyz);
+            // 倍率が負の塊は火の粉（段階 65）の灰色体の光
+            if (lin > 0.0f) r.e += lin * (wl_on ? (x2.w < 0.0f ? wl_planck(w, x2.z, -x2.w) : wl_soot(w, x2.z, x2.w)) : B[3].xyz);
         }
     }
     return r;
@@ -5975,7 +5982,8 @@ inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2
         return true;
     }
     if (FC_FLAME && type == 5) {
-        // 薪の火: 塊を選び、その中の点を選ぶ。色は選んだ塊の煤の光（どの塊を選んでも偏らない）
+        // 薪の火: 塊を選び、その中の点を選ぶ。色は選んだ塊の煤の光（どの塊を選んでも偏らない）。火の粉の塊は倍率が負で、
+        // bb.y が正になり、wl_light が灰色体（プランクの式）にする
         uint bi;
         float3 dv = maki_point(S, L, u, bi) - x;
         float d2 = dot(dv, dv);

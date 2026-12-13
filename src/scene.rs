@@ -1106,12 +1106,14 @@ pub struct Flame {
     /// 薪の置き方: 1 本ずつ、ライトのローカル座標の両端と半径（m）。燃えるガスは薪の表面から出る
     pub logs: [[f32; 7]; crate::maki::MAX_LOGS],
     pub n_logs: u32,
+    /// 火の粉の多さ（段階 65。はぜる回数に掛ける。0 で火の粉なし）
+    pub sparks: f32,
 }
 
 impl Default for Flame {
     /// 和ろうそくの炎（光度は 1 m で 1.12 lx という測定値から。形と色温度は、ろうそくのおよその値）
     fn default() -> Self {
-        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0, flicker: 0.0, draught: 0.0, seed: 0, pose: Default::default(), maki: false, sources: crate::maki::SOURCES_DEFAULT, logs: [[0.0; 7]; crate::maki::MAX_LOGS], n_logs: 0 }
+        Flame { height: 0.045, width: 0.012, candela: 1.1, temperature: 1900.0, flicker: 0.0, draught: 0.0, seed: 0, pose: Default::default(), maki: false, sources: crate::maki::SOURCES_DEFAULT, logs: [[0.0; 7]; crate::maki::MAX_LOGS], n_logs: 0, sparks: 1.0 }
     }
 }
 
@@ -2620,6 +2622,7 @@ fn read_flame(la: &View) -> Option<Flame> {
             Some("flame_draught") => draught = v as f32,
             Some("use_maki") => f.maki = v != 0.0,
             Some("maki_sources") => f.sources = (v as i64).clamp(1, 64) as u32,
+            Some("maki_sparks") => f.sparks = (v as f32).clamp(0.0, 100.0),
             _ => {}
         }
     }
@@ -2663,6 +2666,7 @@ pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) 
             sources: f.sources,
             logs: f.logs,
             n_logs: f.n_logs,
+            sparks: f.sparks,
         };
         kind = LightKind::Flame(f);
         s.strength = [f.candela / LUMINOUS_EFFICACY; 3]; // 光度（W/sr）
