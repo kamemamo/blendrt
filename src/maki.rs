@@ -42,8 +42,8 @@ const K_INT: f64 = 1.93;
 const NECK: f64 = 1.6;
 /// 脈打ちの、上向きの速さの変わる割合（見積もり）
 const PUFF: f64 = 0.5;
-/// 炎の上の首振りの速さ（出たり消えたりする所の上向きの速さに対する割合。見積もり）
-const SWAY: f64 = 0.15;
+/// 炎の上の首振りの、軸のずれの大きさ（火床の径に対する割合。見積もり）
+const SWAY: f64 = 0.3;
 /// 乱れの速さ（出たり消えたりする所の上向きの速さに対する標準偏差の割合。見積もり）
 const TURB: f64 = 0.28;
 /// 燃え尽きる高さのばらつき（ln の標準偏差。見積もり）
@@ -51,7 +51,7 @@ const BURN_SPREAD: f64 = 0.15;
 /// 燃え尽きる高さが、脈打ちとともに変わる割合（見積もり）
 const BURN_PUFF: f64 = 0.3;
 /// 先の温度の、根元に対する割合（見積もり）
-const TIP_COOL: f64 = 0.78;
+const TIP_COOL: f64 = 0.72;
 
 /// 塊 1 つ（ワールドの座標）
 #[derive(Clone, Copy, Debug, Default)]
@@ -156,7 +156,7 @@ struct Flow {
     wind: Vec<[f64; 2]>,
     /// 燃えている面の高さ（炎の高さと流れの高さはここから測る）
     z0: f64,
-    /// 炎の上の首振り（x・y）: 振幅（上向きの速さに対する割合）, 周波数, 位相
+    /// 炎の上の首振り（x・y）: 軸のずれの振幅（火床の径に対する割合）, 周波数, 位相
     sway: [[f64; 3]; 2],
     /// 脈打ちの渦の輪の半径
     rv: f64,
@@ -208,24 +208,36 @@ impl Flow {
         // 脈打ち: 上向きの速さを、上へ進む波で変える。横向きの流れは、軸対称の連続の式 u_r = −(r/2) ∂w/∂z から
         let kz = 2.0 * PI * self.f_puff / self.c_puff;
         let th = 2.0 * PI * self.f_puff * t - kz * z;
-        let m = 1.0 + PUFF * th.sin();
+        // 脈打ちの渦は根元の近く（炎の高さの 3 割まで）ででき、上では消えていく。上まで同じ強さで掛けると、昇る塊が減速する所で
+        // 縦に押し詰められ、炎の先が横に寝た帯になった。炎の先の出たり消えたりは、燃え尽きる高さをそろえることで出す
+        let fade = 1.0 - smooth((z / self.l - 0.3) / 0.6);
+        let pf = PUFF * fade;
+        let m = 1.0 + pf * th.sin();
         let w = w0 * m;
         // 脈打ちの渦が横へ押す流れは、渦の輪（火床の半径ほど）の外では弱まる（式のままでは、軸から離れるほど強くなり、炎が横に
         // どこまでも広がってしまう）
         let r2 = p[0] * p[0] + p[1] * p[1];
         let ring = 1.0 / (1.0 + r2 / (self.rv * self.rv));
-        let dw = dw0 * m - w0 * PUFF * kz * th.cos() * ring;
+        let dw = dw0 * m - w0 * pf * kz * th.cos() * ring;
         // 軸へ寄る流れ: 引き込まれる空気が炎を細くするのは、いつも燃えている所（根元）だけ。その上の出たり消えたりする所では、
         // 上向きの速さが一定になり、炎は寄らずに、大きな渦で崩れて横へ広がる
         let neck = 1.0 - smooth((z / self.z_cont - 0.7) / 0.8);
         let inflow = w0 / (NECK * self.l) * neck;
         let ur = -0.5 * dw - inflow;
         let mut v = [p[0] * ur, p[1] * ur, w];
-        // 炎の上の首振り: 炎の上半分は、脈打ちの半分ほどの速さで、大きく横に振れる（火床の径ほどの渦が、流れとともに昇る）
+        // 炎の上の首振り: 炎の上半分の軸は、脈打ちの半分ほどの速さで横に振れる（火床の径ほどの渦が、流れとともに昇る）。
+        // 速さとして足すと、昇る塊が同じ向きに押され続けて横へ流れ出す（炎の先が横に寝た帯になった）ので、軸のずれ
+        // X(z, t) = A D up(z) sin(2π f (t − z/c) + φ) を決め、軸に乗って昇る塊の横の速さ ∂X/∂t + w ∂X/∂z を足す。ずれは A D を超えない
         let up = smooth(z / self.l);
+        let dup = {
+            let x = (z / self.l).clamp(0.0, 1.0);
+            6.0 * x * (1.0 - x) / self.l
+        };
         for (k, sw) in self.sway.iter().enumerate() {
-            let a = sw[0] * self.u_int * up * (2.0 * PI * sw[1] * (t - z / self.c_puff) + sw[2]).sin();
-            v[k] += a;
+            let om = 2.0 * PI * sw[1];
+            let th = om * (t - z / self.c_puff) + sw[2];
+            let amp = sw[0] * 2.0 * self.rv;
+            v[k] += amp * (up * om * th.cos() + w * (dup * th.sin() - up * om / self.c_puff * th.cos()));
         }
         // 乱れ: 根元では弱く、上で強い
         let g = 0.3 + 0.6 * up;
@@ -315,10 +327,10 @@ fn glow(s: f64) -> f64 {
     } else if s < 0.15 {
         let x = s / 0.15;
         x * x * (3.0 - 2.0 * x)
-    } else if s < 0.6 {
+    } else if s < 0.5 {
         1.0
     } else if s < 1.05 {
-        0.5 + 0.5 * (PI * (s - 0.6) / 0.45).cos()
+        0.5 + 0.5 * (PI * (s - 0.5) / 0.55).cos()
     } else {
         0.0
     }
@@ -400,9 +412,12 @@ pub fn fire(f: &Flame, sources: u32, time: f64, shutter: f64, base: V3, up: V3, 
         if g <= 1e-4 {
             continue;
         }
-        let temp = t0 * (1.0 - (1.0 - TIP_COOL) * s.min(1.15).powi(2));
+        // 温度: 根元から 1/4 までは同じで、その上は先まで直線で下がる（出たり消えたりする所では、温度の上がり分が高さとともに
+        // 直線で減る。McCaffrey）
+        let temp = t0 * (1.0 - (1.0 - TIP_COOL) * ((s - 0.25) / 0.75).clamp(0.0, 1.15));
         let y = 1.0 / soot_scale(temp as f32) as f64 / y0;
-        let sigma = s0 + 0.02 * (pn[2] - z_birth).max(0.0);
+        // 燃え尽きていく塊は、煤が外側から燃えて小さくなる（丸い玉のまま消えると、ちぎれた炎が浮いた玉に見えた）
+        let sigma = (s0 + 0.02 * (pn[2] - z_birth).max(0.0)) * (1.0 - 0.5 * smooth((s - 0.5) / 0.5));
         // 露光の間に動いた分: 一様に動く線分を、分散が同じガウスにする
         let mv = [p[0] - po[0], p[1] - po[1], p[2] - po[2]];
         let ml = (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt();
@@ -515,6 +530,15 @@ mod tests {
             s.iter().map(|b| b.w * (b.c[0] * b.c[0] + b.c[1] * b.c[1]).sqrt()).sum::<f32>() / w.max(1e-9)
         };
         let (r0, r1) = (rad(0.0, 0.15), rad(0.35, 0.7));
+        // 炎の先（燃えている面から 0.45 m より上）の、軸からの距離の明るさの重み付き平均を、いくつかの時刻で見る
+        for t in [2.0, 2.3, 2.6, 2.9, 3.2] {
+            let fi = fire(&f, 7, t, 1.0 / 48.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let s: Vec<&Blob> = fi.blobs.iter().filter(|b| b.w > 0.0 && b.c[2] > 0.48).collect();
+            let w: f32 = s.iter().map(|b| b.w).sum();
+            let rm = s.iter().map(|b| b.w * (b.c[0] * b.c[0] + b.c[1] * b.c[1]).sqrt()).sum::<f32>() / w.max(1e-9);
+            eprintln!("時刻 {t}: 先の明るさ {w:.3}, 軸からの距離 {rm:.3}");
+            assert!(rm < 0.25);
+        }
         eprintln!("軸からの距離 根元 {r0} 上 {r1}");
         assert!(r1 < 3.0 * r0);
     }

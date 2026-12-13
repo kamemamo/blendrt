@@ -1967,7 +1967,7 @@ impl Renderer {
             self.sky_spec.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
             self.night.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
             new_buffer(device, &f.maki.blob)?,
-            new_buffer(device, &f.maki.chunk)?,
+            new_buffer(device, &f.maki.gpu_chunks())?,
             new_buffer(device, &f.maki.cdf)?,
         ];
         let mut table = SceneTable::default();
@@ -3734,15 +3734,47 @@ fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
 #[derive(Default)]
 struct MakiData {
     blob: Vec<[f32; 4]>,
+    /// 球 1 つに 2 つ: 囲む球（中心, 半径）, まとめたガウスの中心
     chunk: Vec<[f32; 4]>,
+    /// まとめたガウスの（明るさの和, 1/σ², 正規化の係数）。chunk の後ろに足して GPU に送る
+    chunk_g: Vec<[f32; 4]>,
     cdf: Vec<f32>,
 }
 
 impl MakiData {
+    /// シェーダーの maki_chunk: 球 1 つに float4 が 3 つ（囲む球, ガウスの中心, ガウスの係数）
+    fn gpu_chunks(&self) -> Vec<[f32; 4]> {
+        (0..self.chunk_g.len()).flat_map(|i| [self.chunk[2 * i], self.chunk[2 * i + 1], self.chunk_g[i]]).collect()
+    }
+
     /// 1 つのライトの塊を足し、最初の球の番号と球の数を返す
     fn push(&mut self, fire: &crate::maki::Fire) -> (u32, u32) {
-        let c0 = self.chunk.len() as u32;
-        self.chunk.extend_from_slice(&fire.chunks);
+        let c0 = (self.chunk.len() / 2) as u32;
+        // 球ごとに、中の塊をまとめた 1 つの丸いガウス（明るさの和, 1/σ², 正規化の係数）も入れる。光源サンプリングの確率の近似に使う
+        // （MIS の重みは、光源と BSDF の両方で同じ近似を使えば偏らない）
+        for (ch, bs) in fire.chunks.iter().zip(fire.blobs.chunks(crate::maki::CHUNK)) {
+            let ws: f64 = bs.iter().map(|b| b.w as f64).sum();
+            let mut m = [0.0f64; 3];
+            for b in bs {
+                for i in 0..3 {
+                    m[i] += b.w as f64 * b.c[i] as f64;
+                }
+            }
+            let m = m.map(|x| x / ws.max(1e-30));
+            let var: f64 = bs
+                .iter()
+                .map(|b| {
+                    let d2: f64 = (0..3).map(|i| (b.c[i] as f64 - m[i]).powi(2)).sum();
+                    b.w as f64 * (d2 + 2.0 * (b.s_perp as f64).powi(2) + (b.s_par as f64).powi(2))
+                })
+                .sum::<f64>()
+                / (3.0 * ws.max(1e-30));
+            let var = var.max(1e-8);
+            let norm = (2.0 * std::f64::consts::PI * var).powf(-1.5);
+            self.chunk.push(*ch);
+            self.chunk.push([m[0] as f32, m[1] as f32, m[2] as f32, 0.0]);
+            self.chunk_g.push([ws as f32, (1.0 / var) as f32, norm as f32, 0.0]);
+        }
         let mut acc = 0.0f64;
         let total: f64 = fire.blobs.iter().map(|b| b.w as f64).sum();
         for b in &fire.blobs {

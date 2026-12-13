@@ -289,7 +289,7 @@ struct Scene {
     device const float*         sky_spec;   // 波長ごとの空の表（段階 35）: [行（0 = 真下）256][列 256（左半分）][波長 18]
     device const float*         night;      // 月夜の空（段階 37）: 大気光 69 | 月の模様 512² | 星の升目の始まり | 星（向き・RGB）
     device const float4*        maki_blob;  // 薪の火（段階 63）の塊: 4 つずつ（maki_line の説明）
-    device const float4*        maki_chunk; // MAKI_CHUNK 個ずつの塊を囲む球（中心, 半径）
+    device const float4*        maki_chunk; // MAKI_CHUNK 個ずつの塊に 3 つ: 囲む球（中心, 半径）, まとめたガウスの中心, （明るさの和, 1/σ², 正規化の係数）
     device const float*         maki_cdf;   // 塊を選ぶ確率の累積（ライトごとに 0〜1）
 };
 
@@ -5850,20 +5850,37 @@ inline float maki_erf(float x) {
 inline float maki_phi(float x) { return 0.5f + 0.5f * maki_erf(x * 0.70710678f); }
 struct MakiLine {
     float3 e;       // 区間 t0〜t1 の Σ f ∫ G dt × 色（RGB、スペクトルなら 3 つの波長の値）。× 光度で放射輝度
-    float  pt2;     // o から先すべての Σ f ∫ G t² dt（塊を選んで点を選んだときの、向きの立体角の pdf）
 };
+// 光源サンプリングの向きの立体角の pdf の近似: 32 個ずつの塊を 1 つの丸いガウスにまとめ、o から先の Σ w ∫ G t² dt を求める。
+// MIS の重みにだけ使う（光源サンプリングの見積もりは 光度 × 色 / 距離² で、pdf は打ち消し合う）ので、光源と BSDF の両方で
+// この同じ近似を使えば偏らない。塊をすべて足すより 32 倍ほど速い
+inline float maki_pdf(constant Scene& S, GLight L, float3 o, float3 d) {
+    uint c0 = as_type<uint>(L.u.x), nc = as_type<uint>(L.u.y);
+    float p = 0.0f;
+    for (uint ci = 0; ci < nc; ci++) {
+        float4 gc = S.maki_chunk[3u * (c0 + ci) + 1u], gk = S.maki_chunk[3u * (c0 + ci) + 2u];
+        if (gk.x <= 0.0f) continue;
+        float3 D = o - gc.xyz;
+        float dd = dot(D, d);
+        float qm = gk.y * max(dot(D, D) - dd * dd, 0.0f);
+        float sA = sqrt(gk.y), m = -dd;
+        float g = gk.x * gk.z * exp(-0.5f * qm) * 2.5066283f / sA;
+        float z = m * sA;
+        p += g * ((m * m + 1.0f / gk.y) * maki_phi(z) + (m / sA) * 0.39894228f * exp(-0.5f * z * z));
+    }
+    return p;
+}
 // 点 o から d の向きの直線。ガウスの直線に沿った積分は式で解ける（q(t) = A t² + 2 B t + C）。5σ より離れた塊は数えない
 inline MakiLine maki_line(constant Scene& S, GLight L, float3 o, float3 d, float t0, float t1, bool wl_on, Wl w) {
     MakiLine r;
     r.e = 0.0f;
-    r.pt2 = 0.0f;
     float3 oc = L.pos.xyz - o;
     float tc = dot(oc, d), R = L.dir.w;
     if (dot(oc, oc) - tc * tc > R * R || tc + R < 0.0f) return r;
     uint c0 = as_type<uint>(L.u.x), nc = as_type<uint>(L.u.y);
-    bool want_e = t1 > t0;
+    if (!(t1 > t0)) return r;
     for (uint ci = 0; ci < nc; ci++) {
-        float4 ch = S.maki_chunk[c0 + ci];
+        float4 ch = S.maki_chunk[3u * (c0 + ci)];
         float3 q = ch.xyz - o;
         float tq = dot(q, d);
         if (dot(q, q) - tq * tq > ch.w * ch.w || tq + ch.w < 0.0f) continue;
@@ -5882,12 +5899,8 @@ inline MakiLine maki_line(constant Scene& S, GLight L, float3 o, float3 d, float
             if (qm > 25.0f) continue;
             float sA = sqrt(A), m = -Bq / A;
             float g = x0.w * x2.y * exp(-0.5f * qm) * 2.5066283f / sA;
-            float z = m * sA;
-            r.pt2 += g * ((m * m + 1.0f / A) * maki_phi(z) + (m / sA) * 0.39894228f * exp(-0.5f * z * z));
-            if (want_e) {
-                float lin = g * (maki_phi((t1 - m) * sA) - maki_phi((t0 - m) * sA));
-                if (lin > 0.0f) r.e += lin * (wl_on ? wl_soot(w, x2.z, x2.w) : B[3].xyz);
-            }
+            float lin = g * (maki_phi((t1 - m) * sA) - maki_phi((t0 - m) * sA));
+            if (lin > 0.0f) r.e += lin * (wl_on ? wl_soot(w, x2.z, x2.w) : B[3].xyz);
         }
     }
     return r;
@@ -5969,8 +5982,7 @@ inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2
         if (d2 <= 1e-12f) return false;
         ls.dist = sqrt(d2);
         ls.wi = dv / ls.dist;
-        Wl w0;
-        ls.pdf = maki_line(S, L, x, ls.wi, 0.0f, 0.0f, false, w0).pt2;
+        ls.pdf = maki_pdf(S, L, x, ls.wi);
         device const float4* B = S.maki_blob + 4u * bi;
         ls.Li = flame_intensity(L) / d2;
         if (FC_SPEC) {
@@ -7984,7 +7996,8 @@ inline void render_impl(
                 float3 col = 1.0f;   // 薪の火（段階 63）: 塊ごとの色を足し合わせたもの（÷ fl.x）
                 if (Lt.pos.w == 5.0f) {
                     MakiLine ml = maki_line(S, Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best, wl_on, wl);
-                    fl = float2(max3(ml.e) > 0.0f ? 1.0f : 0.0f, ml.pt2);
+                    fl = float2(max3(ml.e) > 0.0f ? 1.0f : 0.0f, 0.0f);
+                    if (fl.x > 0.0f && mis) fl.y = maki_pdf(S, Lt, prev_p, rd);
                     col = ml.e;
                 } else {
                     fl = flame_line(Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best);

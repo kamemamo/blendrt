@@ -882,7 +882,8 @@ def kagaribi(x, y, z0):
     """篝火（段階 55）: 3 本の脚の上の鉄の籠に、割った松を燃やす。炎は blendrt の炎の光源。
     光度は見積もり: 煤の多い炎の輝度を 1.5×10⁴ cd/m²（ろうそくの炎と同じほど）、高さ 0.45 m・幅 0.25 m の炎の見かけの面積を 0.03 m² として 450 cd。
     段階 62: 薪の火は 1 つのなめらかな炎ではなく、割った松の 1 本ずつから立つ何本もの炎の舌が、外へ傾きながらゆらぐ。真ん中の太い炎と、
-    まわりの細い舌に分け、舌は外側ほど薄く（光を出す煤が少なく）低い温度にする。1 つの雫の形だと、白い電球のように見えた"""
+    まわりの細い舌に分け、舌は外側ほど薄く（光を出す煤が少なく）低い温度にする。1 つの雫の形だと、白い電球のように見えた。
+    段階 63: 炎を薪の火（燃えるガスの塊の集まり。src/maki.rs）にし、薪を籠に投げ入れた置き方を渡す"""
     tetsu = principled("Tetsu", (0.03, 0.028, 0.026), 0.6)
     maki = principled("Maki", (0.05, 0.03, 0.02), 0.85)
     # 熾（おき）: 燃えている薪の下の方は赤く光る（段階 62）。光は見積もりで、炎の光に比べてずっと暗く、橙のまま見える明るさにする
@@ -909,34 +910,29 @@ def kagaribi(x, y, z0):
         bpy.ops.mesh.primitive_torus_add(major_radius=r, minor_radius=0.007, major_segments=48, minor_segments=6, location=(x, y, z0 + z))
         bpy.context.object.data.materials.append(tetsu)
     rng = random.Random(int(x * 100 + y * 10))
-    for j in range(9):          # 割った松
-        a, t = rng.uniform(0, 6.28), rng.uniform(-0.5, 0.5)
-        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(x + 0.08 * math.cos(a), y + 0.08 * math.sin(a), z0 + H + 0.12 + 0.04 * j / 9))
+    # 割った松を籠に投げ入れる（段階 63）。横に寝た薪が重なり、炎は籠いっぱいから立つ
+    zb = z0 + H
+    base = Vector((x, y, zb))
+    logs = []
+    for j in range(12):
+        a, c = rng.uniform(0, 2 * math.pi), rng.uniform(0, 2 * math.pi)
+        rr, h = 0.05 * math.sqrt(rng.uniform(0, 1)), zb + 0.04 + 0.16 * j / 12
+        half, tilt, rad = rng.uniform(0.12, 0.15), rng.uniform(-0.35, 0.35), rng.uniform(0.022, 0.032)
+        m = Vector((x + rr * math.cos(c), y + rr * math.sin(c), h))
+        dv = Vector((math.cos(a) * math.cos(tilt), math.sin(a) * math.cos(tilt), math.sin(tilt))) * half
+        bpy.ops.mesh.primitive_cylinder_add(vertices=7, radius=rad, depth=2 * half, location=m)
         o = bpy.context.object
-        o.scale = (0.035, 0.035, 0.30)
-        o.rotation_euler = (rng.uniform(0.3, 0.7) * math.cos(a + 1.5), rng.uniform(0.3, 0.7) * math.sin(a + 1.5), a)
+        o.rotation_euler = dv.to_track_quat("Z", "Y").to_euler()
         o.data.materials.append(oki if j % 2 == 0 else maki)
-    # 炎の舌: (根元のずれの半径, 向き, 外への傾き, 高さ, 太さ, 輝度の割合, 温度)。輝度の割合は、真ん中の炎の体積あたりの明るさに対する割合
-    shita = [(0.0, 0.0, 0.0, 0.50, 0.20, 1.0, 1900.0)]
-    for j in range(10):
-        a = 2 * math.pi * j / 10 + rng.uniform(-0.3, 0.3)
-        shita.append((rng.uniform(0.05, 0.13), a, rng.uniform(0.1, 0.5), rng.uniform(0.15, 0.4), rng.uniform(0.07, 0.11), rng.uniform(0.004, 0.01),
-                      rng.uniform(1700.0, 1800.0)))
-    for j in range(3):          # 真ん中の炎の先から離れて昇る、薄い炎の切れはし
-        a = rng.uniform(0, 2 * math.pi)
-        shita.append((rng.uniform(0.02, 0.06), a, rng.uniform(0.05, 0.2), rng.uniform(0.18, 0.28), rng.uniform(0.04, 0.06), 0.002, 1650.0))
-    # 光度は体積（高さ × 太さ²）× 輝度の割合に比べ、合わせて 450 cd にする
-    w = [h * d * d * k for _, _, _, h, d, k, _ in shita]
-    for j, ((r, a, t, h, d, k, T), wj) in enumerate(zip(shita, w)):
-        cd = 450.0 * wj / sum(w)
-        l = bpy.data.lights.new("Kagaribi", "POINT")
-        l.energy, l.color, l.shadow_soft_size = 4 * math.pi * cd / LM, (1.0, 0.62, 0.30), 0.03
-        blendrt(l, use_flame=True, flame_height=h, flame_width=d, flame_candela=cd, flame_temperature=T, use_flicker=True, flame_flicker=0.3, flame_draught=0.5)
-        o = bpy.data.objects.new("Kagaribi", l)
-        base_z = z0 + H + 0.22 + (0.22 if j > 10 else -0.03 if j > 0 else 0.0)
-        o.location = (x + r * math.cos(a), y + r * math.sin(a), base_z)
-        o.rotation_euler = Vector((math.sin(t) * math.cos(a), math.sin(t) * math.sin(a), math.cos(t))).to_track_quat("Z", "Y").to_euler()
-        sc.collection.objects.link(o)
+        logs += [*(m - dv - base), *(m + dv - base), rad]
+    # 炎は薪の火（段階 63）: 燃えるガスの塊が薪の表面から立つ。火床の径 0.32 m、炎の高さ 0.6 m（燃えている面から）、光度は前と同じ 450 cd
+    l = bpy.data.lights.new("Kagaribi", "POINT")
+    l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 450.0 / LM, (1.0, 0.62, 0.30), 0.03
+    blendrt(l, use_flame=True, flame_height=0.6, flame_width=0.32, flame_candela=450.0, flame_temperature=1900.0, use_flicker=True,
+            flame_flicker=0.3, flame_draught=0.3, use_maki=True, maki_logs=logs)
+    o = bpy.data.objects.new("Kagaribi", l)
+    o.location = base
+    sc.collection.objects.link(o)
 
 
 def yuki_niwa():
