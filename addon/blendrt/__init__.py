@@ -2888,7 +2888,8 @@ HANABI_IRO2 = [("NASHI", "なし", "")] + HANABI_IRO
 
 
 class OBJECT_OT_blendrt_hanabi(bpy.types.Operator):
-    """3D カーソルの所に、割物の打ち上げ花火が開いた様子を置く。星は空気の中を飛び、炎色反応の光で燃える。長い露光では飛んだ道を写す"""
+    """3D カーソルの所（筒の口）から打ち上げる、割物の花火の光源を置く（段階 68）。玉は空気の中を昇って頂点で開き、星は飛びながら
+    炎色反応の光で燃える。どこが光るかは、レンダラーが描く時刻とシャッターから求める。長い露光では飛んだ道を写す"""
 
     bl_idname = "object.blendrt_hanabi"
     bl_label = "花火（Utsuroi）"
@@ -2899,8 +2900,10 @@ class OBJECT_OT_blendrt_hanabi(bpy.types.Operator):
     iro: EnumProperty(name="親星の色", items=HANABI_IRO, default="aka")
     iro2: EnumProperty(name="変わる色", description="燃える途中で変わる色（変化）", items=HANABI_IRO2, default="NASHI")
     shin: EnumProperty(name="芯の色", description="内側に小さく開く芯", items=HANABI_IRO2, default="NASHI")
-    t0: FloatProperty(name="露光の始まり (秒)", description="開いてから、露光を始めるまで（露光が 0 なら、その瞬間）", default=0.0, min=0.0, soft_max=5.0)
-    exposure: FloatProperty(name="露光時間 (秒)", description="0 で一瞬。長くすると、星の飛んだ道を写す", default=2.0, min=0.0, soft_max=10.0)
+    t0: FloatProperty(name="露光の始まり (秒)", description="開いてから、露光を始めるまで（負なら、開く前の昇る玉も写る）。今のフレームが露光の真ん中になるように打ち上げる",
+                      default=0.0, soft_min=-10.0, soft_max=5.0)
+    exposure: FloatProperty(name="露光時間 (秒)", description="0 で 1 フレームの半分。長くすると、星の飛んだ道を写す", default=2.0, min=0.0, soft_max=10.0)
+    kyokudo: EnumProperty(name="昇り曲導", description="玉が昇るときに引く尾", items=[("NASHI", "なし", ""), ("gin", "銀", ""), ("kin", "金", "")], default="NASHI")
     cd_s_per_g: FloatProperty(name="光の量 (cd·s/g)", description="星 1 グラムが出す光の量（見積もり。マグネシウムを多く入れた信号弾は 3,000〜4,300）", default=1000.0, min=1.0, soft_max=5000.0)
     seed: IntProperty(name="乱数の種", default=0, min=0)
 
@@ -2911,12 +2914,14 @@ class OBJECT_OT_blendrt_hanabi(bpy.types.Operator):
     def execute(self, context):
         iro = (self.iro,) if self.iro2 == "NASHI" else (self.iro, self.iro2)
         shin = () if self.shin == "NASHI" else (self.shin,)
-        o = hanabi.hanabi_utsu("Hanabi", tuple(context.scene.cursor.location), self.gou, self.kata, iro, shin, self.t0, self.exposure, self.cd_s_per_g,
-                               seed=self.seed, collection=context.collection)
-        if o is None:
-            self.report({"WARNING"}, "光っている星がありませんでした（露光の始まりが遅すぎます）")
-            return {"CANCELLED"}
-        self.report({"INFO"}, f"星 {o['blendrt_hanabi_stars']} 個の花火を置きました（星 1 つの平均の光度 {o['blendrt_hanabi_cd']:.0f} cd）")
+        sc = context.scene
+        now = sc.frame_current / sc.render.fps
+        exp = self.exposure if self.exposure > 0.0 else 0.5 / sc.render.fps
+        v0, t_rise = hanabi.shell_rise(self.gou)
+        o = hanabi.hanabi_light("Hanabi", tuple(sc.cursor.location), self.gou, self.kata, iro, shin, launch=now - t_rise - self.t0 - 0.5 * exp,
+                                exposure=self.exposure, kyokudo=None if self.kyokudo == "NASHI" else self.kyokudo, cd_s_per_g=self.cd_s_per_g,
+                                seed=self.seed, collection=context.collection)
+        self.report({"INFO"}, f"花火の光源を置きました（打ち出し {v0:.0f} m/s、{t_rise:.1f} 秒で開きます）")
         return {"FINISHED"}
 
 

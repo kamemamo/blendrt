@@ -294,6 +294,9 @@ struct Scene {
     device const float*         maki_cdf;   // 塊を選ぶ確率の累積（ライトごとに 0〜1）
     device const float4*        smoke_puff; // 煙（段階 66）の塊: 2 つずつ（中心, σ / 550 nm の光を弱める断面積 m², 0, 0, 0）
     device const float4*        smoke_chunk;// [0].x 球の数（uint のビット）/ [1] 全体を囲む球 / [2..] 32 個ずつを囲む球（中心, 半径）
+    device const float4*        hanabi_seg; // 花火（段階 68）の線分: 4 つずつ（p0, w0）（p1, w1）（RGB の色, 0）（温度か −2 − 色の番号, 倍率, 0, 0）
+    device const float4*        hanabi_star;// 星のまとまり: 3 つずつ（カプセルの端 a, 半径）（端 b, 0）（最初の線分, 線分の数（uint のビット）, 0, 0）
+    device const float*         hanabi_cdf; // 線分を光の量で選ぶ累積（玉ごとに 0〜1）
 };
 
 // ---------------------------------------------------------------------------
@@ -5159,12 +5162,14 @@ inline float3 wl_soot(Wl w, float T, float k) {
     }
     return v;
 }
+inline float3 wl_hanabi(Wl w, uint iro, float k);
 // ライトの光 c（RGB）を 3 つの波長の値にする。黒体のライトでは c は温度の色を掛ける前の値。bb は GLight の ext.zw
+// （花火の線分は、温度が −2 以下なら炎色反応の色 −2 − 色の番号。段階 68）
 inline float3 wl_light(bool on, Wl w, uint2 bb, float3 c) {
     c = wl_c(on, w, c);
     if (FC_PLANCK && on && bb.x != 0u) {
-        float k = as_type<float>(bb.y);
-        c *= k < 0.0f ? wl_soot(w, as_type<float>(bb.x), -k) : wl_planck(w, as_type<float>(bb.x), k);
+        float k = as_type<float>(bb.y), T = as_type<float>(bb.x);
+        c *= T < -1.5f ? wl_hanabi(w, uint(-T - 1.5f), k) : k < 0.0f ? wl_soot(w, T, -k) : wl_planck(w, T, k);
     }
     return c;
 }
@@ -6031,6 +6036,97 @@ inline float3 maki_point(constant Scene& S, GLight L, float2 u, thread uint& bi)
     return B[0].xyz + sp * (n1 * t + n2 * b) + B[3].w * n3 * a;
 }
 
+// 花火（段階 68）: 星の通り道の線分 1 つ（p0〜p1、1 m あたりの光の割合が w0 から w1 へ直線で変わる、太さ s のガウスの線）を、
+// 光線 o + t d（t0〜t1）に沿って積分する。光線の向きには長いとして式で解き（線分に垂直な 2 次元のガウスを、線分に沿って
+// 誤差関数で積分）、光線の区間から外れる分は、一番近い所の前後のガウスの割合で減らす。s は、カメラから見るとき
+// 画素の角度 × 距離 まで太らせる（kap。光の量は変えない）
+inline float hanabi_seg(float3 o, float3 d, float t0, float t1, float4 A, float4 B, float sg, float kap) {
+    float3 e = B.xyz - A.xyz;
+    float3 q = A.xyz - o;
+    float ee = dot(e, e), ed = dot(e, d);
+    // 線分の上の点 u の、光線からの距離² = a (u − u0)² + D
+    float a = max(ee - ed * ed, 0.0f);
+    bool par = a <= 1e-8f * ee;
+    float u0 = par ? 0.5f : -(dot(q, e) - dot(q, d) * ed) / a;
+    float uc = clamp(u0, 0.0f, 1.0f);
+    float3 m = q + (par ? 0.5f : clamp(u0, -1e4f, 1e4f)) * e;
+    float3 mp = m - dot(m, d) * d;
+    float D = dot(mp, mp);
+    float tc = dot(q + uc * e, d);
+    float s2 = sg * sg + kap * kap * max(tc, 0.0f) * max(tc, 0.0f);
+    float s = sqrt(s2);
+    if (tc + 5.0f * s < t0 || tc - 5.0f * s > t1 || D > 36.0f * s2) return 0.0f;
+    float g = exp(-0.5f * D / s2) / (2.0f * PI * s2);
+    float L = sqrt(ee), l0 = A.w, dl = B.w - A.w;
+    float al = 0.5f * a / s2;
+    float v;
+    if (par || al < 1e-6f) {
+        v = l0 + 0.5f * dl;
+    } else {
+        float r = sqrt(al);
+        float i0 = 0.88622693f / r * (maki_erf(r * (1.0f - u0)) - maki_erf(-r * u0));
+        float i1 = (exp(-al * u0 * u0) - exp(-al * (1.0f - u0) * (1.0f - u0))) / (2.0f * al);
+        v = (l0 + dl * u0) * i0 + dl * i1;
+    }
+    float c = maki_phi((t1 - tc) / s) - maki_phi((t0 - tc) / s);
+    return max(L * g * v * c, 0.0f);
+}
+// 花火の線分の色: スペクトルでは炎色反応の帯（温度が −2 以下）か黒体、RGB では明るさ 1 の色
+inline float3 hanabi_wl(Wl w, float T, float k) {
+    return T < -1.5f ? wl_hanabi(w, uint(-T - 1.5f), k) : wl_planck(w, T, k);
+}
+// 花火の玉 1 つの光を、光線の区間 t0〜t1 で足す（星ごとのカプセルで間引いてから線分を数える。÷ 玉の光の量 の割合）
+inline float3 hanabi_line(constant Scene& S, GLight L, float3 o, float3 d, float t0, float t1, bool wl_on, Wl w) {
+    float R = L.dir.w, sg = L.v.x, kap = L.v.y;
+    float3 oc = L.pos.xyz - o;
+    float tc = dot(oc, d);
+    float3 pc = oc - tc * d;
+    float sm = sqrt(sg * sg + kap * kap * (max(tc, 0.0f) + R) * (max(tc, 0.0f) + R));
+    if (tc + R + 5.0f * sm < t0 || tc - R - 5.0f * sm > t1 || dot(pc, pc) > (R + 5.0f * sm) * (R + 5.0f * sm)) return 0.0f;
+    uint s0 = as_type<uint>(L.u.x), ns = as_type<uint>(L.u.y);
+    float3 sum = 0.0f;
+    for (uint j = s0; j < s0 + ns; j++) {
+        device const float4* P = S.hanabi_star + 3u * j;
+        // カプセルの軸 a〜b と光線の区間の、一番近い点。軸の上の点は、光線の直線に一番近い所を式で求めて端で止め、
+        // 光線の区間の外なら、区間の端に一番近い軸の点にする（交互に寄せるだけでは、カメラの方へ飛ぶ星で収束しない）
+        float3 a = P[0].xyz, ab = P[1].xyz - a;
+        float l2 = max(dot(ab, ab), 1e-12f);
+        float3 ao = a - o;
+        float abd = dot(ab, d), den = l2 - abd * abd;
+        float u = den > 1e-6f * l2 ? clamp((dot(ao, d) * abd - dot(ao, ab)) / den, 0.0f, 1.0f) : 0.5f;
+        float t = dot(ao + u * ab, d);
+        if (t < t0 || t > t1) {
+            t = clamp(t, t0, t1);
+            u = clamp(dot(o + t * d - a, ab) / l2, 0.0f, 1.0f);
+        }
+        float3 dv = o + t * d - (a + u * ab);
+        float sh = sqrt(sg * sg + kap * kap * max(t, 0.0f) * max(t, 0.0f));
+        float rr = P[0].w + 5.0f * sh;
+        if (dot(dv, dv) > rr * rr) continue;
+        uint f0 = as_type<uint>(P[2].x), n = as_type<uint>(P[2].y);
+        for (uint k = f0; k < f0 + n; k++) {
+            device const float4* Q = S.hanabi_seg + 4u * k;
+            float v = hanabi_seg(o, d, t0, t1, Q[0], Q[1], sg, kap);
+            if (v > 0.0f) sum += v * (wl_on ? hanabi_wl(w, Q[3].x, Q[3].y) : Q[2].xyz);
+        }
+    }
+    return sum;
+}
+// 花火の光源サンプリングの点: 線分を光の量で選び、その中の位置を光の密度（直線）に比例して選ぶ。k は選んだ線分
+inline float3 hanabi_point(constant Scene& S, GLight L, float2 u, thread uint& k) {
+    uint f0 = as_type<uint>(L.u.z), n = as_type<uint>(L.u.w);
+    uint lo = f0, hi = f0 + n - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (u.x < S.hanabi_cdf[mid]) hi = mid; else lo = mid + 1u;
+    }
+    k = lo;
+    device const float4* Q = S.hanabi_seg + 4u * lo;
+    float w0 = Q[0].w, w1 = Q[1].w;
+    float x = abs(w1 - w0) <= 1e-4f * (w0 + w1) ? u.y : (sqrt(max(w0 * w0 + (w1 * w1 - w0 * w0) * u.y, 0.0f)) - w0) / (w1 - w0);
+    return mix(Q[0].xyz, Q[1].xyz, clamp(x, 0.0f, 1.0f));
+}
+
 // n: 受ける点の法線（0 = 向きを問わない。ボリュームと透過のある面）。球の光源の中にいるときだけ使う
 inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2 u, thread LightSample& ls) {
     int type = int(L.pos.w);
@@ -6100,6 +6196,27 @@ inline bool sample_light(constant Scene& S, GLight L, float3 x, float3 n, float2
             ls.bb = uint2(0u);
         }
         if (ls.pdf > 0.0f) ls.Li *= ls.pdf;
+        return true;
+    }
+    if (FC_FLAME && type == 6) {
+        // 花火（段階 68）: 線分を光の量で選び、その中の点を選ぶ。星は遠くて小さいので点の光源と同じく扱い（pdf = 0）、
+        // 反射の向きで当たった光は数えない（render の炎の区間で、光源サンプリングをした点からの光線では足さない）
+        if (as_type<uint>(L.u.w) == 0u) return false;
+        uint k;
+        float3 dv = hanabi_point(S, L, u, k) - x;
+        float d2 = dot(dv, dv);
+        if (d2 <= 1e-12f) return false;
+        ls.dist = sqrt(d2);
+        ls.wi = dv / ls.dist;
+        ls.pdf = 0.0f;
+        device const float4* Q = S.hanabi_seg + 4u * k;
+        ls.Li = flame_intensity(L) / (d2 + L.v.x * L.v.x);
+        if (FC_SPEC) {
+            ls.bb = uint2(as_type<uint>(Q[3].x), as_type<uint>(Q[3].y));
+        } else {
+            ls.Li *= Q[2].xyz;
+            ls.bb = uint2(0u);
+        }
         return true;
     }
     // 点・スポット
@@ -8105,7 +8222,12 @@ inline void render_impl(
                 float off = mis ? max(dot(ro - prev_p, rd), 0.0f) : 0.0f;
                 float2 fl;
                 float3 col = 1.0f;   // 薪の火（段階 63）: 塊ごとの色を足し合わせたもの（÷ fl.x）
-                if (Lt.pos.w == 5.0f) {
+                if (Lt.pos.w == 6.0f) {
+                    // 花火（段階 68）: 点の光源と同じく、光源サンプリングをした点からの光線では足さない（カメラと鏡に近い面の先でだけ見える）
+                    if (mis && prev_nee) continue;
+                    col = hanabi_line(S, Lt, ro, rd, max(t_start, seg0), best, wl_on, wl);
+                    fl = float2(max3(col) > 0.0f ? 1.0f : 0.0f, 0.0f);
+                } else if (Lt.pos.w == 5.0f) {
                     MakiLine ml = maki_line(S, Lt, mis ? prev_p : ro, rd, off + max(t_start, seg0), off + best, wl_on, wl);
                     fl = float2(max3(ml.e) > 0.0f ? 1.0f : 0.0f, 0.0f);
                     if (fl.x > 0.0f && mis) fl.y = maki_pdf(S, Lt, prev_p, rd);
@@ -9126,6 +9248,14 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             uint bi;
             o = maki_point(S, L, u2, bi);
             flux = flame_intensity(L) * S.maki_blob[4u * bi + 3u].xyz / pd;
+        } else if (FC_FLAME && type == 6) {
+            // 花火: 線分を選んで、その中の点から（光子は RGB）
+            if (as_type<uint>(L.u.w) == 0u) return;
+            float pd;
+            if (!ph_sample_dir(U, tg, L.pos.xyz, L.dir.w, u1, d, pd)) return;
+            uint k;
+            o = hanabi_point(S, L, u2, k);
+            flux = flame_intensity(L) * S.hanabi_seg[4u * k + 2u].xyz / pd;
         } else {
             // 点・スポット: 放射強度（半径ありは放射輝度 × πr²）/ 向きの pdf。半径ありは向きに垂直な円盤から出す
             float r = max(L.dir.w, 0.0f);

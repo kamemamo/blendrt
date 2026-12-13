@@ -307,3 +307,68 @@ def hanabi_utsu(name="Hanabi", center=(0.0, 0.0, 190.0), gou=5, kata="kiku", iro
     ob["blendrt_hanabi_cd"] = I_mean
     ob["blendrt_hanabi_v0"] = v_out
     return ob
+
+
+# ---- 段階 68: 花火の光源（玉の打ち上げと星の光は、レンダラーが描く時刻とシャッターから求める。src/hanabi.rs） ----
+
+# 色の番号（src/hanabi.rs の色の番号）: 炎色反応の 6 色と、金（炭の火の粉）・銀（金属の燃える粒）
+CODE = {"aka": 0, "midori": 1, "ao": 2, "ki": 3, "daidai": 4, "murasaki": 5, "kin": 6, "gin": 7}
+EYE = 0.1                 # 目が光を足し合わせる時間（s。初期の視覚野がおよそ 100 ms の光を足し合わせるという値から。花火の光跡では測られていない見積もり）
+SHELL_RHO = 786.0         # 玉の密度（kg/m³。三尺玉 約 90 cm・約 300 kg から）
+
+
+def shell_rise(gou):
+    """筒を出る速さ（m/s）と、頂点（開く所）までの時間（s）。src/hanabi.rs の muzzle_speed・shell_apex と同じ計算"""
+    d = 0.03 * gou
+    m = SHELL_RHO * math.pi * d ** 3 / 6.0
+    k = 0.5 * AIR_RHO * CD * math.pi * d * d / 4.0 / m
+    h_want = gou_size(gou)[0]
+
+    def apex(v0):
+        z, v, t, h = 0.0, v0, 0.0, 0.001
+        while v > 0.0:
+            v -= (9.81 + k * v * v) * h
+            z += v * h
+            t += h
+        return z, t
+
+    lo, hi = 1.0, 1000.0
+    for _ in range(40):
+        v = 0.5 * (lo + hi)
+        if apex(v)[0] < h_want:
+            lo = v
+        else:
+            hi = v
+    return v, apex(v)[1]
+
+
+def hanabi_light(name="Hanabi", tsutsu=(0.0, 0.0, 0.0), gou=5, kata="kiku", iro=("aka",), shin=(), launch=0.0, exposure=0.0,
+                 kyokudo=None, cd_s_per_g=1000.0, flame=FLAME, seed=0, eye=0.0, collection=None):
+    """花火の玉を 1 発、光源として置く（段階 68）。tsutsu は筒の口（ライトの位置。ライトのローカル +Z へ打ち上げる）、
+    launch は打ち上げる時刻（s。シーンの時刻 = フレーム / fps と同じ時計）、exposure はカメラのシャッターが開いている時間（s。
+    0 なら 1 フレームの半分）。eye が正なら、カメラの露光の代わりに、目で見た花火にする（今から τ 秒前の光を exp(−τ/eye) の重みで足す
+    残像。露光は使わない。EYE が目安）。kyokudo は昇り曲導の色（None でなし、"kin"・"gin" など）。返り値はオブジェクト"""
+    col = collection or bpy.context.scene.collection
+    la = bpy.data.lights.new(name, "POINT")
+    la.energy = 0.0
+    g = la.bl_system_properties_get(do_create=True)
+    g["blendrt"] = {
+        "use_hanabi": 1,
+        "hanabi_gou": float(gou),
+        "hanabi_kiku": int(kata == "kiku"),
+        "hanabi_iro_list": [CODE[c] for c in iro],
+        # 芯の色の並び（空の配列は置けないので 1 つは入れ、数は hanabi_n_shin で渡す）
+        "hanabi_shin": [CODE[c] for c in shin] or [0],
+        "hanabi_n_shin": len(shin),
+        "hanabi_launch": float(launch),
+        "hanabi_exposure": float(exposure),
+        "hanabi_efficacy": float(cd_s_per_g),
+        "hanabi_flame": float(flame),
+        "hanabi_kyokudo": CODE[kyokudo] if kyokudo else -1,
+        "hanabi_seed": int(seed),
+        "hanabi_eye": float(eye),
+    }
+    ob = bpy.data.objects.new(name, la)
+    ob.location = tsutsu
+    col.objects.link(ob)
+    return ob

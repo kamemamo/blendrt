@@ -322,9 +322,15 @@ struct GLtEmitter {
 
 /// シェーダーの `Scene`（各バッファの GPU アドレス）
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 32],
+    ptrs: [u64; 35],
+}
+
+impl Default for SceneTable {
+    fn default() -> Self {
+        SceneTable { ptrs: [0; 35] }
+    }
 }
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
@@ -1603,7 +1609,7 @@ impl Renderer {
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
         star_sigma(&mut u);
         u.tl[2] = glights.iter().any(|l| l.pos[3] >= 4.0) as u32
-            | (glights.iter().any(|l| l.ext[2] != 0 || (fx.spectral && l.pos[3] == 5.0)) as u32) << 1
+            | (glights.iter().any(|l| l.ext[2] != 0 || (fx.spectral && l.pos[3] >= 5.0)) as u32) << 1
             | (glights.iter().any(|l| l.pos[3] == 4.0 && l.v[3] > 0.0) as u32) << 2
             | (!maki.smoke_puff.is_empty() as u32) << 3;
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
@@ -1651,6 +1657,7 @@ impl Renderer {
         // 薪の火の塊は時刻で変わる
         light_keys.push(bytes_of(&maki.blob).to_vec());
         light_keys.push(bytes_of(&maki.smoke_puff).to_vec());
+        light_keys.push(bytes_of(&maki.hseg).to_vec());
         let snap = Snapshot {
             insts: inst_keys,
             mats: [bytes_of(&gmats), bytes_of(&prog_code), bytes_of(&prog_consts), bytes_of(&gobjs[..sc.objects.len()])].concat(),
@@ -1977,6 +1984,9 @@ impl Renderer {
             new_buffer(device, &f.maki.cdf)?,
             new_buffer(device, &f.maki.smoke_puff)?,
             new_buffer(device, &f.maki.smoke_chunk)?,
+            new_buffer(device, &f.maki.hseg)?,
+            new_buffer(device, &f.maki.hstar)?,
+            new_buffer(device, &f.maki.hcdf)?,
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -3710,8 +3720,9 @@ fn light_prim(l: &GLight, index: u32) -> Option<lighttree::Prim> {
     let avg = (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
     let mask = l.link[0] as u64 | (l.link[1] as u64) << 32;
     match l.pos[3] as i32 {
-        // 炎（4）は高さの半分を半径とする球、薪の火（5。段階 63）は塊を囲む球として扱う
-        0 | 2 | 4 | 5 => {
+        // 炎（4）は高さの半分を半径とする球、薪の火（5。段階 63）と花火（6。段階 68）は塊・線分を囲む球として扱う
+        6 if avg <= 0.0 => None,
+        0 | 2 | 4 | 5 | 6 => {
             // 放射強度 I（半径ありは放射輝度 × πr²）
             let r = l.dir[3];
             let energy = if r > 0.0 { avg * PI * r * r } else { avg };
@@ -3753,9 +3764,41 @@ struct MakiData {
     smoke_puff: Vec<[f32; 4]>,
     /// シェーダーの smoke_chunk: [0] = (球の数（uint のビット）, 0, 0, 0)、[1] = 全体を囲む球、[2..] = 32 個ずつを囲む球
     smoke_chunk: Vec<[f32; 4]>,
+    /// 花火（段階 68）の線分: 1 つに float4 が 4 つ（p0, 光の割合 w0）, (p1, w1), (RGB の色, 0), (温度か −2 − 色の番号, 倍率, 0, 0)。
+    /// w は 1 m あたりの光の量を、玉全体の光の量で割ったもの
+    hseg: Vec<[f32; 4]>,
+    /// 星（か昇り曲導）のまとまり: 1 つに float4 が 3 つ（カプセルの端 a, 半径）, (端 b, 0), (最初の線分の番号, 線分の数（uint のビット）, 0, 0)
+    hstar: Vec<[f32; 4]>,
+    /// 線分を光の量で選ぶ累積分布（玉ごとに 0〜1）
+    hcdf: Vec<f32>,
 }
 
 impl MakiData {
+    /// 花火の玉 1 発を並べる。返り値は (最初の星, 星の数, 最初の線分, 線分の数)
+    fn push_hanabi(&mut self, f: &crate::hanabi::Fire) -> [u32; 4] {
+        let (s0, g0) = ((self.hstar.len() / 3) as u32, (self.hseg.len() / 4) as u32);
+        let total = f.candela.max(1e-30);
+        let mut acc = 0.0f64;
+        for q in &f.segs {
+            let (rgb, t, k) = crate::hanabi::code_color(q.code);
+            self.hseg.push([q.p0[0], q.p0[1], q.p0[2], (q.w0 as f64 / total) as f32]);
+            self.hseg.push([q.p1[0], q.p1[1], q.p1[2], (q.w1 as f64 / total) as f32]);
+            self.hseg.push([rgb[0], rgb[1], rgb[2], 0.0]);
+            self.hseg.push([t, k, 0.0, 0.0]);
+            acc += 0.5 * (q.w0 + q.w1) as f64 * crate::hanabi::seg_len(q);
+            self.hcdf.push((acc / total) as f32);
+        }
+        if let Some(c) = self.hcdf.last_mut().filter(|_| !f.segs.is_empty()) {
+            *c = 1.0;
+        }
+        for st in &f.stars {
+            self.hstar.push([st.a[0], st.a[1], st.a[2], st.r]);
+            self.hstar.push([st.b[0], st.b[1], st.b[2], 0.0]);
+            self.hstar.push([f32::from_bits(g0 + st.first), f32::from_bits(st.count), 0.0, 0.0]);
+        }
+        [s0, f.stars.len() as u32, g0, f.segs.len() as u32]
+    }
+
     /// 煙の塊を、近いものが同じ組に入るように並べ（モートン順）、32 個ずつを囲む球を作る
     fn smoke_gpu(&mut self) {
         const N: usize = 32;
@@ -3951,6 +3994,30 @@ fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
                 let s = l.strength;
                 let k = 1.0 / (std::f32::consts::PI * fire.radius * fire.radius);
                 gl.strength = [s[0] * k, s[1] * k, s[2] * k, 0.0];
+            }
+            LightKind::Hanabi(h) => {
+                // 花火（段階 68）: 描く時刻とシャッターの間の、玉の打ち上げと星の通り道の線分。色は線分ごとなので、ライトは色のない光度にする
+                let fx = &sc.settings.light_fx;
+                let n = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]).sqrt().max(1e-12);
+                let up = [-l.dir[0] / n, -l.dir[1] / n, -l.dir[2] / n];
+                let exposure = if h.exposure > 0.0 { h.exposure } else { 0.5 * fx.frame_len };
+                let fire = crate::hanabi::fire(&h, fx.time as f64, exposure as f64, l.pos, up);
+                let r = fire.radius.max(1e-3);
+                let ids = maki.push_hanabi(&fire);
+                gl.pos = [fire.center[0], fire.center[1], fire.center[2], 6.0];
+                gl.dir[3] = r;
+                gl.u = ids.map(f32::from_bits);
+                // 遠くの星は画素より細いので、カメラから見るときは、画素の半分の角度 × 距離 まで太らせる（光の量は変えない）
+                let cam = &sc.camera;
+                let focal = if cam.focal_mm > 0.0 { cam.focal_mm } else { cam.lens_mm };
+                let (sw, px) = if sc.settings.width >= sc.settings.height { (cam.sensor_x, sc.settings.width) } else { (cam.sensor_y.max(cam.sensor_x), sc.settings.height) };
+                let kappa = if cam.ortho || focal <= 0.0 { 0.0 } else { 0.5 * sw / focal / px.max(1) as f32 };
+                gl.v = [h.flame, kappa, 0.0, 0.0];
+                gl.ext[2] = 0;
+                gl.ext[3] = 0;
+                let i = fire.candela as f32 / crate::scene::LUMINOUS_EFFICACY;
+                let k = 1.0 / (std::f32::consts::PI * r * r);
+                gl.strength = [i * k, i * k, i * k, 0.0];
             }
             LightKind::Flame(f) => {
                 // ライトの原点が根元、ローカルの +Z（dir の逆）が上。位置は炎の真ん中にして、高さの半分を半径とする球の形で渡す

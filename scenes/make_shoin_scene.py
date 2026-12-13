@@ -45,8 +45,9 @@
 # 同じ日の 21 時（新月で、日は 18° 沈んで薄明が終わるところ）に、紫陽花のまわりを飛ぶゲンジボタルを見る（灯は消してある）。nagaku も付けると、
 # 4 秒の長い露光で、蛍の飛んだ軌跡を写す（軌跡の明るさは露光の長さに反比例し、止まった物は比例して明るく写るので、長すぎると軌跡が埋もれる）。紫陽花と蛍は addon/blendrt/ha.py・hotaru.py の処理で置く。
 # 既定の出力は shoin_ajisai.blend・shoin_hotaru.blend（nagaku なら shoin_hotaru_nagaku.blend）
-# 段階 58: hanabi を付けると、夏の夜（2026 年 7 月 18 日 20 時半）に、広縁に低く構えて、庭の木立の上に開く花火を 2 秒の露光で写す。
-# 玉は尺玉（10 号）の変化菊と、5 号の牡丹・変化菊。星は addon/blendrt/hanabi.py の処理で飛ばす。既定の出力は shoin_hanabi.blend
+# 段階 58: hanabi を付けると、夏の夜（2026 年 7 月 18 日 20 時半）に、広縁に低く構えて、庭の木立の上に開く花火を見る（段階 68 から、目で見たように描く）。
+# 玉は尺玉（10 号）の変化菊と、5 号の牡丹・変化菊。段階 68 から、玉は花火の光源（addon/blendrt/hanabi.py の hanabi_light）で、
+# 打ち上げと星の飛び方・燃え方はレンダラーが描く時刻とシャッターから求める（src/hanabi.rs）。既定の出力は shoin_hanabi.blend
 # 使い方: Blender --background --factory-startup --python scenes/make_shoin_scene.py [-- 出力.blend [nowashi] [noigusa] [noita] [rgb] [yoru | tsukimi | yugure | karakami | hiroen | kinbyobu | amaagari | shokudai | raden | makie | chawan | ikou | tsubo | tenmoku | yukiasa | yukiyo | momiji | sakura | yozakura | ajisai | hotaru [nagaku] | hanabi]]
 #   nowashi: 和紙の設定（blendrt）を入れない（反射と透過は同じ）
 #   noigusa: い草の設定を入れず、段階 33 までの畳（Wave の縞で色を変えた Principled）にする
@@ -855,7 +856,7 @@ def natsu_wo_ueru(Y, oka, ki, jimen, ishis, toro, kaki, maru, XE):
 
 
 def hanabi_wo_utsu():
-    """夏の夜の花火（段階 58）: 庭の木立の上に開く割物。2 秒の露光で、星の飛んだ道を写す"""
+    """夏の夜の花火（段階 58。段階 68 から光源）: 庭の木立の上に開く割物を、目で見たように（残像 0.1 秒）描く。筒は開く所の真下の地面"""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("hanabi", os.path.join(here, "../addon/blendrt/hanabi.py"))
@@ -864,17 +865,18 @@ def hanabi_wo_utsu():
     # 方位と距離は、見る人（縁ぎわに座った所）から
     for k, (az, dist, gou, kata, iro, shin, t0) in enumerate(HANABI):
         a = math.radians(az)
-        h = HB.gou_size(gou)[0]
-        c = (W + EN - 1.2 + dist * math.cos(a), 2.4 + dist * math.sin(a), h)
-        o = HB.hanabi_utsu(f"Hanabi{k}", center=c, gou=gou, kata=kata, iro=iro, shin=shin, t0=t0, exposure=HANABI_ROKO, seed=580 + k)
-        print("花火", k, f"{gou} 号", kata, iro, "星", o["blendrt_hanabi_stars"], "平均の光度", round(o["blendrt_hanabi_cd"]), "cd、打ち出し", round(o["blendrt_hanabi_v0"]), "m/s")
+        c = (W + EN - 1.2 + dist * math.cos(a), 2.4 + dist * math.sin(a), 0.0)
+        # シーンの時刻が、開いてから t0 秒になるように打ち上げる
+        now = sc.frame_current / sc.render.fps
+        v0, t_rise = HB.shell_rise(gou)
+        HB.hanabi_light(f"Hanabi{k}", tsutsu=c, gou=gou, kata=kata, iro=iro, shin=shin, launch=now - t_rise - t0, eye=HB.EYE)
+        print("花火", k, f"{gou} 号", kata, iro, "打ち出し", round(v0), "m/s、開くまで", round(t_rise, 2), "秒")
 
 
-# 花火の玉: (方位 °（+x から +y へ）, 距離 m, 号数, 型, 親星の色, 芯の色, 露光を始める時刻（開いてからの秒）)
-HANABI = ((4.0, 700.0, 10, "kiku", ("aka", "midori"), ("ki",), 0.0),
-          (25.0, 450.0, 5, "botan", ("murasaki",), ("midori",), 0.3),
-          (-12.0, 480.0, 5, "kiku", ("ao", "daidai"), (), 0.2))
-HANABI_ROKO = 2.0       # 露光の時間（秒）
+# 花火の玉: (方位 °（+x から +y へ）, 距離 m, 号数, 型, 親星の色, 芯の色, 見る時刻（開いてからの秒）)
+HANABI = ((4.0, 700.0, 10, "kiku", ("aka", "midori"), ("ki",), 1.6),
+          (25.0, 450.0, 5, "botan", ("murasaki",), ("midori",), 0.8),
+          (-12.0, 480.0, 5, "kiku", ("ao", "daidai"), (), 1.1))
 HANABI_EV = 7.0
 
 

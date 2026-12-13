@@ -1082,6 +1082,8 @@ pub enum LightKind {
     Area,
     /// 炎（段階 36。blendrt 独自）: 点のライトに炎の設定を入れたもの
     Flame(Flame),
+    /// 花火（段階 68。blendrt 独自）: 点のライトに花火の玉の設定を入れたもの。ライトの原点が筒の口、ローカルの +Z へ打ち上げる
+    Hanabi(crate::hanabi::Shell),
 }
 
 /// 炎の光源（段階 36）。しずく形の中が場所ごとに光り、向こうが透ける。ライトの原点が根元、ローカルの +Z が上
@@ -2306,6 +2308,8 @@ fn idprop_floats(p: &View) -> Vec<f32> {
     let n = p.i32_or("len", 0).max(0) as usize;
     let Some(b) = p.sub("data").and_then(|d| d.deref_bytes("pointer")) else { return vec![] };
     match p.i32_or("subtype", -1) {
+        // 整数の配列（花火の色の並び。段階 68）
+        1 => b.chunks_exact(4).take(n).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
         2 => b.chunks_exact(4).take(n).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
         8 => b.chunks_exact(8).take(n).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
         _ => vec![],
@@ -2593,6 +2597,7 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
             // LA_USE_TEMPERATURE（1 << 24）
             temperature: if la.i32_or("mode", 0) & (1 << 24) != 0 { la.f32_or("temperature", 6500.0) } else { 0.0 },
             flame: if kind == LightKind::Point { read_flame(&la) } else { None },
+            hanabi: if kind == LightKind::Point { read_hanabi_shell(&la) } else { None },
         },
     ))
 }
@@ -2635,6 +2640,48 @@ fn read_flame(la: &View) -> Option<Flame> {
     on.then_some(f)
 }
 
+/// 花火の玉の設定（段階 68）を読む。名前はアドオンの BlendrtLightSettings と同じ。色は「赤」から 0〜5、金 6、銀 7 の番号
+fn read_hanabi_shell(la: &View) -> Option<crate::hanabi::Shell> {
+    let g = idprop_group(la, "blendrt")?;
+    let mut s = crate::hanabi::Shell::default();
+    let mut on = false;
+    let mut n_shin = None;
+    let code = |v: f64| (v as i64).clamp(0, crate::hanabi::GIN as i64) as u32;
+    for p in idprop_children(&g) {
+        let name = p.string("name");
+        if matches!(name.as_deref(), Some("hanabi_iro_list") | Some("hanabi_shin")) {
+            let v = idprop_floats(&p);
+            let (arr, n) = if name.as_deref() == Some("hanabi_iro_list") { (&mut s.iro, &mut s.n_iro) } else { (&mut s.shin, &mut s.n_shin) };
+            *n = 0;
+            for (i, x) in v.iter().take(3).enumerate() {
+                arr[i] = code(*x as f64);
+                *n = i as u32 + 1;
+            }
+            continue;
+        }
+        let Some(v) = idprop_number(&p) else { continue };
+        match name.as_deref() {
+            Some("use_hanabi") => on = v != 0.0,
+            Some("hanabi_gou") => s.gou = (v as f32).clamp(2.0, 10.0),
+            Some("hanabi_kiku") => s.kiku = v != 0.0,
+            Some("hanabi_launch") => s.launch = v as f32,
+            Some("hanabi_efficacy") => s.efficacy = (v as f32).max(0.0),
+            Some("hanabi_flame") => s.flame = (v as f32).max(1e-3),
+            Some("hanabi_exposure") => s.exposure = (v as f32).max(0.0),
+            Some("hanabi_eye") => s.eye = (v as f32).max(0.0),
+            Some("hanabi_seed") => s.seed = v.max(0.0) as u32,
+            Some("hanabi_n_shin") => n_shin = Some((v as i64).clamp(0, 3) as u32),
+            Some("hanabi_kyokudo") => s.kyokudo = if v < 0.0 { 0 } else { code(v) + 1 },
+            _ => {}
+        }
+    }
+    s.n_iro = s.n_iro.max(1);
+    if let Some(n) = n_shin {
+        s.n_shin = s.n_shin.min(n);
+    }
+    on.then_some(s)
+}
+
 /// ライトの形と強さ（Blender の UI の値）
 pub struct LightShape {
     /// 色 × 強さ × 2^露出
@@ -2651,6 +2698,8 @@ pub struct LightShape {
     pub temperature: f32,
     /// 炎にする（点のライトだけ）。強さ・色・半径・色温度の代わりに、炎の値を使う
     pub flame: Option<Flame>,
+    /// 花火にする（点のライトだけ。段階 68）。光の強さは玉の設定と時刻から決める
+    pub hanabi: Option<crate::hanabi::Shell>,
 }
 
 /// ワールド行列 m（列ごと）とライトの値から Light を作る
@@ -2675,6 +2724,12 @@ pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) 
         kind = LightKind::Flame(f);
         s.strength = [f.candela / LUMINOUS_EFFICACY; 3]; // 光度（W/sr）
         s.temperature = f.temperature;
+    }
+    if let (LightKind::Point, Some(h)) = (kind, s.hanabi) {
+        // 星の向きの乱数の種: ライトの名前と、設定の種（hanabi_seed）から
+        kind = LightKind::Hanabi(crate::hanabi::Shell { seed: crate::honoo::seed(&name) ^ h.seed.wrapping_mul(0x9e37_79b9), ..h });
+        s.strength = [0.0; 3];
+        s.temperature = 0.0;
     }
     let pos = [m[3][0], m[3][1], m[3][2]];
     let xa = xform_dir(m, [1.0, 0.0, 0.0]);
