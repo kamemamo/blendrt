@@ -177,6 +177,14 @@ fn soot_xyz(t: f64, alpha: f64) -> [f64; 3] {
     xyz
 }
 
+/// 煤の光の明るさ（Y）の、温度による変わり方（倍率は任意。比だけを使う）。soot_spec は 560 nm の値を 1 にそろえてあるので、
+/// そろえる前の プランクの式の 560 nm の値 1 / (exp(c₂ / 560T) − 1) を掛け戻す（段階 67。掛け戻すのを忘れていて、温度が下がっても
+/// 塊が暗くならなかった。1900 K から 1368 K へ下がると 1/200 ほどになる）
+pub fn soot_luminance(t: f64) -> f64 {
+    const C2: f64 = 14387768.8;
+    soot_xyz(t, SOOT_ALPHA)[1] / (C2 / (560.0 * t)).exp_m1()
+}
+
 /// 明るさ 1 の煤の光の色（リニアの Rec.709）
 pub fn soot_rgb(t: f32) -> V3 {
     xyz_rgb(soot_xyz(t as f64, SOOT_ALPHA))
@@ -510,7 +518,7 @@ pub fn fire(f: &Flame, sources: u32, time: f64, shutter: f64, base: V3, up: V3, 
     // 薪の強さで間引く割合の平均（強さ 0.3〜1 の平均 0.65 × ゆっくりした変化の平均 0.6）で割る
     let rate = ALIVE / (1.3 * t_up).max(0.05) / (0.65 * 0.6);
     let t0 = f.temperature as f64;
-    let y0 = 1.0 / soot_scale(t0 as f32) as f64;
+    let y0 = soot_luminance(t0);
     let (n0, n1) = ((t_start * rate).floor() as i64, (time * rate).floor() as i64);
     let to_world =
         |p: [f64; 3]| -> V3 { std::array::from_fn(|i| base[i] + (eu[i] as f64 * p[0] + ev[i] as f64 * p[1] + up[i] as f64 * p[2]) as f32) };
@@ -571,7 +579,7 @@ pub fn fire(f: &Flame, sources: u32, time: f64, shutter: f64, base: V3, up: V3, 
         // 温度: 根元から 1/4 までは同じで、その上は先まで直線で下がる（出たり消えたりする所では、温度の上がり分が高さとともに
         // 直線で減る。McCaffrey）
         let temp = t0 * (1.0 - (1.0 - TIP_COOL) * ((s - 0.25) / 0.75).clamp(0.0, 1.15));
-        let y = 1.0 / soot_scale(temp as f32) as f64 / y0;
+        let y = soot_luminance(temp) / y0;
         // 燃え尽きていく塊は、煤が外側から燃えて小さくなる（丸い玉のまま消えると、ちぎれた炎が浮いた玉に見えた）
         let sigma = (s0 + 0.02 * (pn[2] - z_birth).max(0.0)) * (1.0 - 0.5 * smooth((s - 0.5) / 0.5));
         // 露光の間に動いた分: 一様に動く線分を、分散が同じガウスにする
@@ -828,7 +836,92 @@ mod tests {
         assert!(r1 < 3.0 * r0);
     }
 
+    /// 炎の見える高さ（段階 67）: 横から見た明るさ（塊の光を視線に沿って積分したもの）が、決めた明るさを超える所がある高さを、
+    /// 多くの時刻で数え、見えている割合が 50% になる高さを Heskestad の炎の高さと比べる。決める明るさは、時刻で平均した
+    /// 一番明るい所に対する割合で、いくつか試す。温度で暗くならなかった段階 66 の明るさも、重みを付け直して並べる
+    #[test]
+    #[ignore]
+    fn flame_height() {
+        const C2: f64 = 14387768.8;
+        let f = flame();
+        let b560 = |t: f64| 1.0 / (C2 / (560.0 * t)).exp_m1();
+        let t0 = f.temperature as f64;
+        let (nx, nz, h) = (121usize, 251usize, 0.01f64);
+        let frames: Vec<Vec<f64>> = (0..160)
+            .map(|k| 2.0 + 0.1371 * k as f64)
+            .flat_map(|t| {
+                let fi = fire(&f, 7, t, 1.0 / 48.0, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+                let live: Vec<Blob> = fi.blobs.into_iter().filter(|b| b.w > 0.0 && !b.gray).collect();
+                // 0: 今の明るさ、1: 段階 66 の明るさ（560 nm のプランクの式の比で割り戻す）
+                [0, 1].map(|v| {
+                    let ws: Vec<f64> = live.iter().map(|b| if v == 0 { b.w as f64 } else { b.w as f64 * b560(t0) / b560(b.t as f64) }).collect();
+                    let sum: f64 = ws.iter().sum();
+                    let mut img = vec![0.0f64; nx * nz];
+                    for (b, w) in live.iter().zip(&ws) {
+                        // 視線（y）に沿って積分した 2 次元のガウス: x・z の共分散
+                        let (sp, sa) = ((b.s_perp as f64).powi(2), (b.s_par as f64).powi(2));
+                        let a = b.a.map(|x| x as f64);
+                        let (cxx, czz, cxz) = (sp + (sa - sp) * a[0] * a[0], sp + (sa - sp) * a[2] * a[2], (sa - sp) * a[0] * a[2]);
+                        let det = (cxx * czz - cxz * cxz).max(1e-12);
+                        let k = w / sum / (2.0 * PI * det.sqrt());
+                        let r = 4.0 * cxx.max(czz).sqrt();
+                        let (bx, bz) = (b.c[0] as f64, b.c[2] as f64);
+                        let ix0 = (((bx - r) / h + 60.0).floor().max(0.0)) as usize;
+                        let ix1 = (((bx + r) / h + 60.0).ceil().min(nx as f64 - 1.0)) as usize;
+                        let iz0 = (((bz - r) / h).floor().max(0.0)) as usize;
+                        let iz1 = (((bz + r) / h).ceil().min(nz as f64 - 1.0)) as usize;
+                        for iz in iz0..=iz1.max(iz0) {
+                            for ix in ix0..=ix1.max(ix0) {
+                                let (dx, dz) = ((ix as f64 - 60.0) * h - bx, iz as f64 * h - bz);
+                                let q = (czz * dx * dx - 2.0 * cxz * dx * dz + cxx * dz * dz) / det;
+                                if q < 32.0 {
+                                    img[iz * nx + ix] += k * (-0.5 * q).exp();
+                                }
+                            }
+                        }
+                    }
+                    img
+                })
+            })
+            .collect();
+        let l = f.height as f64;
+        for v in 0..2 {
+            let fr: Vec<&Vec<f64>> = frames.iter().skip(v).step_by(2).collect();
+            let peak = fr.iter().map(|im| im.iter().cloned().fold(0.0, f64::max)).sum::<f64>() / fr.len() as f64;
+            let mut line = format!("{}: ", if v == 0 { "温度で暗くなる（今）" } else { "暗くならない（段階 66）" });
+            for th in [3e-5, 1e-4, 1e-3, 0.01, 0.1] {
+                // 高さごとの、見えている時刻の割合
+                let frac: Vec<f64> = (0..nz)
+                    .map(|iz| fr.iter().filter(|im| im[iz * nx..(iz + 1) * nx].iter().any(|&x| x > th * peak)).count() as f64 / fr.len() as f64)
+                    .collect();
+                let z50 = (0..nz).rev().find(|&iz| frac[iz] >= 0.5).map_or(0.0, |iz| iz as f64 * h);
+                line += &format!("{th:.0e} → {:.2} m（L の {:.2} 倍）  ", z50, z50 / l);
+            }
+            eprintln!("{line}");
+        }
+    }
+
     /// 黒体の輝度: 白金の凝固点（2042 K）の黒体は 60 cd/cm²（カンデラの旧定義）
+    #[test]
+    fn soot_dims() {
+        // 煤の光の明るさの比を、放射率 λ^−α × プランクの式を そろえずに積分したものと比べる
+        let abs = |t: f64| -> f64 {
+            (0..69)
+                .map(|i| {
+                    let nm = 380.0 + 5.0 * i as f64;
+                    let w = if i == 0 || i == 68 { 2.5 } else { 5.0 };
+                    w * nm.powf(-5.0 - SOOT_ALPHA) / (14387768.8 / (nm * t)).exp_m1() * cie_color_match(i)[1] as f64
+                })
+                .sum()
+        };
+        for t in [1000.0, 1368.0, 1600.0] {
+            let (a, b) = (soot_luminance(t) / soot_luminance(1900.0), abs(t) / abs(1900.0));
+            eprintln!("{t} K の明るさ / 1900 K: {a:.3e}");
+            assert!((a / b - 1.0).abs() < 1e-9, "{t} K: {a} と {b}");
+            assert!(a < 0.1);
+        }
+    }
+
     #[test]
     fn luminance() {
         let l = blackbody_luminance(2042.0);
