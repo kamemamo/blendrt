@@ -880,9 +880,13 @@ HANABI_EV = 7.0
 
 def kagaribi(x, y, z0):
     """篝火（段階 55）: 3 本の脚の上の鉄の籠に、割った松を燃やす。炎は blendrt の炎の光源。
-    光度は見積もり: 煤の多い炎の輝度を 1.5×10⁴ cd/m²（ろうそくの炎と同じほど）、高さ 0.45 m・幅 0.25 m の炎の見かけの面積を 0.03 m² として 450 cd"""
+    光度は見積もり: 煤の多い炎の輝度を 1.5×10⁴ cd/m²（ろうそくの炎と同じほど）、高さ 0.45 m・幅 0.25 m の炎の見かけの面積を 0.03 m² として 450 cd。
+    段階 62: 薪の火は 1 つのなめらかな炎ではなく、割った松の 1 本ずつから立つ何本もの炎の舌が、外へ傾きながらゆらぐ。真ん中の太い炎と、
+    まわりの細い舌に分け、舌は外側ほど薄く（光を出す煤が少なく）低い温度にする。1 つの雫の形だと、白い電球のように見えた"""
     tetsu = principled("Tetsu", (0.03, 0.028, 0.026), 0.6)
     maki = principled("Maki", (0.05, 0.03, 0.02), 0.85)
+    # 熾（おき）: 燃えている薪の下の方は赤く光る（段階 62）。光は見積もりで、炎の光に比べてずっと暗く、橙のまま見える明るさにする
+    oki = principled("Oki", (0.05, 0.03, 0.02), 0.85, **{"Emission Color": (1.0, 0.22, 0.03, 1.0), "Emission Strength": 0.12})
     H = 1.15
     for k in range(3):
         a = 2 * math.pi * k / 3
@@ -911,13 +915,28 @@ def kagaribi(x, y, z0):
         o = bpy.context.object
         o.scale = (0.035, 0.035, 0.30)
         o.rotation_euler = (rng.uniform(0.3, 0.7) * math.cos(a + 1.5), rng.uniform(0.3, 0.7) * math.sin(a + 1.5), a)
-        o.data.materials.append(maki)
-    l = bpy.data.lights.new("Kagaribi", "POINT")
-    l.energy, l.color, l.shadow_soft_size = 4 * math.pi * 450 / LM, (1.0, 0.62, 0.30), 0.08
-    blendrt(l, use_flame=True, flame_height=0.45, flame_width=0.25, flame_candela=450.0, flame_temperature=1900.0)
-    o = bpy.data.objects.new("Kagaribi", l)
-    o.location = (x, y, z0 + H + 0.22)
-    sc.collection.objects.link(o)
+        o.data.materials.append(oki if j % 2 == 0 else maki)
+    # 炎の舌: (根元のずれの半径, 向き, 外への傾き, 高さ, 太さ, 輝度の割合, 温度)。輝度の割合は、真ん中の炎の体積あたりの明るさに対する割合
+    shita = [(0.0, 0.0, 0.0, 0.50, 0.20, 1.0, 1900.0)]
+    for j in range(10):
+        a = 2 * math.pi * j / 10 + rng.uniform(-0.3, 0.3)
+        shita.append((rng.uniform(0.05, 0.13), a, rng.uniform(0.1, 0.5), rng.uniform(0.15, 0.4), rng.uniform(0.07, 0.11), rng.uniform(0.004, 0.01),
+                      rng.uniform(1700.0, 1800.0)))
+    for j in range(3):          # 真ん中の炎の先から離れて昇る、薄い炎の切れはし
+        a = rng.uniform(0, 2 * math.pi)
+        shita.append((rng.uniform(0.02, 0.06), a, rng.uniform(0.05, 0.2), rng.uniform(0.18, 0.28), rng.uniform(0.04, 0.06), 0.002, 1650.0))
+    # 光度は体積（高さ × 太さ²）× 輝度の割合に比べ、合わせて 450 cd にする
+    w = [h * d * d * k for _, _, _, h, d, k, _ in shita]
+    for j, ((r, a, t, h, d, k, T), wj) in enumerate(zip(shita, w)):
+        cd = 450.0 * wj / sum(w)
+        l = bpy.data.lights.new("Kagaribi", "POINT")
+        l.energy, l.color, l.shadow_soft_size = 4 * math.pi * cd / LM, (1.0, 0.62, 0.30), 0.03
+        blendrt(l, use_flame=True, flame_height=h, flame_width=d, flame_candela=cd, flame_temperature=T, use_flicker=True, flame_flicker=0.3, flame_draught=0.5)
+        o = bpy.data.objects.new("Kagaribi", l)
+        base_z = z0 + H + 0.22 + (0.22 if j > 10 else -0.03 if j > 0 else 0.0)
+        o.location = (x + r * math.cos(a), y + r * math.sin(a), base_z)
+        o.rotation_euler = Vector((math.sin(t) * math.cos(a), math.sin(t) * math.sin(a), math.cos(t))).to_track_quat("Z", "Y").to_euler()
+        sc.collection.objects.link(o)
 
 
 def yuki_niwa():
@@ -2128,7 +2147,9 @@ elif yukiyo:
 elif yozakura:
     # 部屋の奥に行灯、庭に篝火 2 つと、雪見灯籠の火
     andon(2.35, 4.55, 0.055)
-    for x, y in ((7.7, 3.15), (9.4, 0.35)):
+    # 篝火は、桜の枝の下を避け、まわり 1.5 m に地面から 2.8 m の高さまで枝も花もなく、真上も空いた所に置く（段階 62。前は枝の下で、
+    # 地面から 1.5 m の枝に炎が届いていた）。円山公園の夜桜の篝火も、乾燥や強風の注意報が出た日は焚かない
+    for x, y in ((8.1, -0.15), (10.1, 9.0)):
         kagaribi(x, y, GROUND - 0.02)
     tx, ty = 11.1, 4.35
     l = bpy.data.lights.new("ToroHi", "POINT")
@@ -2269,6 +2290,9 @@ if kinbyobu:
 if yozakura:
     sc.view_settings.use_white_balance = True       # 篝火（1900 K）に、目が少し慣れた色にする
     sc.view_settings.white_balance_temperature = 3200.0
+    # 段階 62: 篝火の写真では、炎は白い芯から淡い黄・橙の縁へ移る（明るい橙は、赤が先に飽和し、次に緑が飽和して黄になる）。AgX は明るい色を
+    # 黄を通さずに白へ寄せるので、炎が白い電球のように見えた。夜桜だけ Standard にする
+    sc.view_settings.view_transform = "Standard"
 if yukiyo:
     sc.view_settings.use_white_balance = True       # 月の光（4100 K）を、わずかに青い白にする
     sc.view_settings.white_balance_temperature = 4000.0
