@@ -1,12 +1,16 @@
 """光柱（段階 74）の検証用シーン。
 
 使い方:
-  Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|yuki] [cover=割合 patch=大きさ]
+  Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|check_kira|yuki]
+      [cover=割合 patch=大きさ] [kira=量 kira_size=mm kira_range=m] [nopillar] [multi]
 
 check: 地面のない暗い所で、200 m 先の高さ 5 m の点光源（放射強度 1000 W/sr）を、高さ 2 m から少し見上げる。
        板の層は 0〜100 m。描いた画素を、tools/kouchu_check.py の数値積分と比べる（RGB で描く）。
 check_emit: check の点光源を、カメラに向いた 0.2 m 角の光る板（放射輝度 25000。カメラの向きの放射強度が 1000 × cos）に
        替えたもの。tools/kouchu_check.py の emit で、積分に向きの cos を掛けて比べる（発光面から板で返る光 kouchu_emit の検証）。
+check_kira: check の点光源を 12 m 先の高さ 3 m に寄せ、光柱を消して、細氷のきらめき（段階 76）だけを描く（量 300/km、径 0.1 mm。数が多いほど平均を比べやすい）。
+       tools/kira_check.py で、画像の帯ごとの和を、きらめきの平均 β·R·E/(8π) の数値積分と比べる。
+       multi を付けると、大きさと距離の違う点光源を 3 つ足す（灯を選ぶ表の確かめ）。
 yuki:  雪の野原に、下を照らす街灯（スポットと光る灯の頭）と、裸の電球を立て、少し離れて見る（スペクトルで描く）。
 """
 import math
@@ -19,6 +23,7 @@ out = argv[0]
 mode = argv[1] if len(argv) > 1 else "check"
 # cover=0.3 patch=5 のように書くと、結晶のむら（段階 75）を付ける
 opts = dict(a.split("=", 1) for a in argv[2:] if "=" in a)
+nopillar = "nopillar" in argv[2:]
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
@@ -38,25 +43,40 @@ if w.node_tree:
 blendrt(w, use_kouchu=True, kouchu_density=0.3, kouchu_tilt=1.0, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0)
 if "cover" in opts:
     blendrt(w, kouchu_cover=float(opts["cover"]), kouchu_patch=float(opts.get("patch", 150.0)))
+# kira=3 kira_size=0.3 kira_range=30 のように書くと、細氷のきらめき（段階 76）を足す
+if "kira" in opts:
+    blendrt(w, kouchu_kira=float(opts["kira"]), kouchu_kira_size=float(opts.get("kira_size", 0.3)),
+            kouchu_kira_range=float(opts.get("kira_range", 30.0)))
 
 cam = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
 sc.collection.objects.link(cam)
 sc.camera = cam
 
-if mode in ("check", "check_emit"):
+if mode == "check_kira":
+    blendrt(w, kouchu_density=0.0, kouchu_kira=300.0, kouchu_kira_size=0.1, kouchu_kira_range=30.0)
+if mode in ("check", "check_emit", "check_kira"):
     sc.render.resolution_x, sc.render.resolution_y = 64, 256
     cam.location = (0.0, 0.0, 2.0)
     cam.rotation_euler = (math.radians(105.0), 0.0, 0.0)
     cam.data.sensor_fit = "VERTICAL"
     cam.data.sensor_height = 24.0
     cam.data.lens = 30.0
-    if mode == "check":
+    if mode in ("check", "check_kira"):
         l = bpy.data.lights.new("Kyu", "POINT")
         l.energy = 4.0 * math.pi * 1000.0
         l.shadow_soft_size = 0.0
         o = bpy.data.objects.new("Kyu", l)
-        o.location = (0.0, 200.0, 5.0)
+        o.location = (0.0, 12.0, 3.0) if mode == "check_kira" else (0.0, 200.0, 5.0)
         sc.collection.objects.link(o)
+        # multi: 大きさと距離の違う灯を足す（灯を選ぶ表 kira_table の確かめ。tools/kira_check.py の multi と同じ並び）
+        if mode == "check_kira" and "multi" in argv[2:]:
+            for i, (x, y, z, I, r) in enumerate([(4.0, 25.0, 4.0, 500.0, 0.3), (-3.0, 60.0, 2.0, 2000.0, 0.5), (-2.0, 8.0, 1.0, 200.0, 0.1)]):
+                l = bpy.data.lights.new(f"Kyu{i}", "POINT")
+                l.energy = 4.0 * math.pi * I
+                l.shadow_soft_size = r
+                o = bpy.data.objects.new(f"Kyu{i}", l)
+                o.location = (x, y, z)
+                sc.collection.objects.link(o)
     else:
         # 光る板（両面が光る。法線は −y でカメラの側）
         bpy.ops.mesh.primitive_plane_add(size=0.2, location=(0.0, 200.0, 5.0), rotation=(math.radians(90.0), 0.0, 0.0))
@@ -73,7 +93,7 @@ if mode in ("check", "check_emit"):
     bpy.context.object.data.materials.append(kuro)
 else:
     blendrt(sc, use_spectral=True)
-    blendrt(w, kouchu_density=10.0, kouchu_tilt=0.5)
+    blendrt(w, kouchu_density=0.0 if nopillar else 10.0, kouchu_tilt=0.5)
     sc.render.resolution_x, sc.render.resolution_y = 960, 540
     w.color = (0.0003, 0.0004, 0.0006)
     if w.node_tree:

@@ -120,6 +120,10 @@ struct Uniforms {
     uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
     float4 kouchu;       // 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
     float4 kouchu2;      // x 板で返して道を続ける確率, y 数える距離の上限（m）, z 結晶のある所の割合（1 = 一様）, w むらの横の大きさ（m）
+    float4 kouchu3;      // 細氷のきらめき（段階 76）: x 向きのばらばらな結晶の面積 × 数（1/m。0 = なし）, y 返す光の広がりの半径² の上限（rad²）,
+                         // z 数える距離の上限（m）, w 升目の大きさ（m）
+    float4 kouchu4;      // x 結晶の数密度（1/m³）, y 1 つの面積（m²）, z 回折の広がりの半径²（rad²）, w 光りうる結晶の数の上限の重みの和 B
+    uint4  kira_tab[64]; // 灯を選ぶ 256 の表。下位 16 ビット 光源の番号, 上位 16 ビット その灯の欄の数（0 = 表を使わず一様に選ぶ）
 };
 
 struct GMaterial {
@@ -7474,6 +7478,133 @@ __attribute__((noinline)) float3 kouchu_direct(constant Scene& S, constant Unifo
     return f * li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
 }
 
+// ---------------------------------------------------------------------------
+// 細氷のきらめき（段階 76）: カメラの近くでは、氷の結晶は画素ごとに数えられるほどしかなく、1 つずつが灯の光を鏡のように
+// 返す光の点に見える（ダイヤモンドダスト）。向きのばらばらな結晶（数密度 n、1 つの面積 A）のうち、点 x で灯の光をカメラへ
+// 返す向きのものは、法線が返す光の広がり Ω（回折 λ/d と灯の見かけの大きさ）の 1/4c の中にあるもので、割合は Ω/(8πc)
+// （c は面への入射角の cos）。1 つが返す放射強度は J = E·A·c·R(c)/Ω なので、数 × 強さの平均は β·R(c)·E/(8π)
+// （β = n·A。光柱の kouchu_f で板の向きの分布を一様 D = 1/(2π) にしたもの）になる。
+// 世界に固定した升目ごとに、光りうる結晶の数をポアソン分布で決め（ハッシュなので、どのサンプルでも同じ所にある）、
+// 位置と灯をハッシュで選び、間引きで本当の割合にする。カメラの光線が、結晶を中心とする半径 ρ（画素の半分の幅）の円盤を
+// 通れば、放射輝度 J/(πρ²) の光を足す（円盤の上で積分すると、カメラに届く光はちょうど J/距離²）
+// ---------------------------------------------------------------------------
+constant float KIRA_CMIN = 0.1f;   // 入射角の cos の下限（これより斜めは、数を増やさずに 1 つを明るくする。平均は同じ）
+constant float KIRA_NEAR = 1.0f;   // カメラからこれより近い結晶は描かない（本当は大きくぼけるもの）
+
+inline uint kira_next(thread uint& s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+inline float kira_u(thread uint& s) { return float(kira_next(s) >> 8) * (1.0f / 16777216.0f); }
+
+// 光源 Lt の、点 x から見た見かけの半径（rad）の 2 乗
+inline float kira_src2(GLight Lt, float3 x) {
+    int ty = int(Lt.pos.w);
+    if (ty == 1) {
+        float a = acos(clamp(1.0f - Lt.spot.w, -1.0f, 1.0f));
+        return a * a;
+    }
+    float r = ty == 3 ? sqrt(Lt.v.w / PI) : Lt.dir.w;
+    float3 d = Lt.pos.xyz - x;
+    return r * r / max(dot(d, d), 1e-6f);
+}
+
+// 升目 c の中の、光りうる結晶を調べる。光線のいちばん近い所 tp が ti〜to にあるものだけを数える（隣の升目から拾うものを、
+// 光線の区間ごとに 1 回だけ数えるため）
+template <typename Accel, typename Isect, bool Inst>
+inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, int3 c, float s, float lc, float e0, float3 ro, float3 rd,
+                        float ti, float to, float2 rk, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    uint nl = U.dims.w;
+    float4 k4 = U.kouchu4;
+    uint hs = hash_uint3(hu(c.x), hu(c.y), hu(c.z) ^ 0x6b697261u);
+    // 升目の中の数（ポアソン分布を逆関数法で）
+    float u = kira_u(hs);
+    float pk = e0, cdf = e0;
+    int m = 0;
+    while (u > cdf && m < 24) { m++; pk *= lc / float(m); cdf += pk; }
+    float3 acc = 0.0f;
+    float3 uc = -rd;
+    for (int j = 0; j < m; j++) {
+        // 乱数はいつも同じ順に引く（結晶ごとに決まった値にする）
+        float3 q = (float3(c) + float3(kira_u(hs), kira_u(hs), kira_u(hs))) * s;
+        float ul = kira_u(hs), ut = kira_u(hs);
+        float3 v = q - ro;
+        float tp = dot(v, rd);
+        if (tp < ti || tp >= to) continue;
+        float rho = rk.x + rk.y * tp;
+        if (dot(v, v) - tp * tp > rho * rho) continue;
+        // 灯を選ぶ（確率 pi）
+        uint slot = min(uint(ul * 256.0f), 255u);
+        uint e = U.kira_tab[slot >> 2u][slot & 3u];
+        uint li = (e >> 16u) > 0u ? (e & 0xffffu) : min(uint(ul * float(nl)), nl - 1u);
+        float pi = (e >> 16u) > 0u ? float(e >> 16u) * (1.0f / 256.0f) : 1.0f / float(nl);
+        GLight Lt = S.lights[li];
+        int ty = int(Lt.pos.w);
+        if (ty < 0 || ty > 3) continue;
+        LightSample ls;
+        if (!sample_light(S, Lt, q, float3(0.0f), sp.next(), ls)) continue;
+        float3 h = uc + ls.wi;
+        float hl = length(h);
+        if (hl < 1e-6f) continue;
+        float cc = dot(uc, h) / hl;
+        if (cc <= 0.0f) continue;
+        float a2 = min(k4.z + kira_src2(Lt, q), U.kouchu3.y);
+        // 間引き: この灯・この向きで本当に光る数 n·a2/(8·max(c, cmin)) と、選んだ数 n·B·pi/(8·cmin) の比
+        if (ut * k4.w * pi * max(cc, KIRA_CMIN) > a2 * KIRA_CMIN) continue;
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(q), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+        if (max3(vis) <= 0.0f) continue;
+        float3 lrad = wl_light(wl_on, wl, ls.bb, ls.Li);
+        // J/(πρ²)。J = E·A·max(c, cmin)·R/Ω（Ω = π·a2。c が cmin より斜めのときは、数を cmin で止めた分だけ明るくする）
+        float J = k4.y * max(cc, KIRA_CMIN) * kouchu_R(cc) / (PI * a2);
+        acc += lrad * vis * (J / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * PI * rho * rho));
+    }
+    return acc;
+}
+
+// カメラの光線 ro + t·rd（ta〜tb）が通るきらめきの光。rk: 円盤の半径 ρ = rk.x + rk.y·t
+// （U.kouchu3: x β（1/m）, y 返す光の広がりの半径² の上限（rad²）, z 数える距離の上限（m）, w 升目の大きさ（m）。
+//   U.kouchu4: x 数密度 n（1/m³）, y 1 つの面積 A（m²）, z 回折の広がりの半径²（rad²）, w 数の上限の重みの和 B（metal.rs の kira_table））
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kira_glint(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                            float2 rk, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    uint nl = U.dims.w;
+    float4 k3 = U.kouchu3, k4 = U.kouchu4;
+    float t0 = max(ta, KIRA_NEAR), t1 = min(tb, k3.z);
+    if (nl == 0u || !(t1 > t0)) return 0.0f;
+    // 升目は円盤の半径の 2 倍より大きくする（円盤にかかる結晶が、光線の通る升目かその隣にあるように）
+    float s = max(k3.w, 2.0f * (rk.x + rk.y * k3.z));
+    // 升目 1 つの、光りうる結晶の数の平均の上限（灯ごとに、いちばん広い Ω・いちばん斜めの c としたもの。間引いて本当の数にする）
+    float lc = k4.x * k4.w / (8.0f * KIRA_CMIN) * s * s * s;
+    float e0 = exp(-lc);
+    // 光線が通る升目を順にたどる（3D DDA）
+    int3 c = int3(floor((ro + rd * t0) / s));
+    int3 stp = int3(rd.x > 0.0f ? 1 : -1, rd.y > 0.0f ? 1 : -1, rd.z > 0.0f ? 1 : -1);
+    bool3 flat = abs(rd) < 1e-12f;
+    float3 tdel = select(s / abs(rd), float3(INFINITY), flat);
+    float3 nb = (float3(c) + select(float3(0.0f), float3(1.0f), stp > 0)) * s;
+    float3 tmx = select((nb - ro) / rd, float3(INFINITY), flat);
+    float3 acc = 0.0f;
+    float ti = t0;
+    for (int it = 0; it < 4096 && ti < t1; it++) {
+        float to = min(min(tmx.x, min(tmx.y, tmx.z)), t1);
+        // この区間で、光線が升目の面に円盤の半径より近づく向きには、隣の升目も調べる
+        float3 fa = (ro + rd * ti) / s - float3(c), fb = (ro + rd * to) / s - float3(c);
+        float rr = (rk.x + rk.y * to) / s;
+        int3 lo = select(int3(0), int3(-1), min(fa, fb) < rr);
+        int3 hi = select(int3(0), int3(1), max(fa, fb) > 1.0f - rr);
+        for (int dz = lo.z; dz <= hi.z; dz++)
+            for (int dy = lo.y; dy <= hi.y; dy++)
+                for (int dx = lo.x; dx <= hi.x; dx++)
+                    acc += kira_cell<Accel, Isect, Inst>(S, U, accel, c + int3(dx, dy, dz), s, lc, e0, ro, rd, ti, to, rk, sp, vs, wl_on, wl);
+        ti = to;
+        if (tmx.x <= tmx.y && tmx.x <= tmx.z) { c.x += stp.x; tmx.x += tdel.x; }
+        else if (tmx.y <= tmx.z) { c.y += stp.y; tmx.y += tdel.y; }
+        else { c.z += stp.z; tmx.z += tdel.z; }
+    }
+    return acc;
+}
+
 // 霧・ボリュームの中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数（異方性 g）を掛けたもの。
 // vs は p のある媒質（影レイがボリュームを抜ける透過率に使う）。スペクトルで描くとき（wl_on）は、面の光源サンプリングと同じく
 // 光源の色温度・煤の光（wl_light）、環境（wl_env）、発光面（emit_tri_wl）を 3 つの波長の値にする（段階 66 で直した。
@@ -9016,9 +9147,16 @@ inline void render_impl(
         // その向きの先（照らされた雪・灯の頭・空）から来る光を道を続けて数える（続けないときは 1 / (1 − q) を掛けて偏らないようにする）。
         // 続けた道では、その先の光源・発光面・空を重み 1 で数える（この点で光源の光は (1) で、エリアライトも含めて数えたので、
         // 当たったエリアライトは数えない: prev_pdf = 0 では光源の形に当たったかを調べない）
-        if (FC_KOUCHU && U.kouchu.x > 0.0f && bounce == 0u && !blocked && !term_after && direct_w > 0.0f) {
+        if (FC_KOUCHU && (U.kouchu.x > 0.0f || U.kouchu3.x > 0.0f) && bounce == 0u && !blocked && !term_after && direct_w > 0.0f) {
             float2 ks = kouchu_span(U, ro, rd, seg0, best);
-            if (ks.y > ks.x) {
+            // 細氷のきらめき（段階 76）: 画素より小さい光の点なので、デノイズで消さないように別にも数える
+            if (U.kouchu3.x > 0.0f && ks.y > ks.x) {
+                float2 rk = ortho ? float2(0.5f * pix_k, 0.0f) : float2(0.0f, 0.5f * pix_k);
+                float3 kg = clamp_wl(thr * kira_glint<Accel, Isect, Inst>(S, U, accel, ro, rd, ks.x, ks.y, rk, sp, vs, wl_on, wl), limit, wl_on, wl);
+                L += kg;
+                L_pt += kg;
+            }
+            if (U.kouchu.x > 0.0f && ks.y > ks.x) {
                 // 光源と発光面を半々で選ぶ（片方しか無ければその片方だけ）
                 bool kl = U.dims.w > 0u, ke = FC_EMIT && U.misc.z > 0u;
                 float3 kd = 0.0f;

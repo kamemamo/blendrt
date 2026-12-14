@@ -1332,11 +1332,15 @@ pub struct Kouchu {
     /// むら（段階 75）: 結晶のある所の割合（0〜1。1 なら一様）と、ひとかたまりの横の大きさ（m）
     pub cover: f32,
     pub patch: f32,
+    /// 細氷のきらめき（段階 76）: 向きのばらばらな結晶の、面積 × 数（1/m。0 = なし）、結晶の差し渡し（m）、数える距離の上限（m）
+    pub kira: f32,
+    pub kira_size: f32,
+    pub kira_range: f32,
 }
 
 impl Default for Kouchu {
     fn default() -> Self {
-        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0, cover: 1.0, patch: 150.0 }
+        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0, cover: 1.0, patch: 150.0, kira: 0.0, kira_size: 3e-4, kira_range: 30.0 }
     }
 }
 
@@ -4785,11 +4789,15 @@ fn read_kouchu(w: &View) -> Option<Kouchu> {
             Some("kouchu_range") => k.range = f.max(1.0),
             Some("kouchu_cover") => k.cover = f.clamp(0.02, 1.0),
             Some("kouchu_patch") => k.patch = f.max(1.0),
+            Some("kouchu_kira") => k.kira = (f * 1e-3).max(0.0),
+            // 設定は mm
+            Some("kouchu_kira_size") => k.kira_size = (f * 1e-3).clamp(2e-5, 5e-3),
+            Some("kouchu_kira_range") => k.kira_range = f.max(2.0),
             _ => {}
         }
     }
     k.top = k.top.max(k.bottom);
-    (on && k.density > 0.0 && k.top > k.bottom).then_some(k)
+    (on && (k.density > 0.0 || k.kira > 0.0) && k.top > k.bottom).then_some(k)
 }
 
 fn read_rain(w: &View, time: f32) -> Option<crate::ame::Rain> {

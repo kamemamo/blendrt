@@ -7,7 +7,7 @@
 #   keiho: 警報機の赤い灯をともす（列車が近づいたところ。片方だけ光った瞬間）
 #   rgb: スペクトルでなく RGB で描く
 #   noyuki: 屋根や柱に雪を積もらせない（作るのが速い。形を見る用）
-#   nokouchu: 光柱（段階 74。地面の近くに浮かぶ板の形の氷の結晶）を置かない
+#   nokouchu: 光柱（段階 74。地面の近くに浮かぶ板の形の氷の結晶）と、細氷のきらめき（段階 76）を置かない
 # 既定の出力は out/fumikiri.blend（大きいので git に入れない）
 import bpy, math, os, sys, random, importlib.util
 from mathutils import Vector, Matrix, noise
@@ -1063,7 +1063,9 @@ blendrt(sc, use_night_eye=True, night_eye=0.5)
 # 柱の立つ灯は限られ、柱はところどころでとぎれる。量は平均で 6 /km（かたまりの中で 40 /km）
 if use_kouchu:
     blendrt(w, use_kouchu=True, kouchu_density=6.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0,
-            kouchu_cover=0.15, kouchu_patch=80.0)
+            kouchu_cover=0.15, kouchu_patch=80.0,
+            # 細氷のきらめき（段階 76）: カメラから 30 m までの、向きのばらばらな結晶（径 0.3 mm、6 /km）が、灯の光を返して光る点
+            kouchu_kira=6.0, kouchu_kira_size=0.3, kouchu_kira_range=30.0)
 
 # ---------------------------------------------------------------------------
 # カメラ: 道の南の路肩に立って（目の高さ 1.6 m）、踏切越しに東の町を見る

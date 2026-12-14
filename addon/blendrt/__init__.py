@@ -1439,6 +1439,14 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         "（結晶の量は平均のまま）", default=1.0, min=0.02, max=1.0, subtype="FACTOR")
     kouchu_patch: FloatProperty(
         name="むらの大きさ", description="結晶のかたまりの横の大きさ（縦はその 3 分の 1）", default=150.0, min=1.0, soft_max=1000.0, unit="LENGTH")
+    kouchu_kira: FloatProperty(
+        name="きらめき", description="カメラの近くで、向きのばらばらな結晶が灯の光を返して光る点（細氷のきらめき。段階 76）の結晶の量"
+        "（面積の和。1/km）。0 なら描かない。層の中だけに浮かぶ", default=0.0, min=0.0, soft_max=30.0, max=1000.0)
+    kouchu_kira_size: FloatProperty(
+        name="結晶の大きさ", description="きらめく結晶の差し渡し（mm）。大きいほど数が減り、1 つずつが明るい", default=0.3, min=0.02, soft_max=1.0, max=5.0)
+    kouchu_kira_range: FloatProperty(
+        name="きらめく距離", description="カメラからこの距離までの結晶をきらめかせる（1 m より近いものは描かない）", default=30.0, min=2.0,
+        soft_max=200.0, unit="LENGTH")
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
@@ -3417,6 +3425,10 @@ class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
         layout.prop(b, "kouchu_range")
         layout.prop(b, "kouchu_cover")
         layout.prop(b, "kouchu_patch")
+        col = layout.column(align=True)
+        col.prop(b, "kouchu_kira")
+        col.prop(b, "kouchu_kira_size")
+        col.prop(b, "kouchu_kira_range")
         layout.label(text="カメラから見える光柱だけを描きます（鏡に映った柱は描かない）", icon="INFO")
 
 

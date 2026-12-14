@@ -112,8 +112,15 @@ struct Uniforms {
     gd_i: [u32; 4],
     /// 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
     kouchu: [f32; 4],
-    /// x 板で返して道を続ける確率, y 数える距離の上限（m）
+    /// x 板で返して道を続ける確率, y 数える距離の上限（m）, z 結晶のある所の割合, w むらの横の大きさ（m）
     kouchu2: [f32; 4],
+    /// 細氷のきらめき（段階 76）: x 向きのばらばらな結晶の面積 × 数（1/m。0 = なし）, y 返す光の広がりの半径² の上限（rad²）,
+    /// z 数える距離の上限（m）, w 升目の大きさ（m）
+    kouchu3: [f32; 4],
+    /// x 結晶の数密度（1/m³）, y 1 つの面積（m²）, z 回折の広がりの半径²（rad²）, w 光りうる結晶の数の上限の重みの和 B（kira_table）
+    kouchu4: [f32; 4],
+    /// 灯を選ぶ 256 の表（4 つずつ）。下位 16 ビット 光源の番号, 上位 16 ビット その灯の欄の数（0 = 表を使わず一様に選ぶ）
+    kira_tab: [[u32; 4]; 64],
 }
 
 impl Default for Uniforms {
@@ -885,6 +892,8 @@ pub struct Renderer {
     disp_pipe: Option<Pipeline>,
     /// レンズのゴースト（段階 23。描かなければ None）
     ghost: Option<GhostState>,
+    /// 細氷のきらめき（段階 76）: 光源ごとの位置・大きさ（半径 m。サンは見かけの半径 rad）・種類（カメラが動いたら表を作り直す）
+    kira_lights: Vec<[f32; 5]>,
 }
 
 /// レンズのゴースト（段階 23）
@@ -925,6 +934,61 @@ fn pixel_angle(u: &Uniforms) -> f32 {
     }
     let r = u.cam_right;
     2.0 * (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() / w
+}
+
+/// 細氷のきらめき（段階 76）: 灯ごとに、光る結晶の数の上限の重み w（返す光の広がりの半径² の上限。灯の見かけの大きさは、
+/// きらめく範囲でいちばん灯に近い所から見たもの）を出し、w に比べた数の欄を灯に配った 256 の表を作る。シェーダーは表から灯を
+/// 選び（確率 欄の数 / 256）、本当の数の割合で間引く。灯が 256 より多いときは表を使わず、どの灯も上限の重みで一様に選ぶ。
+/// 升目の大きさも、ここで光りうる結晶の数の上限（1 m³ に Λ 個）から、たどる数と升目の中の数の手間が釣り合う (1/2Λ)^(1/3) にする
+fn kira_table(u: &mut Uniforms, lights: &[[f32; 5]]) {
+    u.kira_tab = [[0; 4]; 64];
+    if u.kouchu3[0] <= 0.0 {
+        return;
+    }
+    let cam = [u.cam_pos[0], u.cam_pos[1], u.cam_pos[2]];
+    let (range, ad2, cap2) = (u.kouchu3[2], u.kouchu4[2], u.kouchu3[1]);
+    let w: Vec<f32> = lights
+        .iter()
+        .map(|l| match l[4] as i32 {
+            1 => (ad2 + l[3] * l[3]).min(cap2),
+            0 | 2 | 3 => {
+                let d = ((l[0] - cam[0]).powi(2) + (l[1] - cam[1]).powi(2) + (l[2] - cam[2]).powi(2)).sqrt();
+                let dmin = (d - range - 0.1).max(1e-4);
+                (ad2 + (l[3] / dmin).powi(2)).min(cap2)
+            }
+            _ => 0.0,
+        })
+        .collect();
+    let ne = w.iter().filter(|&&x| x > 0.0).count();
+    let b = if ne == 0 || ne > 256 || lights.len() > 65535 {
+        lights.len().max(1) as f32 * cap2
+    } else {
+        let sum: f32 = w.iter().sum();
+        let mut slots: Vec<u32> = w.iter().map(|&x| if x > 0.0 { ((x / sum * 256.0).floor() as u32).max(1) } else { 0 }).collect();
+        let mut tot: u32 = slots.iter().sum();
+        // 欄の数を 256 にそろえる（減らすのは欄の多すぎる灯から、増やすのは足りない灯から）
+        while tot > 256 {
+            let i = (0..w.len()).filter(|&i| slots[i] > 1).max_by(|&a, &b| (slots[a] as f32 / w[a]).total_cmp(&(slots[b] as f32 / w[b]))).unwrap();
+            slots[i] -= 1;
+            tot -= 1;
+        }
+        while tot < 256 {
+            let i = (0..w.len()).filter(|&i| w[i] > 0.0).max_by(|&a, &b| (w[a] / slots[a] as f32).total_cmp(&(w[b] / slots[b] as f32))).unwrap();
+            slots[i] += 1;
+            tot += 1;
+        }
+        let mut k = 0usize;
+        for (i, &n) in slots.iter().enumerate() {
+            for _ in 0..n {
+                u.kira_tab[k / 4][k % 4] = i as u32 | (n << 16);
+                k += 1;
+            }
+        }
+        (0..w.len()).filter(|&i| w[i] > 0.0).map(|i| w[i] * 256.0 / slots[i] as f32).fold(0.0, f32::max)
+    };
+    u.kouchu4[3] = b;
+    let lam = u.kouchu4[0] * b / (8.0 * 0.1);
+    u.kouchu3[3] = (0.5 / lam.max(1e-6)).cbrt().clamp(0.03, 2.0);
 }
 
 /// 星のぼかし（段階 37）: 画素の半分の σ のガウス（目の点像 0.5 分角より細くはしない）
@@ -1115,6 +1179,7 @@ impl Renderer {
             tl_areas: Vec::new(),
             tl_probed: true,
             disp_pipe: None,
+            kira_lights: Vec::new(),
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.hit_on = hits;
@@ -1202,7 +1267,7 @@ impl Renderer {
         if u.gd[0] > 0.0 {
             f |= FC_GUIDE;
         }
-        if u.kouchu[0] > 0.0 {
+        if u.kouchu[0] > 0.0 || u.kouchu3[0] > 0.0 {
             f |= FC_KOUCHU;
         }
         f
@@ -1643,10 +1708,36 @@ impl Renderer {
         let fx = &st.light_fx;
         let fog_on = fx.fog_density > 0.0 && fx.fog_radius > 0.0;
         // 光柱（段階 74）
+        u.kouchu = [0.0; 4];
+        u.kouchu2 = [0.0; 4];
+        u.kouchu3 = [0.0; 4];
+        u.kouchu4 = [0.0; 4];
         if let Some(k) = sc.world.kouchu {
             u.kouchu = [k.density, k.tilt, k.bottom, k.top];
             u.kouchu2 = [KOUCHU_SCATTER, k.range, k.cover, k.patch];
+            // 細氷のきらめき（段階 76）。結晶は差し渡し d の六角の板（面積 3√3/8·d²）。返す光の広がりは回折 λ/d（λ = 0.55 µm）と
+            // 灯の見かけの大きさを合わせたもので、升目の数の上限のために KIRA_SPREAD で止める
+            if k.kira > 0.0 {
+                let d = k.kira_size;
+                let a = 0.6495 * d * d;
+                let ad = 0.55e-6 / d;
+                let amax = ad.max(KIRA_SPREAD);
+                u.kouchu3 = [k.kira, amax * amax, k.kira_range, 0.0];
+                u.kouchu4 = [k.kira / a, a, ad * ad, 0.0];
+            }
         }
+        self.kira_lights = glights[..nlights as usize]
+            .iter()
+            .map(|l| {
+                let size = match l.pos[3] as i32 {
+                    1 => (1.0 - l.spot[3]).clamp(-1.0, 1.0).acos(),
+                    3 => (l.v[3] / std::f32::consts::PI).sqrt(),
+                    _ => l.dir[3],
+                };
+                [l.pos[0], l.pos[1], l.pos[2], size, l.pos[3]]
+            })
+            .collect();
+        kira_table(&mut u, &self.kira_lights);
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
@@ -2206,6 +2297,7 @@ impl Renderer {
         let mut u = self.uniforms;
         camera_uniforms(&mut u, cam, width, height);
         star_sigma(&mut u);
+        kira_table(&mut u, &self.kira_lights);
         let same_size = width as usize == self.width && height as usize == self.height;
         if same_size && bytes_of(std::slice::from_ref(&u)) == bytes_of(std::slice::from_ref(&self.uniforms)) {
             return Ok(false);
@@ -4257,6 +4349,8 @@ fn importance_cdf(w: usize, h: usize, lum: Vec<f32>) -> (u32, u32, Vec<f32>, Vec
 /// Blackman-Harris 窓の逆 CDF（x は [-0.5, 0.5]）
 /// 光柱（段階 74）: カメラの光線が層を抜けるとき、板で返して道を続ける確率（地面の雪や灯の頭から来る光を数える）
 const KOUCHU_SCATTER: f32 = 0.1;
+/// 細氷のきらめきの、結晶が光を返す広がりの半径の上限（rad）。これより大きい灯の見かけの大きさは、ここで止める（平均は変わらない）
+const KIRA_SPREAD: f32 = 0.01;
 
 /// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
 /// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
