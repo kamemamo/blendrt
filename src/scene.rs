@@ -1516,9 +1516,13 @@ impl Scene {
         geo.tri_material.reserve(placed);
         geo.tri_object.reserve(placed);
         let mut objects = Vec::with_capacity(self.instances.len());
+        let mut names = Vec::new();
         let mut texspaces: HashMap<usize, (V3, V3)> = HashMap::new();
-        for inst in &self.instances {
+        for (k, inst) in self.instances.iter().enumerate() {
             let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
+            if let Some(n) = self.instance_names.get(k) {
+                names.push(n.clone());
+            }
             let (tex_loc, tex_size) = *texspaces.entry(inst.mesh).or_insert_with(|| src.texspace());
             let oi = objects.len() as u32;
             objects.push(ObjectInfo {
@@ -1593,6 +1597,8 @@ impl Scene {
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
         self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
         self.objects = objects;
+        self.object_names = if names.len() == self.objects.len() { names } else { Vec::new() };
+        self.instance_names = vec!["（展開した形状）".to_string()];
         true
     }
 
@@ -1725,6 +1731,9 @@ pub struct Scene {
     pub instances: Vec<SceneInstance>,
     /// 展開した形状の元のオブジェクト（Geometry::tri_object の指す先。展開していなければ空）
     pub objects: Vec<ObjectInfo>,
+    /// 物の名前（段階 71。--hits の表に使う）。objects と instances と同じ並び。空なら名前なし（アドオン）
+    pub object_names: Vec<String>,
+    pub instance_names: Vec<String>,
     /// テクスチャ（とワールドの環境マップ）は前回レンダラーに載せたものを使う（ビューポートの更新用）
     pub keep_textures: bool,
     pub materials: Vec<Material>,
@@ -2220,10 +2229,13 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     meshes.extend(shared.into_iter().map(|g| SceneMesh { key: 0, geo: Some(g) }));
     let mut scene_instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
     scene_instances.extend(placed);
+    let instance_names: Vec<String> = std::iter::once("（展開した形状）".to_string()).chain(placed_names).collect();
     Ok(Scene {
         meshes,
         instances: scene_instances,
         objects,
+        object_names: obj_names,
+        instance_names,
         keep_textures: false,
         materials: ld.materials,
         textures: ld.textures,

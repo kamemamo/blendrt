@@ -297,6 +297,7 @@ struct Scene {
     device const float4*        hanabi_seg; // 花火（段階 68）の線分: 4 つずつ（p0, w0）（p1, w1）（RGB の色, 0）（温度か −2 − 色の番号, 倍率, 0, 0）
     device const float4*        hanabi_star;// 星のまとまり: 3 つずつ（カプセルの端 a, 半径）（端 b, 0）（最初の線分, 線分の数（uint のビット）, 0, 0）
     device const float*         hanabi_cdf; // 線分を光の量で選ぶ累積（玉ごとに 0〜1）
+    device atomic_uint*         hit_stats;  // 物ごとに当たった回数（段階 71。hit_count。数えないときは使わない）
 };
 
 // ---------------------------------------------------------------------------
@@ -5560,6 +5561,17 @@ inline uint obj_of(constant Scene& S, uint inst, uint tri) {
 
 inline uint vol_flags(constant Scene& S, uint mi) { return uint(S.mats[mi].vol_a.w); }
 
+// 段階 71: 物（GObject）ごとに当たった回数を数える（CLI の --hits。U.misc.w の bit2）。物ごとに 8 語で、
+// k = 0 カメラの光線が当たった, 1 跳ね返った後の光線が当たった, 2 影の光線を遮った, 3 実行したノードの命令の数。
+// それぞれ（下位, 上位）の 2 語で、下位があふれたら上位に 1 足す
+constant uint HIT_CAM = 0u, HIT_IND = 1u, HIT_SHADOW = 2u, HIT_INSTR = 3u;
+inline void hit_count(constant Scene& S, constant Uniforms& U, uint obj, uint k, uint v) {
+    if ((U.misc.w & 4u) == 0u || v == 0u || obj == 0xffffffffu) return;
+    device atomic_uint* a = S.hit_stats + obj * 8u + k * 2u;
+    uint o = atomic_fetch_add_explicit(a, v, memory_order_relaxed);
+    if (o > 0xffffffffu - v) atomic_fetch_add_explicit(a + 1, 1u, memory_order_relaxed);
+}
+
 // Shadow Terminator の Geometry Offset（段階 29。Cycles の shadow_ray_offset・shadow_ray_smooth_surface_offset）。
 // なめらかな面で、影の光線の出どころを三角形の角の法線が作る曲面の側へ持ち上げ、低いポリゴンの影の境目の
 // ガタガタを消す。持ち上げる量 n·h（ng は Cycles の Ng: 光が来る側の幾何法線）
@@ -5865,13 +5877,18 @@ inline float3 shadow_geo(constant Scene& s, constant Uniforms& U, Accel accel,
         if (!has_tgt) {
             isect.accept_any_intersection(true);
             auto res = trace_from<Inst>(s, isect, accel, r, o.self);
-            return res.type == intersection_type::none ? float3(1.0f) : float3(0.0f);
+            if (res.type == intersection_type::none) return 1.0f;
+            if ((U.misc.w & 4u) != 0u) { uint2 id = hit_id<Inst>(s, res); hit_count(s, U, obj_of(s, id.x, id.y), HIT_SHADOW, 1u); }
+            return 0.0f;
         }
         // 一番近い当たりが光源の三角形自身なら見えている
         isect.accept_any_intersection(false);
         auto res = trace_from<Inst>(s, isect, accel, r, o.self);
         if (res.type == intersection_type::none) return 1.0f;
-        return all(hit_id<Inst>(s, res) == tgt) ? float3(1.0f) : float3(0.0f);
+        uint2 id = hit_id<Inst>(s, res);
+        if (all(id == tgt)) return 1.0f;
+        hit_count(s, U, obj_of(s, id.x, id.y), HIT_SHADOW, 1u);
+        return 0.0f;
     }
     return shadow_slow<Accel, Isect, Inst>(s, U, accel, o, d, has_tgt ? tmax * 1.001f : tmax, vs, sm, tgt);
 }
@@ -5908,8 +5925,10 @@ __attribute__((noinline)) float3 shadow_slow(constant Scene& s, constant Uniform
         // シャドウリンクでこの光源の影を落とさないオブジェクトは通り抜ける
         bool vonly = (vf & 8u) != 0u ||
                      (!all(sm == 0xffffffffu) && !mask_has(sm, s.objects[obj_of(s, id.x, id.y)].link.y));
-        if (!vonly && (m.tex1.w & 1) == 0) return 0.0f;
-        if (!vonly && ++nhit > vs.thit) return 0.0f;   // 通り抜けてよい数を超えた
+        if (!vonly && ((m.tex1.w & 1) == 0 || ++nhit > vs.thit)) {   // 不透明か、通り抜けてよい数を超えた
+            hit_count(s, U, obj_of(s, id.x, id.y), HIT_SHADOW, 1u);
+            return 0.0f;
+        }
         Hit h = make_hit<Inst>(s, id.x, id.y, res.triangle_barycentric_coord);
         if (!vonly) {
             float op;
@@ -8605,6 +8624,13 @@ inline void render_impl(
         float u_leaf = FC_MIX && S.mats[h.mat].mix.y > 0u ? sp.next().x : 0.5f;
         NodeTrace<Accel, Isect, Inst> ndt = make_node_trace<Accel, Isect, Inst>(accel, sp, min_pdf);
         Surf sf = eval_surface<Inst>(S, U, h, -rd, pi, u_leaf, ndt);
+        if ((U.misc.w & 4u) != 0u) {
+            // 段階 71: 当たった物と、実行したノードの命令の数（拡散の後はバンプのためだけの命令を飛ばす。prog.w の上位 16 ビット）
+            uint ob = obj_of(S, h.inst, h.tri);
+            hit_count(S, U, ob, bounce == 0u ? HIT_CAM : HIT_IND, 1u);
+            uint4 pg = S.mats[h.mat].prog;
+            hit_count(S, U, ob, HIT_INSTR, FC_NODES ? pg.y - (nd > 0u && (U.misc.w & 2u) == 0u ? min(pg.w >> 16, pg.y) : 0u) : 0u);
+        }
         // スペクトル: デノイズ用のアルベドは RGB の色で求めておき、面の色を 3 つの波長の値にする
         float3 alb_rgb = 0.0f;
         if (wl_on) {

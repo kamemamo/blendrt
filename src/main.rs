@@ -21,6 +21,8 @@ struct Args {
     size: Option<(u32, u32)>,
     view: Option<View>,
     raw: Option<PathBuf>,
+    /// 物ごとに当たった回数の表（段階 71）
+    hits: Option<PathBuf>,
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     guide: Option<f32>,
@@ -88,6 +90,8 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
+      --hits <file.csv>  物ごとに、光線が当たった回数・影の光線を遮った回数・実行したノードの命令の数を数えて
+                         CSV に書き、名前の頭（数字の前まで）でまとめた表を出す（数えると描くのは遅くなる）
   -h, --help             このヘルプ
 ";
 
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Args> {
         size: None,
         view: None,
         raw: None,
+        hits: None,
         caustics: None,
         caustic_radius: None,
         guide: None,
@@ -136,6 +141,7 @@ fn parse_args() -> Result<Args> {
             }
             "--view" => a.view = Some(parse_view(&it.next().context("--view の後に数値")?)?),
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
+            "--hits" => a.hits = Some(it.next().context("--hits の後にファイル名")?.into()),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--time" => a.time = Some(it.next().context("--time の後に秒")?.parse()?),
             "--guide" => a.guide = Some(it.next().context("--guide の後に確率")?.parse()?),
@@ -310,7 +316,7 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 #[cfg(target_os = "macos")]
 fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let t0 = Instant::now();
-    let mut r = metal::Renderer::new(sc)?;
+    let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some())?;
     r.prepare()?;
     let t_build = t0.elapsed();
     println!("GPU: {}（準備 {:.2} 秒、メモリ {:.2} GB）", r.device_name(), t_build.as_secs_f64(), r.gpu_bytes() as f64 / 1e9);
@@ -332,6 +338,9 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
         t_render.as_secs_f64(),
         (sc.settings.width as f64 * sc.settings.height as f64 * sc.settings.samples as f64) / t_render.as_secs_f64() / 1e6
     );
+    if let Some(path) = &args.hits {
+        write_hits(path, &r.hit_stats())?;
+    }
 
     if std::env::var("BLENDRT_DEBUG").is_ok() {
         // 領域 x0,y0,x1,y1 の終了理由の割合を表示
@@ -395,4 +404,68 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn render(_sc: &scene::Scene, _args: &Args) -> Result<()> {
     bail!("レンダリングは macOS（Metal）でのみ動きます。--info でシーンの確認だけできます")
+}
+
+/// 物ごとに当たった回数（段階 71。--hits）を CSV に書き、名前の頭でまとめた表を出す。
+/// まとめ方: 名前の数字の並びを # にする（Momiji3Ha.001 → Momiji#Ha.#）
+#[cfg(target_os = "macos")]
+fn write_hits(path: &std::path::Path, st: &[(String, [u64; 4])]) -> Result<()> {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    let mut rows: Vec<&(String, [u64; 4])> = st.iter().filter(|(_, c)| c.iter().any(|&v| v > 0)).collect();
+    rows.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] + c[1]));
+    let mut csv = String::from("名前,カメラの光線,跳ね返った後,影の光線を遮った,ノードの命令\n");
+    for (n, c) in &rows {
+        let q = if n.contains(',') || n.contains('"') { format!("\"{}\"", n.replace('"', "\"\"")) } else { n.clone() };
+        writeln!(csv, "{q},{},{},{},{}", c[0], c[1], c[2], c[3])?;
+    }
+    std::fs::write(path, csv).with_context(|| format!("{} に書けません", path.display()))?;
+    let key = |n: &str| {
+        let mut k = String::new();
+        for ch in n.chars() {
+            if ch.is_ascii_digit() {
+                if !k.ends_with('#') {
+                    k.push('#');
+                }
+            } else {
+                k.push(ch);
+            }
+        }
+        k
+    };
+    let mut groups: HashMap<String, (usize, [u64; 4])> = HashMap::new();
+    for (n, c) in &rows {
+        let g = groups.entry(key(n)).or_default();
+        g.0 += 1;
+        for k in 0..4 {
+            g.1[k] += c[k];
+        }
+    }
+    let mut gs: Vec<(String, (usize, [u64; 4]))> = groups.into_iter().collect();
+    gs.sort_by_key(|(_, (_, c))| std::cmp::Reverse(c[0] + c[1]));
+    let tot: [u64; 4] = std::array::from_fn(|k| gs.iter().map(|(_, (_, c))| c[k]).sum());
+    let pct = |v: u64, t: u64| if t > 0 { 100.0 * v as f64 / t as f64 } else { 0.0 };
+    println!("物ごとに当たった回数（{} 件を {} に書きました。名前の頭でまとめた上位 25）", rows.len(), path.display());
+    println!("  {:<24} {:>6} {:>7} {:>7} {:>7} {:>7} {:>8}", "名前", "物の数", "当たり%", "カメラ%", "影%", "命令%", "命令/当り");
+    for (n, (cnt, c)) in gs.iter().take(25) {
+        let h = c[0] + c[1];
+        println!(
+            "  {:<24} {:>6} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>8.1}",
+            n,
+            cnt,
+            pct(h, tot[0] + tot[1]),
+            pct(c[0], tot[0]),
+            pct(c[2], tot[2]),
+            pct(c[3], tot[3]),
+            if h > 0 { c[3] as f64 / h as f64 } else { 0.0 }
+        );
+    }
+    println!(
+        "  合計: 当たり {}（カメラ {}）、影を遮った {}、ノードの命令 {}",
+        tot[0] + tot[1],
+        tot[0],
+        tot[2],
+        tot[3]
+    );
+    Ok(())
 }

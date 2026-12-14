@@ -325,12 +325,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 35],
+    ptrs: [u64; 36],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 35] }
+        SceneTable { ptrs: [0; 36] }
     }
 }
 
@@ -829,6 +829,10 @@ pub struct Renderer {
     /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
+    /// 物ごとに当たった回数を数える（段階 71。CLI の --hits）。数える物の名前（GObject の並び）と、数のバッファ
+    hit_on: bool,
+    hit_names: Vec<String>,
+    hit_buf: Option<Buf>,
     last: Option<Snapshot>,
     /// 置かれている三角形の数
     triangles: usize,
@@ -1021,6 +1025,11 @@ impl Renderer {
     /// wait_spec: 使わない機能を消したパイプラインができるのを待つ（最終レンダリング）。
     /// false（ビューポート）なら、機能が変わったときは、できるまで機能を多く含む版で描く
     pub fn new_with(sc: &Scene, wait_spec: bool) -> Result<Self> {
+        Self::new_opts(sc, wait_spec, false)
+    }
+
+    /// hits: 物ごとに当たった回数を数える（段階 71。CLI の --hits。hit_stats で読む）
+    pub fn new_opts(sc: &Scene, wait_spec: bool, hits: bool) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("Metal デバイスがありません")?;
         if !device.supportsRaytracing() {
             bail!("この GPU は Metal のレイトレーシングに対応していません");
@@ -1068,6 +1077,9 @@ impl Renderer {
             night: None,
             scene_bufs: Vec::new(),
             table: SceneTable::default(),
+            hit_on: false,
+            hit_names: Vec::new(),
+            hit_buf: None,
             last: None,
             triangles: 0,
             uniforms: Uniforms::default(),
@@ -1092,6 +1104,7 @@ impl Renderer {
             disp_pipe: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
+        r.hit_on = hits;
         r.set_scene(sc)?;
         Ok(r)
     }
@@ -1277,6 +1290,20 @@ impl Renderer {
         self.current_pipeline().map(|_| ())
     }
 
+    /// 物ごとに当たった回数を数えるか（段階 71。CLI の --hits）。シーンを渡す前に決める。数えると描くのは遅くなる
+    pub fn set_hit_stats(&mut self, on: bool) {
+        self.hit_on = on;
+    }
+
+    /// 物ごとに当たった回数: (名前, [カメラの光線が当たった, 跳ね返った後の光線が当たった, 影の光線を遮った, 実行したノードの命令の数])。
+    /// 描き終えてから読む。数えていなければ空
+    pub fn hit_stats(&self) -> Vec<(String, [u64; 4])> {
+        let Some(b) = &self.hit_buf else { return Vec::new() };
+        let n = self.hit_names.len().min(b.length() / 32);
+        let w = unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u32, n * 8) };
+        (0..n).map(|i| (self.hit_names[i].clone(), std::array::from_fn(|k| w[i * 8 + 2 * k] as u64 | (w[i * 8 + 2 * k + 1] as u64) << 32))).collect()
+    }
+
     /// いま GPU に確保しているメモリ（バイト。加速構造・形状・テクスチャ・画像のバッファなど）
     pub fn gpu_bytes(&self) -> usize {
         self.device.currentAllocatedSize()
@@ -1454,7 +1481,9 @@ impl Renderer {
         let mut triangles = 0usize;
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
         let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link, o.color, o.terminator)).collect();
-        for inst in &sc.instances {
+        // 段階 71: GObject の並びの名前（--hits の表）
+        let mut gnames: Vec<String> = (0..sc.objects.len()).map(|i| sc.object_names.get(i).cloned().unwrap_or_else(|| format!("物 {i}"))).collect();
+        for (k, inst) in sc.instances.iter().enumerate() {
             let Some(&Some(mi)) = mesh_map.get(inst.mesh) else { continue };
             let m = &inst.matrix;
             if !m.iter().flatten().all(|v| v.is_finite()) {
@@ -1483,6 +1512,7 @@ impl Renderer {
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
             gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link, inst.color, inst.terminator));
+            gnames.push(sc.instance_names.get(k).cloned().unwrap_or_else(|| format!("インスタンス {k}")));
             ginsts.push(gi);
             descs.push(InstDesc {
                 m: [
@@ -1527,7 +1557,7 @@ impl Renderer {
         // ボリューム（段階 8）。影の光線はボリュームの境界やボリュームの中を通るので、アルファと同じ遅い経路にする
         let obj_volumes = sc.materials.iter().any(|m| m.volume.is_some());
         let world_volume = w.volume.is_some();
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1];
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2];
         match &w.volume {
             Some(v) => {
                 u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.99, 0.99)];
@@ -1690,6 +1720,7 @@ impl Renderer {
         // 前回のシーンのインスタンス（変わらなかったものを、合わせた形状の候補にする）
         let prev_keys = self.frame.as_ref().map(|f| f.keys.clone());
         let mat_feats = material_features(&gmats);
+        self.hit_names = gnames;
         self.frame = Some(Frame {
             ginsts,
             descs,
@@ -1993,6 +2024,9 @@ impl Renderer {
         for (i, b) in bufs.iter().enumerate() {
             table.ptrs[i] = b.gpuAddress();
         }
+        // 段階 71: 物ごとに当たった回数（物ごとに u32 が 8 つ）。数えないときは読まない空のバッファ
+        self.hit_buf = if self.hit_on { Some(new_buffer(device, &vec![0u32; f.gobjs.len().max(1) * 8])?) } else { None };
+        table.ptrs[bufs.len()] = self.hit_buf.as_ref().unwrap_or(&self.ph_dummy).gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
         self.mode = mode;
@@ -2407,6 +2441,9 @@ impl Renderer {
         }
         unsafe {
             enc.useResources_count_usage(NonNull::new(res.as_mut_ptr()).unwrap(), res.len(), MTLResourceUsage::Read);
+            if let Some(b) = &self.hit_buf {
+                enc.useResource_usage(ProtocolObject::<dyn MTLResource>::from_ref(&**b), MTLResourceUsage::Read | MTLResourceUsage::Write);
+            }
         }
     }
 
@@ -3250,7 +3287,8 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         // ノードプログラム（命令と定数は全マテリアルで 1 つの表にまとめる）
         let prog = match &m.prog {
             Some(p) if !p.code.is_empty() => {
-                let r = [code.len() as u32, p.code.len() as u32, consts.len() as u32, p.flags | (p.nregs << 8)];
+                // w: 機能のフラグ | レジスタの数 << 8 | バンプのためだけの命令の数 << 16（段階 71。--hits で数える）
+                let r = [code.len() as u32, p.code.len() as u32, consts.len() as u32, p.flags | (p.nregs << 8) | (p.bump_only_count().min(0xffff) << 16)];
                 code.extend_from_slice(&p.code);
                 consts.extend_from_slice(&p.consts);
                 r

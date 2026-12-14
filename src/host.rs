@@ -478,6 +478,8 @@ impl HostScene {
             meshes,
             instances,
             objects: Vec::new(),
+            object_names: Vec::new(),
+            instance_names: Vec::new(),
             keep_textures: self.keep_textures,
             materials: lib.materials.clone(),
             textures: Vec::new(), // into_scene で移す

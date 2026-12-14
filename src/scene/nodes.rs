@@ -101,6 +101,13 @@ pub struct Prog {
     pub flags: u32,
 }
 
+impl Prog {
+    /// バンプのためだけの命令の数（段階 71。拡散の後の点で飛ばす分。--hits で実行した命令を数えるのに使う）
+    pub fn bump_only_count(&self) -> u32 {
+        self.code.iter().filter(|w| w[0] & INST_BUMP_ONLY != 0).count() as u32
+    }
+}
+
 /// オペランドの 1 成分（ch = 0..3）を 4 成分に広げたもの
 pub fn opd_ch(o: u32, ch: u32) -> u32 {
     (o & !(7 << CH_SHIFT)) | ((ch + 1) << CH_SHIFT)
