@@ -1464,6 +1464,11 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
     kouchu_kira_range: FloatProperty(
         name="きらめく距離", description="カメラからこの距離までの結晶をきらめかせる（1 m より近いものは描かない）", default=30.0, min=2.0,
         soft_max=200.0, unit="LENGTH")
+    kouchu_halo: BoolProperty(
+        name="ハロ", description="結晶の中を通って曲がる光を描く（段階 78）。向きのばらばらな結晶（きらめきの量）で月・太陽のまわりの 22°・46° の"
+        "ハロと、灯のまわりのハロのきらめき、水平にそろった板（結晶の量）で幻月・幻日と白い幻日環", default=False)
+    kouchu_thick: FloatProperty(
+        name="板の厚さ", description="そろった板の厚さと差し渡しの比。厚いほど側面が広く、幻月が明るい", default=0.2, min=0.02, max=1.0)
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
@@ -3471,6 +3476,9 @@ class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "kouchu_kira")
         col.prop(b, "kouchu_kira_size")
         col.prop(b, "kouchu_kira_range")
+        col = layout.column(align=True)
+        col.prop(b, "kouchu_halo")
+        col.prop(b, "kouchu_thick")
         layout.label(text="カメラから見える光柱だけを描きます（鏡に映った柱は描かない）", icon="INFO")
 
 

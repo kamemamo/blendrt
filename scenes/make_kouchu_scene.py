@@ -2,7 +2,7 @@
 
 使い方:
   Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|check_kira|yuki]
-      [cover=割合 patch=大きさ] [kira=量 kira_size=mm kira_range=m] [nopillar] [multi]
+      [cover=割合 patch=大きさ] [kira=量 kira_size=mm kira_range=m] [nopillar] [multi] [halo]
 
 check: 地面のない暗い所で、200 m 先の高さ 5 m の点光源（放射強度 1000 W/sr）を、高さ 2 m から少し見上げる。
        板の層は 0〜100 m。描いた画素を、tools/kouchu_check.py の数値積分と比べる（RGB で描く）。
@@ -10,7 +10,7 @@ check_emit: check の点光源を、カメラに向いた 0.2 m 角の光る板�
        替えたもの。tools/kouchu_check.py の emit で、積分に向きの cos を掛けて比べる（発光面から板で返る光 kouchu_emit の検証）。
 check_kira: check の点光源を 12 m 先の高さ 3 m に寄せ、光柱を消して、細氷のきらめき（段階 76）だけを描く（量 300/km、径 0.1 mm。数が多いほど平均を比べやすい）。
        tools/kira_check.py で、画像の帯ごとの和を、きらめきの平均 β·R·E/(8π) の数値積分と比べる。
-       multi を付けると、大きさと距離の違う点光源を 3 つ足す（灯を選ぶ表の確かめ）。
+       multi を付けると、大きさと距離の違う点光源を 3 つ足す（灯を選ぶ表の確かめ）。halo を付けると、ハロのきらめき（段階 78）も描く。
 yuki:  雪の野原に、下を照らす街灯（スポットと光る灯の頭）と、裸の電球を立て、少し離れて見る（スペクトルで描く）。
 """
 import math
@@ -54,6 +54,9 @@ sc.camera = cam
 
 if mode == "check_kira":
     blendrt(w, kouchu_density=0.0, kouchu_kira=300.0, kouchu_kira_size=0.1, kouchu_kira_range=30.0)
+    # halo: ハロのきらめき（段階 78）も描く（tools/kira_check.py の halo=）
+    if "halo" in argv[2:]:
+        blendrt(w, kouchu_halo=True)
 if mode in ("check", "check_emit", "check_kira"):
     sc.render.resolution_x, sc.render.resolution_y = 64, 256
     cam.location = (0.0, 0.0, 2.0)

@@ -1358,11 +1358,14 @@ pub struct Kouchu {
     pub kira: f32,
     pub kira_size: f32,
     pub kira_range: f32,
+    /// ハロ（段階 78）: 結晶の中を通って曲がる光（22°・46° のハロ、幻月、幻日環）を描くか。板の厚さ / 差し渡し（側面の広さ）
+    pub halo: bool,
+    pub thick: f32,
 }
 
 impl Default for Kouchu {
     fn default() -> Self {
-        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0, cover: 1.0, patch: 150.0, kira: 0.0, kira_size: 3e-4, kira_range: 30.0 }
+        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0, cover: 1.0, patch: 150.0, kira: 0.0, kira_size: 3e-4, kira_range: 30.0, halo: false, thick: 0.2 }
     }
 }
 
@@ -4815,6 +4818,8 @@ fn read_kouchu(w: &View) -> Option<Kouchu> {
             // 設定は mm
             Some("kouchu_kira_size") => k.kira_size = (f * 1e-3).clamp(2e-5, 5e-3),
             Some("kouchu_kira_range") => k.kira_range = f.max(2.0),
+            Some("kouchu_halo") => k.halo = v != 0.0,
+            Some("kouchu_thick") => k.thick = f.clamp(0.02, 1.0),
             _ => {}
         }
     }

@@ -1069,7 +1069,9 @@ if use_kouchu:
     blendrt(w, use_kouchu=True, kouchu_density=6.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0,
             kouchu_cover=0.15, kouchu_patch=80.0,
             # 細氷のきらめき（段階 76）: カメラから 30 m までの、向きのばらばらな結晶（径 0.3 mm、6 /km）が、灯の光を返して光る点
-            kouchu_kira=6.0, kouchu_kira_size=0.3, kouchu_kira_range=30.0)
+            kouchu_kira=6.0, kouchu_kira_size=0.3, kouchu_kira_range=30.0,
+            # ハロ（段階 78）: 近い街灯のまわりに、結晶の中を通って曲がった光の点（灯のハロ）が舞う（月は高く、月のハロは画面の外）
+            kouchu_halo=True)
 # 空気（段階 77）: 放射冷却の夜の、冷えて澄んだ空気（−12 ℃、湿度 85%、乾いた空気の見通し 100 km。冷えた空気は地面の近くの
 # 300 m ほどにたまる）。見通しは 50 km ほどで、灯のまわりはにじまない。summer で夏の湿った夜の空気にする（光柱・きらめきもなし）
 if summer:

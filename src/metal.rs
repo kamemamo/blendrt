@@ -125,6 +125,9 @@ struct Uniforms {
     kuuki: [f32; 4],
     /// x 粒の位相関数の g, y 粒のオングストローム指数, z カメラからの半径（m）
     kuuki2: [f32; 4],
+    /// ハロ（段階 78）: x 向きのばらばらな結晶の、体積あたりの平均の影の面積（1/m。0 = なし）, y そろった板の側面の
+    /// 面積の係数（1/m。光の高さ e で cos e を掛ける）, z 灯のハロのきらめきの、結晶の数の上限の係数 π·Pmax/W（0 = なし）, w Pmax
+    halo: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -340,12 +343,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 36],
+    ptrs: [u64; 37],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 36] }
+        SceneTable { ptrs: [0; 37] }
     }
 }
 
@@ -899,6 +902,8 @@ pub struct Renderer {
     ghost: Option<GhostState>,
     /// 細氷のきらめき（段階 76）: 光源ごとの位置・大きさ（半径 m。サンは見かけの半径 rad）・種類（カメラが動いたら表を作り直す）
     kira_lights: Vec<[f32; 5]>,
+    /// ハロ（段階 78）の表（halo::table）。使う場面になって初めて作る
+    halo_buf: Option<Buf>,
 }
 
 /// レンズのゴースト（段階 23）
@@ -992,7 +997,8 @@ fn kira_table(u: &mut Uniforms, lights: &[[f32; 5]]) {
         (0..w.len()).filter(|&i| w[i] > 0.0).map(|i| w[i] * 256.0 / slots[i] as f32).fold(0.0, f32::max)
     };
     u.kouchu4[3] = b;
-    let lam = u.kouchu4[0] * b / (8.0 * 0.1);
+    // ハロのきらめき（段階 78）の分も足す
+    let lam = u.kouchu4[0] * b * (1.0 / (8.0 * 0.1) + u.halo[2]);
     u.kouchu3[3] = (0.5 / lam.max(1e-6)).cbrt().clamp(0.03, 2.0);
 }
 
@@ -1201,6 +1207,7 @@ impl Renderer {
             tl_probed: true,
             disp_pipe: None,
             kira_lights: Vec::new(),
+            halo_buf: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.hit_on = hits;
@@ -1736,6 +1743,7 @@ impl Renderer {
         u.kouchu2 = [0.0; 4];
         u.kouchu3 = [0.0; 4];
         u.kouchu4 = [0.0; 4];
+        u.halo = [0.0; 4];
         if let Some(k) = sc.world.kouchu {
             u.kouchu = [k.density, k.tilt, k.bottom, k.top];
             u.kouchu2 = [KOUCHU_SCATTER, k.range, k.cover, k.patch];
@@ -1748,6 +1756,17 @@ impl Renderer {
                 let amax = ad.max(KIRA_SPREAD);
                 u.kouchu3 = [k.kira, amax * amax, k.kira_range, 0.0];
                 u.kouchu4 = [k.kira / a, a, ad * ad, 0.0];
+            }
+            // ハロ（段階 78）。向きのばらばらな結晶は、差し渡しと長さの等しい六角柱（平均の影の面積は 1.075·d²、
+            // きらめきの面積 0.6495·d² の 1.655 倍）。そろった板の側面は、光の高さ e から見て、平均で
+            // 厚さ × 周の長さ / π × cos e（上から見た面積に比べて 1.470 × 厚さ / 差し渡し × cos e）
+            if k.halo {
+                let pm = crate::halo::random_max();
+                let glint = if k.kira > 0.0 { std::f32::consts::PI * pm / HALO_W } else { 0.0 };
+                u.halo = [k.kira * 1.655, k.density * 1.470 * k.thick, glint, pm];
+                if self.halo_buf.is_none() {
+                    self.halo_buf = Some(new_buffer(device, crate::halo::table())?);
+                }
             }
         }
         self.kira_lights = glights[..nlights as usize]
@@ -2178,6 +2197,7 @@ impl Renderer {
             new_buffer(device, &f.maki.hseg)?,
             new_buffer(device, &f.maki.hstar)?,
             new_buffer(device, &f.maki.hcdf)?,
+            self.halo_buf.as_ref().unwrap_or(&self.ph_dummy).clone(),
         ];
         let mut table = SceneTable::default();
         for (i, b) in bufs.iter().enumerate() {
@@ -4377,6 +4397,9 @@ fn importance_cdf(w: usize, h: usize, lum: Vec<f32>) -> (u32, u32, Vec<f32>, Vec
 const KOUCHU_SCATTER: f32 = 0.1;
 /// 細氷のきらめきの、結晶が光を返す広がりの半径の上限（rad）。これより大きい灯の見かけの大きさは、ここで止める（平均は変わらない）
 const KIRA_SPREAD: f32 = 0.01;
+/// ハロ（段階 78）: 灯のハロのきらめき 1 つが運ぶ、結晶に当たった光の割合。六角柱の 1 つの向きで 22° の近くへ出る光の束
+/// （出る向きが 1° 以内のもの）の割合を、光線を追って数え、光の量で重みを付けて平均したもの
+const HALO_W: f32 = 0.26;
 
 /// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
 /// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
