@@ -1421,6 +1421,20 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
     rain_height: FloatProperty(
         name="落ちる高さ", description="しずくが落ちる高さ。0 なら空から（終端速度で当たる）", default=0.0, min=0.0, soft_max=10.0, unit="LENGTH")
 
+    # 光柱（段階 74）。名前は CLI の scene.rs の read_kouchu と同じ
+    use_kouchu: BoolProperty(
+        name="光柱", description="地面の近くに水平にそろって浮かぶ板の形の氷の結晶（ダイヤモンドダスト）の層を置き、灯の上と下に立つ"
+        "光の柱を出す（Cycles にはない）。冷えて風の弱い夜に見える", default=False)
+    kouchu_density: FloatProperty(
+        name="結晶の量", description="水平にそろった板の、上から見た面積の和（1 km の厚さあたり。1/km）。径 0.5 mm の板が 1 L に"
+        "50 個で 10 ほど", default=3.0, min=0.0, soft_max=30.0, max=300.0)
+    kouchu_tilt: FloatProperty(
+        name="板の傾き", description="板の傾きの標準偏差（度）。小さいほど柱が細く明るい。ふつう 0.5〜3", default=0.5, min=0.05, soft_max=5.0, max=20.0)
+    kouchu_bottom: FloatProperty(name="層の下", description="結晶の層の下の高さ（ワールドの Z）", default=0.0, unit="LENGTH")
+    kouchu_top: FloatProperty(name="層の上", description="結晶の層の上の高さ（ワールドの Z）。高いほど柱が長い", default=100.0, unit="LENGTH")
+    kouchu_range: FloatProperty(
+        name="数える距離", description="カメラからこの距離までの結晶を数える", default=3000.0, min=1.0, soft_max=10000.0, unit="LENGTH")
+
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
 
@@ -3373,6 +3387,32 @@ class VIEWLAYER_PT_blendrt_lightgroups(BlendrtPanel, bpy.types.Panel):
         col.menu("VIEWLAYER_MT_lightgroup_sync", icon="DOWNARROW_HLT", text="")
 
 
+class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
+    bl_label = "光柱（Utsuroi）"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.world.blendrt, "use_kouchu", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.world.blendrt
+        layout.active = b.use_kouchu
+        layout.prop(b, "kouchu_density")
+        layout.prop(b, "kouchu_tilt")
+        col = layout.column(align=True)
+        col.prop(b, "kouchu_bottom")
+        col.prop(b, "kouchu_top")
+        layout.prop(b, "kouchu_range")
+        layout.label(text="カメラから見える光柱だけを描きます（鏡に映った柱は描かない）", icon="INFO")
+
+
 class WORLD_PT_blendrt_rain(BlendrtPanel, bpy.types.Panel):
     bl_label = "雨（Utsuroi）"
     bl_context = "world"
@@ -3638,6 +3678,7 @@ classes = (
     WORLD_PT_blendrt_surface,
     WORLD_PT_blendrt_twilight,
     WORLD_PT_blendrt_rain,
+    WORLD_PT_blendrt_kouchu,
     WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

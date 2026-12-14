@@ -65,6 +65,7 @@ FEATURE(FC_YUTEKI, 35) // 油滴と曜変の斑点（段階 51）
 FEATURE(FC_YUKI, 36)   // 雪（段階 53）
 FEATURE(FC_HA, 37)   // 葉（段階 54）
 FEATURE(FC_KEMURI, 38) // 煙（段階 66）
+FEATURE(FC_KOUCHU, 39) // 光柱（段階 74）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -117,6 +118,8 @@ struct Uniforms {
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
     float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ, w 光源を調べる確率の強さ（段階 52）
     uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
+    float4 kouchu;       // 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
+    float4 kouchu2;      // x 板で返して道を続ける確率, y 数える距離の上限（m）
 };
 
 struct GMaterial {
@@ -7106,6 +7109,351 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
     return ep.pdf > 0.0f && isfinite(ep.pdf);
 }
 
+// ---------------------------------------------------------------------------
+// 光柱（段階 74）: 地面の近くに水平にそろって浮かぶ、板の形の氷の結晶（ダイヤモンドダスト）の層。板の上下の面が鏡になり、
+// 灯の光を返して、灯の上と下に光の柱が立つ。板の向きは、鉛直からの傾き θ がレイリー分布（標準偏差 σ）。
+// 板 1 枚（面積 A）が、放射照度 E の光を向き ωo へ返す放射強度は A·R·D(h)·E / 4（h は入る向きと出る向きの半分の向き、
+// D は板の法線の立体角あたりの分布、R は板の両面の反射率）。体積あたりでは β·R·D(h)/4（β = 板の面積 × 数）。
+// 薄い層なので、層で光が弱まる分と、板の側面での屈折（ハロ）は入れない
+// ---------------------------------------------------------------------------
+
+// 板の両面の反射率（中で何回も反射した分も足す）。氷の屈折率 1.31
+inline float kouchu_R(float c) {
+    float F = fresnel_dielectric(clamp(c, 0.0f, 1.0f), 1.31f);
+    return 2.0f * F / (1.0f + F);
+}
+// 板の法線の分布（立体角あたり。傾き θ がレイリー分布になるもの）。hz = 法線の z（上向きにそろえたもの）
+inline float kouchu_D(float hz, float sig) {
+    float th = acos(clamp(hz, -1.0f, 1.0f));
+    float s = sqrt(max(1.0f - hz * hz, 0.0f));
+    float r = th > 1e-4f ? th / s : 1.0f;
+    return exp(-0.5f * th * th / (sig * sig)) * r / (2.0f * PI * sig * sig);
+}
+// 体積あたりの散乱 β·R·D(h)/4（uc は点からカメラへ、ul は点から光源への向き）
+inline float kouchu_f(float3 uc, float3 ul, float4 k) {
+    float3 h = uc + ul;
+    float hl = length(h);
+    if (hl < 1e-6f) return 0.0f;
+    h /= hl;
+    if (h.z < 0.0f) h = -h;
+    return k.x * kouchu_R(abs(dot(uc, h))) * kouchu_D(h.z, k.y) * 0.25f;
+}
+// 光線 ro + t·rd の、層の中の区間（t0〜t1 と、距離の上限で切る）
+inline float2 kouchu_span(constant Uniforms& U, float3 ro, float3 rd, float t0, float t1) {
+    t1 = min(t1, U.kouchu2.y);
+    float a, b;
+    if (abs(rd.z) < 1e-7f) {
+        if (ro.z < U.kouchu.z || ro.z > U.kouchu.w) return float2(0.0f);
+        a = -INFINITY; b = INFINITY;
+    } else {
+        a = (U.kouchu.z - ro.z) / rd.z;
+        b = (U.kouchu.w - ro.z) / rd.z;
+        if (a > b) { float x = a; a = b; b = x; }
+    }
+    return float2(max(a, t0), min(b, t1));
+}
+// 光源の点 L の光が、光線の上のどこで返ってカメラへ来るか: 光線 o + t·d と、L から向き −m（m = 鏡に映した d）へ伸ばした
+// 直線のいちばん近い所の t。返る所の幅（t の標準偏差）を sw に入れる
+inline float kouchu_tc(float3 o, float3 d, float3 L, float sig, thread float& sw) {
+    float3 m = float3(d.x, d.y, -d.z);
+    float3 w0 = o - L;
+    float b = dot(d, m), dd = dot(d, w0), e = dot(m, w0);
+    float den = 1.0f - b * b;
+    float t = den > 1e-6f ? (b * e - dd) / den : -dd;
+    // 傾きの角度の 2 乗が t でどれだけ増えるか（t の前後で求める）
+    float3 uc = -d;
+    float r = max(length(L - (o + d * t)), 1e-3f);
+    float dt = 0.02f * r;
+    float a2[2];
+    for (int i = 0; i < 2; i++) {
+        float3 p = o + d * (t + (i == 0 ? 0.0f : dt));
+        float3 h = normalize(uc + normalize(L - p));
+        float th = acos(clamp(abs(h.z), -1.0f, 1.0f));
+        a2[i] = th * th;
+    }
+    float k = max((a2[1] - a2[0]) / (dt * dt), 1e-12f);
+    sw = sig / sqrt(k);
+    return t;
+}
+
+// 板で返して道を続ける点（区間 ta〜tb の中の t）を選ぶ。光線の上の点から板の鏡に映る向き m = (d.x, d.y, −d.z) は光線の上で
+// 変わらないので、鏡に映る地面の点は、光線を進むと方位の向きにまっすぐ動く。光源の下の照らされた地面（層の下の高さにあるとする。
+// 半径は光源の高さ × 0.8 をめやすにする）が映る所の近くを、照らされた所の明るさのめやす（光度 / 高さ²）で選ぶ（30% は一様）。
+// 選んだ t の確率密度を pdf に入れる
+inline float kouchu_gw(GLight Lt, float3 ro, float3 rd, float4 k, thread float& tc, thread float& sw) {
+    int ty = int(Lt.pos.w);
+    if (ty != 0 && ty != 2 && ty != 3) return 0.0f;
+    float hg = max(Lt.pos.z - k.z, 0.1f);
+    float3 G = float3(Lt.pos.xy, k.z);
+    float rp = 0.8f * hg;
+    float2 nh = normalize(float2(-rd.y, rd.x) + 1e-9f);
+    float miss = abs(dot((G - ro).xy, nh));
+    float lat = rp + 2.0f * k.y * length((G - ro).xy);
+    if (miss > 4.0f * lat) return 0.0f;
+    float swk;
+    tc = kouchu_tc(ro, rd, G, k.y, swk);
+    float dh = max(length(rd.xy), 1e-3f);
+    sw = sqrt(swk * swk + sqr(rp / (2.0f * dh)));
+    float I = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f)) * (ty == 3 ? Lt.v.w : 1.0f);
+    float w = I / (hg * hg) * exp(-0.5f * sqr(miss / lat));
+    return isfinite(w) ? w : 0.0f;
+}
+inline float kouchu_ind_pdf(constant Scene& S, constant Uniforms& U, float3 ro, float3 rd, float ta, float tb, float t, float sum) {
+    float len = tb - ta;
+    if (!(sum > 0.0f)) return 1.0f / len;
+    float g = 0.0f;
+    for (uint i = 0; i < U.dims.w; i++) {
+        float tc, sw;
+        float w = kouchu_gw(S.lights[i], ro, rd, U.kouchu, tc, sw);
+        if (w <= 0.0f) continue;
+        tc = clamp(tc, ta, tb);
+        sw = max(sw, 1e-3f);
+        float gz = max(smoke_phi((tb - tc) / sw) - smoke_phi((ta - tc) / sw), 1e-12f);
+        float x = (t - tc) / sw;
+        g += w / sum * exp(-0.5f * x * x) / (2.5066283f * sw * gz);
+    }
+    return 0.3f / len + 0.7f * g;
+}
+inline float kouchu_ind_t(constant Scene& S, constant Uniforms& U, float3 ro, float3 rd, float ta, float tb, float3 u, thread float& pdf) {
+    float len = tb - ta;
+    float sum = 0.0f;
+    for (uint i = 0; i < U.dims.w; i++) {
+        float tc, sw;
+        sum += kouchu_gw(S.lights[i], ro, rd, U.kouchu, tc, sw);
+    }
+    float t = ta + u.y * len;
+    if (sum > 0.0f && u.x >= 0.3f) {
+        float target = (u.x - 0.3f) / 0.7f * sum, acc = 0.0f;
+        for (uint i = 0; i < U.dims.w; i++) {
+            float tc, sw;
+            float w = kouchu_gw(S.lights[i], ro, rd, U.kouchu, tc, sw);
+            if (w <= 0.0f) continue;
+            acc += w;
+            if (acc >= target) {
+                tc = clamp(tc, ta, tb);
+                sw = max(sw, 1e-3f);
+                float ga = smoke_phi((ta - tc) / sw), gb = smoke_phi((tb - tc) / sw);
+                float v = clamp(ga + u.z * max(gb - ga, 1e-12f), 1e-7f, 1.0f - 1e-7f);
+                t = clamp(tc + sw * 1.41421356f * smoke_erfinv(2.0f * v - 1.0f), ta, tb);
+                break;
+            }
+        }
+    }
+    pdf = kouchu_ind_pdf(S, U, ro, rd, ta, tb, t, sum);
+    return t;
+}
+
+// 光の点 y の、光線の上でいちばん近い所（tl、距離 dp）のまわりの見込み: そこでの kouchu_f × (区間 ta〜tb での 1 / r² の積分)
+inline float kouchu_near(float3 y, float3 ro, float3 rd, float ta, float tb, float4 k, thread float3& wl) {
+    float tl = clamp(dot(y - ro, rd), ta, tb);
+    float3 dl = y - (ro + rd * tl);
+    float r2 = max(dot(dl, dl), 1e-6f);
+    wl = dl * rsqrt(r2);
+    float dp = max(length(y - (ro + rd * dot(y - ro, rd))), 1e-3f);
+    float tl0 = dot(y - ro, rd);
+    float ang = atan((tb - tl0) / dp) - atan((ta - tl0) / dp);
+    return kouchu_f(-rd, wl, k) * ang / dp;
+}
+// 光源 Lt の光が板で返ってこの光線に入る見込み（光線の上で返る所の値 × 幅）。返る所 tc と幅 sw も返す。
+// 光柱は、カメラと光源を通る鉛直な面の近く（傾きの 2 倍 × 距離 の幅）にしか立たないので、光線の方位がそこから 6 倍より外れていれば 0
+inline float kouchu_dw(GLight Lt, float3 ro, float3 rd, float ta, float tb, float4 k, thread float& tc, thread float& sw) {
+    int ty = int(Lt.pos.w);
+    if (ty != 0 && ty != 2 && ty != 3) return 0.0f;
+    float2 rh = rd.xy;
+    float rl = length(rh);
+    if (rl > 1e-3f) {
+        float2 lh = (Lt.pos.xyz - ro).xy;
+        float miss = abs(rh.x * lh.y - rh.y * lh.x) / rl;
+        if (miss > 6.0f * 2.0f * k.y * length(lh) + 1.0f) return 0.0f;
+    }
+    tc = clamp(kouchu_tc(ro, rd, Lt.pos.xyz, k.y, sw), ta, tb);
+    float3 p = ro + rd * tc;
+    float3 dl = Lt.pos.xyz - p;
+    float r2 = max(dot(dl, dl), 1e-4f);
+    float I = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f)) * (ty == 3 ? Lt.v.w : 1.0f);
+    if (ty == 2) I *= spot_atten(Lt, -dl);
+    float w = kouchu_f(-rd, dl * rsqrt(r2), k) * I / r2 * 2.5066283f * min(sw, tb - ta);
+    float3 wn;
+    float wnr = kouchu_near(Lt.pos.xyz, ro, rd, ta, tb, k, wn) * I;
+    if (ty == 2) wnr *= spot_atten(Lt, -wn);
+    w += wnr;
+    return isfinite(w) ? w : 0.0f;
+}
+
+// 光源から板で返ってカメラの光線に入る光（光源を 1 つ、光柱が通る見込みの大きさで選ぶ）。区間 ta〜tb
+// 光柱の発光面の側: 発光三角形 k の上の点（重心座標 ub、面積で一様）と、その三角形のワールドの頂点
+struct KqTri {
+    float3 y, n;   // 点と、単位法線
+    float area;
+    uint inst, tri;
+    float2 b, uvl;
+};
+template <bool Inst>
+inline KqTri kouchu_tri(constant Scene& S, uint k, float2 ub) {
+    uint2 et = S.emit_list[k];
+    uint t = et.y;
+    device const GInstance& EI = S.insts[et.x];
+    device const GMesh& EM = S.meshes[EI.info.x];
+    float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
+    float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
+    float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
+    float3 N = cross(q1 - q0, q2 - q0);
+    float ln = length(N);
+    KqTri r;
+    r.area = 0.5f * ln;
+    r.n = ln > 0.0f ? N / ln : float3(0.0f, 0.0f, 1.0f);
+    float su = sqrt(ub.x);
+    float bu = ub.y * su, bv = su - bu;
+    r.y = q0 * (1.0f - bu - bv) + q1 * bu + q2 * bv;
+    r.inst = et.x;
+    r.tri = t;
+    r.b = float2(bu, bv);
+    r.uvl = EM.uv[3 * t] * (1.0f - bu - bv) + EM.uv[3 * t + 1] * bu + EM.uv[3 * t + 2] * bv;
+    return r;
+}
+// 発光面の点 y の光が板で返ってこの光線に入る見込み（放射輝度を除いた幾何の分。光度の代わりに |cos| × 1 m²）
+inline float kouchu_ew(float3 y, float3 n, float3 ro, float3 rd, float ta, float tb, float4 k, thread float& tc, thread float& sw) {
+    float2 rh = rd.xy;
+    float rl = length(rh);
+    if (rl > 1e-3f) {
+        float2 lh = (y - ro).xy;
+        float miss = abs(rh.x * lh.y - rh.y * lh.x) / rl;
+        if (miss > 6.0f * 2.0f * k.y * length(lh) + 1.0f) return 0.0f;
+    }
+    tc = clamp(kouchu_tc(ro, rd, y, k.y, sw), ta, tb);
+    float3 dl = y - (ro + rd * tc);
+    float r2 = max(dot(dl, dl), 1e-4f);
+    float3 wl = dl * rsqrt(r2);
+    float w = kouchu_f(-rd, wl, k) * abs(dot(n, wl)) / r2 * 2.5066283f * min(sw, tb - ta);
+    float3 wn;
+    float wnr = kouchu_near(y, ro, rd, ta, tb, k, wn);
+    w += wnr * abs(dot(n, wn));
+    return isfinite(w) ? max(w, 1e-30f) : 1e-30f;
+}
+// 距離を選ぶ: 60% は返る所 tc（幅 sw）を中心にしたガウス、30% は光の点 y からの距離² の逆数に比べて（equiangular。
+// 光のすぐそばの結晶は距離² の逆数で明るく、返る所から外れていても効く）、10% は区間の中で一様。pdf を返す
+inline float kouchu_pick_t(float tc, float sw, float3 y, float3 ro, float3 rd, float ta, float tb, float2 u, thread float& t) {
+    float len = tb - ta;
+    sw = max(sw, 1e-4f);
+    float ga = smoke_phi((ta - tc) / sw), gb = smoke_phi((tb - tc) / sw);
+    float gz = max(gb - ga, 1e-12f);
+    float tl = dot(y - ro, rd);
+    float dp = max(length(y - (ro + rd * tl)), 1e-3f);
+    float ea = atan((ta - tl) / dp), eb = atan((tb - tl) / dp);
+    float ez = max(eb - ea, 1e-9f);
+    if (u.x < 0.6f) {
+        float v = clamp(ga + u.y * gz, 1e-7f, 1.0f - 1e-7f);
+        t = clamp(tc + sw * 1.41421356f * smoke_erfinv(2.0f * v - 1.0f), ta, tb);
+    } else if (u.x < 0.9f) {
+        t = clamp(tl + dp * tan(ea + u.y * ez), ta, tb);
+    } else {
+        t = ta + u.y * len;
+    }
+    float x = (t - tc) / sw;
+    return 0.6f * exp(-0.5f * x * x) / (2.5066283f * sw * gz) + 0.3f * dp / (ez * (dp * dp + sqr(t - tl))) + 0.1f / len;
+}
+// 発光面（灯の頭・窓・看板）から板で返ってカメラの光線に入る光。発光三角形を光の強さ × 面積で 8 つ選び、
+// その中から見込み（kouchu_ew）で 1 つを選び直す（resampled importance sampling）
+constant uint KQ_M = 8u;
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kouchu_emit(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                             thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    float4 k = U.kouchu;
+    uint ne = U.misc.z;
+    float wsum = 0.0f, wsel = 0.0f;
+    uint ksel = 0u;
+    float2 bsel = 0.0f;
+    float tcs = 0.0f, sws = 1.0f;
+    for (uint m = 0; m < KQ_M; m++) {
+        float2 ut = sp.next();
+        float2 ub = sp.next();
+        uint kk = upper_bound(S.emit_cdf, ne, ut.x);
+        KqTri c = kouchu_tri<Inst>(S, kk, ub);
+        float tc, sw;
+        float w = kouchu_ew(c.y, c.n, ro, rd, ta, tb, k, tc, sw);
+        if (!(w > 0.0f)) continue;
+        wsum += w;
+        // 選び直し: ここまでの和に比べた確率で入れ替える（ut.y は CDF で使わない側）
+        if (ut.y * wsum < w) { ksel = kk; bsel = ub; wsel = w; tcs = tc; sws = sw; }
+    }
+    if (!(wsum > 0.0f)) return 0.0f;
+    KqTri c = kouchu_tri<Inst>(S, ksel, bsel);
+    float t;
+    float pt = kouchu_pick_t(tcs, sws, c.y, ro, rd, ta, tb, sp.next(), t);
+    float3 p = ro + rd * t;
+    float3 dl = c.y - p;
+    float dist = length(dl);
+    if (!(dist > 0.0f)) return 0.0f;
+    float3 wi = dl / dist;
+    float f = kouchu_f(-rd, wi, k);
+    if (!(f > 0.0f)) return 0.0f;
+    uint eo = obj_of(S, c.inst, c.tri);
+    float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, dist * 0.9999f, vs, S.objects[eo].mask.zw, uint2(c.inst, c.tri));
+    if (max3(vis) <= 0.0f) return 0.0f;
+    TriSample ts;
+    ts.wi = wi;
+    ts.dist = dist;
+    ts.pdf = 1.0f;
+    ts.area = c.area;
+    ts.inst = c.inst;
+    ts.tri = c.tri;
+    ts.b = c.b;
+    ts.uvl = c.uvl;
+    PathInfo pi = pi_fog(8u | 32u | 16u, 1u, 0u, 1u, 0u, 0u);
+    float3 le = emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl);
+    // 面の点を面積で選ぶ pdf（三角形を選ぶ確率 / 面積）= emit_pdf
+    float pa = emit_pdf_of(S, S.insts[c.inst], c.tri);
+    if (!(pa > 0.0f)) return 0.0f;
+    float g = f * abs(dot(c.n, wi)) / (dist * dist);
+    // RIS: 値 / (選び直しの目当て wsel) × (Σw / M)。目当ては pdf（pa）で割った幾何の見込み
+    return g * le * vis / (pt * pa) * (wsum / (wsel * float(KQ_M)));
+}
+
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kouchu_direct(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                               thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    uint nl = U.dims.w;
+    float4 k = U.kouchu;
+    // 1 巡で、見込み（kouchu_dw）に比べて光源を 1 つ選ぶ（重み付きのリザーバー）。見込みが 0 の光源もごく小さい重みで
+    // 選ばれうるようにする（見込みは光柱の外では 0 だが、光は 0 でないことがある）
+    float sum = 0.0f;
+    uint pick = 0xffffffffu;
+    float wp = 0.0f, tcp = 0.0f, swp = 1.0f;
+    float2 u0 = sp.next();
+    float ur = u0.x;
+    for (uint i = 0; i < nl; i++) {
+        GLight Lt = S.lights[i];
+        int ty = int(Lt.pos.w);
+        if (ty != 0 && ty != 2 && ty != 3) continue;
+        float tc = 0.5f * (ta + tb), sw = tb - ta;
+        float w = max(kouchu_dw(Lt, ro, rd, ta, tb, k, tc, sw), 1e-30f);
+        sum += w;
+        // 入れ替える確率 w / sum。ur をその中で引き伸ばして使い回す
+        float pr = w / sum;
+        if (ur < pr) {
+            pick = i; wp = w; tcp = tc; swp = max(sw, 1e-4f);
+            ur = ur / pr;
+        } else {
+            ur = (ur - pr) / (1.0f - pr);
+        }
+        ur = clamp(ur, 0.0f, 0.99999994f);
+    }
+    if (pick == 0xffffffffu) return 0.0f;
+    float pl = wp / sum;
+    GLight Lt = S.lights[pick];
+    float t;
+    float pt = kouchu_pick_t(tcp, swp, Lt.pos.xyz, ro, rd, ta, tb, sp.next(), t);
+    float3 p = ro + rd * t;
+    LightSample ls;
+    if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
+    float f = kouchu_f(-rd, ls.wi, k);
+    if (!(f > 0.0f)) return 0.0f;
+    float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+    if (max3(vis) <= 0.0f) return 0.0f;
+    float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
+    return f * li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
+}
+
 // 霧・ボリュームの中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数（異方性 g）を掛けたもの。
 // vs は p のある媒質（影レイがボリュームを抜ける透過率に使う）。スペクトルで描くとき（wl_on）は、面の光源サンプリングと同じく
 // 光源の色温度・煤の光（wl_light）、環境（wl_env）、発光面（emit_tri_wl）を 3 つの波長の値にする（段階 66 で直した。
@@ -8160,6 +8508,7 @@ inline void render_impl(
     float path_len;
     float lambda; // 分光: 分散のある面（とレンズ）で選んだ波長（nm。0 = まだ RGB のまま）
     bool after_scatter; // 霧・ボリュームの中で散乱してから、まだ面で反射していない
+    bool kq_skip;       // 光柱の板で返してから、まだ面で反射していない（発光面は kouchu_direct で数えたので、当たっても数えない）
     uint vb;            // ボリュームの中で散乱した回数
     bool vol_term;  // 散乱の上限を超えて散乱した: この先はボリュームの発光だけを拾って、次の面で終える（Cycles と同じ）
     float alpha_out;     // 透過フィルムで背景が見えたら 0
@@ -8360,6 +8709,7 @@ inline void render_impl(
             path_len = 0.0f;
             lambda = lam_cam;
             after_scatter = false;
+            kq_skip = false;
             vb = 0;
             vol_term = false;
             if (blocked) thr = 0.0f;
@@ -8642,6 +8992,58 @@ inline void render_impl(
             }
         }
 
+        // 光柱（段階 74）: カメラの光線が氷の板の層を抜ける区間で、(1) 光源から板で返って来る光を足し、(2) 確率 q で板で返して、
+        // その向きの先（照らされた雪・灯の頭・空）から来る光を道を続けて数える（続けないときは 1 / (1 − q) を掛けて偏らないようにする）。
+        // 続けた道では、その先の光源・発光面・空を重み 1 で数える（この点で光源の光は (1) で、エリアライトも含めて数えたので、
+        // 当たったエリアライトは数えない: prev_pdf = 0 では光源の形に当たったかを調べない）
+        if (FC_KOUCHU && U.kouchu.x > 0.0f && bounce == 0u && !blocked && !term_after && direct_w > 0.0f) {
+            float2 ks = kouchu_span(U, ro, rd, seg0, best);
+            if (ks.y > ks.x) {
+                // 光源と発光面を半々で選ぶ（片方しか無ければその片方だけ）
+                bool kl = U.dims.w > 0u, ke = FC_EMIT && U.misc.z > 0u;
+                float3 kd = 0.0f;
+                if (kl || ke) {
+                    float ul = sp.next().x;
+                    bool use_e = ke && (!kl || ul < 0.5f);
+                    float sel = (kl && ke) ? 0.5f : 1.0f;
+                    kd = (use_e ? kouchu_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, ks.x, ks.y, sp, vs, wl_on, wl)
+                                : kouchu_direct<Accel, Isect, Inst>(S, U, accel, ro, rd, ks.x, ks.y, sp, vs, wl_on, wl)) / sel;
+                }
+                L += clamp_wl(thr * kd, limit, wl_on, wl);
+                float q = U.kouchu2.x;
+                float2 uq = sp.next();
+                if (uq.x < q) {
+                    float ptk;
+                    float2 ut2 = sp.next();
+                    float tk = kouchu_ind_t(S, U, ro, rd, ks.x, ks.y, float3(ut2, uq.y), ptk);
+                    float2 uh = sp.next();
+                    float th = U.kouchu.y * sqrt(-2.0f * log(max(1.0f - uh.x, 1e-12f)));
+                    float ph = 2.0f * PI * uh.y;
+                    float3 h = float3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th));
+                    float3 uc = -rd;
+                    float c = dot(uc, h);
+                    if (c < 0.0f) { h = -h; c = -c; }
+                    float3 wi = 2.0f * c * h - uc;
+                    thr *= U.kouchu.x * kouchu_R(c) * c / (q * ptk);
+                    if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
+                    path_len += tk;
+                    bounce++;
+                    ng++;
+                    prev_pdf = 0.0f;
+                    prev_n = 0.0f;
+                    prev_recv = 64u;
+                    pflags = 8u | 32u | 16u;
+                    kq_skip = true;
+                    ro = ro + rd * tk;
+                    back = 0.0f;
+                    self = NO_TRI;
+                    rd = wi;
+                    continue;
+                }
+                thr /= 1.0f - q;
+            }
+        }
+
         if (best < t_surf) {
             float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);
             float3 cb = clamp_wl(thr * wl_light(wl_on, wl, S.lights[best_i].ext.zw, le_best) * w, limit_hit, wl_on, wl);
@@ -8822,6 +9224,7 @@ inline void render_impl(
             em_on = prev_pdf <= 0.0f ||
                     (mask_has(S.objects[h_obj].mask.xy, prev_recv) && all(S.objects[h_obj].mask.zw == 0xffffffffu));
         }
+        if (FC_KOUCHU && kq_skip) em_on = false;
         if (FC_EMIT && max3(sf.emission) > 0.0f && direct_w > 0.0f && em_on) {
             float w = 1.0f;
             // 当たった面を光源としてサンプルしていなければ（Emission Sampling）、MIS をかけずにそのまま数える
@@ -9249,6 +9652,7 @@ inline void render_impl(
         // ボリュームのある面を屈折で抜けたら出入りする
         if (transmit && (vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
         after_scatter = false;
+        kq_skip = false;
         prev_pdf = pdf;
         prev_n = two_sided ? float3(0.0f) : bc.n;
         prev_p = h.p;

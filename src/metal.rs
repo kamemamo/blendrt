@@ -110,6 +110,10 @@ struct Uniforms {
     eye: [f32; 4],
     gd: [f32; 4],
     gd_i: [u32; 4],
+    /// 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
+    kouchu: [f32; 4],
+    /// x 板で返して道を続ける確率, y 数える距離の上限（m）
+    kouchu2: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -442,7 +446,8 @@ const FC_YUTEKI: u64 = 1 << 35; // 油滴と曜変の斑点（段階 51）
 const FC_YUKI: u64 = 1 << 36; // 雪（段階 53）
 const FC_HA: u64 = 1 << 37; // 葉（段階 54）
 const FC_KEMURI: u64 = 1 << 38; // 煙（段階 66）
-const FC_COUNT: usize = 39;
+const FC_KOUCHU: u64 = 1 << 39; // 光柱（段階 74）
+const FC_COUNT: usize = 40;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -1197,6 +1202,9 @@ impl Renderer {
         if u.gd[0] > 0.0 {
             f |= FC_GUIDE;
         }
+        if u.kouchu[0] > 0.0 {
+            f |= FC_KOUCHU;
+        }
         f
     }
 
@@ -1634,6 +1642,11 @@ impl Renderer {
         ];
         let fx = &st.light_fx;
         let fog_on = fx.fog_density > 0.0 && fx.fog_radius > 0.0;
+        // 光柱（段階 74）
+        if let Some(k) = sc.world.kouchu {
+            u.kouchu = [k.density, k.tilt, k.bottom, k.top];
+            u.kouchu2 = [KOUCHU_SCATTER, k.range, 0.0, 0.0];
+        }
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
@@ -4242,6 +4255,9 @@ fn importance_cdf(w: usize, h: usize, lum: Vec<f32>) -> (u32, u32, Vec<f32>, Vec
 }
 
 /// Blackman-Harris 窓の逆 CDF（x は [-0.5, 0.5]）
+/// 光柱（段階 74）: カメラの光線が層を抜けるとき、板で返して道を続ける確率（地面の雪や灯の頭から来る光を数える）
+const KOUCHU_SCATTER: f32 = 0.1;
+
 /// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
 /// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
 fn filter_wl_table(pow: &[f64; 7]) -> Vec<f32> {

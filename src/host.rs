@@ -380,7 +380,7 @@ impl HostScene {
             materials: vec![Default::default()],
             textures: Vec::new(),
             by_name: Default::default(),
-            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: crate::scene::NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None },
+            world: World { color: [0.05; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: crate::scene::NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None },
             warnings: Vec::new(),
         };
         let lib = self.lib.as_ref().unwrap_or(&empty);

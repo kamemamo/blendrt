@@ -1312,6 +1312,29 @@ pub struct World {
     pub map_resolution: u32,
     /// 雨（段階 42。アドオンの設定）: 濡れた面の水たまりに波紋を立てる
     pub rain: Option<crate::ame::Rain>,
+    /// 光柱（段階 74。アドオンの設定）: 水平に浮かぶ板の形の氷の結晶の層
+    pub kouchu: Option<Kouchu>,
+}
+
+/// 光柱（段階 74）: 地面の近くに水平にそろって浮かぶ、板の形の氷の結晶（ダイヤモンドダスト）の層。
+/// 結晶の上下の面が鏡になって灯の光を返し、灯の上と下に光の柱が立つ
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kouchu {
+    /// そろった板の、上から見た面積 × 数（1/m）
+    pub density: f32,
+    /// 板の傾きの標準偏差（rad）
+    pub tilt: f32,
+    /// 層の下と上の高さ（ワールドの z、m）
+    pub bottom: f32,
+    pub top: f32,
+    /// 数えるカメラからの距離の上限（m）
+    pub range: f32,
+}
+
+impl Default for Kouchu {
+    fn default() -> Self {
+        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0 }
+    }
 }
 
 /// ワールドが無いときの AO の距離（Cycles と同じく、どこまでも遮るものを探す）
@@ -2224,7 +2247,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None },
     };
 
     let shared: Vec<Geometry> = shared.into_iter().map(Option::unwrap_or_default).collect();
@@ -2293,7 +2316,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -4741,6 +4764,29 @@ fn read_nure(ma: &View) -> Option<Nure> {
 }
 
 /// ワールドのアドオンの設定から雨を読む（段階 42）。use_rain が入っていなければ None。time は秒
+/// 光柱（段階 74）: ワールドのアドオンの設定 use_kouchu と kouchu_*
+fn read_kouchu(w: &View) -> Option<Kouchu> {
+    let g = idprop_group(w, "blendrt")?;
+    let mut k = Kouchu::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_kouchu") => on = v != 0.0,
+            // 設定は 1/km
+            Some("kouchu_density") => k.density = (f * 1e-3).max(0.0),
+            Some("kouchu_tilt") => k.tilt = f.to_radians().clamp(0.05f32.to_radians(), 20f32.to_radians()),
+            Some("kouchu_bottom") => k.bottom = f,
+            Some("kouchu_top") => k.top = f,
+            Some("kouchu_range") => k.range = f.max(1.0),
+            _ => {}
+        }
+    }
+    k.top = k.top.max(k.bottom);
+    (on && k.density > 0.0 && k.top > k.bottom).then_some(k)
+}
+
 fn read_rain(w: &View, time: f32) -> Option<crate::ame::Rain> {
     let g = idprop_group(w, "blendrt")?;
     let mut r = crate::ame::Rain { time, ..Default::default() };
@@ -5460,6 +5506,7 @@ fn finish_program(cx: Cx, m: &mut Material, name: &str) {
 fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     let mut world = World {
         rain: read_rain(w, ld.frame / ld.fps),
+        kouchu: read_kouchu(w),
         color: [w.f32_or("horr", 0.05), w.f32_or("horg", 0.05), w.f32_or("horb", 0.05)],
         strength: 1.0,
         env_tex: -1,

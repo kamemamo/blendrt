@@ -3,10 +3,11 @@
 #   東西の道（雪の壁にはさまれた圧雪の道。轍が 2 本ずつ）が、南北に走る電化された複線の線路を踏切で渡り、
 #   用水路を越えて国道（南北。ナトリウム灯が並ぶ）に突き当たる。その向こうが町（三角屋根と平らな屋根の家、寺の大屋根、店）
 #   座標: x が東、y が北、z が上（m）。踏切の中心が原点。道の面の高さが 0
-# 使い方: Blender --background --factory-startup --python scenes/make_fumikiri_scene.py [-- 出力.blend [keiho] [rgb] [noyuki]]
+# 使い方: Blender --background --factory-startup --python scenes/make_fumikiri_scene.py [-- 出力.blend [keiho] [rgb] [noyuki] [nokouchu]]
 #   keiho: 警報機の赤い灯をともす（列車が近づいたところ。片方だけ光った瞬間）
 #   rgb: スペクトルでなく RGB で描く
 #   noyuki: 屋根や柱に雪を積もらせない（作るのが速い。形を見る用）
+#   nokouchu: 光柱（段階 74。地面の近くに浮かぶ板の形の氷の結晶）を置かない
 # 既定の出力は out/fumikiri.blend（大きいので git に入れない）
 import bpy, math, os, sys, random, importlib.util
 from mathutils import Vector, Matrix, noise
@@ -16,7 +17,8 @@ args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 keiho = "keiho" in args
 use_yuki = "noyuki" not in args
 use_rgb = "rgb" in args
-args = [a for a in args if a not in ("keiho", "rgb", "noyuki")]
+use_kouchu = "nokouchu" not in args
+args = [a for a in args if a not in ("keiho", "rgb", "noyuki", "nokouchu")]
 out_path = args[0] if args else os.path.join(here, "../out/fumikiri.blend")
 
 spec = importlib.util.spec_from_file_location("yuki", os.path.join(here, "../addon/blendrt/yuki.py"))
@@ -1056,6 +1058,10 @@ nt.links.new(sky.outputs["Color"], nt.nodes["Background"].inputs["Color"])
 nt.nodes["Background"].inputs["Strength"].default_value = 1.0
 blendrt(w, use_moon=True, moon_auto=True, year=2027, month=1, day=22, hour=22.0, utc_offset=9.0, latitude=43.2, longitude=141.8)
 blendrt(sc, use_night_eye=True, night_eye=0.5)
+# 光柱（段階 74）: 放射冷却で冷え込んだ風の弱い夜に、地面の近く（高さ 100 m まで）に板の形の氷の結晶が水平にそろって浮かぶ。
+# 灯と、灯に照らされた雪の上に、光の柱が立つ
+if use_kouchu:
+    blendrt(w, use_kouchu=True, kouchu_density=10.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0)
 
 # ---------------------------------------------------------------------------
 # カメラ: 道の南の路肩に立って（目の高さ 1.6 m）、踏切越しに東の町を見る
