@@ -653,6 +653,10 @@ struct Frame {
     prog_code: Vec<[u32; crate::scene::INST_WORDS]>,
     prog_consts: Vec<[f32; 4]>,
     glights: Vec<GLight>,
+    /// 灯の種類ごとのライトの光の量（段階 73。W の輝度。波長を選ぶ表の重み。スペクトルで描かないなら 0）
+    akari_pow: [f64; 7],
+    /// 灯の種類（0 なし、1〜7）をマテリアルごとに（スペクトルで描かないなら 0）
+    mat_akari: Vec<u32>,
     /// 薪の火（段階 63）の塊
     maki: MakiData,
     /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
@@ -816,6 +820,8 @@ pub struct Renderer {
     meshes: Vec<GpuMesh>,
     tex: Option<TexState>,
     filter: Buf,
+    /// filter の中身（波長を選ぶ表が変わったかを見る）
+    filter_data: Vec<f32>,
     /// Cycles のマイクロファセットのアルベド表（bsdf_tables）
     bsdf_tab: Buf,
     /// bsdf_tab の後ろに唐紙の表（karakami::table）を足してある
@@ -1049,7 +1055,8 @@ impl Renderer {
             .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL)), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
-        let filter = new_buffer(&device, &filter_table())?;
+        let filter_data = filter_wl_table(&[0.0; 7]);
+        let filter = new_buffer(&device, &filter_data)?;
         let bsdf_tab = new_buffer(&device, &crate::bsdf_tables::all())?;
         let ph_dummy = new_buffer(&device, &[0u32; 16])?;
 
@@ -1070,6 +1077,7 @@ impl Renderer {
             meshes: Vec::new(),
             tex: None,
             filter,
+            filter_data,
             bsdf_tab,
             kara_tab: false,
             nure_tab: None,
@@ -1732,6 +1740,16 @@ impl Renderer {
             prog_code,
             prog_consts,
             glights,
+            akari_pow: {
+                let mut a = [0.0f64; 7];
+                if sc.settings.light_fx.spectral {
+                    for l in sc.lights.iter().filter(|l| l.akari > 0) {
+                        a[(l.akari - 1) as usize] += luminance(l.strength).max(0.0) as f64;
+                    }
+                }
+                a
+            },
+            mat_akari: sc.materials.iter().map(|m| if sc.settings.light_fx.spectral { m.akari } else { 0 }).collect(),
             maki,
             direct,
             mat_feats,
@@ -1827,6 +1845,8 @@ impl Renderer {
         // 発光三角形: 頂点（ワールド）, 発光の見積もり, 照らすライトセット, 光源としてサンプルする面の向き
         // （両面なら None、片面ならその面の法線の向き）
         let mut emit_tri: Vec<([V3; 3], V3, u64, Option<V3>)> = Vec::new();
+        // 灯の種類ごとの光の量（段階 73）: ライトの分に、発光三角形の分（輝度 × 面積。Cycles の W と同じ尺度）を足す
+        let mut akari_pow = f.akari_pow;
         for (ii, gi) in ginsts.iter_mut().enumerate() {
             if gi.info[3] & 2 != 0 {
                 continue; // 合わせた形状（発光はメンバーのほうで数える）
@@ -1855,6 +1875,9 @@ impl Renderer {
                 }
                 emit_list.push([ii as u32, t as u32]);
                 emit_pow.push(luminance(e).max(1e-6) * area);
+                if let Some(&a) = f.mat_akari.get(k as usize).filter(|&&a| a > 0) {
+                    akari_pow[(a - 1) as usize] += (luminance(e).max(0.0) * area) as f64;
+                }
                 emit_area.push(area);
                 // ライトリンクで照らすセット
                 let ob = srcs.map(|s| s[t]).unwrap_or(gi.emit[1]) as usize;
@@ -1869,6 +1892,12 @@ impl Renderer {
                 });
                 emit_tri.push(([p0, p1, p2], e, lm, face));
             }
+        }
+        // 波長を選ぶ表（段階 73）: 場面で光っている灯の種類から作り、フィルターの表の後ろに置く。変わったときだけ載せ直す
+        let ft = filter_wl_table(&akari_pow);
+        if ft != self.filter_data {
+            self.filter = new_buffer(device, &ft)?;
+            self.filter_data = ft;
         }
         let total: f64 = emit_pow.iter().map(|&p| p as f64).sum();
         let mut emit_cdf = vec![0f32];
@@ -3262,6 +3291,13 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
         } else {
             m.emission_estimate()
         };
+        // 灯のスペクトル（段階 73）を RGB で描くときは、発光を 輝度 × 灯の色 にする（スペクトルなら、シェーダーが輝度 × 灯のスペクトルにする）
+        let emission = if m.akari > 0 && !sc.settings.light_fx.spectral && emit_tex < 0 && !emit_reg {
+            let y = 0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2];
+            crate::akari::rgb((m.akari - 1) as usize).map(|c| y * c.max(0.0))
+        } else {
+            emission
+        };
         // 光源としてサンプルする面（Emission Sampling）。どちらの面もサンプルしないものは発光三角形の表に入れない
         // （当たったときの発光は数える）
         let sides = m.emission_sides();
@@ -3316,6 +3352,13 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             let iro = (m.hanabi - 1) as usize;
             g.mix[2] = (-2.0f32 - iro as f32).to_bits();
             g.mix[3] = crate::hanabi::scale(iro).to_bits();
+        }
+        // 灯のスペクトル（段階 73）: 温度の代わりに −20 − 灯の番号を入れる。シェーダーは発光の RGB の輝度 × 灯のスペクトルの倍率にする
+        // （RGB で描くときの色は、発光を輝度 × 灯の色にする。pack の前の emission で）
+        if m.akari > 0 && ey > 0.0 {
+            let i = (m.akari - 1) as usize;
+            g.mix[2] = (-20.0f32 - i as f32).to_bits();
+            g.mix[3] = crate::akari::scale(i).to_bits();
         }
         g.tex1[0] = emit_tex;
         if prog[1] > 0 {
@@ -3961,7 +4004,17 @@ fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
         let mut gl = GLight { ext: [u32::MAX, l.link.lightgroup, 0, 0], link: mask_words(&l.link), ..Default::default() };
         // 色温度（段階 36）: スペクトルで描くときは温度を渡してシェーダーがプランクの式で求める。RGB なら温度の色を掛ける
         let mut s = l.strength;
-        if l.temperature > 0.0 {
+        if l.akari > 0 {
+            // 灯のスペクトル（段階 73）: スペクトルで描くときは −20 − 灯の番号を温度の所に入れる。RGB なら灯の色を掛ける
+            let i = (l.akari - 1) as usize;
+            if sc.settings.light_fx.spectral {
+                gl.ext[2] = (-20.0f32 - i as f32).to_bits();
+                gl.ext[3] = crate::akari::scale(i).to_bits();
+            } else {
+                let c = crate::akari::rgb(i);
+                s = std::array::from_fn(|k| s[k] * c[k].max(0.0));
+            }
+        } else if l.temperature > 0.0 {
             if sc.settings.light_fx.spectral {
                 gl.ext[2] = l.temperature.to_bits();
                 gl.ext[3] = planck_scale(l.temperature).to_bits();
@@ -4189,6 +4242,23 @@ fn importance_cdf(w: usize, h: usize, lum: Vec<f32>) -> (u32, u32, Vec<f32>, Vec
 }
 
 /// Blackman-Harris 窓の逆 CDF（x は [-0.5, 0.5]）
+/// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
+/// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
+fn filter_wl_table(pow: &[f64; 7]) -> Vec<f32> {
+    let mut t = filter_table();
+    let off = std::env::var("BLENDRT_WL_TAB").as_deref() == Ok("0");
+    // 灯の種類ごとに同じ重み: 光の量で重みをつけると、遠くの強い街灯に寄って近くの弱い灯（踏切の灯など）のノイズが増える
+    let eq: [f64; 7] = std::array::from_fn(|i| if pow[i] > 0.0 { 1.0 } else { 0.0 });
+    match crate::akari::wl_table(&eq).filter(|_| !off) {
+        Some(c) => {
+            t.push(c.len() as f32);
+            t.extend(c);
+        }
+        None => t.push(0.0),
+    }
+    t
+}
+
 fn filter_table() -> Vec<f32> {
     const N: usize = 2048;
     let f = |x: f64| {
@@ -4632,6 +4702,30 @@ mod tests {
                 let y = 0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
                 assert!((y - 1.0).abs() < 5e-3, "花火の{}の明るさ {y}", crate::hanabi::IRO[iro]);
                 assert!((0..3).all(|c| (got[c] - want[c] as f64).abs() < 0.02 * want[c].abs().max(1.0) as f64), "花火の{}: {got:?}（{want:?}）", crate::hanabi::IRO[iro]);
+            }
+        }
+        // 灯のスペクトル（段階 73）: シェーダーの帯の表は akari.rs と同じ。スペクトル × scale / D65 を RGB に戻すと、明るさ 1 の灯の色になる
+        {
+            let sh = super::SHADER.split("AKARI_BANDS[").nth(1).unwrap().split("= {").nth(1).unwrap().split("};").next().unwrap();
+            let v: Vec<f64> = sh.split(|c: char| "(), \n".contains(c)).filter_map(|t| t.strip_suffix('f')?.parse().ok()).collect();
+            let want: Vec<f64> = crate::akari::BANDS.iter().flat_map(|b| b.iter().flat_map(|&(c, w, a)| [c, 2.354_820_045 / w, a])).collect();
+            assert_eq!(v.len(), want.len(), "灯の帯の数");
+            assert!(v.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5 * b.abs().max(1.0)), "灯の帯の表がシェーダーと違う");
+            let st = super::SHADER.split("AKARI_START[8] = {").nth(1).unwrap().split('}').next().unwrap();
+            let st: Vec<usize> = st.split(',').map(|t| t.trim().trim_end_matches('u').parse().unwrap()).collect();
+            let mut n = 0;
+            for (i, b) in crate::akari::BANDS.iter().enumerate() {
+                assert_eq!(st[i], n, "灯の帯の始まり");
+                n += b.len();
+            }
+            assert_eq!(st[7], n);
+            for i in 0..crate::akari::NAME.len() {
+                let k = crate::akari::scale(i) as f64;
+                let got = back(&|nm| k * crate::akari::spec(i, 380.0 + nm) / lerp(&d65, 1, 0, nm / 10.0));
+                let want = crate::akari::rgb(i);
+                let y = 0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
+                assert!((y - 1.0).abs() < 1e-2, "{}の明るさ {y}", crate::akari::NAME[i]);
+                assert!((0..3).all(|c| (got[c] - want[c] as f64).abs() < 0.03 * want[c].abs().max(1.0) as f64), "{}: {got:?}（{want:?}）", crate::akari::NAME[i]);
             }
         }
         // 蛍の光（段階 56）: スペクトル × hotaru_scale / D65 を RGB に戻すと、明るさ 1 の蛍の色（hotaru_rgb）になる

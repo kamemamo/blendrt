@@ -56,12 +56,19 @@ def principled(name, color, rough, **kw):
     return m
 
 
-def glowing(name, color, luminance, base=(0.02, 0.02, 0.02), rough=0.08):
-    """光る面（窓・灯・看板）。luminance は面の輝度（cd/m²）。base と rough は手前のガラスの照り返し"""
+def glowing(name, color, luminance, base=(0.02, 0.02, 0.02), rough=0.08, akari=0):
+    """光る面（窓・灯・看板）。luminance は面の輝度（cd/m²）。base と rough は手前のガラスの照り返し。
+    akari は灯の種類（段階 73。1〜7。0 なら color の色）。灯の種類を入れると色は灯で決まり、発光の色は白にする
+    （明るさは color のときと同じ: luminance × color の輝度）"""
     m = principled(name, base, rough)
     b = m.node_tree.nodes["Principled BSDF"]
+    if akari:
+        luminance *= 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
+        color = (1.0, 1.0, 1.0)
     b.inputs["Emission Color"].default_value = (*color, 1)
     b.inputs["Emission Strength"].default_value = luminance / LM
+    if akari:
+        blendrt(m, akari=akari)
     return m
 
 
@@ -143,10 +150,18 @@ def smooth01(x, a, b):
     return t * t * (3 - 2 * t)
 
 
-def light(name, kind, loc, power, temp, target=None, size=0.1, spot=None, color=(1, 1, 1)):
+# 灯の種類（段階 73。akari.rs の番号）
+NA_TEI, NA_KOU, SUIGIN, LED40, LED27, LED50, SANHA = 1, 2, 3, 4, 5, 6, 7
+
+
+def light(name, kind, loc, power, temp, target=None, size=0.1, spot=None, color=(1, 1, 1), akari=0):
+    """akari は灯の種類（1〜7）。入れると色と色温度の代わりに、その灯のスペクトルで光る"""
     l = bpy.data.lights.new(name, kind)
     l.energy, l.color = power, color
-    if temp:
+    if akari:
+        l.color = (1, 1, 1)
+        blendrt(l, akari=akari)
+    elif temp:
         l.use_temperature, l.temperature = True, temp
     if kind in ("POINT", "SPOT"):
         l.shadow_soft_size = size
@@ -257,8 +272,8 @@ M_KI = principled("Kiiro", (0.80, 0.55, 0.02), 0.45)
 M_AKA = principled("Aka", (0.55, 0.03, 0.02), 0.45)
 M_SHIRO = principled("Shiro", (0.75, 0.75, 0.73), 0.45)
 M_LAMP_OFF = principled("TomoranaiRanpu", (0.12, 0.012, 0.01), 0.1)
-M_LED = glowing("LedHead", (1.0, 0.95, 0.88), 40000.0, base=(0.6, 0.6, 0.6), rough=0.3)
-M_NA = glowing("NatriumHead", (1.0, 0.55, 0.16), 30000.0, base=(0.6, 0.6, 0.6), rough=0.3)
+M_LED = glowing("LedHead", (1.0, 0.95, 0.88), 40000.0, base=(0.6, 0.6, 0.6), rough=0.3, akari=LED50)
+M_NA = glowing("NatriumHead", (1.0, 0.55, 0.16), 30000.0, base=(0.6, 0.6, 0.6), rough=0.3, akari=NA_KOU)
 M_GLASS = principled("Mado", (0.012, 0.013, 0.015), 0.04)
 M_TOSHI = principled("Toshi", (0.035, 0.03, 0.025), 0.8)
 M_KAWA = principled("Kawa", (0.06, 0.045, 0.035), 0.9)
@@ -266,11 +281,11 @@ SIDING = [principled(f"Siding{i}", c, 0.6) for i, c in enumerate(((0.40, 0.34, 0
                                                                   (0.12, 0.11, 0.10), (0.33, 0.25, 0.18), (0.24, 0.28, 0.24), (0.42, 0.36, 0.30)))]
 YANE = [principled(f"Yane{i}", c, 0.35, Metallic=0.3) for i, c in enumerate(((0.10, 0.07, 0.05), (0.06, 0.09, 0.14), (0.20, 0.05, 0.04), (0.08, 0.10, 0.07), (0.30, 0.30, 0.30)))]
 # 窓の灯: カーテン越しの電球色、昼白色の LED、テレビの青い光。輝度はカーテン越しの部屋の灯の 25〜160 cd/m²
-MADO_HI = [glowing("MadoDenkyu", (1.0, 0.60, 0.30), 110.0), glowing("MadoDenkyu2", (1.0, 0.70, 0.42), 60.0), glowing("MadoLed", (1.0, 0.88, 0.74), 90.0),
+MADO_HI = [glowing("MadoDenkyu", (1.0, 0.60, 0.30), 110.0), glowing("MadoDenkyu2", (1.0, 0.70, 0.42), 60.0), glowing("MadoLed", (1.0, 0.88, 0.74), 90.0, akari=LED27),
            glowing("MadoTv", (0.55, 0.68, 1.0), 25.0), glowing("MadoAkari", (1.0, 0.52, 0.22), 160.0)]
-M_KANBAN = glowing("Kanban", (0.95, 0.97, 1.0), 250.0, base=(0.5, 0.5, 0.5), rough=0.2)
+M_KANBAN = glowing("Kanban", (0.95, 0.97, 1.0), 250.0, base=(0.5, 0.5, 0.5), rough=0.2, akari=SANHA)
 M_KANBAN_IRO = glowing("KanbanIro", (0.10, 0.45, 1.0), 180.0, base=(0.3, 0.3, 0.3), rough=0.2)
-M_JIHANKI = glowing("Jihanki", (0.92, 0.96, 1.0), 400.0, base=(0.5, 0.5, 0.5), rough=0.1)
+M_JIHANKI = glowing("Jihanki", (0.92, 0.96, 1.0), 400.0, base=(0.5, 0.5, 0.5), rough=0.1, akari=SANHA)
 M_MOMI = principled("Todomatsu", (0.018, 0.035, 0.022), 0.8)
 M_MIKI = principled("Miki", (0.05, 0.04, 0.035), 0.9)
 M_DENCHU = principled("Denchu", (0.42, 0.41, 0.39), 0.85)
@@ -740,7 +755,7 @@ cyl("ShomeiUde", (-6.8, -4.6, 7.55), (-4.6, -2.2, 7.75), 0.05, M_GALV, n=8)
 o = obox("ShomeiAtama", (-4.45, -2.05), (0.5, 0.5), 0.28, 0.1, 7.65, M_GALV)
 fumikiri_mono.append(o)
 box("ShomeiHakko", -4.6, -4.3, -2.2, -1.9, 7.64, 7.651, M_LED)
-light("ShomeiHikari", "SPOT", (-4.45, -2.05, 7.62), cd(1500.0), 4000.0, target=(-3.0, 0.0, 0.0), size=0.12, spot=(math.radians(140.0), 0.5))
+light("ShomeiHikari", "SPOT", (-4.45, -2.05, 7.62), cd(1500.0), 4000.0, target=(-3.0, 0.0, 0.0), size=0.12, spot=(math.radians(140.0), 0.5), akari=LED50)
 
 # 道の端を示す矢羽根（赤と白の縞の矢印）。25 m ごと、両側
 for x in [-12.0 - 25.0 * i for i in range(14)] + [9.5]:
@@ -783,7 +798,7 @@ for i in range(-20, 21):
     obox(f"GaitoAtama{i}", (KOKUDO_X + 1.2, y), (0.75, 0.0001), 0.32, 0.14, 9.82, M_GALV)
     box(f"GaitoHakko{i}", KOKUDO_X + 0.95, KOKUDO_X + 1.45, y - 0.11, y + 0.11, 9.81, 9.821, M_NA)
     if abs(y) < 400:
-        light(f"GaitoHikari{i}", "SPOT", (KOKUDO_X + 1.2, y, 9.79), cd(2500.0), 2050.0, target=(KOKUDO_X - 0.5, y, 0.0), size=0.1, spot=(math.radians(150.0), 0.4))
+        light(f"GaitoHikari{i}", "SPOT", (KOKUDO_X + 1.2, y, 9.79), cd(2500.0), 2050.0, target=(KOKUDO_X - 0.5, y, 0.0), size=0.1, spot=(math.radians(150.0), 0.4), akari=NA_KOU)
 
 # ---------------------------------------------------------------------------
 # 町: 家（三角屋根と、雪の落ちない平らな屋根）、物置と灯油のタンク、寺の大屋根、店
@@ -865,7 +880,7 @@ def ie(cx, cy, w, d, h, rot, kind, front):
     door = MADO_HI[1] if rng.random() < 0.35 else M_GLASS
     mesh(nm + "Genkan", [P(gx - 0.45, -hd - 1.63, 0.0), P(gx + 0.45, -hd - 1.63, 0.0), P(gx + 0.45, -hd - 1.63, 2.0), P(gx - 0.45, -hd - 1.63, 2.0)], [(0, 1, 2, 3)], door)
     if rng.random() < 0.5:
-        light(nm + "GenkanHi", "POINT", P(gx + 0.7, -hd - 1.75, 2.2), cd(25.0), 2700.0, size=0.04)
+        light(nm + "GenkanHi", "POINT", P(gx + 0.7, -hd - 1.75, 2.2), cd(25.0), 2700.0, size=0.04, akari=LED27)
         box(nm + "GenkanHiTama", *sorted((P(gx + 0.62, 0, 0)[0], P(gx + 0.78, 0, 0)[0])), *sorted((P(0, -hd - 1.7, 0)[1], P(0, -hd - 1.8, 0)[1])), 2.12, 2.28, MADO_HI[4]) if abs(rot) < 0.01 else None
     yane_mono.append(bpy.data.objects[nm + "Fujo"])
     # 灯油のホームタンク（490 L。脚の上の円柱）
@@ -901,10 +916,10 @@ def mise(cx, cy):
     yane_mono.append(box("MiseYane", cx - d / 2 - 0.3, cx + d / 2 + 0.3, cy - w / 2 - 0.3, cy + w / 2 + 0.3, h, h + 0.5, YANE[4]))
     # 道に向いた面（西）はガラス張りで、中の光
     mesh("MiseGlass", [(cx - d / 2 - 0.03, cy - w / 2 + 1, 0.1), (cx - d / 2 - 0.03, cy + w / 2 - 1, 0.1), (cx - d / 2 - 0.03, cy + w / 2 - 1, 2.6), (cx - d / 2 - 0.03, cy - w / 2 + 1, 2.6)],
-         [(0, 1, 2, 3)], glowing("MiseNaka", (1.0, 0.97, 0.92), 300.0))
+         [(0, 1, 2, 3)], glowing("MiseNaka", (1.0, 0.97, 0.92), 300.0, akari=SANHA))
     mesh("MiseKanban", [(cx - d / 2 - 0.05, cy - w / 2 + 0.5, 3.0), (cx - d / 2 - 0.05, cy + w / 2 - 0.5, 3.0), (cx - d / 2 - 0.05, cy + w / 2 - 0.5, 4.0), (cx - d / 2 - 0.05, cy - w / 2 + 0.5, 4.0)],
          [(0, 1, 2, 3)], M_KANBAN_IRO)
-    light("MiseHikari", "AREA", (cx - d / 2 - 0.4, cy, 2.4), 0.0, 4500.0, target=(cx - d / 2 - 8, cy, 0.0), size=6.0)
+    light("MiseHikari", "AREA", (cx - d / 2 - 0.4, cy, 2.4), 0.0, 4500.0, target=(cx - d / 2 - 8, cy, 0.0), size=6.0, akari=SANHA)
     bpy.data.lights["MiseHikari"].energy = 300.0 * 36.0 / LM * 0.5     # 窓 1 面ぶんの光（輝度 300 cd/m² のガラス 36 m² の半分ほど）
     # 自販機
     box("Jihanki", cx - d / 2 - 1.0, cx - d / 2 - 0.3, cy + w / 2 + 1.0, cy + w / 2 + 2.2, -0.1, 1.85, M_SHIRO)
@@ -933,9 +948,9 @@ for y0 in MACHI_Y:
         cyl(f"MachiChu{y0}_{x}", (x, y, -0.3), (x, y, 8.0), 0.12, M_DENCHU, n=8)
         cyl(f"MachiUde{y0}_{x}", (x, y, 6.6), (x, y - side * 1.6, 6.9), 0.03, M_GALV, n=6)
         hg = rng.random() < 0.3
-        box(f"MachiHakko{y0}_{x}", x - 0.15, x + 0.15, y - side * 1.6 - 0.08, y - side * 1.6 + 0.08, 6.8, 6.83, glowing("Suigin" if hg else "MachiLed", (0.80, 0.95, 1.0) if hg else (1.0, 0.92, 0.85), 20000.0))
+        box(f"MachiHakko{y0}_{x}", x - 0.15, x + 0.15, y - side * 1.6 - 0.08, y - side * 1.6 + 0.08, 6.8, 6.83, glowing("Suigin" if hg else "MachiLed", (0.80, 0.95, 1.0) if hg else (1.0, 0.92, 0.85), 20000.0, akari=SUIGIN if hg else LED40))
         light(f"MachiHikari{y0}_{x}", "SPOT", (x, y - side * 1.6, 6.78), cd(900.0), 0.0 if hg else 4500.0, target=(x, y - side * 3.0, 0.0), size=0.1,
-              spot=(math.radians(150.0), 0.4), color=(0.72, 0.95, 1.0) if hg else (1, 1, 1))
+              spot=(math.radians(150.0), 0.4), color=(0.72, 0.95, 1.0) if hg else (1, 1, 1), akari=SUIGIN if hg else LED40)
 tera(108.0, 38.0)
 # 町の通り沿い（北と南の並び。家は道に向ける）
 for y0 in MACHI_Y:

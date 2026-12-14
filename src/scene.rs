@@ -195,6 +195,8 @@ pub struct Material {
     pub hotaru: bool,
     /// 花火の色（段階 58）: 0 でなし、1〜6 で発光のスペクトルを炎色反応の光にする（赤・緑・青・黄・橙・紫。明るさは発光の RGB の輝度）
     pub hanabi: u32,
+    /// 灯のスペクトル（段階 73）: 0 でなし、1〜7 で発光のスペクトルを灯の種類のものにする（明るさは発光の RGB の輝度）
+    pub akari: u32,
     /// 螺鈿の貝（段階 45。アドオンの設定）。板・土壁・箔があれば使わない
     pub raden: Option<Raden>,
     /// 透き漆と蒔絵の粉（段階 46。アドオンの設定）。螺鈿があれば使わない
@@ -905,6 +907,7 @@ impl Default for Material {
             hana: None,
             hotaru: false,
             hanabi: 0,
+            akari: 0,
             raden: None,
             urushi: None,
             yu: None,
@@ -1056,6 +1059,7 @@ impl Material {
             hana: None,
             hotaru: false,
             hanabi: 0,
+            akari: 0,
             raden: None,
             urushi: None,
             yu: None,
@@ -1179,6 +1183,8 @@ pub struct Light {
     pub soft_falloff: bool,
     /// 色温度（K。0 = 使わない。段階 36）。strength には温度の色を掛けていない
     pub temperature: f32,
+    /// 灯のスペクトル（段階 73。0 = 使わない、1〜7 = akari.rs の灯の種類）。色温度より先に使う。strength には灯の色を掛けていない
+    pub akari: u32,
     /// ライトリンク・シャドウリンク（照らすセット・影を落とすセット）とライトグループ
     pub link: ObjLink,
 }
@@ -2641,6 +2647,7 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
             soft_falloff: la.i32_or("mode", 1 << 21) & (1 << 21) != 0,
             // LA_USE_TEMPERATURE（1 << 24）
             temperature: if la.i32_or("mode", 0) & (1 << 24) != 0 { la.f32_or("temperature", 6500.0) } else { 0.0 },
+            akari: read_akari(&la),
             flame: if kind == LightKind::Point { read_flame(&la) } else { None },
             hanabi: if kind == LightKind::Point { read_hanabi_shell(&la) } else { None },
         },
@@ -2648,6 +2655,13 @@ fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
 }
 
 /// 炎の設定（段階 36）を読む。名前はアドオンの BlendrtLightSettings と同じ
+/// 灯のスペクトル（段階 73）: アドオンの設定 akari（0 = なし、1〜7）。ライトとマテリアルで同じ名前
+fn read_akari(v: &View) -> u32 {
+    let Some(g) = idprop_group(v, "blendrt") else { return 0 };
+    let a = idprop_children(&g).iter().find(|p| p.string("name").as_deref() == Some("akari")).and_then(idprop_number).unwrap_or(0.0);
+    if (1.0..=crate::akari::NAME.len() as f64).contains(&a) { a as u32 } else { 0 }
+}
+
 fn read_flame(la: &View) -> Option<Flame> {
     let g = idprop_group(la, "blendrt")?;
     let mut f = Flame::default();
@@ -2741,6 +2755,8 @@ pub struct LightShape {
     pub soft_falloff: bool,
     /// 色温度（K。0 = 使わない）
     pub temperature: f32,
+    /// 灯のスペクトル（段階 73。0 = 使わない、1〜7）
+    pub akari: u32,
     /// 炎にする（点のライトだけ）。強さ・色・半径・色温度の代わりに、炎の値を使う
     pub flame: Option<Flame>,
     /// 花火にする（点のライトだけ。段階 68）。光の強さは玉の設定と時刻から決める
@@ -2797,6 +2813,7 @@ pub fn make_light(name: String, mut kind: LightKind, m: &M4, mut s: LightShape) 
         sun_angle: s.sun_angle,
         soft_falloff: s.soft_falloff,
         temperature: if s.temperature > 0.0 { s.temperature.max(800.0) } else { 0.0 },
+        akari: if matches!(kind, LightKind::Flame(_) | LightKind::Hanabi(_)) { 0 } else { s.akari },
         link: ObjLink::default(),
     }
 }
@@ -4239,9 +4256,12 @@ fn read_material<'a>(ld: &mut Loader<'a>, ma: &View<'a>) -> Material {
     m.hotaru = read_hotaru(ma);
     // 花火の色（段階 58。アドオンの設定 hanabi_iro）
     m.hanabi = if m.hotaru { 0 } else { read_hanabi(ma) };
+    // 灯のスペクトル（段階 73。アドオンの設定 akari）
+    m.akari = if m.hotaru || m.hanabi > 0 { 0 } else { read_akari(ma) };
     for l in &mut m.leaves {
         l.m.hotaru = m.hotaru;
         l.m.hanabi = m.hanabi;
+        l.m.akari = m.akari;
     }
     // 花びら（段階 55）: 葉の設定があれば、そちらを使う
     m.hana = if m.ha.is_none() { read_hana(ma) } else { None };

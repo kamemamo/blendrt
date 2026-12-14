@@ -417,6 +417,19 @@ def _hana_recipe(self, context):
         self.hana_hiraki, self.hana_moto, self.hana_brown = 0.55, 0.0, 0.0
 
 
+# 灯のスペクトル（段階 73）。番号は CLI の akari.rs の NAME の順（1〜7）
+AKARI_ITEMS = [
+    ("NASHI", "なし", "ふつうの光", 0),
+    ("NA_TEIATSU", "低圧ナトリウム灯", "589 nm だけの黄の光。照らされた物は黄の濃淡だけになる（トンネル・古い道路）", 1),
+    ("NA_KOUATSU", "高圧ナトリウム灯", "橙の街灯（2000 K ほど）。589 nm がへこみ、その両側が光る", 2),
+    ("SUIGIN", "蛍光水銀灯", "青白い水銀の線と、赤い蛍光体（4000 K ほど。古い街灯・公園）", 3),
+    ("LED_4000", "白色 LED（4000 K）", "青い LED と黄の蛍光体（いまの街灯）", 4),
+    ("LED_2700", "電球色 LED（2700 K）", "家の窓・玄関の灯", 5),
+    ("LED_5000", "昼白色 LED（5000 K）", "店や事務所", 6),
+    ("SANHACHO", "三波長蛍光灯（昼白色）", "青・緑・赤の細い線（5000 K ほど。部屋・店・自動販売機）", 7),
+]
+
+
 class BlendrtMaterialSettings(bpy.types.PropertyGroup):
     """マテリアルの blendrt の設定（段階 33: 和紙、段階 34: い草、段階 35: 分光反射率、段階 38: 唐紙、
     段階 40: 磨いた板と土壁、段階 41: 箔、段階 42: 濡れ、段階 45: 螺鈿、段階 46: 漆、段階 47: 釉薬、段階 49: 織物、段階 53: 雪、段階 54: 葉、段階 55: 花びら、段階 56: 紫陽花と蛍の光）。
@@ -1182,6 +1195,14 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         default="NASHI",
     )
 
+    akari: EnumProperty(
+        name="灯の種類",
+        description="発光のスペクトルを、街灯や部屋の灯の種類のものにする（段階 73）。明るさは発光の色と強さの輝度で決まる。"
+        "色は灯の種類で決まり、発光の色は使わない",
+        items=AKARI_ITEMS,
+        default="NASHI",
+    )
+
     use_ori: BoolProperty(
         name="織物",
         description="経糸と緯糸を 1 本ずつ織った布にする（Cycles にはない）。糸は細い繊維の束で、艶が糸の向きで変わる。"
@@ -1307,6 +1328,13 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
 class BlendrtLightSettings(bpy.types.PropertyGroup):
     """ライトデータの blendrt の設定（段階 36: 炎）。名前は CLI の scene.rs の read_flame と同じ"""
 
+    akari: EnumProperty(
+        name="灯の種類",
+        description="光のスペクトルを、街灯や部屋の灯の種類のものにする（段階 73。色温度より先に使う）。明るさは色と強さの輝度で決まる。"
+        "色は灯の種類で決まるので、ライトの色は白にしておく",
+        items=AKARI_ITEMS,
+        default="NASHI",
+    )
     use_flame: BoolProperty(
         name="炎",
         description="ポイントライトを、ろうそくや油の灯の炎にする（Cycles にはない）。しずく形の中が場所ごとに光り、向こうが"
@@ -2873,6 +2901,23 @@ class MATERIAL_PT_blendrt_hanabi(BlendrtPanel, bpy.types.Panel):
         layout.label(text="明るさは、発光の色と強さの輝度で決まります（1 = 683 cd/m²）")
 
 
+class MATERIAL_PT_blendrt_akari(BlendrtPanel, bpy.types.Panel):
+    bl_label = "灯の種類（Utsuroi）"
+    bl_context = "material"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat is not None and not mat.grease_pencil and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(context.material.blendrt, "akari")
+        layout.label(text="発光のスペクトルを、街灯や部屋の灯の線と帯の光にします", icon="INFO")
+        layout.label(text="明るさは、発光の色と強さの輝度で決まります（1 = 683 cd/m²）")
+
+
 class OBJECT_OT_blendrt_hotaru(bpy.types.Operator):
     """選んだ物の上の空中に、光るゲンジボタルを置く。明るさは 1 回の明滅の光子の数から決め、長い露光では飛んだ軌跡にする"""
 
@@ -3459,6 +3504,7 @@ class DATA_PT_blendrt_light(BlendrtPanel, bpy.types.Panel):
                 draw_flame(layout, context, light.blendrt)
                 return
         col = layout.column()
+        col.prop(light.blendrt, "akari")
         col.prop(light, "color")
         row = col.row(heading="色温度")
         row.prop(light, "use_temperature", text="")
@@ -3579,6 +3625,7 @@ classes = (
     MATERIAL_PT_blendrt_hana,
     MATERIAL_PT_blendrt_hotaru,
     MATERIAL_PT_blendrt_hanabi,
+    MATERIAL_PT_blendrt_akari,
     OBJECT_OT_blendrt_ochiba,
     OBJECT_OT_blendrt_momiji,
     OBJECT_OT_blendrt_sakura,

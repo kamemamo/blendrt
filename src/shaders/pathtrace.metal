@@ -5146,17 +5146,33 @@ struct Wl {
     float3x3 up;
     float3x3 dn;
     float3 lam;
+    float3 pdf;     // 波長を選んだ確率密度（段階 73。場面の灯の表を使うときは wl_pdf と違う）
     float3 ws;      // 3 つの波長の値 v を RGB にしたものの和 = dot(v, ws)（クランプ用）
 };
-inline Wl wl_make(float u) {
+// 場面の灯の表（段階 73）で波長を選ぶ: ft[0] = 点の数 n、ft[1..n] = 380 nm から 0.5 nm ごとの累積。区間の中は一様
+inline float wl_lam_tab(device const float* ft, uint n, float u, thread float& pdf) {
+    uint lo = 0u, hi = n - 1u;  // cdf[lo] <= u < cdf[hi]
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1;
+        if (ft[1u + mid] <= u) lo = mid; else hi = mid;
+    }
+    float c0 = ft[1u + lo], c1 = ft[1u + lo + 1u], d = max(c1 - c0, 1e-12f);
+    pdf = d / 0.5f;
+    return 380.0f + 0.5f * (float(lo) + saturate((u - c0) / d));
+}
+inline Wl wl_make(float u, device const float* ft) {
     Wl s;
     float3 b[3], W[3];
+    uint n = uint(ft[0]);
     for (uint i = 0; i < 3u; i++) {
-        float l = wl_lam(fract(u + float(i) / 3.0f));
+        float ui = fract(u + float(i) / 3.0f), p;
+        float l = n > 1u ? wl_lam_tab(ft, n, ui, p) : wl_lam(ui);
+        if (n <= 1u) p = wl_pdf(l);
         s.lam[i] = l;
+        s.pdf[i] = p;
         b[i] = wl_basis(l);
         // (1/3) Σ 値(λ_i) w(λ_i) / (340 p(λ_i)) が (1/340) ∫ 値 w dλ の見積もり
-        W[i] = wl_w(l) / (3.0f * 340.0f * wl_pdf(l));
+        W[i] = wl_w(l) / (3.0f * 340.0f * p);
     }
     s.up = transpose(float3x3(b[0], b[1], b[2]));
     s.dn = float3x3(W[0], W[1], W[2]);
@@ -5169,7 +5185,7 @@ inline float3 wl_rod(Wl s) {
     for (uint i = 0; i < 3u; i++) {
         float x = clamp((s.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
         uint j = min(uint(x), 67u);
-        r[i] = mix(WL_ROD[j], WL_ROD[j + 1u], x - float(j)) * wl_tab10(WL_D65, s.lam[i]) / (3.0f * wl_pdf(s.lam[i]));
+        r[i] = mix(WL_ROD[j], WL_ROD[j + 1u], x - float(j)) * wl_tab10(WL_D65, s.lam[i]) / (3.0f * s.pdf[i]);
     }
     return r;
 }
@@ -5277,13 +5293,14 @@ inline float3 wl_soot(Wl w, float T, float k) {
     return v;
 }
 inline float3 wl_hanabi(Wl w, uint iro, float k);
+inline float3 wl_akari(Wl w, uint i, float k);
 // ライトの光 c（RGB）を 3 つの波長の値にする。黒体のライトでは c は温度の色を掛ける前の値。bb は GLight の ext.zw
-// （花火の線分は、温度が −2 以下なら炎色反応の色 −2 − 色の番号。段階 68）
+// （花火の線分は、温度が −2 以下なら炎色反応の色 −2 − 色の番号。段階 68。−20 以下なら灯のスペクトル −20 − 灯の番号。段階 73）
 inline float3 wl_light(bool on, Wl w, uint2 bb, float3 c) {
     c = wl_c(on, w, c);
     if (FC_PLANCK && on && bb.x != 0u) {
         float k = as_type<float>(bb.y), T = as_type<float>(bb.x);
-        c *= T < -1.5f ? wl_hanabi(w, uint(-T - 1.5f), k) : k < 0.0f ? wl_soot(w, T, -k) : wl_planck(w, T, k);
+        c *= T < -19.5f ? wl_akari(w, uint(-T - 19.5f), k) : T < -1.5f ? wl_hanabi(w, uint(-T - 1.5f), k) : k < 0.0f ? wl_soot(w, T, -k) : wl_planck(w, T, k);
     }
     return c;
 }
@@ -5350,13 +5367,78 @@ inline float3 wl_hanabi(Wl w, uint iro, float k) {
     }
     return v;
 }
+// 灯のスペクトル（段階 73）: 放電の灯の線と、LED・蛍光灯の蛍光体の帯を、波長のガウスの和とする（akari.rs の BANDS と同じ表。.y は 1 / σ）。
+// i は 0 低圧ナトリウム・1 高圧ナトリウム・2 蛍光水銀・3 白色 LED・4 電球色 LED・5 昼白色 LED・6 三波長蛍光灯。k は明るさが 1 になる倍率（akari.rs の scale）
+constant float3 AKARI_BANDS[45] = {
+    float3(589.0f, 0.2943525f, 0.15f),
+    float3(589.6f, 0.2943525f, 0.075f),
+    float3(568.8f, 0.2943525f, 0.00225f),
+    float3(616.1f, 0.2943525f, 0.0015f),
+    float3(498.3f, 0.2943525f, 0.00055f),
+    float3(582.0f, 0.2616467f, 1.0f),
+    float3(598.0f, 0.2140745f, 0.95f),
+    float3(571.0f, 0.1962350f, 0.45f),
+    float3(610.0f, 0.1471763f, 0.301f),
+    float3(568.8f, 0.2943525f, 0.1095f),
+    float3(615.4f, 0.2943525f, 0.0905f),
+    float3(630.0f, 0.0784940f, 0.103f),
+    float3(660.0f, 0.0588705f, 0.034f),
+    float3(498.3f, 0.2943525f, 0.223f),
+    float3(515.0f, 0.2943525f, 0.1385f),
+    float3(466.5f, 0.2943525f, 0.089f),
+    float3(475.0f, 0.0588705f, 0.047f),
+    float3(404.7f, 0.2943525f, 0.10125f),
+    float3(435.8f, 0.2943525f, 0.24025f),
+    float3(546.1f, 0.2943525f, 0.25f),
+    float3(577.0f, 0.2943525f, 0.105f),
+    float3(579.1f, 0.2943525f, 0.1125f),
+    float3(619.0f, 0.2943525f, 0.0905f),
+    float3(614.0f, 0.2943525f, 0.0199f),
+    float3(590.0f, 0.0294353f, 0.03f),
+    float3(450.0f, 0.1177410f, 1.081f),
+    float3(555.0f, 0.0224269f, 0.7f),
+    float3(610.0f, 0.0336403f, 0.527f),
+    float3(450.0f, 0.1177410f, 0.391f),
+    float3(580.0f, 0.0224269f, 0.62f),
+    float3(630.0f, 0.0392470f, 0.356f),
+    float3(450.0f, 0.1177410f, 0.962f),
+    float3(550.0f, 0.0235482f, 0.48f),
+    float3(610.0f, 0.0336403f, 0.296f),
+    float3(450.0f, 0.0841007f, 0.091f),
+    float3(487.0f, 0.2943525f, 0.04f),
+    float3(543.5f, 0.2943525f, 0.375f),
+    float3(546.1f, 0.2943525f, 0.0875f),
+    float3(435.8f, 0.2943525f, 0.03625f),
+    float3(404.7f, 0.2943525f, 0.00725f),
+    float3(587.0f, 0.2943525f, 0.06f),
+    float3(593.0f, 0.2943525f, 0.05f),
+    float3(611.0f, 0.2943525f, 0.2645f),
+    float3(625.0f, 0.2943525f, 0.038f),
+    float3(631.0f, 0.2943525f, 0.032f),
+};
+constant uint AKARI_START[8] = {0u, 5u, 17u, 25u, 28u, 31u, 34u, 45u};
+inline float3 wl_akari(Wl w, uint i, float k) {
+    i = min(i, 6u);
+    float3 v;
+    for (uint c = 0; c < 3u; c++) {
+        float sp = 0.0f;
+        for (uint j = AKARI_START[i]; j < AKARI_START[i + 1u]; j++) {
+            float3 b = AKARI_BANDS[j];
+            float x = (w.lam[c] - b.x) * b.y;
+            sp += b.z * exp(-0.5f * x * x);
+        }
+        v[c] = k * sp / wl_tab10(WL_D65, w.lam[c]);
+    }
+    return v;
+}
 // 面の発光 e（RGB）を 3 つの波長の値にする。bb は GMaterial の mix.zw（黒体の発光は 明るさ × 黒体の色 なので、赤の値から明るさが出る。
 // 花火の色は、e の輝度を明るさにする）。
-// 温度が −1 なら蛍の光（段階 56）、−2 以下なら花火の色（段階 58。−2 − 色の番号）
+// 温度が −1 なら蛍の光（段階 56）、−2 以下なら花火の色（段階 58。−2 − 色の番号）、−20 以下なら灯のスペクトル（段階 73。−20 − 灯の番号）
 inline float3 wl_emit(bool on, Wl w, uint2 bb, float3 e) {
     if (FC_PLANCK && on && bb.x != 0u && as_type<float>(bb.x) < 0.0f) {
         float t = as_type<float>(bb.x);
         if (t > -1.5f) return wl_hotaru(w, e.x * as_type<float>(bb.y));
+        if (t < -19.5f) return wl_akari(w, uint(-t - 19.5f), dot(e, float3(0.2126f, 0.7152f, 0.0722f)) * as_type<float>(bb.y));
         return wl_hanabi(w, uint(-t - 1.5f), dot(e, float3(0.2126f, 0.7152f, 0.0722f)) * as_type<float>(bb.y));
     }
     if (FC_PLANCK && on && bb.x != 0u) return wl_planck(w, as_type<float>(bb.x), e.x * as_type<float>(bb.y));
@@ -5444,6 +5526,7 @@ inline Wl wl_none() {
     s.up = float3x3(1.0f);
     s.dn = float3x3(1.0f);
     s.lam = 0.0f;
+    s.pdf = 1.0f;
     s.ws = 1.0f;
     return s;
 }
@@ -8153,7 +8236,7 @@ inline void render_impl(
             sp.dim = 0;
             // スペクトル（段階 32）: このパスの 3 つの波長（RGB で描くときは乱数を使わない）
             wl = wl_none();
-            if (wl_on) wl = wl_make(sp.next().x);
+            if (wl_on) wl = wl_make(sp.next().x, S.filter_tab + 256);
 
             // ピクセルフィルタ（Blackman-Harris を重点サンプリング）
             float2 uf = sp.next();
@@ -8763,7 +8846,7 @@ inline void render_impl(
             }
             float3 ce = clamp_wl(thr * sf.emission * w, limit_hit, wl_on, wl);
             L += ce;
-            if (FC_PLANCK && prev_pdf <= 0.0f && gm.mix.z != 0u && as_type<float>(gm.mix.z) < 0.0f) L_pt += ce;
+            if (FC_PLANCK && prev_pdf <= 0.0f && gm.mix.z != 0u && as_type<float>(gm.mix.z) < 0.0f && as_type<float>(gm.mix.z) > -19.5f) L_pt += ce;  // 灯（−20 以下）はふつうの面の光
             if (lg_on) lgo.add(S.objects[obj_of(S, h.inst, h.tri)].link.z, wl_o(wl_on, wl, ce));
         }
 
