@@ -2,7 +2,7 @@
 
 使い方:
   Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|check_kira|yuki]
-      [cover=割合 patch=大きさ] [kira=量 kira_size=mm kira_range=m] [nopillar] [multi] [halo]
+      [cover=割合 patch=大きさ] [kira=量 kira_size=mm kira_range=m] [nopillar] [multi] [halo] [noext]
 
 check: 地面のない暗い所で、200 m 先の高さ 5 m の点光源（放射強度 1000 W/sr）を、高さ 2 m から少し見上げる。
        板の層は 0〜100 m。描いた画素を、tools/kouchu_check.py の数値積分と比べる（RGB で描く）。
@@ -140,4 +140,7 @@ else:
     cam.data.lens = 28.0
     blendrt(cam.data)
 
+# noext: 結晶で弱まる光（段階 79）を使わない（tools/kouchu_check.py・kira_check.py の ext を付けずに比べる）
+if "noext" in argv[2:]:
+    blendrt(w, kouchu_ext=False)
 bpy.ops.wm.save_as_mainfile(filepath=out)

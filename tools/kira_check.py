@@ -1,7 +1,9 @@
 """細氷のきらめき（段階 76）の検証: make_kouchu_scene.py の check_kira を描いた生データ（--raw）を、きらめきの平均の
 数値積分と比べる。
 
-使い方: python3 tools/kira_check.py 生データ.raw [multi] [halo=表.bin]
+使い方: python3 tools/kira_check.py 生データ.raw [multi] [halo=表.bin] [ext]
+  ext: 結晶で弱まる光（段階 79）を使って描いたもの（make_kouchu_scene.py に noext を付けないもの）。カメラまでと、灯から結晶までの道で、
+       向きのばらばらな結晶の平均の影の面積 × 数 × 2° より大きく向きを変える割合（1.655 × 0.76 × β）で弱める
   multi: check_kira を multi で作ったもの（大きさと距離の違う点光源を 3 つ足したもの）
   halo: check_kira を halo で作ったもの（ハロのきらめき、段階 78）。表は tools/halo_check.py の説明のとおりに書き出したもの。
         平均に、結晶の中を通って曲がる光 1.655·β·P(θ, λ)·E（θ は曲がる角）を足し、色ごとに比べる
@@ -23,6 +25,7 @@ for a in sys.argv[2:]:
     if a.startswith("halo="):
         HALO = np.fromfile(a[5:], dtype=np.float32)[:8 * 720].reshape(8, 720)
 LAM = [612.0, 549.0, 465.0]
+EXT = 1.655 * 0.76 * beta if "ext" in sys.argv[2:] else 0.0
 
 
 def halo_r(cd, lam):
@@ -72,11 +75,13 @@ def expected(px, py):
         c = np.clip((-d * h).sum(1), 0.0, 1.0)
         F = fresnel(c)
         R = 2 * F / (1 + F)
-        f += (beta * R / (8 * math.pi) * I / r2 * ok)[:, None]
+        # 結晶で弱まる分（灯もカメラも層の中にあるので、道の長さはそのまま t と r）
+        tr = np.exp(-EXT * (t + np.sqrt(r2)))
+        f += (beta * R / (8 * math.pi) * I / r2 * ok * tr)[:, None]
         if HALO is not None:
             cd = (ul * d).sum(1)
             for k in range(3):
-                f[:, k] += 1.655 * beta * halo_r(cd, LAM[k]) * I / r2 * ok
+                f[:, k] += 1.655 * beta * halo_r(cd, LAM[k]) * I / r2 * ok * tr
     return f.sum(0) * 0.01
 
 

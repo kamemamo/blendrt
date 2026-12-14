@@ -1,13 +1,15 @@
 """ハロ（段階 78）の見本と、検証用シーン。
 
 使い方:
-  Blender --background --factory-startup --python scenes/make_halo_scene.py -- out.blend [check|check_par|check_sun|tsuki] [nohalo]
+  Blender --background --factory-startup --python scenes/make_halo_scene.py -- out.blend [check|check_par|check_sun|tsuki] [nohalo] [noext]
 
 check:     昼の空（太陽の高さ 20°、+Y の向き）を、高さ 2 m から太陽に向けて、横 100° の画角で見る。向きのばらばらな結晶だけ
            （1/km、層は 0〜50 m）で、22° と 46° のハロ。tools/halo_check.py で、nohalo を付けて描いたものとの差を、
            結晶の量 × 表の値 × 太陽の放射照度 × 層の中の長さ と比べる（RGB で描く）。
 check_par: check の結晶を、水平にそろった板（1/km、傾き 0.5°、厚さ 0.2）に替えたもの。幻日と幻日環。
 check_sun: 太陽を画角 2° で見る（tools/halo_check.py で、太陽の放射照度を出す）。
+noext:     結晶で弱まる光（段階 79）を使わない（ハロは、カメラまでと円盤からの道を自分で弱める）。check_sun を noext と付けないもので
+           描いて、太陽の円盤の比を exp(−結晶の量 × 1.655 × 層の中の長さ) と比べれば、結晶で弱まる光を確かめられる。
 tsuki:     雪の野原の夜。月（満月、高さ 25°）のまわりに 22° のハロと幻月が出る。手前に街灯を 1 本立てる（スペクトルで描く）。
 """
 import math
@@ -19,6 +21,7 @@ argv = sys.argv[sys.argv.index("--") + 1:]
 out = argv[0]
 mode = argv[1] if len(argv) > 1 else "check"
 nohalo = "nohalo" in argv[2:]
+noext = "noext" in argv[2:]
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
@@ -110,5 +113,7 @@ elif mode == "tsuki":
     bpy.context.object.data.materials.append(hashira)
     sc.render.film_transparent = False
 
+if noext:
+    blendrt(w, kouchu_ext=False)
 bpy.ops.wm.save_as_mainfile(filepath=out)
 print("書き出し", out)

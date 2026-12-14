@@ -4,13 +4,14 @@
 使い方:
   HALO_DUMP=halo.bin cargo test --release --lib halo::dump -- --ignored      （表を書き出す）
   python3 tools/halo_check.py halo.bin sun.raw a.raw b.raw [par]
-    sun.raw: check_sun（太陽を画角 2° で見たもの、64×64）。円盤の画素の和から、太陽の放射照度を色ごとに出す
+  python3 tools/halo_check.py ext sun.raw sun_noext.raw      （結晶で弱まる光、段階 79）
+    sun.raw: check_sun（太陽を画角 2° で見たもの、64×64）。円盤の画素の和から、太陽の放射照度を色ごとに出す（noext で描いたもの）
     a.raw / b.raw: check（par なら check_par）を、ハロありとなし（nohalo）で描いたもの（200×200、RGB、デノイズなし）
 
 期待する値（画素の中の 4×4 の向きと、円盤の上の 16 点で平均する）:
   向きのばらばらな結晶: 1.655 × 量 × halo_r(θ, λ) × E × 弱まりを付けた層の中の長さ（λ は RGB の 612・549・465 nm）
   板: 1.470 × 量 × 厚さ × cos e × halo_p(n', Δφ)/2 × 高さのずれの正規分布 / cos（視線の高さ）× E × 弱まりを付けた層の中の長さ
-  弱まりを付けた層の中の長さ: ∫ exp(−σ(視線)·t − σ(太陽)·太陽までの層の中の道) dt（σ は結晶の影の面積 × 数。シェーダーの halo_ext）
+  弱まりを付けた層の中の長さ: ∫ exp(−σ(視線)·t − σ(太陽)·太陽までの層の中の道) dt（σ は結晶の影の面積 × 数。シェーダーの kouchu_ext）
 曲がる角（板では方位のずれ）の帯ごと・色ごとに、画素の和の比を出す。描いた絵は画素のフィルターで縁が隣の画素へにじむので、
 帯は鋭い縁（22° と 46° のハロの内側、幻日の内側）をまたがないように区切る。
 """
@@ -19,6 +20,23 @@ import sys
 
 import numpy as np
 
+EL = math.radians(20.0)
+TOP, CAMZ = 50.0, 2.0
+KIRA, DENS, THICK, TILT = 1e-3, 1e-3, 0.2, math.radians(0.5)
+
+if sys.argv[1] == "ext":
+    # 結晶で弱まる光（段階 79）: check_sun を、結晶で弱まる光ありとなし（noext）で描いたものの比を、画素ごとの
+    # exp(−1.655 × 0.76 × 量 × 層の中の長さ)（層の中の長さ = (層の上 − カメラの高さ) / 視線の高さの sin）と比べる
+    s1 = np.fromfile(sys.argv[2], dtype=np.float32).reshape(64, 64, 4)[..., :3].astype(np.float64)
+    s0 = np.fromfile(sys.argv[3], dtype=np.float32).reshape(64, 64, 4)[..., :3].astype(np.float64)
+    t = math.tan(math.radians(1.0))
+    c = (np.arange(64) + 0.5) / 64 * 2.0 - 1.0
+    x, y = np.meshgrid(c * t, -c * t)
+    dz = (math.sin(EL) + y * math.cos(EL)) / np.sqrt(1 + x * x + y * y)
+    tr = np.exp(-1.655 * 0.76 * KIRA * (TOP - CAMZ) / dz)
+    for k in range(3):
+        print(f"{'RGB'[k]}  描いた比 {s1[..., k].sum() / s0[..., k].sum():.5f}  期待 {(tr * s0[..., k]).sum() / s0[..., k].sum():.5f}")
+    sys.exit(0)
 tab_path, sun_path, a_path, b_path = sys.argv[1:5]
 PAR = "par" in sys.argv[5:]
 NT, NP, NA = 720, 251, 720
@@ -26,9 +44,15 @@ tab = np.fromfile(tab_path, dtype=np.float32)
 rtab = tab[:8 * NT].reshape(8, NT)
 ptab = tab[8 * NT:].reshape(NP, NA)
 LAM = np.array([612.0, 549.0, 465.0])
-EL = math.radians(20.0)
-TOP, CAMZ = 50.0, 2.0
-KIRA, DENS, THICK, TILT = 1e-3, 1e-3, 0.2, math.radians(0.5)
+
+
+def fresnel(c, n=1.31):
+    c = np.clip(np.abs(c), 1e-9, 1.0)
+    s2 = 1.0 - c * c
+    ct = np.sqrt(np.maximum(1.0 - s2 / (n * n), 0.0))
+    rs = (c - n * ct) / (c + n * ct)
+    rp = (n * c - ct) / (n * c + ct)
+    return 0.5 * (rs * rs + rp * rp)
 
 
 def cam_dirs(n, half):
@@ -92,10 +116,11 @@ ln = np.minimum(ln, 3000.0)
 
 
 def ext(dz):
-    """結晶で光が弱まる係数（シェーダーの halo_ext）"""
+    """結晶で光が弱まる係数（シェーダーの kouchu_ext。影の面積 × 数 × 2° より大きく向きを変える割合）"""
     if not PAR:
-        return 1.655 * KIRA + 0.0 * dz
-    return DENS * (np.abs(dz) + 1.470 * THICK * np.sqrt(np.maximum(1.0 - dz * dz, 0.0)))
+        return 1.655 * 0.76 * KIRA + 0.0 * dz
+    F = fresnel(dz)
+    return DENS * (np.abs(dz) * 2 * F / (1 + F) + 1.470 * THICK * 0.66 * np.sqrt(np.maximum(1.0 - dz * dz, 0.0)))
 
 
 def span(w):

@@ -1068,8 +1068,10 @@ blendrt(sc, use_night_eye=True, night_eye=0.5)
 if use_kouchu:
     blendrt(w, use_kouchu=True, kouchu_density=6.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0,
             kouchu_cover=0.15, kouchu_patch=80.0,
-            # 細氷のきらめき（段階 76）: カメラから 30 m までの、向きのばらばらな結晶（径 0.3 mm、6 /km）が、灯の光を返して光る点
-            kouchu_kira=6.0, kouchu_kira_size=0.3, kouchu_kira_range=30.0,
+            # 細氷のきらめき（段階 76）: カメラから 30 m までの、向きのばらばらな結晶（径 0.3 mm、1.5 /km。1 L に 26 個）が、灯の光を返して光る点。
+            # 段階 79 で、結晶で弱まる光を入れたので 6 /km から減らした（6 /km では見通しが 450 m ほどの、氷霧に近い濃さになり、町の奥がかすむ）。
+            # いまは、板と合わせて見通し 1.3 km ほど
+            kouchu_kira=1.5, kouchu_kira_size=0.3, kouchu_kira_range=30.0,
             # ハロ（段階 78）: 近い街灯のまわりに、結晶の中を通って曲がった光の点（灯のハロ）が舞う（月は高く、月のハロは画面の外）
             kouchu_halo=True)
 # 空気（段階 77）: 放射冷却の夜の、冷えて澄んだ空気（−12 ℃、湿度 85%、乾いた空気の見通し 100 km。冷えた空気は地面の近くの

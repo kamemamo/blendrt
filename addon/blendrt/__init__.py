@@ -1469,6 +1469,9 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         "ハロと、灯のまわりのハロのきらめき、水平にそろった板（結晶の量）で幻月・幻日と白い幻日環", default=False)
     kouchu_thick: FloatProperty(
         name="板の厚さ", description="そろった板の厚さと差し渡しの比。厚いほど側面が広く、幻月が明るい", default=0.2, min=0.02, max=1.0)
+    kouchu_ext: BoolProperty(
+        name="結晶で弱める", description="光柱・きらめき・空気の光と、層の向こうの物・灯・空の光を、結晶の影の面積 × 数で弱める（段階 79）。"
+        "結晶が濃いほど遠くがかすむ", default=True)
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
@@ -3479,6 +3482,7 @@ class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
         col = layout.column(align=True)
         col.prop(b, "kouchu_halo")
         col.prop(b, "kouchu_thick")
+        layout.prop(b, "kouchu_ext")
         layout.label(text="カメラから見える光柱だけを描きます（鏡に映った柱は描かない）", icon="INFO")
 
 

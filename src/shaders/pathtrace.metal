@@ -129,6 +129,8 @@ struct Uniforms {
     float4 kuuki2;       // x 粒の位相関数の g, y 粒のオングストローム指数, z カメラからの半径（m）
     float4 halo;         // ハロ（段階 78）: x 向きのばらばらな結晶の平均の影の面積 × 数（1/m。0 = なし）, y そろった板の側面の係数（1/m）,
                          // z 灯のハロのきらめきの数の上限の係数 π·Pmax/W（0 = なし）, w Pmax（1/sr）
+    float4 kouchu5;      // 結晶で弱まる光（段階 79）: x 向きのばらばらな結晶の平均の影の面積 × 数（1/m）, y そろった板の側面の係数（1/m。
+                         // 水平の成分を掛ける）, z 板の上下の面（上から見た面積 × 数。|d.z| を掛ける）, w 1 = 弱める（0 = 弱めない）
 };
 
 struct GMaterial {
@@ -5692,6 +5694,40 @@ inline float3 kuuki_tr(constant Uniforms& U, float3 ku, float3 o, float3 d, floa
     float2 sp = kuuki_span(U, o, d, 0.0f, t);
     return exp(-ku * (sp.y - sp.x));
 }
+// 結晶で弱まる光（段階 79）: 向き d の光が結晶の層で弱まる係数（1/m）。結晶に当たる光のうち、2° より大きく向きを変える分
+// （影の面積 × 数 × その割合）で、向きのばらばらな結晶と、そろった板（向き d から見た上下の面と側面）を合わせる。
+// 回折で前へ散る光と、向かい合う平らな面を抜けてほとんど曲がらない光は数えない（ハロの表で数えない光と同じ）。
+// 板の上下の面は、返す光（光柱、kouchu_R）だけを数える。結晶のむら（段階 75）は数えず、平均の量で弱める
+inline float kouchu_ext(constant Uniforms& U, float3 d) {
+    float c = abs(d.z);
+    float F = fresnel_dielectric(c, 1.31f);
+    return U.kouchu5.x + U.kouchu5.z * c * (2.0f * F / (1.0f + F)) + U.kouchu5.y * sqrt(max(1.0f - d.z * d.z, 0.0f));
+}
+// 光線 o + t·d（t0〜t1）のうち、結晶のある所（層の中で、カメラから数える距離の上限の球の中）の長さ
+inline float kouchu_len(constant Uniforms& U, float3 o, float3 d, float t0, float t1) {
+    float3 oc = o - U.cam_pos.xyz;
+    float R = U.kouchu2.y;
+    float b = dot(oc, d);
+    float disc = b * b - (dot(oc, oc) - R * R);
+    if (disc <= 0.0f) return 0.0f;
+    float sq = sqrt(disc);
+    t0 = max(t0, -b - sq);
+    t1 = min(t1, -b + sq);
+    if (abs(d.z) < 1e-9f) {
+        if (o.z < U.kouchu.z || o.z > U.kouchu.w) return 0.0f;
+    } else {
+        float a = (U.kouchu.z - o.z) / d.z, c = (U.kouchu.w - o.z) / d.z;
+        t0 = max(t0, min(a, c));
+        t1 = min(t1, max(a, c));
+    }
+    return max(t1 - t0, 0.0f);
+}
+// 光線 o + t·d（t0〜t1）が結晶の層を抜ける透過率
+inline float kouchu_tr(constant Uniforms& U, float3 o, float3 d, float t0, float t1) {
+    if (!FC_KOUCHU || U.kouchu5.w <= 0.0f) return 1.0f;
+    float l = kouchu_len(U, o, d, t0, t1);
+    return l > 0.0f ? exp(-kouchu_ext(U, d) * l) : 1.0f;
+}
 // 散乱の位相関数 × 散乱係数（c は、光の進む向きと、散乱した後の向きの cos）
 inline float3 kuuki_phase(constant Uniforms& U, float3 sr, float3 sa, float c) {
     return sr * (0.0596831f * (1.0f + c * c)) + sa * hg_phase(c, U.kuuki2.x);
@@ -6011,6 +6047,7 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
     float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
     if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o.p, d, tmax);
     if (FC_KUUKI && max3(vs.ku) > 0.0f && max3(v) > 0.0f) v *= kuuki_tr(U, vs.ku, o.p, d, tmax);
+    if (FC_KOUCHU && U.kouchu5.w > 0.0f && max3(v) > 0.0f) v *= kouchu_tr(U, o.p, d, 0.0f, tmax);
     if (FC_KEMURI && max3(v) > 0.0f) v *= exp(-smoke_tau(s, o.p, d, 0.0f, tmax));
     return v;
 }
@@ -7484,6 +7521,7 @@ __attribute__((noinline)) float3 kouchu_emit(constant Scene& S, constant Uniform
     if (!(pa > 0.0f)) return 0.0f;
     float g = f * abs(dot(c.n, wi)) / (dist * dist);
     // RIS: 値 / (選び直しの目当て wsel) × (Σw / M)。目当ては pdf（pa）で割った幾何の見込み
+    vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
     return g * le * vis * kuuki_tr(U, vs.ku, ro, rd, t) / (pt * pa) * (wsum / (wsel * float(KQ_M)));
 }
 
@@ -7529,6 +7567,7 @@ __attribute__((noinline)) float3 kouchu_direct(constant Scene& S, constant Unifo
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
     float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
+    vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
     return f * li * vis * kuuki_tr(U, vs.ku, ro, rd, t) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
 }
 
@@ -7658,6 +7697,7 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
             if (max3(vis) <= 0.0f) continue;
             float3 lrad = wl_light(wl_on, wl, ls.bb, ls.Li);
             float J = k4.y * 1.655f * HALO_W / (PI * a2);
+            vis *= kouchu_tr(U, ro, rd, 0.0f, tp);   // 結晶で弱まる光（段階 79）: カメラまで
             acc += lrad * vis * keep * kuuki_tr(U, vs.ku, ro, rd, tp) * (J / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * PI * rho * rho));
             continue;
         }
@@ -7674,6 +7714,7 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
         float3 lrad = wl_light(wl_on, wl, ls.bb, ls.Li);
         // J/(πρ²)。J = E·A·max(c, cmin)·R/Ω（Ω = π·a2。c が cmin より斜めのときは、数を cmin で止めた分だけ明るくする）
         float J = k4.y * max(cc, KIRA_CMIN) * kouchu_R(cc) / (PI * a2);
+        vis *= kouchu_tr(U, ro, rd, 0.0f, tp);   // 結晶で弱まる光（段階 79）: カメラまで
         acc += lrad * vis * kuuki_tr(U, vs.ku, ro, rd, tp) * (J / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * PI * rho * rho));
     }
     return acc;
@@ -7723,20 +7764,13 @@ __attribute__((noinline)) float3 kira_glint(constant Scene& S, constant Uniforms
 }
 
 // ハロ（段階 78）: カメラの光線の区間 ta〜tb（結晶の層の中）で、空の円盤（月か太陽）の光が結晶の中を通って曲がり、視線に入る分。
-// 光は平行なので、曲がる角は光線の上のどこでも同じ。結晶で光が弱まる分（結晶の影の面積 × 数。halo_ext）を、カメラまでと、
+// 光は平行なので、曲がる角は光線の上のどこでも同じ。結晶で光が弱まる分（結晶の影の面積 × 数。kouchu_ext）を、カメラまでと、
 // 円盤から結晶までの両方で数える（層が厚いと、地平線の近くは雲のように明るさが頭打ちになる）。光線の上の点は、カメラまでの
 // 弱まり方に比べて選び、その点で影と結晶のむらを調べる。
 // 円盤の上の向きは一様に選ぶ（円盤の模様と、幻月の縦の幅より大きな円盤の大きさが出る）。
 // - 向きのばらばらな結晶: 体積あたり U.halo.x × halo_r（22°・46° のハロ）
 // - 水平な板の側面: 光の高さ e のままで方位が Δφ ずれる。体積あたり U.halo.y·cos e × halo_p(n', Δφ)/2（左右の片側）
 //   × 高さのずれ（板の傾きで散る。正規分布、幅は傾きの 0.4〜0.8 倍）/ cos（視線の高さ）（幻月と幻日環）
-// 結晶で光が弱まる係数（1/m）: 向きのばらばらな結晶の平均の影の面積 × 数 と、そろった板の、向き d から見た影の面積 × 数
-// （上下の面 |d.z| と、側面 1.470 × 厚さ / 差し渡し × 水平の成分）。回折で前へ散る光は、ほとんど向きを変えないので数えない
-inline float halo_ext(constant Uniforms& U, float3 d) {
-    float s = U.halo.x;
-    if (U.kouchu.x > 0.0f) s += U.kouchu.x * abs(d.z) + U.halo.y * sqrt(max(1.0f - d.z * d.z, 0.0f));
-    return s;
-}
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 halo_sky(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                           thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
@@ -7753,15 +7787,15 @@ __attribute__((noinline)) float3 halo_sky(constant Scene& S, constant Uniforms& 
     float3 E = (wl_on ? wl_env(S, U, true, wl, w) : env_eval(S, U, w)) * (2.0f * PI * (1.0f - ca));
     if (max3(E) <= 0.0f) return 0.0f;
     // カメラまでの弱まり方に比べて t を選ぶ。重みは ∫ e^(−σ(t − ta)) dt
-    float sc = halo_ext(U, rd), D = tb - ta;
+    float sc = kouchu_ext(U, rd), D = tb - ta;
     float ed = 1.0f - exp(-sc * D);
     float span = sc * D > 1e-4f ? ed / sc : D;
     float ut = sp.next().x;
     float t = sc * D > 1e-4f ? ta - log(max(1.0f - ut * ed, 1e-30f)) / sc : ta + ut * D;
     float3 q = ro + rd * t;
-    // 円盤から結晶までの、層の中の道で弱まる分
+    // 円盤から結晶までの、層の中の道で弱まる分（結晶で弱まる光（段階 79）を使うときは、影レイで数える）
     float lm = w.z > 1e-4f ? max(U.kouchu.w - q.z, 0.0f) / w.z : 0.0f;
-    float tm = exp(-halo_ext(U, w) * lm);
+    float tm = U.kouchu5.w > 0.0f ? 1.0f : exp(-kouchu_ext(U, w) * lm);
     float3 lam = kuuki_lam(wl_on, wl.lam);
     float3 f = 0.0f;
     if (U.halo.x > 0.0f) {
@@ -7856,6 +7890,7 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
     float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
+    vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
     return ph * li * vis * exp(-vs.ku * (t - ta)) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * (wp / sum) * pt);
 }
 
@@ -7891,6 +7926,7 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
     float pa = emit_pdf_of(S, S.insts[c.inst], c.tri);
     if (!(pa > 0.0f)) return 0.0f;
     float g = abs(dot(c.n, wi)) / (dist * dist);
+    vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
     return kuuki_phase(U, sr, sa, dot(wi, rd)) * le * vis * g * exp(-vs.ku * (t - ta)) / (pa * pt);
 }
 
@@ -9258,6 +9294,7 @@ inline void render_impl(
                 float tf = clamp(dot(Lt.pos.xyz - ro, rd), 0.0f, best);
                 if (FC_FOG && U.fog.x > 0.0f) c *= fog_tr(U, ro, rd, tf);
                 if (FC_KUUKI) c *= kuuki_tr(U, vs.ku, ro, rd, tf);
+                if (FC_KOUCHU && U.kouchu5.w > 0.0f) c *= kouchu_tr(U, ro, rd, 0.0f, tf);
                 if (FC_VOL && (U.vol_wa.w > 0.0f || vs.n > 0u)) c *= vol_tr(S, U, vs, ro, rd, tf, 0.5f);
                 if (FC_KEMURI) c *= exp(-smoke_tau(S, ro, rd, seg0, tf));
                 c = clamp_wl(c, limit_hit, wl_on, wl);
@@ -9502,6 +9539,7 @@ inline void render_impl(
                     float3 wi = 2.0f * c * h - uc;
                     thr *= U.kouchu.x * kouchu_mura(ro + rd * tk, U.kouchu2) * kouchu_R(c) * c / (q * ptk);
                     if (FC_KUUKI) thr *= kuuki_tr(U, vs.ku, ro, rd, tk);
+                    if (FC_KOUCHU && U.kouchu5.w > 0.0f) thr *= kouchu_tr(U, ro, rd, seg0, tk);
                     if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
                     path_len += tk;
                     bounce++;
@@ -9522,6 +9560,8 @@ inline void render_impl(
         }
 
         if (FC_KUUKI && kua.y > kua.x) thr *= exp(-vs.ku * (kua.y - kua.x));
+        // 結晶で弱まる光（段階 79）: この区間で結晶の層を抜ける分
+        if (FC_KOUCHU && U.kouchu5.w > 0.0f && !blocked) thr *= kouchu_tr(U, ro, rd, seg0, best);
 
         if (best < t_surf) {
             float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);

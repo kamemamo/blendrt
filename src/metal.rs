@@ -128,6 +128,9 @@ struct Uniforms {
     /// ハロ（段階 78）: x 向きのばらばらな結晶の、体積あたりの平均の影の面積（1/m。0 = なし）, y そろった板の側面の
     /// 面積の係数（1/m。光の高さ e で cos e を掛ける）, z 灯のハロのきらめきの、結晶の数の上限の係数 π·Pmax/W（0 = なし）, w Pmax
     halo: [f32; 4],
+    /// 結晶で弱まる光（段階 79）: x 向きのばらばらな結晶の平均の影の面積 × 数（1/m）, y そろった板の側面の係数（1/m。
+    /// 水平の成分を掛ける）, z 板の上下の面（1/m。|d.z| を掛ける）, w 1 = 光柱・きらめき・空気と、層の向こうの光を弱める
+    kouchu5: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -1744,6 +1747,7 @@ impl Renderer {
         u.kouchu3 = [0.0; 4];
         u.kouchu4 = [0.0; 4];
         u.halo = [0.0; 4];
+        u.kouchu5 = [0.0; 4];
         if let Some(k) = sc.world.kouchu {
             u.kouchu = [k.density, k.tilt, k.bottom, k.top];
             u.kouchu2 = [KOUCHU_SCATTER, k.range, k.cover, k.patch];
@@ -1768,6 +1772,11 @@ impl Renderer {
                     self.halo_buf = Some(new_buffer(device, crate::halo::table())?);
                 }
             }
+            // 結晶で弱まる光（段階 79）。影の面積 × 数 × 2° より大きく向きを変える割合（ハロのカメラまでの道も、この値で弱める）。
+            // 割合は halo.rs と同じ光線の追い方で数えたもの: 向きのばらばらな六角柱は、中を通って曲がる 0.695 と、最初の面で返す
+            // 0.063 を合わせた 0.76（残りは向かい合う面を抜けてほとんど曲がらない）。板の側面は、高さの低い光（n′ = 1.31）で 0.66
+            // （高い光では 0.55 まで減るが、側面の影も cos で小さくなる）。上下の面は、シェーダーで返す割合を掛ける
+            u.kouchu5 = [k.kira * 1.655 * KOUCHU_EXT_R, k.density * 1.470 * k.thick * KOUCHU_EXT_P, k.density, k.ext as u32 as f32];
         }
         self.kira_lights = glights[..nlights as usize]
             .iter()
@@ -4400,6 +4409,9 @@ const KIRA_SPREAD: f32 = 0.01;
 /// ハロ（段階 78）: 灯のハロのきらめき 1 つが運ぶ、結晶に当たった光の割合。六角柱の 1 つの向きで 22° の近くへ出る光の束
 /// （出る向きが 1° 以内のもの）の割合を、光線を追って数え、光の量で重みを付けて平均したもの
 const HALO_W: f32 = 0.26;
+/// 結晶で弱まる光（段階 79）: 結晶に当たる光のうち、2° より大きく向きを変える割合（向きのばらばらな六角柱と、板の側面）
+const KOUCHU_EXT_R: f32 = 0.76;
+const KOUCHU_EXT_P: f32 = 0.66;
 
 /// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
 /// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
