@@ -1439,6 +1439,23 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         "（結晶の量は平均のまま）", default=1.0, min=0.02, max=1.0, subtype="FACTOR")
     kouchu_patch: FloatProperty(
         name="むらの大きさ", description="結晶のかたまりの横の大きさ（縦はその 3 分の 1）", default=150.0, min=1.0, soft_max=1000.0, unit="LENGTH")
+    # 空気の澄み具合（段階 77）。名前は CLI の scene.rs の read_kuuki と同じ
+    use_kuuki: BoolProperty(
+        name="空気", description="カメラのまわりの空気が光を弱め、灯の光を散らして光のにじみと遠くのかすみを出す（Cycles にはない）。"
+        "湿度が高いほど、空気の細かい粒が水を吸ってふくらみ、かすむ", default=False)
+    kuuki_temp: FloatProperty(
+        name="気温", description="気温（℃）。空気の分子の密度（青いかすみ）が変わる。冬と夏の違いの多くは、湿度と粒の量から来る",
+        default=10.0, min=-60.0, max=50.0)
+    kuuki_humidity: FloatProperty(
+        name="湿度", description="相対湿度（%）。40% を超えると粒が水を吸ってふくらみ、光を散らす量が増える（90% で約 2.6 倍）。97% で止める",
+        default=60.0, min=0.0, max=100.0, subtype="PERCENTAGE")
+    kuuki_vis: FloatProperty(
+        name="乾いた空気の見通し", description="湿度 40% 以下のときに見通せる距離（km）。空気の細かい粒の量を決める。"
+        "冬の澄んだ田舎で 100〜200、夏の町で 20〜40、空気の分子だけなら 296", default=50.0, min=0.1, soft_max=300.0, max=300.0)
+    kuuki_top: FloatProperty(
+        name="層の上", description="空気の層の上の高さ（ワールドの Z）。冷え込んだ夜は低い", default=1000.0, unit="LENGTH")
+    kuuki_radius: FloatProperty(
+        name="半径", description="カメラからこの距離（km）までの空気を数える（その先は空の色に任せる）", default=20.0, min=0.01, soft_max=100.0)
     kouchu_kira: FloatProperty(
         name="きらめき", description="カメラの近くで、向きのばらばらな結晶が灯の光を返して光る点（細氷のきらめき。段階 76）の結晶の量"
         "（面積の和。1/km）。0 なら描かない。層の中だけに浮かぶ", default=0.0, min=0.0, soft_max=30.0, max=1000.0)
@@ -3400,6 +3417,31 @@ class VIEWLAYER_PT_blendrt_lightgroups(BlendrtPanel, bpy.types.Panel):
         col.menu("VIEWLAYER_MT_lightgroup_sync", icon="DOWNARROW_HLT", text="")
 
 
+class WORLD_PT_blendrt_kuuki(BlendrtPanel, bpy.types.Panel):
+    bl_label = "空気（Utsuroi）"
+    bl_context = "world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world is not None and super().poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.world.blendrt, "use_kuuki", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        b = context.world.blendrt
+        layout.active = b.use_kuuki
+        layout.prop(b, "kuuki_temp")
+        layout.prop(b, "kuuki_humidity")
+        layout.prop(b, "kuuki_vis")
+        col = layout.column(align=True)
+        col.prop(b, "kuuki_top")
+        col.prop(b, "kuuki_radius")
+
+
 class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
     bl_label = "光柱（Utsuroi）"
     bl_context = "world"
@@ -3698,6 +3740,7 @@ classes = (
     WORLD_PT_blendrt_twilight,
     WORLD_PT_blendrt_rain,
     WORLD_PT_blendrt_kouchu,
+    WORLD_PT_blendrt_kuuki,
     WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,

@@ -66,6 +66,7 @@ FEATURE(FC_YUKI, 36)   // 雪（段階 53）
 FEATURE(FC_HA, 37)   // 葉（段階 54）
 FEATURE(FC_KEMURI, 38) // 煙（段階 66）
 FEATURE(FC_KOUCHU, 39) // 光柱（段階 74）
+FEATURE(FC_KUUKI, 40)  // 空気の澄み具合（段階 77）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -124,6 +125,8 @@ struct Uniforms {
                          // z 数える距離の上限（m）, w 升目の大きさ（m）
     float4 kouchu4;      // x 結晶の数密度（1/m³）, y 1 つの面積（m²）, z 回折の広がりの半径²（rad²）, w 光りうる結晶の数の上限の重みの和 B
     uint4  kira_tab[64]; // 灯を選ぶ 256 の表。下位 16 ビット 光源の番号, 上位 16 ビット その灯の欄の数（0 = 表を使わず一様に選ぶ）
+    float4 kuuki;        // 空気（段階 77）: x 分子の散乱係数（550 nm、1/m。0 = なし）, y 粒の散乱係数, z 粒の吸収係数, w 層の上の高さ（m）
+    float4 kuuki2;       // x 粒の位相関数の g, y 粒のオングストローム指数, z カメラからの半径（m）
 };
 
 struct GMaterial {
@@ -5646,6 +5649,51 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
 // 光線がいま中にいる、ボリュームのあるオブジェクト（オブジェクトとマテリアルの組）。
 // ワールドのボリュームは Uniforms に別に持ち、いつも足す
 constant uint VOL_STACK = 4u;
+// ---------------------------------------------------------------------------
+// 空気の澄み具合（段階 77）: カメラのまわり（半径 kuuki2.z の球）の、高さ kuuki.w より下を満たす一様な空気。
+// 空気の分子（レイリー散乱。波長の −4.08 乗）と、浮かぶ細かい粒（エアロゾル。散乱は波長のオングストローム指数乗、位相関数は
+// ヘニエイ・グリーンスタイン、吸収は波長の −1 乗）が、光を弱め、灯の光を散らして視線に入れる。係数は metal.rs の kuuki_uniforms が
+// 気温・湿度・乾いた空気の見通しから決める。薄い媒質なので、散乱は 1 回だけ数える（カメラの光線の上で、灯と発光面から）
+// ---------------------------------------------------------------------------
+inline float3 kuuki_lam(bool wl_on, float3 wl_lam_v) { return wl_on ? wl_lam_v : float3(612.0f, 549.0f, 465.0f); }
+// 波長 lam（nm）での散乱係数（分子 sr・粒 sa）と、消散係数（戻り値）
+inline float3 kuuki_sig(constant Uniforms& U, float3 lam, thread float3& sr, thread float3& sa) {
+    float3 x = 550.0f / lam;
+    float3 x2 = x * x;
+    sr = U.kuuki.x * x2 * x2 * pow(x, 0.08f);
+    sa = U.kuuki.y * pow(x, U.kuuki2.y);
+    return sr + sa + U.kuuki.z * x;
+}
+// 光線 o + t·d の、t0〜t1 のうち空気の中の区間
+inline float2 kuuki_span(constant Uniforms& U, float3 o, float3 d, float t0, float t1) {
+    float3 oc = o - U.cam_pos.xyz;
+    float R = U.kuuki2.z;
+    float b = dot(oc, d);
+    float disc = b * b - (dot(oc, oc) - R * R);
+    if (disc <= 0.0f) return float2(0.0f);
+    float sq = sqrt(disc);
+    t0 = max(t0, -b - sq);
+    t1 = min(t1, -b + sq);
+    float H = U.kuuki.w;
+    if (abs(d.z) < 1e-9f) {
+        if (o.z > H) return float2(0.0f);
+    } else {
+        float th = (H - o.z) / d.z;
+        if (d.z > 0.0f) t1 = min(t1, th); else t0 = max(t0, th);
+    }
+    return t1 > t0 ? float2(t0, t1) : float2(0.0f);
+}
+// 光線 o + t·d（0〜t）が空気を抜ける透過率（ku は消散係数。0 なら 1）
+inline float3 kuuki_tr(constant Uniforms& U, float3 ku, float3 o, float3 d, float t) {
+    if (!FC_KUUKI || max3(ku) <= 0.0f) return 1.0f;
+    float2 sp = kuuki_span(U, o, d, 0.0f, t);
+    return exp(-ku * (sp.y - sp.x));
+}
+// 散乱の位相関数 × 散乱係数（c は、光の進む向きと、散乱した後の向きの cos）
+inline float3 kuuki_phase(constant Uniforms& U, float3 sr, float3 sa, float c) {
+    return sr * (0.0596831f * (1.0f + c * c)) + sa * hg_phase(c, U.kuuki2.x);
+}
+
 struct VolStack {
     uint n;
     uint obj[4];
@@ -5653,6 +5701,8 @@ struct VolStack {
     // 影レイが通り抜けてよいアルファの面の数（Cycles と同じく、透明バウンスの上限 − パスのここまでの透明バウンス。
     // 超えたら影にする）。ボリュームとは関係ないが、影レイを出す所へいつも一緒に渡すのでここに持つ
     uint thit;
+    // 空気の消散係数（段階 77。パスの 3 つの波長か RGB。0 = 空気なし）。影レイでも使うのでここに持つ
+    float3 ku;
 };
 
 inline uint obj_of(constant Scene& S, uint inst, uint tri) {
@@ -5957,6 +6007,7 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      uint2 tgt = uint2(0xffffffffu)) {
     float3 v = shadow_geo<Accel, Isect, Inst>(s, U, accel, o, d, tmax, vs, sm, tgt);
     if (FC_FOG && U.fog.x > 0.0f && max3(v) > 0.0f) v *= fog_tr(U, o.p, d, tmax);
+    if (FC_KUUKI && max3(vs.ku) > 0.0f && max3(v) > 0.0f) v *= kuuki_tr(U, vs.ku, o.p, d, tmax);
     if (FC_KEMURI && max3(v) > 0.0f) v *= exp(-smoke_tau(s, o.p, d, 0.0f, tmax));
     return v;
 }
@@ -7430,7 +7481,7 @@ __attribute__((noinline)) float3 kouchu_emit(constant Scene& S, constant Uniform
     if (!(pa > 0.0f)) return 0.0f;
     float g = f * abs(dot(c.n, wi)) / (dist * dist);
     // RIS: 値 / (選び直しの目当て wsel) × (Σw / M)。目当ては pdf（pa）で割った幾何の見込み
-    return g * le * vis / (pt * pa) * (wsum / (wsel * float(KQ_M)));
+    return g * le * vis * kuuki_tr(U, vs.ku, ro, rd, t) / (pt * pa) * (wsum / (wsel * float(KQ_M)));
 }
 
 template <typename Accel, typename Isect, bool Inst>
@@ -7475,7 +7526,7 @@ __attribute__((noinline)) float3 kouchu_direct(constant Scene& S, constant Unifo
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
     float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
-    return f * li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
+    return f * li * vis * kuuki_tr(U, vs.ku, ro, rd, t) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
 }
 
 // ---------------------------------------------------------------------------
@@ -7557,7 +7608,7 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
         float3 lrad = wl_light(wl_on, wl, ls.bb, ls.Li);
         // J/(πρ²)。J = E·A·max(c, cmin)·R/Ω（Ω = π·a2。c が cmin より斜めのときは、数を cmin で止めた分だけ明るくする）
         float J = k4.y * max(cc, KIRA_CMIN) * kouchu_R(cc) / (PI * a2);
-        acc += lrad * vis * (J / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * PI * rho * rho));
+        acc += lrad * vis * kuuki_tr(U, vs.ku, ro, rd, tp) * (J / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * PI * rho * rho));
     }
     return acc;
 }
@@ -7603,6 +7654,113 @@ __attribute__((noinline)) float3 kira_glint(constant Scene& S, constant Uniforms
         else { c.z += stp.z; tmx.z += tdel.z; }
     }
     return acc;
+}
+
+// 空気（段階 77）: カメラの光線の区間 ta〜tb で、灯の光が空気に散らされて視線に入る分（1 回散乱）。光源と発光面を半々に選び、
+// 光線の上の距離は、選んだ光の点からの距離² の逆数に比べて選ぶ（equiangular。灯のまわりの光のにじみがよく収まる）。
+// サンは区間の中で一様に選ぶ。光源は、光線にいちばん近い所での明るさ × 位相関数 × 見込む角度 に比べて、1 巡のリザーバーで選ぶ
+inline float kuuki_eq(float3 y, float3 ro, float3 rd, float ta, float tb, thread float& tl, thread float& dp, thread float& ea, thread float& ez) {
+    tl = dot(y - ro, rd);
+    dp = max(length(y - (ro + rd * tl)), 1e-3f);
+    ea = atan((ta - tl) / dp);
+    ez = max(atan((tb - tl) / dp) - ea, 1e-9f);
+    return ez / dp;
+}
+
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                             float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    uint nl = U.dims.w;
+    float sum = 0.0f, wp = 0.0f;
+    uint pick = 0xffffffffu;
+    float ur = sp.next().x;
+    for (uint i = 0; i < nl; i++) {
+        GLight Lt = S.lights[i];
+        int ty = int(Lt.pos.w);
+        if (ty < 0 || ty > 3) continue;
+        float lum = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f));
+        float w;
+        if (ty == 1) {
+            float om = Lt.spot.w;
+            float c = dot(-Lt.dir.xyz, rd);
+            w = lum * (om > 0.0f ? 2.0f * PI * om : 1.0f) * (sr.y * 0.0596831f * (1.0f + c * c) + sa.y * hg_phase(c, U.kuuki2.x)) * (tb - ta);
+        } else {
+            float tl, dp, ea, ez;
+            float ang = kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez);
+            float3 pc = ro + rd * clamp(tl, ta, tb);
+            float3 dl = Lt.pos.xyz - pc;
+            float c = dot(normalize(dl), rd);
+            float I = lum * (ty == 3 ? Lt.v.w : 1.0f);
+            if (ty == 2) I *= max(spot_atten(Lt, -dl), 0.05f);
+            w = I * (sr.y * 0.0596831f * (1.0f + c * c) + sa.y * hg_phase(c, U.kuuki2.x)) * ang;
+        }
+        w = isfinite(w) ? max(w, 1e-30f) : 1e-30f;
+        sum += w;
+        float pr = w / sum;
+        if (ur < pr) {
+            pick = i; wp = w;
+            ur = ur / pr;
+        } else {
+            ur = (ur - pr) / (1.0f - pr);
+        }
+        ur = clamp(ur, 0.0f, 0.99999994f);
+    }
+    if (pick == 0xffffffffu) return 0.0f;
+    GLight Lt = S.lights[pick];
+    float2 u = sp.next();
+    float t, pt;
+    if (int(Lt.pos.w) == 1) {
+        t = ta + u.x * (tb - ta);
+        pt = 1.0f / (tb - ta);
+    } else {
+        float tl, dp, ea, ez;
+        kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez);
+        t = clamp(tl + dp * tan(ea + u.x * ez), ta, tb);
+        pt = dp / (ez * (dp * dp + sqr(t - tl)));
+    }
+    float3 p = ro + rd * t;
+    LightSample ls;
+    if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
+    float3 ph = kuuki_phase(U, sr, sa, dot(ls.wi, rd));
+    float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+    if (max3(vis) <= 0.0f) return 0.0f;
+    float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
+    return ph * li * vis * exp(-vs.ku * (t - ta)) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * (wp / sum) * pt);
+}
+
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                            float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    float2 ut = sp.next(), ub = sp.next();
+    uint kk = upper_bound(S.emit_cdf, U.misc.z, ut.x);
+    KqTri c = kouchu_tri<Inst>(S, kk, ub);
+    float tl, dp, ea, ez;
+    kuuki_eq(c.y, ro, rd, ta, tb, tl, dp, ea, ez);
+    float t = clamp(tl + dp * tan(ea + ut.y * ez), ta, tb);
+    float pt = dp / (ez * (dp * dp + sqr(t - tl)));
+    float3 p = ro + rd * t;
+    float3 dl = c.y - p;
+    float dist = length(dl);
+    if (!(dist > 0.0f)) return 0.0f;
+    float3 wi = dl / dist;
+    uint eo = obj_of(S, c.inst, c.tri);
+    float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, dist * 0.9999f, vs, S.objects[eo].mask.zw, uint2(c.inst, c.tri));
+    if (max3(vis) <= 0.0f) return 0.0f;
+    TriSample ts;
+    ts.wi = wi;
+    ts.dist = dist;
+    ts.pdf = 1.0f;
+    ts.area = c.area;
+    ts.inst = c.inst;
+    ts.tri = c.tri;
+    ts.b = c.b;
+    ts.uvl = c.uvl;
+    PathInfo pi = pi_fog(4u | 32u, 1u, 0u, 0u, 0u, 0u);
+    float3 le = emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl);
+    float pa = emit_pdf_of(S, S.insts[c.inst], c.tri);
+    if (!(pa > 0.0f)) return 0.0f;
+    float g = abs(dot(c.n, wi)) / (dist * dist);
+    return kuuki_phase(U, sr, sa, dot(wi, rd)) * le * vis * g * exp(-vs.ku * (t - ta)) / (pa * pt);
 }
 
 // 霧・ボリュームの中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数（異方性 g）を掛けたもの。
@@ -8550,6 +8708,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     RayOrg po = org_from(hy, by.ng), pi_ = org_from(hy, -by.ng);
     VolStack vs;
     vs.n = 0u;
+    vs.ku = 0.0f;
     vs.thit = U.misc.x;
     float3 ly = 0.0f;
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
@@ -8809,6 +8968,11 @@ inline void render_impl(
             L_pt = 0.0f;
             vs.n = 0u;
             vs.thit = U.misc.x;
+            vs.ku = 0.0f;
+            if (FC_KUUKI && U.kuuki.x > 0.0f) {
+                float3 sr, sa;
+                vs.ku = kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+            }
             if (FC_VOL && U.vol.y != 0u && !blocked) {
                 // カメラが入っているボリューム: Cycles と同じく、カメラの位置から +Z 向きに光線を飛ばし、
                 // 表から入っていないのに裏から当たったボリュームのオブジェクトの中にいるとみなす
@@ -8962,6 +9126,7 @@ inline void render_impl(
                 // 炎までの霧・ボリュームで減る分
                 float tf = clamp(dot(Lt.pos.xyz - ro, rd), 0.0f, best);
                 if (FC_FOG && U.fog.x > 0.0f) c *= fog_tr(U, ro, rd, tf);
+                if (FC_KUUKI) c *= kuuki_tr(U, vs.ku, ro, rd, tf);
                 if (FC_VOL && (U.vol_wa.w > 0.0f || vs.n > 0u)) c *= vol_tr(S, U, vs, ro, rd, tf, 0.5f);
                 if (FC_KEMURI) c *= exp(-smoke_tau(S, ro, rd, seg0, tf));
                 c = clamp_wl(c, limit_hit, wl_on, wl);
@@ -9143,6 +9308,25 @@ inline void render_impl(
             }
         }
 
+        // 空気（段階 77）: カメラの光線の区間で、灯の光が空気に散らされて視線に入る分を足す（光柱より先に。光柱の板で返して
+        // 道を続けると、この区間の残りは数えないため）。空気で弱まる分は、光柱の後でこの区間の分を掛ける
+        float2 kua = float2(0.0f);
+        if (FC_KUUKI && max3(vs.ku) > 0.0f && !blocked) {
+            kua = kuuki_span(U, ro, rd, seg0, best);
+            if (kua.y > kua.x && bounce == 0u && !term_after && direct_w > 0.0f) {
+                bool kl = U.dims.w > 0u, ke = FC_EMIT && U.misc.z > 0u;
+                if (kl || ke) {
+                    float3 sr, sa;
+                    kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                    bool use_e = ke && (!kl || sp.next().x < 0.5f);
+                    float sel = (kl && ke) ? 0.5f : 1.0f;
+                    float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl)
+                                      : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl);
+                    L += clamp_wl(thr * ka / sel, limit, wl_on, wl);
+                }
+            }
+        }
+
         // 光柱（段階 74）: カメラの光線が氷の板の層を抜ける区間で、(1) 光源から板で返って来る光を足し、(2) 確率 q で板で返して、
         // その向きの先（照らされた雪・灯の頭・空）から来る光を道を続けて数える（続けないときは 1 / (1 − q) を掛けて偏らないようにする）。
         // 続けた道では、その先の光源・発光面・空を重み 1 で数える（この点で光源の光は (1) で、エリアライトも含めて数えたので、
@@ -9183,6 +9367,7 @@ inline void render_impl(
                     if (c < 0.0f) { h = -h; c = -c; }
                     float3 wi = 2.0f * c * h - uc;
                     thr *= U.kouchu.x * kouchu_mura(ro + rd * tk, U.kouchu2) * kouchu_R(c) * c / (q * ptk);
+                    if (FC_KUUKI) thr *= kuuki_tr(U, vs.ku, ro, rd, tk);
                     if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
                     path_len += tk;
                     bounce++;
@@ -9201,6 +9386,8 @@ inline void render_impl(
                 thr /= 1.0f - q;
             }
         }
+
+        if (FC_KUUKI && kua.y > kua.x) thr *= exp(-vs.ku * (kua.y - kua.x));
 
         if (best < t_surf) {
             float w = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pdf_best) : 1.0f) * direct_w * (ph_drop ? 0.0f : 1.0f);
@@ -10197,6 +10384,7 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
     N /= ln;
     VolStack vs;
     vs.n = 0u;
+    vs.ku = 0.0f;
     vs.thit = U.misc.x;
     const uint K = 32u;
     float sum = 0.0f;

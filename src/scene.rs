@@ -1314,6 +1314,28 @@ pub struct World {
     pub rain: Option<crate::ame::Rain>,
     /// 光柱（段階 74。アドオンの設定）: 水平に浮かぶ板の形の氷の結晶の層
     pub kouchu: Option<Kouchu>,
+    /// 空気の澄み具合（段階 77。アドオンの設定）
+    pub kuuki: Option<Kuuki>,
+}
+
+/// 空気の澄み具合（段階 77）: 気温・湿度・乾いた空気の見通しから、空気の分子と細かい粒が光を散らす量を決める（metal.rs の kuuki_uniforms）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kuuki {
+    /// 気温（℃）
+    pub temp: f32,
+    /// 相対湿度（0〜1）
+    pub humidity: f32,
+    /// 湿度 40% 以下の乾いた空気での見通し（m。粒の量を決める）
+    pub vis_dry: f32,
+    /// 空気の層の上の高さ（ワールドの z、m）と、カメラからの半径（m）
+    pub top: f32,
+    pub radius: f32,
+}
+
+impl Default for Kuuki {
+    fn default() -> Self {
+        Kuuki { temp: 10.0, humidity: 0.6, vis_dry: 50_000.0, top: 1000.0, radius: 20_000.0 }
+    }
 }
 
 /// 光柱（段階 74）: 地面の近くに水平にそろって浮かぶ、板の形の氷の結晶（ダイヤモンドダスト）の層。
@@ -2254,7 +2276,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None },
     };
 
     let shared: Vec<Geometry> = shared.into_iter().map(Option::unwrap_or_default).collect();
@@ -2323,7 +2345,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -4800,6 +4822,29 @@ fn read_kouchu(w: &View) -> Option<Kouchu> {
     (on && (k.density > 0.0 || k.kira > 0.0) && k.top > k.bottom).then_some(k)
 }
 
+/// 空気の澄み具合（段階 77）: ワールドのアドオンの設定 use_kuuki と kuuki_*
+fn read_kuuki(w: &View) -> Option<Kuuki> {
+    let g = idprop_group(w, "blendrt")?;
+    let mut k = Kuuki::default();
+    let mut on = false;
+    for p in idprop_children(&g) {
+        let Some(v) = idprop_number(&p) else { continue };
+        let f = v as f32;
+        match p.string("name").as_deref() {
+            Some("use_kuuki") => on = v != 0.0,
+            Some("kuuki_temp") => k.temp = f.clamp(-60.0, 50.0),
+            // 設定は %
+            Some("kuuki_humidity") => k.humidity = (f * 0.01).clamp(0.0, 1.0),
+            // 設定は km
+            Some("kuuki_vis") => k.vis_dry = (f * 1000.0).clamp(100.0, 300_000.0),
+            Some("kuuki_top") => k.top = f,
+            Some("kuuki_radius") => k.radius = (f * 1000.0).max(10.0),
+            _ => {}
+        }
+    }
+    on.then_some(k)
+}
+
 fn read_rain(w: &View, time: f32) -> Option<crate::ame::Rain> {
     let g = idprop_group(w, "blendrt")?;
     let mut r = crate::ame::Rain { time, ..Default::default() };
@@ -5520,6 +5565,7 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     let mut world = World {
         rain: read_rain(w, ld.frame / ld.fps),
         kouchu: read_kouchu(w),
+        kuuki: read_kuuki(w),
         color: [w.f32_or("horr", 0.05), w.f32_or("horg", 0.05), w.f32_or("horb", 0.05)],
         strength: 1.0,
         env_tex: -1,

@@ -3,11 +3,13 @@
 #   東西の道（雪の壁にはさまれた圧雪の道。轍が 2 本ずつ）が、南北に走る電化された複線の線路を踏切で渡り、
 #   用水路を越えて国道（南北。ナトリウム灯が並ぶ）に突き当たる。その向こうが町（三角屋根と平らな屋根の家、寺の大屋根、店）
 #   座標: x が東、y が北、z が上（m）。踏切の中心が原点。道の面の高さが 0
-# 使い方: Blender --background --factory-startup --python scenes/make_fumikiri_scene.py [-- 出力.blend [keiho] [rgb] [noyuki] [nokouchu]]
+# 使い方: Blender --background --factory-startup --python scenes/make_fumikiri_scene.py [-- 出力.blend [keiho] [rgb] [noyuki] [nokouchu] [nokuuki] [summer]]
 #   keiho: 警報機の赤い灯をともす（列車が近づいたところ。片方だけ光った瞬間）
 #   rgb: スペクトルでなく RGB で描く
 #   noyuki: 屋根や柱に雪を積もらせない（作るのが速い。形を見る用）
 #   nokouchu: 光柱（段階 74。地面の近くに浮かぶ板の形の氷の結晶）と、細氷のきらめき（段階 76）を置かない
+#   nokuuki: 空気（段階 77）を置かない
+#   summer: 空気を夏の湿った夜のものにし、光柱ときらめきを消す（空気の比べ用。雪は残る）
 # 既定の出力は out/fumikiri.blend（大きいので git に入れない）
 import bpy, math, os, sys, random, importlib.util
 from mathutils import Vector, Matrix, noise
@@ -18,7 +20,9 @@ keiho = "keiho" in args
 use_yuki = "noyuki" not in args
 use_rgb = "rgb" in args
 use_kouchu = "nokouchu" not in args
-args = [a for a in args if a not in ("keiho", "rgb", "noyuki", "nokouchu")]
+use_kuuki = "nokuuki" not in args
+summer = "summer" in args
+args = [a for a in args if a not in ("keiho", "rgb", "noyuki", "nokouchu", "nokuuki", "summer")]
 out_path = args[0] if args else os.path.join(here, "../out/fumikiri.blend")
 
 spec = importlib.util.spec_from_file_location("yuki", os.path.join(here, "../addon/blendrt/yuki.py"))
@@ -1066,6 +1070,12 @@ if use_kouchu:
             kouchu_cover=0.15, kouchu_patch=80.0,
             # 細氷のきらめき（段階 76）: カメラから 30 m までの、向きのばらばらな結晶（径 0.3 mm、6 /km）が、灯の光を返して光る点
             kouchu_kira=6.0, kouchu_kira_size=0.3, kouchu_kira_range=30.0)
+# 空気（段階 77）: 放射冷却の夜の、冷えて澄んだ空気（−12 ℃、湿度 85%、乾いた空気の見通し 100 km。冷えた空気は地面の近くの
+# 300 m ほどにたまる）。見通しは 50 km ほどで、灯のまわりはにじまない。summer で夏の湿った夜の空気にする（光柱・きらめきもなし）
+if summer:
+    blendrt(w, use_kouchu=False, use_kuuki=True, kuuki_temp=25.0, kuuki_humidity=90.0, kuuki_vis=25.0, kuuki_top=1000.0, kuuki_radius=20.0)
+elif use_kuuki:
+    blendrt(w, use_kuuki=True, kuuki_temp=-12.0, kuuki_humidity=85.0, kuuki_vis=100.0, kuuki_top=300.0, kuuki_radius=20.0)
 
 # ---------------------------------------------------------------------------
 # カメラ: 道の南の路肩に立って（目の高さ 1.6 m）、踏切越しに東の町を見る

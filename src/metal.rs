@@ -121,6 +121,10 @@ struct Uniforms {
     kouchu4: [f32; 4],
     /// 灯を選ぶ 256 の表（4 つずつ）。下位 16 ビット 光源の番号, 上位 16 ビット その灯の欄の数（0 = 表を使わず一様に選ぶ）
     kira_tab: [[u32; 4]; 64],
+    /// 空気（段階 77）: x 分子の散乱係数（550 nm、1/m。0 = なし）, y 粒の散乱係数, z 粒の吸収係数, w 層の上の高さ（m）
+    kuuki: [f32; 4],
+    /// x 粒の位相関数の g, y 粒のオングストローム指数, z カメラからの半径（m）
+    kuuki2: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -454,7 +458,8 @@ const FC_YUKI: u64 = 1 << 36; // 雪（段階 53）
 const FC_HA: u64 = 1 << 37; // 葉（段階 54）
 const FC_KEMURI: u64 = 1 << 38; // 煙（段階 66）
 const FC_KOUCHU: u64 = 1 << 39; // 光柱（段階 74）
-const FC_COUNT: usize = 40;
+const FC_KUUKI: u64 = 1 << 40; // 空気の澄み具合（段階 77）
+const FC_COUNT: usize = 41;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -991,6 +996,22 @@ fn kira_table(u: &mut Uniforms, lights: &[[f32; 5]]) {
     u.kouchu3[3] = (0.5 / lam.max(1e-6)).cbrt().clamp(0.03, 2.0);
 }
 
+/// 空気の澄み具合（段階 77）: 気温・湿度・乾いた空気の見通しから、550 nm での係数を決める（波長による変わり方はシェーダーの kuuki_sig）。
+/// - 分子（レイリー散乱）: 海面・15 ℃ で 520 nm に 13.2×10⁻⁶ /m（見通し 296 km）。波長の −4.08 乗。密度は気温（K）に反比例
+/// - 粒（エアロゾル）: 湿度 40% 以下の乾いた空気の見通し V から、消散係数 3.912 / V（コシュミーダーの式。目のコントラストの閾 2%）の
+///   分子でない分が粒。その 9 割が散乱、1 割が吸収（すす）とする。湿度が上がると、水を吸って粒がふくらみ、散乱が
+///   f(RH) = ((1 − RH) / 0.6)^(−0.6) 倍になる（湿度による散乱の増え方のべき乗の式。γ = 0.6 は中くらいに水を吸う粒。湿度は 97% で止める）。
+///   吸収はふくらんでも変わらないとする（散乱の割合が湿度で上がる）。ふくらんだ粒ほど前へ散らすので、位相関数の g を 0.6 から少し上げる。
+///   オングストローム指数は 1.3 で一定
+fn kuuki_uniforms(k: crate::scene::Kuuki) -> ([f32; 4], [f32; 4]) {
+    let br = 13.2e-6 * (520.0f32 / 550.0).powf(4.08) * (288.15 / (k.temp + 273.15)).clamp(0.5, 2.0);
+    let dry = (3.912 / k.vis_dry - br).max(0.0);
+    let rh = k.humidity.clamp(0.0, 0.97);
+    let f = if rh > 0.4 { ((1.0 - rh) / 0.6).powf(-0.6) } else { 1.0 };
+    let g = 0.6 + 0.1 * (1.0 - 1.0 / f);
+    ([br, 0.9 * dry * f, 0.1 * dry, k.top], [g, 1.3, k.radius, 0.0])
+}
+
 /// 星のぼかし（段階 37）: 画素の半分の σ のガウス（目の点像 0.5 分角より細くはしない）
 fn star_sigma(u: &mut Uniforms) {
     u.night[3][3] = (0.5 * pixel_angle(u)).clamp(1.5e-4, crate::night::STAR_SIGMA_MAX);
@@ -1269,6 +1290,9 @@ impl Renderer {
         }
         if u.kouchu[0] > 0.0 || u.kouchu3[0] > 0.0 {
             f |= FC_KOUCHU;
+        }
+        if u.kuuki[0] > 0.0 {
+            f |= FC_KUUKI;
         }
         f
     }
@@ -1738,6 +1762,8 @@ impl Renderer {
             })
             .collect();
         kira_table(&mut u, &self.kira_lights);
+        // 空気の澄み具合（段階 77）
+        (u.kuuki, u.kuuki2) = sc.world.kuuki.map(kuuki_uniforms).unwrap_or(([0.0; 4], [0.0; 4]));
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
