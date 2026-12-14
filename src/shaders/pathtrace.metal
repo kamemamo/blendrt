@@ -162,7 +162,7 @@ struct GMaterial {
                         // 螺鈿（段階 45、is_raden のとき）: ita = 1 周期の厚さ（nm）, 場所のちがい, うねり（傾き）, うねりの大きさ（m）
                         // ita2 = GGX の α, ばらつき（表の番号 0〜1）, 0 全面 1 割貝 2 微塵貝, 地の白さ | ita3 = 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ
     float4 yuki;        // 雪（段階 53、tex1.w の bit 6 のとき）: x 厚さ X（輸送の光学的厚さ × 3/4）, y 吸収の長さ ξd（m）, z 煤の吸収（1/m。550 nm）, w きらめきの面の面積（m²。0 = なし）
-    float4 yuki2;       // x 積もる傾きの限りの余弦（-2 = 向きによらず全体が雪）, y 積もり方のむら, z むらの大きさ（m）, w 雪の面のざらつき（傾き）
+    float4 yuki2;       // x 積もる傾きの限りの余弦（-2 = 向きによらず全体が雪、-3 = そのうえ煤の量をベースカラーの明るさで変える）, y 積もり方のむら, z むらの大きさ（m）, w 雪の面のざらつき（傾き）
 };
 
 struct GTexture {
@@ -4105,6 +4105,9 @@ inline void yuki_surface(thread Surf& sf, thread Hit& h, float2 p, float4 g1, fl
             X = YUKI_XMIN;
         }
     }
+    // 煤の量を場所ごとに（段階 72）: ベースカラーの明るさ 0.95 で設定どおり、暗いほど多い（明るさに反比例）
+    float soot = g1.z;
+    if (g2.x < -2.5f) soot *= 0.95f / max(dot(saturate(sf.base), float3(0.2126f, 0.7152f, 0.0722f)), 0.005f);
     float3 g = saturate(sf.base) * (1.0f - sf.metallic) * (1.0f - sf.trans);
     if (g2.x > -1.5f) h.ns = normalize(mix(h.ns, h.nsm, saturate(X * 0.1f)));      // 厚い雪は、下の細かい凹凸を埋める
     if (g2.w > 0.0f) {
@@ -4115,13 +4118,22 @@ inline void yuki_surface(thread Surf& sf, thread Hit& h, float2 p, float4 g1, fl
         h.ns = normalize(h.ns + 1.6f * g2.w * d);
     }
     sf.base = g;
-    sf.metallic = 0.0f; sf.trans = 0.0f; sf.coat_w = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f;
+    // 氷の膜（段階 72）: 車輪に磨かれた圧雪は、ところどころ薄い氷になって灯を映す（つるつる路面）。マテリアルのコートを
+    // その氷の膜とし、コートの重みを凍った所の割合にする（大きさ 0.5 m ほどのまだら。縁は少しぼかす）。氷の膜の下は雪のまま
+    float cw = saturate(sf.coat_w);
+    sf.coat_w = 0.0f;
+    if (cw > 0.0f) {
+        float u = 1.0f / (1.0f + exp(-1.702f * haku_noise(p + 11.7f, 2.0f)));
+        sf.coat_w = cw >= 1.0f ? 1.0f : saturate((cw - u) / 0.06f + 0.5f);
+        sf.coat_tint = 1.0f;
+    }
+    sf.metallic = 0.0f; sf.trans = 0.0f; sf.sss_w = 0.0f; sf.spec_level = 0.0f; sf.diff_r = 0.0f;
     sf.sheen = 0.0f; sf.aniso = 0.0f;
     if (is_ha(sf.flags)) sf.flags &= ~SF_HA;
     sf.flags = (sf.flags & (SF_NO_BUMP_CORR | (7u << SF_SHAPE_SHIFT))) | SF_ORI;
     sf.film_t = X;
     sf.film_ior = g1.y;
-    sf.aniso_rot = g1.z;
+    sf.aniso_rot = soot;
     sf.T = 0.0f;
     sf.sheen_r = 0.0f;
     if (g1.w > 0.0f && primary && foot > 0.0f) {
@@ -8043,7 +8055,7 @@ inline void render_impl(
     bool blocked;   // 猫目ボケで絞りの欠けた所を通った（このサンプルは光が届かない）
     float tmin;
     float3 L;
-    float3 L_pt;        // カメラから直に見える蛍の光（段階 56。デノイズで消さないように、別に数える）
+    float3 L_pt;        // カメラから直に見える蛍の光（段階 56）と雪のきらめき（段階 72）。デノイズで消さないように、別に数える
     VolStack vs;            // いま中にいるボリューム
     float3 thr;
     float3 aov_albedo, aov_normal;
@@ -8108,7 +8120,7 @@ inline void render_impl(
                 if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
                 if (!all(isfinite(L))) L = 0.0f;
                 float pt = 0.0f;
-                if (FC_PLANCK && any(L_pt != 0.0f)) {
+                if (any(L_pt != 0.0f)) {
                     if (wl_on) L_pt = wl.dn * L_pt;
                     pt = dot(L_pt, float3(0.2126f, 0.7152f, 0.0722f));
                     if (!isfinite(pt) || all(L == 0.0f)) pt = 0.0f;
@@ -8881,7 +8893,11 @@ inline void render_impl(
                     ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
-                    if (is_yuki(sf.flags) && sss_pass == 0u && (Lt.pos.w == 1.0f ? Lt.spot.w < 1e-4f : Lt.pos.w != 3.0f && Lt.pos.w < 4.0f && Lt.dir.w < 0.014f * ls.dist)) f += yuki_glint(bc, sf, wo, ls.wi);
+                    float fg = 0.0f;
+                    if (is_yuki(sf.flags) && sss_pass == 0u && (Lt.pos.w == 1.0f ? Lt.spot.w < 1e-4f : Lt.pos.w != 3.0f && Lt.pos.w < 4.0f && Lt.dir.w < 0.014f * ls.dist)) {
+                        fg = yuki_glint(bc, sf, wo, ls.wi);
+                        f += fg;
+                    }
                     pb = gd_mix(gd_cdf, gslot, gg, ls.wi, pb);
                     if (max3(f) <= 0.0f) continue;
                     RayOrg o = shadow_org<Inst>(S, h, bc, term.x, ls.wi, p_out, p_in);
@@ -8899,6 +8915,8 @@ inline void render_impl(
                     float3 cc = clamp_wl(thr * c * ((Lt.pos.w == 1.0f || (FC_FLAME && Lt.pos.w >= 4.0f)) && sss_pass == 0u ? tl_wa : 1.0f), limit, wl_on, wl) / gq;
                     if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, gs, thr, cc, gq);
                     L += cc;
+                    // カメラから直に見える雪のきらめき（段階 72）: 画素より小さい光の点なので、デノイズで消さないように別に数える
+                    if (fg > 0.0f && bounce == 0u) L_pt += cc * (fg / max3(f));
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, cc));
                 }
                 // --- 環境光 ---
@@ -8912,7 +8930,11 @@ inline void render_impl(
                     if (pe > 0.0f && !ph_drop) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, wi, pb);
-                        if (FC_SKY && is_yuki(sf.flags) && sss_pass == 0u && U.bg_sun.w > 0.0f && env_sun_pdf(U, wi) > 0.0f) f += yuki_glint(bc, sf, wo, wi);
+                        float fg = 0.0f;
+                        if (FC_SKY && is_yuki(sf.flags) && sss_pass == 0u && U.bg_sun.w > 0.0f && env_sun_pdf(U, wi) > 0.0f) {
+                            fg = yuki_glint(bc, sf, wo, wi);
+                            f += fg;
+                        }
                         pb = gd_mix(gd_cdf, gslot, gg, wi, pb);
                         if (max3(f) > 0.0f) {
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
@@ -8922,6 +8944,7 @@ inline void render_impl(
                                 float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
                                 if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 0u, thr, ce, gq);
                                 L += ce;
+                                if (fg > 0.0f && bounce == 0u) L_pt += ce * (fg / max3(f));
                                 if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));
                             }
                         }

@@ -142,6 +142,7 @@ pub fn with_night_eye(
     albedo: &[[f32; 4]],
     normal: &[[f32; 4]],
     rod: &[f32],
+    keep: &[f32],
     eye: Option<NightEye>,
     between: impl FnOnce(&mut [[f32; 4]]),
 ) -> anyhow::Result<()> {
@@ -149,8 +150,13 @@ pub fn with_night_eye(
         between(color);
         return Ok(());
     };
-    let mut r: Vec<[f32; 4]> = rod.iter().map(|&v| [v, v, v, 1.0]).collect();
+    // keep: 画素の明るさのうち、デノイズで消さない光の点（蛍、雪のきらめき）の割合。桿体の明るさも同じ割合を分けておく
+    let f = |i: usize| keep.get(i).copied().unwrap_or(0.0);
+    let mut r: Vec<[f32; 4]> = rod.iter().enumerate().map(|(i, &v)| [v * (1.0 - f(i)); 4]).collect();
     crate::denoise::run(denoise, w, h, &mut r, albedo, normal)?;
+    for (i, (r, &v)) in r.iter_mut().zip(rod).enumerate() {
+        r[1] += v * f(i);
+    }
     let sum = |c: &[f32; 4]| c[0] * ROD_RGB[0] + c[1] * ROD_RGB[1] + c[2] * ROD_RGB[2];
     let before: Vec<f32> = color.iter().map(sum).collect();
     between(color);

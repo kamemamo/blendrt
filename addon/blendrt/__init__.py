@@ -1059,6 +1059,9 @@ class BlendrtMaterialSettings(bpy.types.PropertyGroup):
         default=0.2, min=0.02, max=5.0, soft_max=2.0, precision=2, step=5)
     yuki_soot: FloatProperty(
         name="煤 (ng/g)", description="雪 1 g に混ざった煤の量。極地で 1〜20、街の近くで数百〜数千。増えると灰色になる", default=0.0, min=0.0, soft_max=5000.0, precision=0, step=10000)
+    yuki_soot_map: BoolProperty(
+        name="煤をベースカラーで変える", description="全体が雪のとき、ベースカラーの明るさで煤の量を場所ごとに変える。明るさ 0.95 で上の量、"
+        "暗いほど多い（明るさに反比例）。頂点の色やテクスチャで、汚れをなめらかに付けられる", default=False)
     yuki_rough: FloatProperty(name="面のざらつき", description="雪の面の、数 mm〜数 cm の起伏の傾き", subtype="ANGLE", default=math.radians(6.0), min=0.0, max=math.radians(45.0))
     yuki_glint: FloatProperty(
         name="きらめく面 (mm)", description="日や月を鏡のように返す、結晶の平らな面の大きさ。大きいほど、まばらに強く光る。0 で光らない（カメラから直接見える雪だけ）",
@@ -2451,6 +2454,7 @@ class MATERIAL_PT_blendrt_yuki(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "yuki_density")
         col.prop(b, "yuki_grain")
         col.prop(b, "yuki_soot")
+        col.prop(b, "yuki_soot_map")
         col = layout.column(align=True)
         col.prop(b, "yuki_rough")
         col.prop(b, "yuki_glint")

@@ -364,13 +364,13 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     let w = sc.settings.width as usize;
     let h = sc.settings.height as usize;
     let mut color = out.color;
-    let used = denoise::run_keep(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
+    let (used, keep_f) = denoise::run_keep(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
     if let Some(u) = used {
         println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
     }
     let eye = r.night_eye();
     let t3 = Instant::now();
-    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.rod, eye, |color| {
+    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.rod, &keep_f, eye, |color| {
         if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
             let t = Instant::now();
             match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {

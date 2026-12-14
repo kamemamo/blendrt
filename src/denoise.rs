@@ -38,6 +38,7 @@ pub fn run(
 /// デノイズ（段階 56）。keep は、カメラから直に見える蛍の光の輝度（色と同じ単位。空なら run と同じ）。
 /// 画素より小さい光の点は、デノイズでノイズとみなされ、まわりにならされて消える（蛍の画素の明るさが 1/10 ほどになった）。
 /// そこで画素の色のうち蛍の光の割合（輝度の比）を分けておき、残りだけをデノイズしてから足し戻す
+/// 返すのは、デノイズと、画素ごとに分けた割合（夜の目の桿体の明るさにも使う。分けなければ空）
 pub fn run_keep(
     mode: &str,
     w: usize,
@@ -46,9 +47,9 @@ pub fn run_keep(
     albedo: &[[f32; 4]],
     normal: &[[f32; 4]],
     keep: &[f32],
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Vec<f32>)> {
     if keep.len() != color.len() || matches!(mode, "off" | "none") {
-        return run(mode, w, h, color, albedo, normal);
+        return Ok((run(mode, w, h, color, albedo, normal)?, Vec::new()));
     }
     let f: Vec<f32> = color
         .iter()
@@ -70,7 +71,7 @@ pub fn run_keep(
             c[k] += p[k];
         }
     }
-    Ok(r)
+    Ok((r, f))
 }
 
 // ----------------------------------------------------------------------------

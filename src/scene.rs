@@ -441,11 +441,14 @@ pub struct Yuki {
     pub rough: f32,
     /// きらめく結晶の面の差し渡し（m。0 = きらめきなし）
     pub glint: f32,
+    /// 全体が雪のとき、ベースカラーの明るさで煤の量を場所ごとに変える（段階 72）。明るさ 0.95 で設定どおり、
+    /// 暗いほど多く（明るさに反比例）。頂点の色やテクスチャで、汚れをなめらかに変えられる
+    pub soot_map: bool,
 }
 
 impl Default for Yuki {
     fn default() -> Self {
-        Yuki { all: true, depth: 0.1, density: 150.0, grain: 2e-4, soot: 0.0, slope: 50f32.to_radians(), mura: 0.3, mura_size: 0.2, rough: 6f32.to_radians(), glint: 8e-4 }
+        Yuki { all: true, depth: 0.1, density: 150.0, grain: 2e-4, soot: 0.0, slope: 50f32.to_radians(), mura: 0.3, mura_size: 0.2, rough: 6f32.to_radians(), glint: 8e-4, soot_map: false }
     }
 }
 
@@ -461,7 +464,8 @@ impl Yuki {
         let l = 16.0 * Self::B / (9.0 * 0.5 * (1.0 - Self::GG)) * self.grain;
         // 煤: 質量吸収係数 7.5 m²/g（550 nm。Bond & Bergstrom 2006）。氷の吸収だけが粒の形で B 倍になるので、その分を割っておく
         let soot = 7500.0 * self.soot * 1e-9 * 917.0 / Self::B;
-        let cos = if self.all { -2.0 } else { self.slope.cos() };
+        // 全体が雪なら -2（煤をベースカラーで変えるなら -3）
+        let cos = if self.all { if self.soot_map { -3.0 } else { -2.0 } } else { self.slope.cos() };
         [[x, l, soot, 0.25 * std::f32::consts::PI * self.glint * self.glint], [cos, self.mura, self.mura_size, self.rough.tan()]]
     }
 }
@@ -4672,6 +4676,7 @@ fn read_yuki(ma: &View) -> Option<Yuki> {
             Some("yuki_mura_size") => w.mura_size = f,
             Some("yuki_rough") => w.rough = f,
             Some("yuki_glint") => w.glint = f * 1e-3,
+            Some("yuki_soot_map") => w.soot_map = v != 0.0,
             _ => {}
         }
     }
