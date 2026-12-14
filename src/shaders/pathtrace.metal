@@ -119,7 +119,7 @@ struct Uniforms {
     float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ, w 光源を調べる確率の強さ（段階 52）
     uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
     float4 kouchu;       // 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
-    float4 kouchu2;      // x 板で返して道を続ける確率, y 数える距離の上限（m）
+    float4 kouchu2;      // x 板で返して道を続ける確率, y 数える距離の上限（m）, z 結晶のある所の割合（1 = 一様）, w むらの横の大きさ（m）
 };
 
 struct GMaterial {
@@ -7139,6 +7139,26 @@ inline float kouchu_f(float3 uc, float3 ul, float4 k) {
     return k.x * kouchu_R(abs(dot(uc, h))) * kouchu_D(h.z, k.y) * 0.25f;
 }
 // 光線 ro + t·rd の、層の中の区間（t0〜t1 と、距離の上限で切る）
+// 結晶の濃さのむら（段階 75）: 点 p の濃さの倍率（平均 1）。横 S・縦 S / 3 の格子の角ごとに、割合 c で「結晶がある」を
+// ハッシュで決め、なめらかに補間して c で割る（補間の重みの和は 1 なので、倍率の平均はちょうど 1）。格子が見えないように、
+// 位置をパーリンノイズで格子の半分ほどずらす
+inline float kouchu_mura(float3 p, float4 k2) {
+    float c = k2.z;
+    if (c >= 0.999f) return 1.0f;
+    float S = k2.w;
+    float3 q = p / float3(S, S, S / 3.0f);
+    q += 0.5f * float3(perlin_3d(q.x * 0.7f + 11.3f, q.y * 0.7f, q.z * 0.7f), perlin_3d(q.x * 0.7f, q.y * 0.7f + 23.1f, q.z * 0.7f),
+                       perlin_3d(q.x * 0.7f, q.y * 0.7f, q.z * 0.7f + 37.7f));
+    int X, Y, Z;
+    float fx = nd_floorfrac(q.x, X), fy = nd_floorfrac(q.y, Y), fz = nd_floorfrac(q.z, Z);
+    float u = nd_fade(fx), v = nd_fade(fy), w = nd_fade(fz);
+    float a[8];
+    for (int i = 0; i < 8; i++) {
+        uint h = hash_uint3(hu(X + (i & 1)), hu(Y + ((i >> 1) & 1)), hu(Z + ((i >> 2) & 1)) ^ 0x6b6f7563u);
+        a[i] = float(h) * (1.0f / 4294967296.0f) < c ? 1.0f : 0.0f;
+    }
+    return tri_mix(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], u, v, w) / c;
+}
 inline float2 kouchu_span(constant Uniforms& U, float3 ro, float3 rd, float t0, float t1) {
     t1 = min(t1, U.kouchu2.y);
     float a, b;
@@ -7385,7 +7405,7 @@ __attribute__((noinline)) float3 kouchu_emit(constant Scene& S, constant Uniform
     float dist = length(dl);
     if (!(dist > 0.0f)) return 0.0f;
     float3 wi = dl / dist;
-    float f = kouchu_f(-rd, wi, k);
+    float f = kouchu_f(-rd, wi, k) * kouchu_mura(p, U.kouchu2);
     if (!(f > 0.0f)) return 0.0f;
     uint eo = obj_of(S, c.inst, c.tri);
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, dist * 0.9999f, vs, S.objects[eo].mask.zw, uint2(c.inst, c.tri));
@@ -7446,7 +7466,7 @@ __attribute__((noinline)) float3 kouchu_direct(constant Scene& S, constant Unifo
     float3 p = ro + rd * t;
     LightSample ls;
     if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
-    float f = kouchu_f(-rd, ls.wi, k);
+    float f = kouchu_f(-rd, ls.wi, k) * kouchu_mura(p, U.kouchu2);
     if (!(f > 0.0f)) return 0.0f;
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
@@ -9024,7 +9044,7 @@ inline void render_impl(
                     float c = dot(uc, h);
                     if (c < 0.0f) { h = -h; c = -c; }
                     float3 wi = 2.0f * c * h - uc;
-                    thr *= U.kouchu.x * kouchu_R(c) * c / (q * ptk);
+                    thr *= U.kouchu.x * kouchu_mura(ro + rd * tk, U.kouchu2) * kouchu_R(c) * c / (q * ptk);
                     if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
                     path_len += tk;
                     bounce++;

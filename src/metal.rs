@@ -1645,7 +1645,7 @@ impl Renderer {
         // 光柱（段階 74）
         if let Some(k) = sc.world.kouchu {
             u.kouchu = [k.density, k.tilt, k.bottom, k.top];
-            u.kouchu2 = [KOUCHU_SCATTER, k.range, 0.0, 0.0];
+            u.kouchu2 = [KOUCHU_SCATTER, k.range, k.cover, k.patch];
         }
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];

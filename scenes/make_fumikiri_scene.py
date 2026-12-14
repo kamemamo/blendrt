@@ -1059,9 +1059,11 @@ nt.nodes["Background"].inputs["Strength"].default_value = 1.0
 blendrt(w, use_moon=True, moon_auto=True, year=2027, month=1, day=22, hour=22.0, utc_offset=9.0, latitude=43.2, longitude=141.8)
 blendrt(sc, use_night_eye=True, night_eye=0.5)
 # 光柱（段階 74）: 放射冷却で冷え込んだ風の弱い夜に、地面の近く（高さ 100 m まで）に板の形の氷の結晶が水平にそろって浮かぶ。
-# 灯と、灯に照らされた雪の上に、光の柱が立つ
+# 灯と、灯に照らされた雪の上に、光の柱が立つ。結晶はまだらに浮かぶ（段階 75。15% の所に、横 80 m ほどのかたまりで）ので、
+# 柱の立つ灯は限られ、柱はところどころでとぎれる。量は平均で 6 /km（かたまりの中で 40 /km）
 if use_kouchu:
-    blendrt(w, use_kouchu=True, kouchu_density=10.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0)
+    blendrt(w, use_kouchu=True, kouchu_density=6.0, kouchu_tilt=0.5, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0,
+            kouchu_cover=0.15, kouchu_patch=80.0)
 
 # ---------------------------------------------------------------------------
 # カメラ: 道の南の路肩に立って（目の高さ 1.6 m）、踏切越しに東の町を見る

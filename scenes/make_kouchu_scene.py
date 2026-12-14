@@ -1,7 +1,7 @@
 """光柱（段階 74）の検証用シーン。
 
 使い方:
-  Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|yuki]
+  Blender --background --factory-startup --python scenes/make_kouchu_scene.py -- out.blend [check|check_emit|yuki] [cover=割合 patch=大きさ]
 
 check: 地面のない暗い所で、200 m 先の高さ 5 m の点光源（放射強度 1000 W/sr）を、高さ 2 m から少し見上げる。
        板の層は 0〜100 m。描いた画素を、tools/kouchu_check.py の数値積分と比べる（RGB で描く）。
@@ -17,6 +17,8 @@ import bpy
 argv = sys.argv[sys.argv.index("--") + 1:]
 out = argv[0]
 mode = argv[1] if len(argv) > 1 else "check"
+# cover=0.3 patch=5 のように書くと、結晶のむら（段階 75）を付ける
+opts = dict(a.split("=", 1) for a in argv[2:] if "=" in a)
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
@@ -34,6 +36,8 @@ w.color = (0.0, 0.0, 0.0)
 if w.node_tree:
     w.node_tree.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
 blendrt(w, use_kouchu=True, kouchu_density=0.3, kouchu_tilt=1.0, kouchu_bottom=0.0, kouchu_top=100.0, kouchu_range=3000.0)
+if "cover" in opts:
+    blendrt(w, kouchu_cover=float(opts["cover"]), kouchu_patch=float(opts.get("patch", 150.0)))
 
 cam = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
 sc.collection.objects.link(cam)

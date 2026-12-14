@@ -1329,11 +1329,14 @@ pub struct Kouchu {
     pub top: f32,
     /// 数えるカメラからの距離の上限（m）
     pub range: f32,
+    /// むら（段階 75）: 結晶のある所の割合（0〜1。1 なら一様）と、ひとかたまりの横の大きさ（m）
+    pub cover: f32,
+    pub patch: f32,
 }
 
 impl Default for Kouchu {
     fn default() -> Self {
-        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0 }
+        Kouchu { density: 3e-3, tilt: 0.5f32.to_radians(), bottom: 0.0, top: 100.0, range: 3000.0, cover: 1.0, patch: 150.0 }
     }
 }
 
@@ -4780,6 +4783,8 @@ fn read_kouchu(w: &View) -> Option<Kouchu> {
             Some("kouchu_bottom") => k.bottom = f,
             Some("kouchu_top") => k.top = f,
             Some("kouchu_range") => k.range = f.max(1.0),
+            Some("kouchu_cover") => k.cover = f.clamp(0.02, 1.0),
+            Some("kouchu_patch") => k.patch = f.max(1.0),
             _ => {}
         }
     }

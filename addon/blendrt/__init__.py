@@ -1434,6 +1434,11 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
     kouchu_top: FloatProperty(name="層の上", description="結晶の層の上の高さ（ワールドの Z）。高いほど柱が長い", default=100.0, unit="LENGTH")
     kouchu_range: FloatProperty(
         name="数える距離", description="カメラからこの距離までの結晶を数える", default=3000.0, min=1.0, soft_max=10000.0, unit="LENGTH")
+    kouchu_cover: FloatProperty(
+        name="結晶のある所", description="結晶がかたまって浮かぶ所の割合（段階 75）。1 なら一様。小さいほど、柱の立つ灯が減り、柱がとぎれる"
+        "（結晶の量は平均のまま）", default=1.0, min=0.02, max=1.0, subtype="FACTOR")
+    kouchu_patch: FloatProperty(
+        name="むらの大きさ", description="結晶のかたまりの横の大きさ（縦はその 3 分の 1）", default=150.0, min=1.0, soft_max=1000.0, unit="LENGTH")
 
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
@@ -3410,6 +3415,8 @@ class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "kouchu_bottom")
         col.prop(b, "kouchu_top")
         layout.prop(b, "kouchu_range")
+        layout.prop(b, "kouchu_cover")
+        layout.prop(b, "kouchu_patch")
         layout.label(text="カメラから見える光柱だけを描きます（鏡に映った柱は描かない）", icon="INFO")
 
 
