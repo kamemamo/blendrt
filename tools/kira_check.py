@@ -6,7 +6,8 @@
        向きのばらばらな結晶の平均の影の面積 × 数 × 2° より大きく向きを変える割合（1.655 × 0.76 × β）で弱める
   multi: check_kira を multi で作ったもの（大きさと距離の違う点光源を 3 つ足したもの）
   halo: check_kira を halo で作ったもの（ハロのきらめき、段階 78）。表は tools/halo_check.py の説明のとおりに書き出したもの。
-        平均に、結晶の中を通って曲がる光 1.655·β·P(θ, λ)·E（θ は曲がる角）を足し、色ごとに比べる
+        平均に、結晶の中を通って曲がる光 1.655·β·P(θ, λ)·E（θ は曲がる角）を足し、色ごとに比べる。段階 80 から、きらめく距離
+        （30 m）より遠い所の、灯のなめらかなハロも数える（層を出るか、数える距離 3000 m まで。灯に向けた等角の刻みで積分する）
 
 1 つずつのきらめきは画素より小さい光の点で、どこに出るかはばらばらだが、たくさん集めた明るさの平均は、向きのばらばらな
 結晶が一様に散らした光 β·R(c)·E/(8π)（c は面への入射角の cos）になるはず。画素の光線ごとに、カメラから 1〜30 m の
@@ -60,6 +61,26 @@ def fresnel(c, n=1.31):
 t = np.arange(1.005, 30.0, 0.01)
 
 
+def halo_int(d, a, b, L, I):
+    """ハロの平均 1.655·β·P(θ, λ)·E を、光線の t = a〜b で積分する（色ごと）。灯のすぐそばを通る光線では 1/r² が鋭いので、
+    灯に向けた等角の刻み（t = tl + dp·tan φ。dt / r² = dφ / dp）で数える"""
+    if not b > a:
+        return np.zeros(3)
+    tl = float(np.dot(L - o, d))
+    dp = max(float(np.linalg.norm(L - (o + tl * d))), 1e-4)
+    pa, pb = math.atan((a - tl) / dp), math.atan((b - tl) / dp)
+    n = 4000
+    ph = pa + (np.arange(n) + 0.5) / n * (pb - pa)
+    tt = tl + dp * np.tan(ph)
+    p = o + tt[:, None] * d
+    dl = L - p
+    r = np.sqrt((dl * dl).sum(1))
+    cd = ((dl / r[:, None]) * d).sum(1)
+    tr = np.exp(-EXT * (tt + r))
+    w = I * tr * (pb - pa) / n / dp
+    return np.array([(1.655 * beta * halo_r(cd, LAM[k]) * w).sum() for k in range(3)])
+
+
 def expected(px, py):
     d = fwd + ((px + 0.5) / W * 2 - 1) * th * right + (1 - (py + 0.5) / H * 2) * tv * up
     d /= np.linalg.norm(d)
@@ -78,11 +99,14 @@ def expected(px, py):
         # 結晶で弱まる分（灯もカメラも層の中にあるので、道の長さはそのまま t と r）
         tr = np.exp(-EXT * (t + np.sqrt(r2)))
         f += (beta * R / (8 * math.pi) * I / r2 * ok * tr)[:, None]
-        if HALO is not None:
-            cd = (ul * d).sum(1)
-            for k in range(3):
-                f[:, k] += 1.655 * beta * halo_r(cd, LAM[k]) * I / r2 * ok * tr
-    return f.sum(0) * 0.01
+    out = f.sum(0) * 0.01
+    if HALO is not None:
+        # 層（0〜100 m）の中で、1 m から、層を出るか数える距離の 3000 m まで（段階 80 から、きらめく距離 30 m より遠い所は
+        # 灯のなめらかなハロで数える。平均は同じ）
+        te = (100.0 - o[2]) / d[2] if d[2] > 0 else ((0.0 - o[2]) / d[2] if d[2] < 0 else 3000.0)
+        for L, I in LAMPS:
+            out = out + halo_int(d, 1.0, min(te, 3000.0), L, I)
+    return out
 
 
 raw = np.fromfile(sys.argv[1], dtype=np.float32).reshape(H, W, 4)

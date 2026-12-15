@@ -131,6 +131,12 @@ struct Uniforms {
     /// 結晶で弱まる光（段階 79）: x 向きのばらばらな結晶の平均の影の面積 × 数（1/m）, y そろった板の側面の係数（1/m。
     /// 水平の成分を掛ける）, z 板の上下の面（1/m。|d.z| を掛ける）, w 1 = 光柱・きらめき・空気と、層の向こうの光を弱める
     kouchu5: [f32; 4],
+    /// 灯のハロ（段階 80）: 光の点で描く灯を選ぶ 64 の表（4 つずつ。kira_tab と同じ形）
+    halo_lt: [[u32; 4]; 16],
+    /// 光の点で描く灯の番号（8 つまで。u32::MAX = なし）。ほかの灯と、きらめく距離の外は、なめらかなハロで数える
+    halo_g: [[u32; 4]; 2],
+    /// x 光の点で描く灯の、結晶の数の上限の重みの和 B_h（0 = 光の点なし）, y その灯の数
+    halo2: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -904,7 +910,7 @@ pub struct Renderer {
     /// レンズのゴースト（段階 23。描かなければ None）
     ghost: Option<GhostState>,
     /// 細氷のきらめき（段階 76）: 光源ごとの位置・大きさ（半径 m。サンは見かけの半径 rad）・種類（カメラが動いたら表を作り直す）
-    kira_lights: Vec<[f32; 5]>,
+    kira_lights: Vec<[f32; 10]>,
     /// ハロ（段階 78）の表（halo::table）。使う場面になって初めて作る
     halo_buf: Option<Buf>,
 }
@@ -953,8 +959,11 @@ fn pixel_angle(u: &Uniforms) -> f32 {
 /// きらめく範囲でいちばん灯に近い所から見たもの）を出し、w に比べた数の欄を灯に配った 256 の表を作る。シェーダーは表から灯を
 /// 選び（確率 欄の数 / 256）、本当の数の割合で間引く。灯が 256 より多いときは表を使わず、どの灯も上限の重みで一様に選ぶ。
 /// 升目の大きさも、ここで光りうる結晶の数の上限（1 m³ に Λ 個）から、たどる数と升目の中の数の手間が釣り合う (1/2Λ)^(1/3) にする
-fn kira_table(u: &mut Uniforms, lights: &[[f32; 5]]) {
+fn kira_table(u: &mut Uniforms, lights: &[[f32; 10]]) {
     u.kira_tab = [[0; 4]; 64];
+    u.halo_lt = [[0; 4]; 16];
+    u.halo_g = [[u32::MAX; 4]; 2];
+    u.halo2 = [0.0; 4];
     if u.kouchu3[0] <= 0.0 {
         return;
     }
@@ -1000,8 +1009,73 @@ fn kira_table(u: &mut Uniforms, lights: &[[f32; 5]]) {
         (0..w.len()).filter(|&i| w[i] > 0.0).map(|i| w[i] * 256.0 / slots[i] as f32).fold(0.0, f32::max)
     };
     u.kouchu4[3] = b;
+    // 灯のハロ（段階 80）: 光の点で描く灯を選ぶ。結晶 1 つの光の点の明るさは、灯の放射強度 I、結晶から灯までの距離 x、
+    // 灯の半径 r で I / (x²·(回折の広がり²) + r²) に比べたもので、きらめく距離の中でいちばん灯に近い所の値を目安にする。
+    // いちばん明るい灯の HALO_GLINT_F 倍より暗い灯は、光の点がほとんど見えないので、点で描かずに平均（なめらかなハロ）で数える
+    let mut hb = 0.0f32;
+    let mut ng = 0usize;
+    if u.halo[2] > 0.0 {
+        let g: Vec<f32> = lights
+            .iter()
+            .zip(&w)
+            .map(|(l, &wl)| {
+                if wl <= 0.0 {
+                    return 0.0;
+                }
+                let d = ((l[0] - cam[0]).powi(2) + (l[1] - cam[1]).powi(2) + (l[2] - cam[2]).powi(2)).sqrt();
+                let x = (d - range).max(0.0);
+                // スポットの円錐が、きらめく所（カメラのまわりの半径 range の球）に届かない灯は、光の点を出さない
+                if l[9] > -1.0 && d > range {
+                    let to_cam = [(cam[0] - l[0]) / d, (cam[1] - l[1]) / d, (cam[2] - l[2]) / d];
+                    let ang = (to_cam[0] * l[6] + to_cam[1] * l[7] + to_cam[2] * l[8]).clamp(-1.0, 1.0).acos();
+                    if ang - (range / d).min(1.0).asin() > l[9].clamp(-1.0, 1.0).acos() {
+                        return 0.0;
+                    }
+                }
+                let r = if l[4] as i32 == 1 { 0.0 } else { l[3] };
+                l[5] / (x * x * ad2 + r * r).max(1e-12)
+            })
+            .collect();
+        let gmax = g.iter().cloned().fold(0.0, f32::max);
+        // 光の点の出る数の目安は、灯ごとの上限 w（返す光の広がり²）。数の少ない灯の光の点は、まれにしか出ないので平均で数える
+        let wmax = (0..g.len()).filter(|&i| g[i] > 0.0).map(|i| w[i]).fold(0.0, f32::max);
+        let mut gi: Vec<usize> =
+            (0..g.len()).filter(|&i| gmax > 0.0 && g[i] >= HALO_GLINT_F * gmax && w[i] >= HALO_GLINT_N * wmax).collect();
+        gi.sort_by(|&a, &b| g[b].total_cmp(&g[a]));
+        gi.truncate(8);
+        ng = gi.len();
+        if ng > 0 {
+            for (k, &i) in gi.iter().enumerate() {
+                u.halo_g[k / 4][k % 4] = i as u32;
+            }
+            // 64 の欄を、灯ごとの上限 w に比べて配る
+            let sum: f32 = gi.iter().map(|&i| w[i]).sum();
+            let mut slots: Vec<u32> = gi.iter().map(|&i| ((w[i] / sum * 64.0).floor() as u32).max(1)).collect();
+            let mut tot: u32 = slots.iter().sum();
+            while tot > 64 {
+                let k = (0..ng).filter(|&k| slots[k] > 1).max_by(|&a, &b| (slots[a] as f32 / w[gi[a]]).total_cmp(&(slots[b] as f32 / w[gi[b]]))).unwrap();
+                slots[k] -= 1;
+                tot -= 1;
+            }
+            while tot < 64 {
+                let k = (0..ng).max_by(|&a, &b| (w[gi[a]] / slots[a] as f32).total_cmp(&(w[gi[b]] / slots[b] as f32))).unwrap();
+                slots[k] += 1;
+                tot += 1;
+            }
+            let mut j = 0usize;
+            for (k, &n) in slots.iter().enumerate() {
+                for _ in 0..n {
+                    u.halo_lt[j / 4][j % 4] = gi[k] as u32 | (n << 16);
+                    j += 1;
+                }
+            }
+            hb = (0..ng).map(|k| w[gi[k]] * 64.0 / slots[k] as f32).fold(0.0, f32::max);
+        }
+    }
+    u.halo2 = [hb, ng as f32, 0.0, 0.0];
     // ハロのきらめき（段階 78）の分も足す
-    let lam = u.kouchu4[0] * b * (1.0 / (8.0 * 0.1) + u.halo[2]);
+    // （光の点がないときは段階 79 までと同じ式。升目の大きさをビットまで同じにするため）
+    let lam = if hb > 0.0 { u.kouchu4[0] * (b * (1.0 / (8.0 * 0.1)) + hb * u.halo[2]) } else { u.kouchu4[0] * b * (1.0 / (8.0 * 0.1)) };
     u.kouchu3[3] = (0.5 / lam.max(1e-6)).cbrt().clamp(0.03, 2.0);
 }
 
@@ -1786,7 +1860,16 @@ impl Renderer {
                     3 => (l.v[3] / std::f32::consts::PI).sqrt(),
                     _ => l.dir[3],
                 };
-                [l.pos[0], l.pos[1], l.pos[2], size, l.pos[3]]
+                // 光の強さの目安（放射強度。段階 80 で、灯のハロを光の点で描く灯を選ぶのに使う）
+                let li = l.strength[0].max(l.strength[1]).max(l.strength[2])
+                    * match l.pos[3] as i32 {
+                        3 => l.v[3],
+                        0 | 2 if l.dir[3] > 0.0 => std::f32::consts::PI * l.dir[3] * l.dir[3],
+                        _ => 1.0,
+                    };
+                // スポットの向きと、照らす円錐の半角の cos（スポットでなければ −1 = どの向きも照らす）
+                let sc = if l.pos[3] as i32 == 2 { l.spot[0] } else { -1.0 };
+                [l.pos[0], l.pos[1], l.pos[2], size, l.pos[3], li, l.dir[0], l.dir[1], l.dir[2], sc]
             })
             .collect();
         kira_table(&mut u, &self.kira_lights);
@@ -4409,6 +4492,10 @@ const KIRA_SPREAD: f32 = 0.01;
 /// ハロ（段階 78）: 灯のハロのきらめき 1 つが運ぶ、結晶に当たった光の割合。六角柱の 1 つの向きで 22° の近くへ出る光の束
 /// （出る向きが 1° 以内のもの）の割合を、光線を追って数え、光の量で重みを付けて平均したもの
 const HALO_W: f32 = 0.26;
+/// 灯のハロ（段階 80）: 光の点の明るさの目安が、いちばん明るい灯のこの倍より暗い灯は、光の点で描かずに平均で数える
+const HALO_GLINT_F: f32 = 0.1;
+/// 灯のハロ（段階 80）: 光の点の出る数の目安（kira_table の灯ごとの上限 w）が、いちばん多い灯のこの倍より少ない灯も、平均で数える
+const HALO_GLINT_N: f32 = 0.25;
 /// 結晶で弱まる光（段階 79）: 結晶に当たる光のうち、2° より大きく向きを変える割合（向きのばらばらな六角柱と、板の側面）
 const KOUCHU_EXT_R: f32 = 0.76;
 const KOUCHU_EXT_P: f32 = 0.66;

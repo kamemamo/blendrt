@@ -131,6 +131,9 @@ struct Uniforms {
                          // z 灯のハロのきらめきの数の上限の係数 π·Pmax/W（0 = なし）, w Pmax（1/sr）
     float4 kouchu5;      // 結晶で弱まる光（段階 79）: x 向きのばらばらな結晶の平均の影の面積 × 数（1/m）, y そろった板の側面の係数（1/m。
                          // 水平の成分を掛ける）, z 板の上下の面（上から見た面積 × 数。|d.z| を掛ける）, w 1 = 弱める（0 = 弱めない）
+    uint4  halo_lt[16];  // 灯のハロ（段階 80）: 光の点で描く灯を選ぶ 64 の表（kira_tab と同じ形）
+    uint4  halo_g[2];    // 光の点で描く灯の番号（8 つまで。0xffffffff = なし）
+    float4 halo2;        // x 光の点で描く灯の、結晶の数の上限の重みの和 B_h（0 = 光の点なし）, y その灯の数
 };
 
 struct GMaterial {
@@ -7647,8 +7650,9 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
     uint hs = hash_uint3(hu(c.x), hu(c.y), hu(c.z) ^ 0x6b697261u);
     // 升目の中の数（ポアソン分布を逆関数法で）
     float u = kira_u(hs);
-    // 光りうる結晶のうち、返す光（きらめき）の候補の割合。残りはハロの候補（段階 78）
-    float lr = 1.0f / (1.0f + 8.0f * KIRA_CMIN * U.halo.z);
+    // 光りうる結晶のうち、返す光（きらめき）の候補の割合。残りはハロの候補（段階 78。段階 80 で、光の点で描く灯の分だけ）
+    float kb = k4.w / (8.0f * KIRA_CMIN);
+    float lr = kb / (kb + U.halo2.x * U.halo.z);
     float pk = e0, cdf = e0;
     int m = 0;
     if (lc < 40.0f) {
@@ -7667,17 +7671,23 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
         // 乱数はいつも同じ順に引く（結晶ごとに決まった値にする）
         float3 q = (float3(c) + float3(kira_u(hs), kira_u(hs), kira_u(hs))) * s;
         float ul = kira_u(hs), ut = kira_u(hs);
-        bool hal = U.halo.z > 0.0f && kira_u(hs) >= lr;
+        bool hal = U.halo2.x > 0.0f && kira_u(hs) >= lr;
         float3 v = q - ro;
         float tp = dot(v, rd);
         if (tp < ti || tp >= to) continue;
         float rho = rk.x + rk.y * tp;
         if (dot(v, v) - tp * tp > rho * rho) continue;
-        // 灯を選ぶ（確率 pi）
+        // 灯を選ぶ（確率 pi）。ハロの候補は、光の点で描く灯の 64 の表から選ぶ（段階 80）
         uint slot = min(uint(ul * 256.0f), 255u);
         uint e = U.kira_tab[slot >> 2u][slot & 3u];
         uint li = (e >> 16u) > 0u ? (e & 0xffffu) : min(uint(ul * float(nl)), nl - 1u);
         float pi = (e >> 16u) > 0u ? float(e >> 16u) * (1.0f / 256.0f) : 1.0f / float(nl);
+        if (hal) {
+            uint hslot = min(uint(ul * 64.0f), 63u);
+            uint he = U.halo_lt[hslot >> 2u][hslot & 3u];
+            li = he & 0xffffu;
+            pi = float(he >> 16u) * (1.0f / 64.0f);
+        }
         GLight Lt = S.lights[li];
         int ty = int(Lt.pos.w);
         if (ty < 0 || ty > 3) continue;
@@ -7685,13 +7695,13 @@ inline float3 kira_cell(constant Scene& S, constant Uniforms& U, Accel accel, in
         if (!sample_light(S, Lt, q, float3(0.0f), sp.next(), ls)) continue;
         if (hal) {
             // ハロのきらめき（段階 78）: 結晶の中を通って曲がる光。この向き（曲がる角 θ）へ曲げて光る結晶は、本当は数で
-            // n·π·a2·P(θ)/W（P は halo_r、W は 1 つが運ぶ光の割合）。選んだ数 n·π·B·pi·Pmax/W に比べて、波長ごとに間引く
+            // n·π·a2·P(θ)/W（P は halo_r、W は 1 つが運ぶ光の割合）。選んだ数 n·π·B_h·pi·Pmax/W に比べて、波長ごとに間引く
             // （波長で P が違うので、ハロの縁の近くの結晶は色の付いた光の点になる）。1 つの放射強度は E·A'·W/Ω（A' は平均の影の面積）
             float a2 = min(k4.z + kira_src2(Lt, q), U.kouchu3.y);
             float cd = dot(ls.wi, rd);
             float3 lam = kuuki_lam(wl_on, wl.lam);
             float3 pr = float3(halo_r(S, cd, lam.x), halo_r(S, cd, lam.y), halo_r(S, cd, lam.z));
-            float3 keep = select(float3(0.0f), float3(1.0f), ut * k4.w * pi * U.halo.w < a2 * pr);
+            float3 keep = select(float3(0.0f), float3(1.0f), ut * U.halo2.x * pi * U.halo.w < a2 * pr);
             if (max3(keep) <= 0.0f) continue;
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(q), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
             if (max3(vis) <= 0.0f) continue;
@@ -7733,7 +7743,9 @@ __attribute__((noinline)) float3 kira_glint(constant Scene& S, constant Uniforms
     // 升目は円盤の半径の 2 倍より大きくする（円盤にかかる結晶が、光線の通る升目かその隣にあるように）
     float s = max(k3.w, 2.0f * (rk.x + rk.y * k3.z));
     // 升目 1 つの、光りうる結晶の数の平均の上限（灯ごとに、いちばん広い Ω・いちばん斜めの c としたもの。間引いて本当の数にする）
-    float lc = k4.x * k4.w * (1.0f / (8.0f * KIRA_CMIN) + U.halo.z) * s * s * s;
+    // （光の点で描く灯のないときは段階 79 までと同じ式。そのとき U.halo.z は使わない場面では 0）
+    float lc = U.halo2.x > 0.0f ? k4.x * (k4.w * (1.0f / (8.0f * KIRA_CMIN)) + U.halo2.x * U.halo.z) * s * s * s
+                                : k4.x * k4.w * (1.0f / (8.0f * KIRA_CMIN) + U.halo.z) * s * s * s;
     float e0 = exp(-lc);
     // 光線が通る升目を順にたどる（3D DDA）
     int3 c = int3(floor((ro + rd * t0) / s));
@@ -7761,6 +7773,68 @@ __attribute__((noinline)) float3 kira_glint(constant Scene& S, constant Uniforms
         else { c.z += stp.z; tmx.z += tdel.z; }
     }
     return acc;
+}
+
+// 灯のなめらかなハロ（段階 80）: カメラの光線の区間 ta〜tb（結晶の層の中）で、灯の光が向きのばらばらな結晶の中を通って曲がり、
+// 視線に入る分の平均 U.halo.x × halo_r(θ, λ) × E。光の点（kira_cell）で描く灯（U.halo_g）は、きらめく距離より遠い所だけを数え、
+// ほかの灯は 1 m より先のすべてを数える（光の点はほとんど見えないほど暗いので、平均で足しても見た目は変わらない）。
+// 1 m より近い所は、光の点と同じく数えない。
+// 1 巡で、灯の放射強度 × 光線の区間の見込み（∫ dt / 距離²）に比べて灯を 1 つ選び、その灯に向けた等角の分布で t を選ぶ
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 halo_lamp(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                           thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl) {
+    uint nl = U.dims.w;
+    float tk = max(ta, KIRA_NEAR);
+    float tg = max(tk, U.kouchu3.z);
+    float sum = 0.0f, wp = 0.0f;
+    uint pick = 0xffffffffu;
+    float pa = 0.0f, pb = 0.0f;
+    float ur = sp.next().x;
+    for (uint i = 0; i < nl; i++) {
+        GLight Lt = S.lights[i];
+        int ty = int(Lt.pos.w);
+        if (ty != 0 && ty != 2 && ty != 3) continue;
+        bool g = false;
+        for (uint k = 0; k < 8u; k++) g = g || U.halo_g[k >> 2u][k & 3u] == i;
+        float a = g ? tg : tk;
+        if (!(tb > a)) continue;
+        float I = max3(Lt.strength.xyz) * (ty == 3 ? Lt.v.w : (Lt.dir.w > 0.0f ? PI * Lt.dir.w * Lt.dir.w : 1.0f));
+        float tl = dot(Lt.pos.xyz - ro, rd);
+        float dp = max(length(Lt.pos.xyz - (ro + rd * tl)), 1e-3f);
+        float w = I * (atan((tb - tl) / dp) - atan((a - tl) / dp)) / dp;
+        if (!(w > 0.0f)) continue;
+        sum += w;
+        float pr = w / sum;
+        if (ur < pr) {
+            pick = i; wp = w; pa = a; pb = tb;
+            ur = ur / pr;
+        } else {
+            ur = (ur - pr) / (1.0f - pr);
+        }
+        ur = clamp(ur, 0.0f, 0.99999994f);
+    }
+    if (pick == 0xffffffffu) return 0.0f;
+    float pl = wp / sum;
+    GLight Lt = S.lights[pick];
+    // 灯に向けた等角の分布で t を選ぶ
+    float tl = dot(Lt.pos.xyz - ro, rd);
+    float dp = max(length(Lt.pos.xyz - (ro + rd * tl)), 1e-3f);
+    float ea = atan((pa - tl) / dp), eb = atan((pb - tl) / dp);
+    float ez = max(eb - ea, 1e-9f);
+    float t = clamp(tl + dp * tan(ea + sp.next().x * ez), pa, pb);
+    float pt = dp / (ez * (dp * dp + sqr(t - tl)));
+    float3 p = ro + rd * t;
+    LightSample ls;
+    if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
+    float cd = dot(ls.wi, rd);
+    float3 lam = kuuki_lam(wl_on, wl.lam);
+    float3 f = U.halo.x * float3(halo_r(S, cd, lam.x), halo_r(S, cd, lam.y), halo_r(S, cd, lam.z));
+    if (max3(f) <= 0.0f) return 0.0f;
+    float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+    if (max3(vis) <= 0.0f) return 0.0f;
+    float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
+    vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
+    return f * li * vis * kuuki_tr(U, vs.ku, ro, rd, t) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * pl * pt);
 }
 
 // ハロ（段階 78）: カメラの光線の区間 ta〜tb（結晶の層の中）で、空の円盤（月か太陽）の光が結晶の中を通って曲がり、視線に入る分。
@@ -9511,6 +9585,9 @@ inline void render_impl(
             // ハロ（段階 78）: 月か太陽の光が結晶の中を通って曲がる分
             if ((U.halo.x > 0.0f || U.halo.y > 0.0f) && ks.y > ks.x)
                 L += clamp_wl(thr * halo_sky<Accel, Isect, Inst>(S, U, accel, ro, rd, ks.x, ks.y, sp, vs, wl_on, wl), limit, wl_on, wl);
+            // 灯のなめらかなハロ（段階 80）
+            if (U.halo.z > 0.0f && U.dims.w > 0u && ks.y > ks.x)
+                L += clamp_wl(thr * halo_lamp<Accel, Isect, Inst>(S, U, accel, ro, rd, ks.x, ks.y, sp, vs, wl_on, wl), limit, wl_on, wl);
             if (U.kouchu.x > 0.0f && ks.y > ks.x) {
                 // 光源と発光面を半々で選ぶ（片方しか無ければその片方だけ）
                 bool kl = U.dims.w > 0u, ke = FC_EMIT && U.misc.z > 0u;
