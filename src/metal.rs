@@ -137,6 +137,8 @@ struct Uniforms {
     halo_g: [[u32; 4]; 2],
     /// x 光の点で描く灯の、結晶の数の上限の重みの和 B_h（0 = 光の点なし）, y その灯の数
     halo2: [f32; 4],
+    /// ワールドのボリュームの HG でない位相関数（段階 82。scene::Volume::phase と同じ形）
+    vol_wp: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -215,6 +217,8 @@ struct GMaterial {
     /// 雪（段階 53。tex1[3] の bit 6 のとき）: 厚さ X, 吸収の長さ（m）, 煤の吸収（1/m）, きらめきの面の面積（m²） | 傾きの限りの余弦
     /// （-2 = 全体が雪）, むら, むらの大きさ（m）, ざらつき
     yuki: [[f32; 4]; 2],
+    /// ボリュームの HG でない位相関数（段階 82）: xyz 係数, w 散乱のうちその割合（0 = HG だけ。負なら Fournier-Forand、正なら Draine）
+    vol_p: [f32; 4],
 }
 
 /// シェーダーの `GObject`: Texture Coordinate / Object Info が使うオブジェクトの情報
@@ -507,7 +511,8 @@ const FC_HA: u64 = 1 << 37; // 葉（段階 54）
 const FC_KEMURI: u64 = 1 << 38; // 煙（段階 66）
 const FC_KOUCHU: u64 = 1 << 39; // 光柱（段階 74）
 const FC_KUUKI: u64 = 1 << 40; // 空気の澄み具合（段階 77）
-const FC_COUNT: usize = 41;
+const FC_PHASE: u64 = 1 << 41; // HG でない位相関数（段階 82）
+const FC_COUNT: usize = 42;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -576,6 +581,9 @@ fn material_features(gmats: &[GMaterial]) -> u64 {
         }
         if m.prog[1] > 0 {
             f |= FC_NODES;
+        }
+        if m.vol_p[3] != 0.0 {
+            f |= FC_PHASE;
         }
         // 面とボリュームのプログラムが使う機能
         let pf = (if m.prog[1] > 0 { m.prog[3] } else { 0 }) | (if m.vprog[1] > 0 { m.vprog[3] } else { 0 });
@@ -1418,6 +1426,9 @@ impl Renderer {
         if u.kuuki[0] > 0.0 {
             f |= FC_KUUKI;
         }
+        if u.vol_wp[3] != 0.0 {
+            f |= FC_PHASE;
+        }
         f
     }
 
@@ -1789,14 +1800,16 @@ impl Renderer {
         u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2 | (st.light_fx.vol_march as u32) << 3];
         match &w.volume {
             Some(v) => {
-                u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.99, 0.99)];
+                u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.999, 0.999)];
                 u.vol_wa = [v.absorb[0].max(0.0), v.absorb[1].max(0.0), v.absorb[2].max(0.0), 1.0];
                 u.vol_we = [v.emission[0], v.emission[1], v.emission[2], 0.0];
+                u.vol_wp = v.phase;
             }
             None => {
                 u.vol_ws = [0.0; 4];
                 u.vol_wa = [0.0; 4];
                 u.vol_we = [0.0; 4];
+                u.vol_wp = [0.0; 4];
             }
         }
         // AO ノードの既定の距離（ワールドの AO の Distance）
@@ -3873,6 +3886,7 @@ fn build_materials(sc: &Scene, tex_avg: &[V3]) -> (Vec<GMaterial>, Vec<Option<V3
             g.vol_s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0), v.anisotropy];
             g.vol_a = [a[0].max(0.0), a[1].max(0.0), a[2].max(0.0), f as f32];
             g.vol_e = [e[0], e[1], e[2], 0.0];
+            g.vol_p = v.phase;
             g.vprog = vp;
             g.vreg = [vreg(&v.scatter), vreg(&v.absorb), vreg(&v.emission), OPD_NONE];
         } else {

@@ -13,7 +13,11 @@ emit: 発光だけのボリューム（Emission、強さ σ）。背景は黒。
 furnace: 白い Volume Scatter（異方性 0.3）。ワールドは一様な白（強さ 1）、Volume Bounces 256。画素の値はどこも 1（炉の試験）
 kumo: 時間を測る雲（Noise Texture の密度の Principled Volume、太陽の光）
 homog: 一様なボリューム（Principled Volume、密度 1.5）を太陽で照らす（段階 80 の版と同じ絵になるかを確かめる）
-key=値: amp（A）、period（周期 m）、power（p）、step（Volume Step Rate）
+phase: 位相関数を Cycles と比べる場面（段階 82）。一様な白い Volume Scatter（密度 dens、既定 1）の立方体を、
+  斜め後ろからの太陽で照らして透視のカメラで見る（ワールドは黒）。sun=太陽の向きの角度（°。既定 150 = 斜め後ろ、90 = 横）
+key=値: amp（A）、period（周期 m）、power（p）、step（Volume Step Rate）。
+  furnace と phase で、ph=hg|ff|draine|rayleigh|mie（Volume Scatter の位相関数）、g=（異方性）、alpha=、ior=、back=（後方散乱の割合）、
+  diam=（水滴の直径 µm）、dens=（一様な密度。furnace でも付ければ模様の代わりにこの密度）
 """
 import math
 import sys
@@ -37,18 +41,26 @@ sc.cycles.volume_step_rate = float(opt.get("step", 1.0))
 sc.cycles.volume_bounces = 256 if mode == "furnace" else 8
 sc.cycles.max_bounces = 256 if mode == "furnace" else 12
 sc.cycles.transparent_max_bounces = 64
+# クランプなし（前方に鋭い位相関数では、明るい点を切ると暗くなる）
+sc.cycles.sample_clamp_direct = 0.0
+sc.cycles.sample_clamp_indirect = 0.0
 
 w = bpy.data.worlds.new("World")
 sc.world = w
 w.use_nodes = True
 bg = w.node_tree.nodes["Background"]
-bg.inputs["Color"].default_value = (1, 1, 1, 1) if mode == "furnace" else ((0.02, 0.03, 0.05, 1) if mode in ("kumo", "homog") else (0, 0, 0, 1))
+bg.inputs["Color"].default_value = (1, 1, 1, 1) if mode == "furnace" else (0, 0, 0, 1) if mode == "phase" else ((0.02, 0.03, 0.05, 1) if mode in ("kumo", "homog") else (0, 0, 0, 1))
 bg.inputs["Strength"].default_value = 1.0
 
 cam = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
 sc.collection.objects.link(cam)
 sc.camera = cam
-if mode in ("kumo", "homog"):
+if mode == "phase":
+    sc.render.resolution_x, sc.render.resolution_y = 160, 120
+    cam.location = (0.0, -6.0, 0.0)
+    cam.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    cam.data.lens = 40.0
+elif mode in ("kumo", "homog"):
     sc.render.resolution_x, sc.render.resolution_y = 480, 270
     cam.location = (0.0, -5.0, 0.6)
     cam.rotation_euler = (math.radians(85.0), 0.0, 0.0)
@@ -116,12 +128,29 @@ elif mode == "emit":
     em.inputs["Color"].default_value = (1, 1, 1, 1)
     nt.links.new(field(), em.inputs["Strength"])
     nt.links.new(em.outputs[0], mo.inputs["Volume"])
-elif mode == "furnace":
+elif mode in ("furnace", "phase"):
     vs = nt.nodes.new("ShaderNodeVolumeScatter")
     vs.inputs["Color"].default_value = (1, 1, 1, 1)
-    vs.inputs["Anisotropy"].default_value = 0.3
-    nt.links.new(field(), vs.inputs["Density"])
+    vs.phase = {"hg": "HENYEY_GREENSTEIN", "ff": "FOURNIER_FORAND", "draine": "DRAINE", "rayleigh": "RAYLEIGH", "mie": "MIE"}[opt.get("ph", "hg")]
+    # 位相関数で使わない入力は見えない（名前で引けない）ので、あるものだけに入れる
+    for name, key, dv in (("Anisotropy", "g", 0.3), ("Alpha", "alpha", 0.5), ("IOR", "ior", 1.33), ("Backscatter", "back", 0.1), ("Diameter", "diam", 20.0)):
+        for sock in vs.inputs:
+            if sock.name == name:
+                sock.default_value = float(opt.get(key, dv))
+    if "dens" in opt or mode == "phase":
+        vs.inputs["Density"].default_value = float(opt.get("dens", 1.0))
+    else:
+        nt.links.new(field(), vs.inputs["Density"])
     nt.links.new(vs.outputs[0], mo.inputs["Volume"])
+    if mode == "phase":
+        sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
+        sun.data.energy = 3.0
+        sun.data.angle = math.radians(0.5)
+        # 太陽の光の進む向き（−Z が光の向き）を、カメラの視線（+y）から sun° だけ傾ける
+        a = math.radians(float(opt.get("sun", 150.0)))
+        d = (math.sin(a) * 0.8, -math.cos(a), math.sin(a) * 0.6)   # 光の来る向き（物から太陽へ）
+        sun.rotation_euler = (math.atan2(math.hypot(d[0], d[1]), d[2]), 0.0, math.atan2(d[1], d[0]) + math.radians(90.0))
+        sc.collection.objects.link(sun)
 elif mode == "homog":
     pv = nt.nodes.new("ShaderNodeVolumePrincipled")
     pv.inputs["Density"].default_value = 1.5

@@ -845,6 +845,9 @@ pub struct Volume {
     pub emission: Input,
     /// 位相関数（Henyey-Greenstein）の異方性
     pub anisotropy: f32,
+    /// HG でない位相関数（段階 82）: xyz 係数, w 散乱のうちその位相関数の割合（0 = HG だけ。負なら Fournier-Forand、正なら Draine）。
+    /// Draine は (g, α, -)、Fournier-Forand は (n, ν, (δ180^−ν − 1)/(δ180 − 1))。Rayleigh は Draine の (0, 1)、Mie は HG と Draine の和
+    pub phase: [f32; 4],
     /// 場所で変わる係数を求めるプログラム
     pub prog: Option<Prog>,
 }
@@ -1380,6 +1383,8 @@ pub struct WorldVolume {
     pub absorb: V3,
     pub emission: V3,
     pub anisotropy: f32,
+    /// HG でない位相関数（Volume::phase と同じ形。段階 82）
+    pub phase: [f32; 4],
 }
 
 #[derive(Default, Clone)]
@@ -5193,11 +5198,88 @@ struct VolC {
     /// 異方性と、混ぜるときの重み（散乱の強さの見積もり）
     g: f32,
     gw: f32,
+    /// HG でない位相関数（段階 82）: xyz 係数, w 0 = Draine、1 = Fournier-Forand。xf は散乱のうちその位相関数の割合（g は残りの HG のもの）
+    xp: [f32; 4],
+    xf: f32,
 }
 
 fn vol_zero(cx: &mut Cx) -> VolC {
     let z = cx.b.konst([0.0; 4]);
-    VolC { s: z, a: z, e: z, g: 0.0, gw: 0.0 }
+    VolC { s: z, a: z, e: z, g: 0.0, gw: 0.0, xp: [0.0; 4], xf: 0.0 }
+}
+
+/// Mie の位相関数を、水滴の直径 d（µm）から HG と Draine の和で近づける係数（Jendersie・d'Eon 2023。Cycles の phase_mie_fitted_parameters と同じ式）。
+/// 返すのは (HG の g, Draine の g, Draine の α, Draine の重み)
+pub fn mie_fit(d: f32) -> (f32, f32, f32, f32) {
+    let d = d.max(0.0);
+    if d <= 0.1 {
+        (13.8 * d * d, 1.1456 * d * (9.29044 * d).sin(), 250.0, 0.252977 - 312.983 * d.powf(4.3))
+    } else if d < 1.5 {
+        let l = d.ln();
+        let a = (l - 0.238604) * (l + 1.00667);
+        let b = 0.507522 - 0.15677 * l;
+        let c = 1.19692 * (a / b).cos() + 1.37932 * l + 0.0625835;
+        (0.862 - 0.143 * l * l, 0.379685 * c.cos() + 0.344213, 250.0, 0.146209 * (3.38707 * l + 2.11193).cos() + 0.316072 + 0.0778917 * l)
+    } else if d < 5.0 {
+        let l = d.ln();
+        let t = (5.68947 * (l.ln() - 0.0292149)).cos();
+        (0.0604931 * l.ln() + 0.940256, 0.500411 - 0.081287 / (-2.0 * l + l.tan() + 1.27551), 7.30354 * l + 6.31675, 0.026914 * (l - t) + 0.3764)
+    } else {
+        (
+            (-0.0990567 / (d - 1.67154)).exp(),
+            (-2.20679 / (d + 3.91029) - 0.428934).exp(),
+            (3.62489 - 8.29288 / (d + 5.52825)).exp(),
+            (-0.599085 / (d - 0.641583) - 0.665888).exp(),
+        )
+    }
+}
+
+/// Fournier-Forand の係数 (n, ν, (δ180^−ν − 1)/(δ180 − 1))（後方散乱の割合 B と粒の屈折率 n から。Cycles の phase_fournier_forand_coeffs と同じ式）
+pub fn ff_coeffs(b: f32, ior: f32) -> [f32; 3] {
+    let b = b.abs().min(0.5 - 1e-3) as f64;
+    let n = ior.max(1.0 + 1e-3) as f64;
+    let delta = |s2: f64| 4.0 * s2 / (3.0 * (n - 1.0) * (n - 1.0));
+    let (d90, d180) = (delta(0.5), delta(1.0));
+    let v = -(2.0 * b * (d90 - 1.0) + 1.0).ln() / d90.ln();
+    [n as f32, v as f32, ((d180.powf(-v) - 1.0) / (d180 - 1.0)) as f32]
+}
+
+/// Volume Scatter・Volume Coefficients の位相関数（custom1: 0 HG, 1 Fournier-Forand, 2 Draine, 3 Rayleigh, 4 Mie）を
+/// (HG の g, HG でない位相関数の係数, その割合) にする（段階 82）
+fn scatter_phase<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>) -> (f32, [f32; 4], f32) {
+    // Cycles と同じく、異方性は ±(1 − 10⁻³) までにする
+    let clamp_g = |g: f32| g.signum() * g.abs().min(1.0 - 1e-3);
+    match node.i32_or("custom1", 0) {
+        1 => {
+            let ior = eval_float(cx, fr, node, "IOR", 1.33);
+            let b = eval_float(cx, fr, node, "Backscatter", 0.1);
+            let c = ff_coeffs(b, ior);
+            (0.0, [c[0], c[1], c[2], 1.0], 1.0)
+        }
+        2 => {
+            let g = clamp_g(eval_float(cx, fr, node, "Anisotropy", 0.0));
+            let alpha = eval_float(cx, fr, node, "Alpha", 0.5);
+            if alpha.abs() < 1e-3 { (g, [0.0; 4], 0.0) } else { (0.0, [g, alpha, 0.0, 0.0], 1.0) }
+        }
+        3 => (0.0, [0.0, 1.0, 0.0, 0.0], 1.0),
+        4 => {
+            let (gh, gd, alpha, w) = mie_fit(eval_float(cx, fr, node, "Diameter", 20.0));
+            (clamp_g(gh), [clamp_g(gd), alpha, 0.0, 0.0], w.clamp(0.0, 1.0))
+        }
+        _ => (eval_float(cx, fr, node, "Anisotropy", 0.0), [0.0; 4], 0.0),
+    }
+}
+
+/// 2 つのボリュームの位相関数を、散乱の重み wp・wq で混ぜる（HG でない位相関数は 1 種類まで。違うものが重なれば先のものを使う）
+fn mix_phase(cx: &mut Cx, p: &VolC, q: &VolC, wp: f32, wq: f32) -> (f32, [f32; 4], f32) {
+    let (hp, hq) = (wp * (1.0 - p.xf), wq * (1.0 - q.xf));
+    let g = if hp + hq > 0.0 { (p.g * hp + q.g * hq) / (hp + hq) } else { 0.0 };
+    let (xp, xq) = (wp * p.xf, wq * q.xf);
+    if xp > 0.0 && xq > 0.0 && p.xp != q.xp {
+        cx.warn("違う種類の位相関数（HG でないもの）を混ぜたボリュームは、片方の位相関数で代用します".into());
+    }
+    let x = if xp > 0.0 { p.xp } else { q.xp };
+    (g, x, if wp + wq > 0.0 && xp + xq > 0.0 { (xp + xq) / (wp + wq) } else { 0.0 })
 }
 
 /// 散乱の強さの見積もり（異方性を混ぜる重み）
@@ -5341,19 +5423,16 @@ fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             }
             let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
             let gw = vol_weight(cx, s);
-            Some(VolC { s, a, e, g, gw })
+            Some(VolC { s, a, e, g, gw, xp: [0.0; 4], xf: 0.0 })
         }
         "ShaderNodeVolumeScatter" => {
-            if node.i32_or("custom1", 0) != 0 {
-                cx.warn("Volume Scatter の位相関数は Henyey-Greenstein で代用します".into());
-            }
             let col = cx.inp(fr, node, "Color", Ty::C);
             let d = cx.inp(fr, node, "Density", Ty::F);
             let d = cx.vmath(19, d, zero);
             let s = cx.vmath(2, col, d);
-            let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
+            let (g, xp, xf) = scatter_phase(cx, fr, node);
             let gw = vol_weight(cx, s);
-            Some(VolC { s, a: zero, e: zero, g, gw })
+            Some(VolC { s, a: zero, e: zero, g, gw, xp, xf })
         }
         "ShaderNodeVolumeAbsorption" => {
             let col = cx.inp(fr, node, "Color", Ty::C);
@@ -5361,24 +5440,21 @@ fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             let d = cx.vmath(19, d, zero);
             let a = cx.vmath(1, one, col);
             let a = cx.vmath(2, a, d);
-            Some(VolC { s: zero, a, e: zero, g: 0.0, gw: 0.0 })
+            Some(VolC { s: zero, a, e: zero, g: 0.0, gw: 0.0, xp: [0.0; 4], xf: 0.0 })
         }
         "ShaderNodeVolumeCoefficients" => {
-            if node.i32_or("custom1", 0) != 0 {
-                cx.warn("Volume Coefficients の位相関数は Henyey-Greenstein で代用します".into());
-            }
             let s = cx.inp(fr, node, "Scatter Coefficients", Ty::V);
             let a = cx.inp(fr, node, "Absorption Coefficients", Ty::V);
             let e = cx.inp(fr, node, "Emission Coefficients", Ty::V);
-            let g = eval_float(cx, fr, node, "Anisotropy", 0.0);
+            let (g, xp, xf) = scatter_phase(cx, fr, node);
             let gw = vol_weight(cx, s);
-            Some(VolC { s, a, e, g, gw })
+            Some(VolC { s, a, e, g, gw, xp, xf })
         }
         "ShaderNodeEmission" => {
             let c = cx.inp(fr, node, "Color", Ty::C);
             let st = cx.inp(fr, node, "Strength", Ty::F);
             let e = cx.vmath(2, c, st);
-            Some(VolC { s: zero, a: zero, e, g: 0.0, gw: 0.0 })
+            Some(VolC { s: zero, a: zero, e, g: 0.0, gw: 0.0, xp: [0.0; 4], xf: 0.0 })
         }
         "ShaderNodeAddShader" => {
             let mut r: Option<VolC> = None;
@@ -5389,13 +5465,8 @@ fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
                     None => v,
                     Some(p) => {
                         let gw = p.gw + v.gw;
-                        VolC {
-                            s: cx.vmath(0, p.s, v.s),
-                            a: cx.vmath(0, p.a, v.a),
-                            e: cx.vmath(0, p.e, v.e),
-                            g: if gw > 0.0 { (p.g * p.gw + v.g * v.gw) / gw } else { 0.0 },
-                            gw,
-                        }
+                        let (g, xp, xf) = mix_phase(cx, &p, &v, p.gw, v.gw);
+                        VolC { s: cx.vmath(0, p.s, v.s), a: cx.vmath(0, p.a, v.a), e: cx.vmath(0, p.e, v.e), g, gw, xp, xf }
                     }
                 });
             }
@@ -5433,13 +5504,8 @@ fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
             };
             let t = f.unwrap_or(0.5);
             let (wp, wq) = (p.gw * (1.0 - t), q.gw * t);
-            Some(VolC {
-                s: mix(cx, p.s, q.s),
-                a: mix(cx, p.a, q.a),
-                e: mix(cx, p.e, q.e),
-                g: if wp + wq > 0.0 { (p.g * wp + q.g * wq) / (wp + wq) } else { 0.0 },
-                gw: wp + wq,
-            })
+            let (g, xp, xf) = mix_phase(cx, &p, &q, wp, wq);
+            Some(VolC { s: mix(cx, p.s, q.s), a: mix(cx, p.a, q.a), e: mix(cx, p.e, q.e), g, gw: wp + wq, xp, xf })
         }
         other => {
             cx.warn(format!("ボリュームのシェーダー「{}」は未対応です", other));
@@ -5452,7 +5518,9 @@ fn eval_volume<'a>(cx: &mut Cx<'a, '_>, fr: usize, node: &View<'a>, depth: u32) 
 fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Volume> {
     let Src::Out(fr, n, _) = cx.resolve(0, out, "Volume") else { return None };
     let v = eval_volume(&mut cx, fr, &n, 0)?;
-    let anisotropy = v.g.clamp(-0.99, 0.99);
+    let anisotropy = v.g.clamp(-0.999, 0.999);
+    // HG でない位相関数: w は割合（Fournier-Forand なら負にする）
+    let phase = if v.xf > 0.0 { [v.xp[0], v.xp[1], v.xp[2], if v.xp[3] > 0.5 { -v.xf } else { v.xf }] } else { [0.0; 4] };
     let ops = [v.s, v.a, v.e];
     let consts: Vec<Option<[f32; 4]>> = ops.iter().map(|&o| cx.b.const_value(o)).collect();
     if consts.iter().all(|c| c.is_some()) {
@@ -5462,6 +5530,7 @@ fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Vol
             absorb: Input::Const(c(1)),
             emission: Input::Const(c(2)),
             anisotropy,
+            phase,
             prog: None,
         });
     }
@@ -5477,6 +5546,7 @@ fn read_volume<'a>(mut cx: Cx<'a, '_>, out: &View<'a>, name: &str) -> Option<Vol
             absorb: to_input(ops[1], &phys, &consts, 1),
             emission: to_input(ops[2], &phys, &consts, 2),
             anisotropy,
+            phase,
             prog: Some(prog),
         }),
         None => {
@@ -5610,6 +5680,7 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
                             absorb: [a[0], a[1], a[2]],
                             emission: [e[0], e[1], e[2]],
                             anisotropy: v.anisotropy,
+                            phase: v.phase,
                         })
                     }
                     _ => ld.warn("ワールドのボリュームの場所で変わる値は未対応です（ボリュームなしにします）".into()),

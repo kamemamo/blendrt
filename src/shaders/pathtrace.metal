@@ -67,6 +67,7 @@ FEATURE(FC_HA, 37)   // 葉（段階 54）
 FEATURE(FC_KEMURI, 38) // 煙（段階 66）
 FEATURE(FC_KOUCHU, 39) // 光柱（段階 74）
 FEATURE(FC_KUUKI, 40)  // 空気の澄み具合（段階 77）
+FEATURE(FC_PHASE, 41)  // HG でない位相関数（段階 82）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -134,6 +135,7 @@ struct Uniforms {
     uint4  halo_lt[16];  // 灯のハロ（段階 80）: 光の点で描く灯を選ぶ 64 の表（kira_tab と同じ形）
     uint4  halo_g[2];    // 光の点で描く灯の番号（8 つまで。0xffffffff = なし）
     float4 halo2;        // x 光の点で描く灯の、結晶の数の上限の重みの和 B_h（0 = 光の点なし）, y その灯の数
+    float4 vol_wp;       // ワールドのボリュームの HG でない位相関数（段階 82。GMaterial.vol_p と同じ形）
 };
 
 struct GMaterial {
@@ -180,6 +182,7 @@ struct GMaterial {
                         // ita2 = GGX の α, ばらつき（表の番号 0〜1）, 0 全面 1 割貝 2 微塵貝, 地の白さ | ita3 = 1 片の大きさ（m）, すき間（m）, 微塵貝の重なり τ
     float4 yuki;        // 雪（段階 53、tex1.w の bit 6 のとき）: x 厚さ X（輸送の光学的厚さ × 3/4）, y 吸収の長さ ξd（m）, z 煤の吸収（1/m。550 nm）, w きらめきの面の面積（m²。0 = なし）
     float4 yuki2;       // x 積もる傾きの限りの余弦（-2 = 向きによらず全体が雪、-3 = そのうえ煤の量をベースカラーの明るさで変える）, y 積もり方のむら, z むらの大きさ（m）, w 雪の面のざらつき（傾き）
+    float4 vol_p;       // ボリュームの HG でない位相関数（段階 82）: xyz 係数, w 散乱のうちその割合（0 = HG だけ。負なら Fournier-Forand、正なら Draine）
 };
 
 struct GTexture {
@@ -5116,6 +5119,151 @@ inline float hg_phase(float cos_t, float g) {
     return (1.0f - g * g) / (4.0f * PI * d * sqrt(d));
 }
 
+// ---------------------------------------------------------------------------
+// HG でない位相関数（段階 82。Cycles の volume_util.h と同じ式）
+
+// Rayleigh: 3/(16π)·(1 + cos²)
+inline float rayleigh_phase(float c) {
+    return (0.1875f / PI) * (1.0f + c * c);
+}
+
+// Draine（Draine 2003）: HG に (1 + α cos²) を掛けたもの。α = 0 で HG、g = 0・α = 1 で Rayleigh
+inline float draine_phase(float c, float g, float alpha) {
+    if (abs(g) < 1e-3f && alpha > 0.999f) return rayleigh_phase(c);
+    if (abs(alpha) < 1e-3f) return hg_phase(c, g);
+    float g2 = g * g;
+    float d = max(1.0f + g2 - 2.0f * g * c, 1e-6f);
+    return ((1.0f - g2) * (1.0f + alpha * c * c)) / ((1.0f + alpha * (1.0f + 2.0f * g2) * (1.0f / 3.0f)) * 4.0f * PI * d * sqrt(d));
+}
+
+// 実数の立方根の逆数（Metal には cbrt がないので pow で。負の数も扱う）
+inline float inv_cbrt(float x) {
+    return sign(x) / pow(abs(x), 1.0f / 3.0f);
+}
+
+// Draine の余弦を逆関数で選ぶ（Jendersie・d'Eon 2023 の閉じた式。g がほぼ 0 なら Rayleigh 風の 3 次式）
+inline float draine_sample_cos(float g, float alpha, float u) {
+    if (abs(g) < 1e-3f && alpha > 0.999f) {
+        float a = 2.0f - 4.0f * u;
+        float iu = -inv_cbrt(sqrt(1.0f + a * a) + a);
+        return clamp(1.0f / iu - iu, -1.0f, 1.0f);
+    }
+    if (abs(alpha) < 1e-3f) {
+        if (abs(g) < 1e-3f) return 1.0f - 2.0f * u;
+        float k = (1.0f - g * g) / (1.0f - g + 2.0f * g * u);
+        return clamp((1.0f + g * g - k * k) / (2.0f * g), -1.0f, 1.0f);
+    }
+    if (abs(g) < 1e-2f) {
+        float ia = 1.0f / alpha;
+        float b2 = (3.0f + alpha) * ia * (0.5f - u);
+        float iu = -inv_cbrt(b2 + sqrt(b2 * b2 + ia * ia * ia));
+        return clamp(1.0f / iu - iu / alpha, -1.0f, 1.0f);
+    }
+    const float CBRT2 = 1.25992104989f;
+    float g2 = g * g, g3 = g * g2, g4 = g2 * g2, g6 = g2 * g4;
+    float pgp1_2 = (1.0f + g2) * (1.0f + g2);
+    float T1a = alpha * (g4 - 1.0f);
+    float T1a3 = T1a * T1a * T1a;
+    float T2 = -1296.0f * (g2 - 1.0f) * (alpha - alpha * g2) * T1a * (4.0f * g2 + alpha * pgp1_2);
+    float T9 = 2.0f + g2 + g3 * (1.0f + 2.0f * g2) * (2.0f * u - 1.0f);
+    float T3 = 3.0f * g2 * (1.0f + g * (2.0f * u - 1.0f)) + alpha * T9;
+    float T4a = 432.0f * T1a3 + T2 + 432.0f * (alpha * (1.0f - g2)) * T3 * T3;
+    float T10 = alpha * (2.0f * g4 - g2 - g6);
+    float T4b = 144.0f * T10;
+    float T4b3 = T4b * T4b * T4b;
+    float T4 = T4a + sqrt(max(-4.0f * T4b3 + T4a * T4a, 0.0f));
+    float iT4 = inv_cbrt(T4);
+    float T8 = 48.0f * CBRT2 * T10;
+    float T6 = (2.0f * T1a + T8 * iT4 + 1.0f / (3.0f * CBRT2 * iT4)) / (alpha * (1.0f - g2));
+    float T5 = 6.0f * (1.0f + g2) + T6;
+    float T7 = 6.0f * (1.0f + g2) - (8.0f * T3) / (alpha * (g2 - 1.0f) * sqrt(max(T5, 0.0f))) - T6;
+    float q = sqrt(max(T7, 0.0f)) - sqrt(max(T5, 0.0f));
+    return clamp((1.0f + g2 - 0.25f * q * q) / (2.0f * g), -1.0f, 1.0f);
+}
+
+// Fournier-Forand（Fournier・Forand 1994）: k = (n, ν, (δ180^−ν − 1)/(δ180 − 1))。海の水の中の粒の前方散乱
+inline float ff_impl(float c, float delta, float pdv, float v, float sh2, float pfc) {
+    float md = 1.0f - delta;
+    float mpdv = 1.0f - pdv;
+    float pf;
+    if (abs(md) < 1e-3f) {
+        pf = v * ((v - 1.0f) - (v + 1.0f) / sh2) * (1.0f / (8.0f * PI));
+        pf += v * (v + 1.0f) * md * (2.0f * (v - 1.0f) - (2.0f * v + 1.0f) / sh2) * (1.0f / (24.0f * PI));
+    } else {
+        pf = (v * md - mpdv + (delta * mpdv - v * md) / sh2) / (4.0f * PI * md * md * pdv);
+    }
+    return pf + pfc * (3.0f * c * c - 1.0f);
+}
+inline float ff_phase(float c, float3 k) {
+    if (abs(c) >= 1.0f) return 0.0f;
+    float sh2 = 0.5f * (1.0f - c);
+    float delta = 4.0f * sh2 / (3.0f * (k.x - 1.0f) * (k.x - 1.0f));
+    return max(ff_impl(c, delta, pow(delta, k.y), k.y, sh2, k.z * (1.0f / (16.0f * PI))), 0.0f);
+}
+// 累積分布の逆をニュートン法で求める（Cycles と同じく 50° から始めて 20 回まで）
+inline float ff_sample_cos(float3 k, float u) {
+    float n = k.x, v = k.y;
+    float cdfc = k.z * (1.0f / 8.0f);
+    float pfc = k.z * (1.0f / (16.0f * PI));
+    float c = 0.64278760968f;
+    for (int it = 0; it < 20; it++) {
+        float sh2 = 0.5f * (1.0f - c);
+        float delta = 4.0f * sh2 / (3.0f * (n - 1.0f) * (n - 1.0f));
+        float pdv = pow(delta, v);
+        float md = 1.0f - delta;
+        float mpdv = 1.0f - pdv;
+        float cdf;
+        if (abs(md) < 1e-3f) cdf = 1.0f + v * (1.0f - sh2) * (1.0f - 0.5f * (v + 1.0f) * md);
+        else cdf = (1.0f - pdv * delta - mpdv * sh2) / (md * pdv);
+        cdf += cdfc * c * (1.0f - c * c);
+        float pf = ff_impl(c, delta, pdv, v, sh2, pfc);
+        float nc = c + (0.5f / PI) * (cdf - u) / pf;
+        if (!isfinite(nc)) return c;
+        if (nc >= 1.0f) nc = max(mix(c, 1.0f, 0.5f), 0.99f);
+        if (abs(c - nc) < 1e-6f || nc == 1.0f) return min(nc, 1.0f);
+        c = max(nc, -1.0f);
+    }
+    return c;
+}
+
+// 散乱する点の位相関数: HG（異方性 g）と、HG でない位相関数（係数 xp、割合 xw）の和
+struct Phase {
+    float  g;
+    float  xw;
+    float4 xp;   // xyz 係数, w < 0 なら Fournier-Forand、そうでなければ Draine
+};
+inline Phase phase_hg(float g) {
+    Phase p;
+    p.g = g; p.xw = 0.0f; p.xp = 0.0f;
+    return p;
+}
+inline float phase_x(Phase p, float c) {
+    return p.xp.w < 0.0f ? ff_phase(c, p.xp.xyz) : draine_phase(c, p.xp.x, p.xp.y);
+}
+inline float phase_eval(Phase p, float c) {
+    if (!FC_PHASE || p.xw <= 0.0f) return hg_phase(c, p.g);
+    float x = phase_x(p, c);
+    return p.xw >= 1.0f ? x : hg_phase(c, p.g) * (1.0f - p.xw) + x * p.xw;
+}
+
+// 位相関数で向きを選ぶ（HG とほかの位相関数を割合で選ぶ。乱数 u.x を割合で分けて使い直す）
+inline float3 phase_dir(float3 rd, float c, float uy) {
+    float st = sqrt(max(0.0f, 1.0f - c * c));
+    float phi = 2.0f * PI * uy;
+    float3 t, b;
+    make_frame(rd, t, b);
+    return normalize(t * (st * cos(phi)) + b * (st * sin(phi)) + rd * c);
+}
+inline float3 phase_sample(Phase p, float3 rd, float2 u) {
+    if (!FC_PHASE || p.xw <= 0.0f) return sample_hg(rd, p.g, u);
+    if (u.x < p.xw) {
+        float ux = min(u.x / p.xw, 0.99999994f);
+        float c = p.xp.w < 0.0f ? ff_sample_cos(p.xp.xyz, ux) : draine_sample_cos(p.xp.x, p.xp.y, ux);
+        return phase_dir(rd, c, u.y);
+    }
+    return sample_hg(rd, p.g, float2(min((u.x - p.xw) / (1.0f - p.xw), 0.99999994f), u.y));
+}
+
 // 波長（nm）→ RGB の重み。CIE 1931 の等色関数（Wyman ほか 2013 の近似）を線形 sRGB にして負を切り、
 // 380〜720 nm で一様に選んだときの平均が (1, 1, 1) になるよう割ってある（白い光は平均すると白のまま）
 inline float cie_lobe(float x, float m, float s1, float s2) {
@@ -5866,12 +6014,25 @@ struct VolCoef {
     float3 s;   // 散乱係数
     float3 a;   // 吸収係数
     float3 e;   // 発光
-    float  gs;
+    float  gs;  // Σ 異方性 × HG の散乱の重み
+    float  xw;  // HG でない位相関数の散乱の重み（段階 82）
+    uint   xm;  // その位相関数のマテリアル（VOL_XM_WORLD = ワールド。係数は vol_phase で読む。VolCoef を大きくしないため）
 };
+constant uint VOL_XM_WORLD = 0xffffffffu;
 
-inline float vol_g(VolCoef c) {
+// この点の位相関数（重なったボリュームの HG の異方性は重みで平均し、HG でない位相関数は 1 種類まで）
+inline Phase vol_phase(constant Scene& S, constant Uniforms& U, VolCoef c) {
     float w = c.s.x + c.s.y + c.s.z;
-    return w > 0.0f ? clamp(c.gs / w, -0.99f, 0.99f) : 0.0f;
+    float wh = w - c.xw;
+    Phase p;
+    p.g = wh > 0.0f ? clamp(c.gs / wh, -0.999f, 0.999f) : 0.0f;   // Cycles と同じく ±(1 − 10⁻³) まで（段階 81 までは ±0.99）
+    p.xw = 0.0f;
+    p.xp = 0.0f;
+    if (FC_PHASE && c.xw > 0.0f && w > 0.0f) {
+        p.xw = clamp(c.xw / w, 0.0f, 1.0f);
+        p.xp = c.xm == VOL_XM_WORLD ? U.vol_wp : S.mats[c.xm].vol_p;
+    }
+    return p;
 }
 
 // 1 つのボリューム（オブジェクト obj のマテリアル mi）のこの点の係数を c に足す
@@ -5904,7 +6065,15 @@ inline void vol_coef_add(constant Scene& S, constant Uniforms& U, uint obj, uint
             if (m.vreg.z != OPD_NONE) e = nd_fetch(R, K, m.vreg.z).xyz;
         }
         c.s += s; c.a += a; c.e += e;
-        c.gs += m.vol_s.w * (s.x + s.y + s.z);
+        if (FC_PHASE && m.vol_p.w != 0.0f) {
+            float sw = s.x + s.y + s.z;
+            float f = abs(m.vol_p.w);
+            c.gs += m.vol_s.w * sw * (1.0f - f);
+            if (c.xw <= 0.0f) c.xm = mi;
+            c.xw += sw * f;
+        } else {
+            c.gs += m.vol_s.w * (s.x + s.y + s.z);
+        }
     }
 }
 
@@ -5913,6 +6082,14 @@ __attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms&
     VolCoef c;
     c.s = U.vol_ws.xyz; c.a = U.vol_wa.xyz; c.e = U.vol_we.xyz;
     c.gs = U.vol_ws.w * (c.s.x + c.s.y + c.s.z);
+    c.xw = 0.0f; c.xm = 0u;
+    if (FC_PHASE && U.vol_wp.w != 0.0f) {
+        float sw = c.s.x + c.s.y + c.s.z;
+        float f = abs(U.vol_wp.w);
+        c.gs = U.vol_ws.w * sw * (1.0f - f);
+        c.xw = sw * f;
+        c.xm = VOL_XM_WORLD;
+    }
     for (uint i = 0; i < vs.n; i++) vol_coef_add(S, U, vs.obj[i], vs.mat[i], p, rd, pi, c);
     return c;
 }
@@ -5956,7 +6133,7 @@ inline VolMarch vol_march(constant Scene& S, constant Uniforms& U, thread const 
     VolMarch r;
     r.tau = 0.0f; r.E = 0.0f; r.f_ok = false; r.f_pdf = 0.0f; r.a_ok = false;
     VolCoef zc;
-    zc.s = 0.0f; zc.a = 0.0f; zc.e = 0.0f; zc.gs = 0.0f;
+    zc.s = 0.0f; zc.a = 0.0f; zc.e = 0.0f; zc.gs = 0.0f; zc.xw = 0.0f; zc.xm = 0u;
     r.f.t = 0.0f; r.f.T = 1.0f; r.f.c = zc;
     r.a = r.f;
     bool want_f = any(fw > 0.0f);
@@ -6273,7 +6450,7 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
                           float3 thr, bool want_f, bool emis, bool analog, uint seed) {
     VolTrack r;
     VolCoef zc;
-    zc.s = 0.0f; zc.a = 0.0f; zc.e = 0.0f; zc.gs = 0.0f;
+    zc.s = 0.0f; zc.a = 0.0f; zc.e = 0.0f; zc.gs = 0.0f; zc.xw = 0.0f; zc.xm = 0u;
     r.E = 0.0f; r.f_ok = false; r.f_t = 0.0f; r.f_w = 0.0f; r.f_c = zc; r.a_ok = false; r.a_t = 0.0f; r.a_c = zc; r.beta = 1.0f;
     TrkRng rng;
     rng.s = seed;
@@ -8369,7 +8546,7 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
 // それまでは光源の色を掛けておらず、黒体の光源の光が D65 の白になっていた）
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Uniforms& U, Accel accel, float3 p, float3 rd,
-                               thread Sampler& sp, PathInfo pi, float g, thread const VolStack& vs, LgOut lg, bool wl_on, Wl wl) {
+                               thread Sampler& sp, PathInfo pi, Phase g, thread const VolStack& vs, LgOut lg, bool wl_on, Wl wl) {
     float3 c = 0.0f;
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
@@ -8388,7 +8565,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
         if (max3(vis) <= 0.0f) continue;
-        float ph = hg_phase(dot(rd, ls.wi), g);
+        float ph = phase_eval(g, dot(rd, ls.wi));
         float3 cl = ph * ls.Li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * n_light_inv);
         c += cl;
         if (FC_LG && lg.n > 0u) lg.add_s(Lt.ext.y, cl);
@@ -8402,7 +8579,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float pe = 0.0f;
         float3 wi = env_nee ? env_sample(S, U, ue, pe) : float3(0.0f, 0.0f, 1.0f);
         if (pe > 0.0f) {
-            float ph = hg_phase(dot(rd, wi), g);
+            float ph = phase_eval(g, dot(rd, wi));
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
             if (max3(vis) > 0.0f) {
                 float3 ce = ph * wl_env(S, U, wl_on, wl, wi) * vis * power_heuristic(pe, ph) / pe;
@@ -8411,8 +8588,8 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             }
         }
         float2 up = sp.next();
-        float3 wp = sample_hg(rd, g, up);
-        float pp = hg_phase(dot(rd, wp), g);
+        float3 wp = phase_sample(g, rd, up);
+        float pp = phase_eval(g, dot(rd, wp));
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wp, INFINITY, vs);
         if (max3(vis) > 0.0f) {
             float3 ce = wl_env(S, U, wl_on, wl, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
@@ -8429,7 +8606,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ep.wi, ep.dist, vs, ep.sm, ep.tgt);
             if (max3(vis) > 0.0f) {
                 float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
-                float3 ce = hg_phase(dot(rd, ep.wi), g) * le * vis / ep.pdf;
+                float3 ce = phase_eval(g, dot(rd, ep.wi)) * le * vis / ep.pdf;
                 c += ce;
                 if (FC_LG && lg.n > 0u) lg.add_s(ep.lg, ce);
             }
@@ -8446,7 +8623,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 uint eo = obj_of(S, ts.inst, ts.tri);
                 float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ts.wi, ts.dist, vs, S.objects[eo].mask.zw, uint2(ts.inst, ts.tri));
                 if (max3(vis) > 0.0f) {
-                    float3 ce = hg_phase(dot(rd, ts.wi), g) * emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl) * vis / pl;
+                    float3 ce = phase_eval(g, dot(rd, ts.wi)) * emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl) * vis / pl;
                     c += ce;
                     if (FC_LG && lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
                 }
@@ -9774,7 +9951,7 @@ inline void render_impl(
             bool sc_ok = false;
             float sc_t = 0.0f;
             VolCoef sc_c;
-            sc_c.s = 0.0f; sc_c.a = 0.0f; sc_c.e = 0.0f; sc_c.gs = 0.0f;
+            sc_c.s = 0.0f; sc_c.a = 0.0f; sc_c.e = 0.0f; sc_c.gs = 0.0f; sc_c.xw = 0.0f; sc_c.xm = 0u;
             VolTrk vk = vol_trk(S, U, vsg);
             if (!inf && vk.n > 0u && vk.ok) {
                 // 場所で変わるボリューム（段階 81）: ヌル衝突の方法で、偏りなく 1 回たどる
@@ -9789,7 +9966,7 @@ inline void render_impl(
                     LgOut lgm = lgo;
                     lgm.scale = thr * vt.f_w;
                     lgm.limit = limit;
-                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vt.f_t, rd, sp, fpi, vol_g(vt.f_c), vsg, lgm, wl_on, wl);
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vt.f_t, rd, sp, fpi, vol_phase(S, U, vt.f_c), vsg, lgm, wl_on, wl);
                     L += clamp_wl(thr * vt.f_w * ins, limit, wl_on, wl);
                 }
                 // 上限の升目を超える係数があると重みが負になりうる。その分は捨てる（升目は余裕を持たせてあり、まれ）
@@ -9806,7 +9983,7 @@ inline void render_impl(
                     LgOut lgm = lgo;
                     lgm.scale = thr * vm.f.c.s * vm.f.T / vm.f_pdf;
                     lgm.limit = limit;
-                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm, wl_on, wl);
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_phase(S, U, vm.f.c), vsg, lgm, wl_on, wl);
                     L += clamp_wl(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit, wl_on, wl);
                 }
                 if (analog) {
@@ -9836,9 +10013,9 @@ inline void render_impl(
                     aov_normal = 0.0f;
                     aov_done = true;
                 }
-                float g = vol_g(sc_c);
+                Phase ph = vol_phase(S, U, sc_c);
                 float2 uph = sp.next();
-                float3 wi = sample_hg(rd, g, uph);
+                float3 wi = phase_sample(ph, rd, uph);
                 bounce++;
                 vb++;
                 if (bounce >= 4u) {
@@ -9847,7 +10024,7 @@ inline void render_impl(
                     thr /= q2;
                 }
                 if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
-                prev_pdf = hg_phase(dot(rd, wi), g);
+                prev_pdf = phase_eval(ph, dot(rd, wi));
                 min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
                 prev_n = 0.0f;
                 prev_recv = 64u;
@@ -9882,7 +10059,7 @@ inline void render_impl(
                 LgOut lgm = lgo;
                 lgm.scale = thr * (1.0f - T) * U.fog_color.xyz;
                 lgm.limit = limit;
-                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi, U.fog.z, vs, lgm, wl_on, wl);
+                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * t, rd, sp, fpi, phase_hg(U.fog.z), vs, lgm, wl_on, wl);
                 L += clamp_wl(thr * (1.0f - T) * U.fog_color.xyz * ins, limit, wl_on, wl);
                 if (uf2.y < 1.0f - T) {
                     // 区間の中で散乱した（切り詰めた指数分布の点）
@@ -9934,7 +10111,7 @@ inline void render_impl(
                     LgOut lgm = lgo;
                     lgm.scale = thr * k;
                     lgm.limit = limit;
-                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * ts, rd, sp, fpi, SMOKE_G, vs, lgm, wl_on, wl);
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * ts, rd, sp, fpi, phase_hg(SMOKE_G), vs, lgm, wl_on, wl);
                     L += clamp_wl(thr * k * ins, limit, wl_on, wl);
                 }
                 thr *= exp(-W);
@@ -11395,7 +11572,7 @@ kernel void vol_majorant(uint id [[thread_position_in_grid]], constant Uniforms&
     GVolGrid G = S.vgrids[J.grid];
     float3 p = G.lo.xyz + (float3(float(ix), float(iy), float(iz)) / float(J.k)) / G.inv.xyz;
     VolCoef c;
-    c.s = 0.0f; c.a = 0.0f; c.e = 0.0f; c.gs = 0.0f;
+    c.s = 0.0f; c.a = 0.0f; c.e = 0.0f; c.gs = 0.0f; c.xw = 0.0f; c.xm = 0u;
     PathInfo pi = shadow_path_info();
     vol_coef_add(S, U, G.key.x, G.key.y, p, float3(0.0f, 0.0f, -1.0f), pi, c);
     float v = max3(c.s + c.a);
