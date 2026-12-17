@@ -6416,6 +6416,23 @@ inline float vol_sun_t(constant Scene& S, thread const VolTrk& k, float3 p) {
     return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
 }
 
+// 散乱の向きを太陽の側へ寄せる（段階 85）: 確率 VOL_GUIDE_A で、太陽の向きを軸にした cos^n の山から選ぶ
+constant float VOL_GUIDE_A = 0.25f;
+constant float VOL_GUIDE_N = 1.0f;
+inline float3 sample_lobe(float3 ax, float n, float2 u) {
+    float ct = pow(max(u.x, 1e-30f), 1.0f / (n + 1.0f));
+    float st = sqrt(max(1.0f - ct * ct, 0.0f));
+    float ph = 2.0f * PI * u.y;
+    float3 t = abs(ax.x) > 0.5f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
+    float3 b1 = normalize(cross(t, ax));
+    float3 b2 = cross(ax, b1);
+    return normalize(b1 * (st * cos(ph)) + b2 * (st * sin(ph)) + ax * ct);
+}
+inline float lobe_pdf(float3 ax, float n, float3 w) {
+    float c = dot(ax, w);
+    return c > 0.0f ? (n + 1.0f) / (2.0f * PI) * pow(c, n) : 0.0f;
+}
+
 // 比のトラッキングの重みが 0.1 より小さくなったら、確率で打ち切る（生き残ったら割り戻す。期待値は変わらない。段階 83 で 0.01 から 0.1 に）
 inline bool trk_roulette(thread float3& beta, thread TrkRng& rng) {
     float mb = max3(abs(beta));
@@ -10020,7 +10037,9 @@ inline void render_impl(
             VolCoef sc_c;
             sc_c.s = 0.0f; sc_c.a = 0.0f; sc_c.e = 0.0f; sc_c.gs = 0.0f; sc_c.xw = 0.0f; sc_c.xm = 0u;
             VolTrk vk = vol_trk(S, U, vsg);
+            bool sc_het = false;
             if (!inf && vk.n > 0u && vk.ok) {
+                sc_het = true;
                 // 場所で変わるボリューム（段階 81）: ヌル衝突の方法で、偏りなく 1 回たどる
                 bool emis = any(U.vol_we.xyz != 0.0f);
                 for (uint i = 0; i < vsg.n; i++) emis = emis || (vol_flags(S, vsg.mat[i]) & 4u) != 0u;
@@ -10082,7 +10101,20 @@ inline void render_impl(
                 }
                 Phase ph = vol_phase(S, U, sc_c);
                 float2 uph = sp.next();
-                float3 wi = phase_sample(ph, rd, uph);
+                float3 wi;
+                float pmix = -1.0f;
+                // 場所で変わるボリュームの中の散乱では、向きの一部を太陽の側の山から選ぶ（段階 85）。位相関数との混ぜた pdf で割る
+                if (VOL_GUIDE_A > 0.0f && sc_het && U.dims.w > 0u && S.lights[0].pos.w == 1.0f) {
+                    float3 sd = -S.lights[0].dir.xyz;
+                    float ug = sp.next().x;
+                    wi = ug < VOL_GUIDE_A ? sample_lobe(sd, VOL_GUIDE_N, uph) : phase_sample(ph, rd, uph);
+                    float pp = phase_eval(ph, dot(rd, wi));
+                    pmix = (1.0f - VOL_GUIDE_A) * pp + VOL_GUIDE_A * lobe_pdf(sd, VOL_GUIDE_N, wi);
+                    if (!(pmix > 0.0f)) { term = 6; PATH_END; }
+                    thr *= pp / pmix;
+                } else {
+                    wi = phase_sample(ph, rd, uph);
+                }
                 bounce++;
                 vb++;
                 if (bounce >= 4u) {
@@ -10091,7 +10123,7 @@ inline void render_impl(
                     thr /= q2;
                 }
                 if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
-                prev_pdf = phase_eval(ph, dot(rd, wi));
+                prev_pdf = pmix > 0.0f ? pmix : phase_eval(ph, dot(rd, wi));
                 min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
                 prev_n = 0.0f;
                 prev_recv = 64u;
