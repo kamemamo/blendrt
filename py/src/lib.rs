@@ -347,10 +347,12 @@ impl PyScene {
     /// blendrt 独自の光（描画の中でかけるもの）: 霧（光の筋）・猫目ボケ・すべてのガラスに足す分散・
     /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）・
     /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋と炎のゆらぎの時刻（秒）・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）・
-    /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）・拡散の後でもバンプを計算するか（bump_all。段階 70）
+    /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）・拡散の後でもバンプを計算するか（bump_all。段階 70）・
+    /// 場所で変わるボリュームをレイマーチングで描くか（vol_march。段階 81）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
-                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0, bump_all=false))]
+                        night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0, bump_all=false,
+                        vol_march=false))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -371,6 +373,7 @@ impl PyScene {
         guide: f32,
         frame_len: f32,
         bump_all: bool,
+        vol_march: bool,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -391,6 +394,7 @@ impl PyScene {
                 guide,
                 frame_len,
                 bump_all,
+                vol_march,
             };
             Ok(())
         })

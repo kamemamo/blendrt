@@ -81,7 +81,7 @@ struct Uniforms {
     float4 cam_focus;    // x フォーカス距離
     uint4  dims;         // x 幅, y 高さ, z サンプル番号, w ライト数
     uint4  bounces;      // x 全体, y 拡散, z 光沢, w 透過
-    uint4  misc;         // x 透明バウンス, y 環境テクスチャ+1, z 発光三角形数, w フラグ(bit0 アルファあり)
+    uint4  misc;         // x 透明バウンス, y 環境テクスチャ+1, z 発光三角形数, w フラグ(bit0 アルファあり, bit1 拡散の後もバンプ, bit2 当たった回数, bit3 ボリュームをレイマーチングで)
     float4 world;        // rgb ワールド色×強さ, w 環境の Z 回転
     float4 clampv;       // x 直接光クランプ, y 間接光クランプ（どちらも RGB の和の上限 = 設定の 3 倍）, z フィルタ幅, w 1/Filter Glossy（0 = 無効）
     uint4  env;          // x 重点マップ幅, y 高さ, z 重点マップあり
@@ -263,6 +263,15 @@ struct GObject {
     float4 color;        // オブジェクトの色（Object Info の Color / Alpha）
 };
 
+// 場所で変わるボリュームの上限の升目（段階 81）: （オブジェクト, マテリアル）の組ごとに、ワールドの箱を升目に分け、
+// 升目ごとに消散係数（3 色の大きいほう）の上限を持つ。デルタトラッキング・比のトラッキングの多数派の係数に使う
+struct GVolGrid {
+    float4 lo;     // xyz 箱の下の角
+    float4 inv;    // xyz 升目の数 / 箱の大きさ
+    uint4  dims;   // xyz 升目の数, w 上限の表（vmaj）の先頭
+    uint4  key;    // x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（0xffffffff = なし）
+};
+
 // 形状を置くインスタンス
 struct GInstance {
     float4 m0, m1, m2;   // ローカル → ワールド（行）
@@ -316,6 +325,8 @@ struct Scene {
     device const float*         hanabi_cdf; // 線分を光の量で選ぶ累積（玉ごとに 0〜1）
     device const float*         halo_tab;   // ハロ（段階 78）の表: 向きのばらばらな結晶 8 波長 × 720 | 板 251 × 720（halo.rs）
     device atomic_uint*         hit_stats;  // 物ごとに当たった回数（段階 71。hit_count。数えないときは使わない）
+    device const GVolGrid*      vgrids;     // 場所で変わるボリュームの上限の升目（段階 81。GObject.link.w = 先頭 + 1）
+    device const float2*        vmaj;       // 升目ごとの消散係数の（上限, 下限）
 };
 
 // ---------------------------------------------------------------------------
@@ -371,6 +382,7 @@ struct Sampler {
 // ---------------------------------------------------------------------------
 inline float luminance(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 inline float max3(float3 c) { return max(c.x, max(c.y, c.z)); }
+inline float min3(float3 c) { return min(c.x, min(c.y, c.z)); }
 inline float sqr(float x) { return x * x; }
 
 inline void make_frame(float3 n, thread float3& t, thread float3& b) {
@@ -5657,6 +5669,8 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
 // 光線がいま中にいる、ボリュームのあるオブジェクト（オブジェクトとマテリアルの組）。
 // ワールドのボリュームは Uniforms に別に持ち、いつも足す
 constant uint VOL_STACK = 4u;
+// 場所で変わるボリューム（段階 81）: 発光のないとき、区間で直接光を見積もる点の候補の数（等しく刻む）の上限
+constant uint VOL_NEE_PTS = 8u;
 // ---------------------------------------------------------------------------
 // 空気の澄み具合（段階 77）: カメラのまわり（半径 kuuki2.z の球）の、高さ kuuki.w より下を満たす一様な空気。
 // 空気の分子（レイリー散乱。波長の −4.08 乗）と、浮かぶ細かい粒（エアロゾル。散乱は波長のオングストローム指数乗、位相関数は
@@ -5860,13 +5874,11 @@ inline float vol_g(VolCoef c) {
     return w > 0.0f ? clamp(c.gs / w, -0.99f, 0.99f) : 0.0f;
 }
 
-__attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms& U, thread const VolStack& vs, float3 p, float3 rd,
-                        thread const PathInfo& pi) {
-    VolCoef c;
-    c.s = U.vol_ws.xyz; c.a = U.vol_wa.xyz; c.e = U.vol_we.xyz;
-    c.gs = U.vol_ws.w * (c.s.x + c.s.y + c.s.z);
-    for (uint i = 0; i < vs.n; i++) {
-        device const GMaterial& m = S.mats[vs.mat[i]];
+// 1 つのボリューム（オブジェクト obj のマテリアル mi）のこの点の係数を c に足す
+inline void vol_coef_add(constant Scene& S, constant Uniforms& U, uint obj, uint mi, float3 p, float3 rd, thread const PathInfo& pi,
+                         thread VolCoef& c) {
+    {
+        device const GMaterial& m = S.mats[mi];
         float3 s = m.vol_s.xyz, a = m.vol_a.xyz, e = m.vol_e.xyz;
         if ((uint(m.vol_a.w) & 2u) != 0u) {
             // 場所で変わる係数: ボリュームのノードプログラムをこの点で実行する
@@ -5875,7 +5887,7 @@ __attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms&
             C.T = float4(1.0f, 0.0f, 0.0f, 1.0f);
             C.uv = 0.0f;
             C.dPdx = 0.0f; C.dPdy = 0.0f; C.duvdx = 0.0f; C.duvdy = 0.0f;
-            C.obj = vs.obj[i];
+            C.obj = obj;
             C.inst = 0u; C.mesh = 0u; C.tri = 0xffffffffu; C.xf = 0u; C.foot = 0.0f;
             C.bary = 0.0f; C.dbx = 0.0f; C.dby = 0.0f;
             C.backfacing = 0u;
@@ -5894,6 +5906,14 @@ __attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms&
         c.s += s; c.a += a; c.e += e;
         c.gs += m.vol_s.w * (s.x + s.y + s.z);
     }
+}
+
+__attribute__((noinline)) VolCoef vol_coef(constant Scene& S, constant Uniforms& U, thread const VolStack& vs, float3 p, float3 rd,
+                        thread const PathInfo& pi) {
+    VolCoef c;
+    c.s = U.vol_ws.xyz; c.a = U.vol_wa.xyz; c.e = U.vol_we.xyz;
+    c.gs = U.vol_ws.w * (c.s.x + c.s.y + c.s.z);
+    for (uint i = 0; i < vs.n; i++) vol_coef_add(S, U, vs.obj[i], vs.mat[i], p, rd, pi, c);
     return c;
 }
 
@@ -6003,6 +6023,338 @@ inline VolMarch vol_march(constant Scene& S, constant Uniforms& U, thread const 
     return r;
 }
 
+// ---------------------------------------------------------------------------
+// 偏りのないボリューム（段階 81）: 場所で変わるボリュームは、升目ごとの消散係数の上限（多数派の係数）σ̄ で
+// 仮の衝突点を指数分布で選び、そこで本当の係数を読む（ヌル衝突の方法）。
+//  - 透過率: 比のトラッキング（仮の衝突ごとに 1 − σt / σ̄ を掛ける。期待値がちょうど透過率）
+//  - 散乱する点: スペクトルのトラッキング（Kutz ほか 2017。3 色の重みで本当の衝突かヌル衝突かを選び、重みを直す）
+//  - 区間の発光と直接光を見積もる点: 今までどおり区間を等しく刻んだ点で取り、その点までの透過率の推定（上の重み）を掛ける
+// 歩の中で係数を一定とみなすレイマーチングと違い、期待値が本当の値と同じになる（細かい模様のボリュームでも偏らない）
+// ---------------------------------------------------------------------------
+
+// トラッキング用の乱数（1 つの種から続けて作る。PCG）
+struct TrkRng {
+    uint s;
+    float next() {
+        s = s * 747796405u + 2891336453u;
+        uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+        w = (w >> 22u) ^ w;
+        return float(w >> 8) * (1.0f / 16777216.0f);
+    }
+};
+
+// オブジェクト obj のマテリアル mi の上限の升目（なければ 0xffffffff）
+inline uint vol_grid_of(constant Scene& S, uint obj, uint mi) {
+    uint g = S.objects[obj].link.w;
+    for (uint k = 0; k < 8u && g != 0u; k++) {
+        GVolGrid G = S.vgrids[g - 1u];
+        if (G.key.y == mi) return g - 1u;
+        g = G.key.z == 0xffffffffu ? 0u : G.key.z + 1u;
+    }
+    return 0xffffffffu;
+}
+
+// 媒質の重なり（VolStack）の、場所で変わるボリュームの升目と、一様なもの（ワールドを含む）の消散係数の上限の和
+struct VolTrk {
+    uint   n;
+    uint   g[4];
+    float3 hc;   // 一様なもの（ワールドを含む）の消散係数の和
+    float  mh;   // その上限（3 色の大きいほう）
+    bool   ok;   // 場所で変わるボリュームすべてに升目がある（なければ今までのレイマーチングで描く）
+};
+inline VolTrk vol_trk(constant Scene& S, constant Uniforms& U, thread const VolStack& vs) {
+    VolTrk k;
+    k.n = 0u;
+    k.ok = true;
+    k.hc = U.vol_ws.xyz + U.vol_wa.xyz;
+    for (uint i = 0; i < vs.n; i++) {
+        device const GMaterial& m = S.mats[vs.mat[i]];
+        if ((uint(m.vol_a.w) & 2u) != 0u) {
+            uint g = vol_grid_of(S, vs.obj[i], vs.mat[i]);
+            if (g == 0xffffffffu) k.ok = false;
+            else k.g[k.n++] = g;
+        } else {
+            k.hc += m.vol_s.xyz + m.vol_a.xyz;
+        }
+    }
+    k.mh = max3(k.hc);
+    return k;
+}
+
+// 光線の t から先で、上限が変わらない区間 [t, tn) の上限 σ̄（升目の境目か、箱に入る所までで区切る）
+inline float vol_maj(constant Scene& S, thread const VolTrk& k, float3 o, float3 d, float t, float t1, thread float& tn) {
+    float m = k.mh;
+    tn = t1;
+    for (uint i = 0; i < k.n; i++) {
+        GVolGrid G = S.vgrids[k.g[i]];
+        float3 dims = float3(G.dims.xyz);
+        float3 r = (o + d * t - G.lo.xyz) * G.inv.xyz;   // 升目を 1 とした位置
+        float3 v = d * G.inv.xyz;                        // 升目を 1 とした向き
+        // 光線の進む側の升目（境目の上にいるときは、これから入る升目）
+        float3 c = select(floor(r), ceil(r) - 1.0f, v < 0.0f);
+        if (all(c >= 0.0f) && all(c < dims)) {
+            uint3 ci = uint3(c);
+            m += S.vmaj[G.dims.w + (ci.z * G.dims.y + ci.y) * G.dims.x + ci.x].x;
+            float3 nb = select(select(float3(INFINITY), (c - r) / v, v < 0.0f), (c + 1.0f - r) / v, v > 0.0f);
+            tn = min(tn, t + min3(nb));
+        } else {
+            // 箱の外: 箱に入る所まで（入らなければこのボリュームは 0）
+            float3 ia = select(select(float3(-INFINITY), (dims - r) / v, v < 0.0f), -r / v, v > 0.0f);
+            float3 ib = select(select(float3(INFINITY), -r / v, v < 0.0f), (dims - r) / v, v > 0.0f);
+            bool3 still = v == 0.0f && (r < 0.0f || r >= dims);
+            float ta = max3(ia), tb = min3(ib);
+            if (!any(still) && ta > 0.0f && ta < tb) tn = min(tn, t + ta);
+        }
+    }
+    return m;
+}
+
+// 光線に沿って、上限が一定の区間を順にたどる。場所で変わるボリュームが 1 つなら升目を 1 つずつ進む（DDA）。
+// 2 つ以上なら、区間の終わりごとに vol_maj で求め直す
+constant float TRK_FAR = 1.0e30f;
+struct MajWalk {
+    float  m;       // 区間 [今, tn) の上限
+    float  mn;      // その区間の、場所で変わるボリュームの下限（升目 1 つのとき。比の残りのトラッキングの見積もり）
+    float  tn;
+    uint   st;      // 0 箱の前, 1 箱の中, 2 箱の後（升目 1 つのとき）
+    int3   c;       // 升目
+    int3   sg;      // 進む向き
+    float3 tmax;    // 各軸で次の境目を越える t
+    float3 tdel;    // 各軸で升目 1 つを越える t の長さ
+    float  tin, tout;
+    float3 r0, v;
+    int3   gd;      // 升目の数
+    uint   goff;    // 上限の表の先頭
+};
+inline float2 walk_cell(constant Scene& S, thread const MajWalk& w) {
+    return S.vmaj[w.goff + uint((w.c.z * w.gd.y + w.c.y) * w.gd.x + w.c.x)];
+}
+// 升目 1 つのとき: 時刻 t で箱に入ったところから
+inline void walk_enter(constant Scene& S, thread const VolTrk& k, thread MajWalk& w, float t, float t1) {
+    float3 dims = float3(w.gd);
+    float3 r = w.r0 + w.v * t;
+    float3 c = clamp(select(floor(r), ceil(r) - 1.0f, w.v < 0.0f), 0.0f, dims - 1.0f);
+    w.c = int3(c);
+    w.sg = int3(select(select(int3(0), int3(-1), w.v < 0.0f), int3(1), w.v > 0.0f));
+    float3 av = abs(w.v);
+    float3 sv = select(w.v, float3(1.0f), av < 1e-20f);
+    w.tmax = select((c + select(float3(0.0f), float3(1.0f), w.v > 0.0f) - w.r0) / sv, float3(TRK_FAR), av < 1e-20f);
+    w.tdel = select(1.0f / max(av, 1e-20f), float3(TRK_FAR), av < 1e-20f);
+    w.st = 1u;
+    float2 mm = walk_cell(S, w);
+    w.m = k.mh + mm.x;
+    w.mn = mm.y;
+    w.tn = min(min(min3(w.tmax), w.tout), t1);
+}
+inline void walk_init(constant Scene& S, thread const VolTrk& k, float3 o, float3 d, float t, float t1, thread MajWalk& w) {
+    w.mn = 0.0f;
+    if (k.n != 1u) {
+        w.m = vol_maj(S, k, o, d, t, t1, w.tn);
+        return;
+    }
+    GVolGrid G = S.vgrids[k.g[0]];
+    float3 dims = float3(G.dims.xyz);
+    w.gd = int3(G.dims.xyz);
+    w.goff = G.dims.w;
+    w.r0 = (o - G.lo.xyz) * G.inv.xyz;
+    w.v = d * G.inv.xyz;
+    // 箱（升目の単位で [0, dims]）に入る・出る t
+    float3 av = abs(w.v);
+    float3 sv = select(w.v, float3(1.0f), av < 1e-20f);
+    float3 ta = (float3(0.0f) - w.r0) / sv, tb = (dims - w.r0) / sv;
+    float3 lo3 = select(min(ta, tb), float3(-TRK_FAR), av < 1e-20f);
+    float3 hi3 = select(max(ta, tb), float3(TRK_FAR), av < 1e-20f);
+    bool miss = any(av < 1e-20f && (w.r0 < 0.0f || w.r0 > dims));
+    w.tin = max3(lo3);
+    w.tout = min3(hi3);
+    if (miss || !(w.tin < w.tout) || w.tout <= t) {
+        w.st = 2u; w.m = k.mh; w.mn = 0.0f; w.tn = t1;
+    } else if (t < w.tin) {
+        w.st = 0u; w.m = k.mh; w.mn = 0.0f; w.tn = min(w.tin, t1);
+    } else {
+        walk_enter(S, k, w, t, t1);
+    }
+}
+// 区間の終わり w.tn（< t1）に来たら、次の区間へ
+inline void walk_next(constant Scene& S, thread const VolTrk& k, float3 o, float3 d, float t1, thread MajWalk& w) {
+    float t = w.tn;
+    if (k.n != 1u) {
+        w.m = vol_maj(S, k, o, d, t, t1, w.tn);
+        return;
+    }
+    if (w.st == 0u) {
+        walk_enter(S, k, w, t, t1);
+        return;
+    }
+    if (w.st == 1u && t < w.tout) {
+        // いちばん早く境目を越える軸へ 1 つ進む
+        int a = w.tmax.x <= w.tmax.y ? (w.tmax.x <= w.tmax.z ? 0 : 2) : (w.tmax.y <= w.tmax.z ? 1 : 2);
+        w.c[a] += w.sg[a];
+        w.tmax[a] += w.tdel[a];
+        if (w.c[a] >= 0 && w.c[a] < w.gd[a]) {
+            float2 mm = walk_cell(S, w);
+            w.m = k.mh + mm.x;
+            w.mn = mm.y;
+            w.tn = min(min(min3(w.tmax), w.tout), t1);
+            if (!(w.tn > t)) w.tn = min(t + 1e-6f * (1.0f + abs(t)), t1);   // 同じ所で止まらない
+            return;
+        }
+    }
+    w.st = 2u; w.m = k.mh; w.mn = 0.0f; w.tn = t1;
+}
+
+// 比のトラッキングの重みが小さくなったら、確率で打ち切る（生き残ったら割り戻す。期待値は変わらない）
+inline bool trk_roulette(thread float3& beta, thread TrkRng& rng) {
+    float mb = max3(abs(beta));
+    if (mb >= 0.01f) return true;
+    float q = mb * 100.0f;
+    if (!(rng.next() < q)) { beta = 0.0f; return false; }
+    beta /= q;
+    return true;
+}
+
+// 影レイの区間の透過率（比の残りのトラッキング。Novák ほか 2014）: 一様なものの消散係数と、升目の下限の分（見積もり σc）は
+// exp(−σc·長さ) で厳密に掛け、残り σt − σc だけを、上限 σ̄ − σc の仮の衝突で数える（1 − (σt − σc) / (σ̄ − σc) を掛ける）。
+// 次の仮の衝突までの光学的厚さを 1 回引き、区間ごとに減らす
+__attribute__((noinline)) float3 vol_ratio(constant Scene& S, constant Uniforms& U, thread const VolTrk& k, thread const VolStack& vs,
+                                           float3 o, float3 d, float t1, uint seed) {
+    TrkRng rng;
+    rng.s = seed;
+    PathInfo spi = shadow_path_info();
+    float3 beta = 1.0f;
+    float3 tauc = 0.0f;   // まだ掛けていない見積もりの分の光学的厚さ
+    float t = 0.0f;
+    MajWalk w;
+    walk_init(S, k, o, d, t, t1, w);
+    float tau = -log(1.0f - rng.next());
+    for (uint it = 0; it < 8192u; it++) {
+        float3 sc = k.hc + w.mn;
+        float mr = max(w.m - k.mh - w.mn, 0.0f);
+        float avail = mr * (w.tn - t);
+        if (tau < avail) {
+            float dt = tau / mr;
+            t += dt;
+            tauc += sc * dt;
+            VolCoef c = vol_coef(S, U, vs, o + d * t, d, spi);
+            beta *= exp(-tauc) * (1.0f - (c.s + c.a - sc) / mr);
+            tauc = 0.0f;
+            if (!trk_roulette(beta, rng)) break;
+            tau = -log(1.0f - rng.next());
+        } else {
+            tau -= avail;
+            tauc += sc * (w.tn - t);
+            t = w.tn;
+            if (!(w.tn < t1)) break;
+            if (max3(tauc) > 1.0f) {
+                beta *= exp(-tauc);
+                tauc = 0.0f;
+                if (!trk_roulette(beta, rng)) break;
+            }
+            walk_next(S, k, o, d, t1, w);
+        }
+    }
+    return beta * exp(-tauc);
+}
+
+// カメラの道の区間 [t0, t1] を 1 回たどる
+struct VolTrack {
+    float3  E;      // 区間の発光（thr を掛ける前）
+    bool    f_ok;   // 直接光を見積もる点（その点で thr·f_w·（届く光）を足す）
+    float   f_t;
+    float3  f_w;
+    VolCoef f_c;
+    bool    a_ok;   // 散乱した（analog のとき。beta はその点で散乱するまでの重み）
+    float   a_t;
+    VolCoef a_c;
+    float3  beta;   // thr に掛ける重み
+};
+inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const VolTrk& k, thread const VolStack& vs,
+                          float3 o, float3 d, float t0, float t1, uint nb, float uj, thread const PathInfo& pi,
+                          float3 thr, bool want_f, bool emis, bool analog, uint seed) {
+    VolTrack r;
+    VolCoef zc;
+    zc.s = 0.0f; zc.a = 0.0f; zc.e = 0.0f; zc.gs = 0.0f;
+    r.E = 0.0f; r.f_ok = false; r.f_t = 0.0f; r.f_w = 0.0f; r.f_c = zc; r.a_ok = false; r.a_t = 0.0f; r.a_c = zc; r.beta = 1.0f;
+    TrkRng rng;
+    rng.s = seed;
+    float W = 0.0f, fsel = 0.0f;
+    float3 fa = 0.0f;
+    float dtb = (t1 - t0) / float(max(nb, 1u));
+    uint ib = 0u;
+    float tb = nb > 0u ? t0 + uj * dtb : TRK_FAR;
+    float t = t0;
+    float tl = t0;   // 透過率だけを数えるとき: 見積もり σc の分を beta に掛けた所
+    MajWalk w;
+    walk_init(S, k, o, d, t, t1, w);
+    float tau = -log(1.0f - rng.next());
+    for (uint it = 0; it < 8192u; it++) {
+        // 散乱しないとき（透過率だけ）は比の残りのトラッキング: 一様なものと升目の下限の分 σc は exp で掛け、残りだけを数える
+        float3 sc = analog ? float3(0.0f) : k.hc + w.mn;
+        float mr = analog ? w.m : max(w.m - k.mh - w.mn, 0.0f);
+        float avail = mr * (w.tn - t);
+        bool a_here = tau < avail;
+        float tc = a_here ? t + tau / mr : w.tn;
+        if (tb < tc) {
+            // 等しく刻んだ点: 発光と、直接光を見積もる点の候補（重み thr·beta·σs·dt に比べて 1 つ選ぶ）
+            if (!analog) { r.beta *= exp(-sc * (tb - tl)); tl = tb; }
+            VolCoef c = vol_coef(S, U, vs, o + d * tb, d, pi);
+            if (emis) r.E += r.beta * c.e * dtb;
+            if (want_f) {
+                float3 a = r.beta * c.s * dtb;
+                float3 aw = abs(thr * a);
+                float wv = aw.x + aw.y + aw.z;
+                if (wv > 0.0f) {
+                    W += wv;
+                    if (rng.next() * W < wv) { r.f_ok = true; r.f_t = tb; r.f_c = c; fa = a; fsel = wv; }
+                }
+            }
+            ib++;
+            tb = ib < nb ? t0 + (float(ib) + uj) * dtb : TRK_FAR;
+        } else if (a_here) {
+            // 仮の衝突
+            t = tc;
+            float m = mr;
+            if (!analog) { r.beta *= exp(-sc * (t - tl)); tl = t; }
+            VolCoef c = vol_coef(S, U, vs, o + d * t, d, pi);
+            float3 st = c.s + c.a - sc;
+            float3 sn = m - st;
+            if (analog) {
+                float3 wr = abs(thr * r.beta * st), wn = abs(thr * r.beta * sn);
+                float pr = wr.x + wr.y + wr.z, pn = wn.x + wn.y + wn.z;
+                if (!(pr + pn > 0.0f)) { r.beta = 0.0f; break; }
+                pr = pr / (pr + pn);
+                if (rng.next() < pr) {
+                    r.beta *= c.s / (m * pr);
+                    r.a_ok = true; r.a_t = t; r.a_c = c;
+                    break;
+                }
+                r.beta *= sn / (m * (1.0f - pr));
+            } else {
+                r.beta *= sn / m;
+                if (!trk_roulette(r.beta, rng)) break;
+            }
+            tau = -log(1.0f - rng.next());
+        } else if (w.tn < t1) {
+            tau -= avail;
+            t = w.tn;
+            if (!analog) {
+                r.beta *= exp(-sc * (t - tl));
+                tl = t;
+                if (!trk_roulette(r.beta, rng)) break;
+            }
+            walk_next(S, k, o, d, t1, w);
+        } else {
+            if (!analog) r.beta *= exp(-sc * (t1 - tl));
+            break;
+        }
+    }
+    if (r.f_ok) {
+        r.f_w = fa * (W / fsel);
+        r.f_ok = all(isfinite(r.f_w));
+    }
+    return r;
+}
+
 // 影レイの区間の透過率（長さ無限ならワールドのボリュームだけ）
 inline float3 vol_tr(constant Scene& S, constant Uniforms& U, thread const VolStack& vs, float3 o, float3 d,
                      float len, float uj) {
@@ -6011,6 +6363,13 @@ inline float3 vol_tr(constant Scene& S, constant Uniforms& U, thread const VolSt
         return select(float3(1.0f), float3(0.0f), st > 0.0f);
     }
     if (!FC_VOL || (vs.n == 0u && U.vol_wa.w <= 0.0f)) return 1.0f;
+    // 場所で変わるボリュームに上限の升目があれば、比のトラッキング（段階 81）
+    VolTrk vk = vol_trk(S, U, vs);
+    if (vk.n > 0u && vk.ok) {
+        uint seed = hash_u(as_type<uint>(uj) ^ hash_u(as_type<uint>(o.x) ^ hash_u(as_type<uint>(o.y) ^ hash_u(as_type<uint>(o.z) ^
+                    hash_u(as_type<uint>(d.x + d.y * 3.0f + d.z * 7.0f) ^ as_type<uint>(len))))));
+        return vol_ratio(S, U, vk, vs, o, d, len, seed);
+    }
     // 影レイは透過率だけなので、歩幅を 2 倍にして軽くする（位置のずらしで平均は合う）
     uint n = (vol_steps(S, vs, len) + 1u) / 2u;
     float dt = len / float(n);
@@ -9411,64 +9770,96 @@ inline void render_impl(
                 a_ch = ua.x < pa.x ? 0 : (ua.x < pa.x + pa.y ? 1 : 2);
                 a_target = -log(max(1.0f - ua.y, 1e-30f));
             }
-            VolMarch vm = vol_march(S, U, vsg, ro, rd, t0, dt, n, uj.x, vpi, scat ? max(thr, 0.0f) : float3(0.0f),
-                                    uj.y, a_ch, a_target);
-            float3 T_end = exp(-vm.tau);
-            if (any(vm.E != 0.0f)) L += clamp_wl(thr * vm.E, limit_hit, wl_on, wl);
-            // (2) 区間の中の 1 点で散乱して届く直接光（点は thr·透過率の減り に比例して選んである）
-            if (vm.f_ok && max3(vm.f.c.s) > 0.0f) {
-                PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
-                LgOut lgm = lgo;
-                lgm.scale = thr * vm.f.c.s * vm.f.T / vm.f_pdf;
-                lgm.limit = limit;
-                float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm, wl_on, wl);
-                L += clamp_wl(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit, wl_on, wl);
-            }
-            if (analog) {
-                if (vm.a_ok) {
-                    // 区間の中で散乱した
-                    float3 st = vm.a.c.s + vm.a.c.a;
-                    float pdf = dot(pa, st * vm.a.T);
-                    if (pdf <= 0.0f) { term = 6; PATH_END; }
-                    thr *= vm.a.c.s * vm.a.T / pdf;
-                    float3 p = ro + rd * vm.a.t;
-                    path_len += vm.a.t;
-                    if (!aov_done) {
-                        aov_albedo = clamp(aov_thr * vm.a.c.s / max(st, 1e-30f), 0.0f, 1.0f);
-                        aov_normal = 0.0f;
-                        aov_done = true;
-                    }
-                    float g = vol_g(vm.a.c);
-                    float2 uph = sp.next();
-                    float3 wi = sample_hg(rd, g, uph);
-                    bounce++;
-                    vb++;
-                    if (bounce >= 4u) {
-                        float q2 = min(max3(thr), 1.0f);
-                        if (sp.next().x >= q2) { term = 6; PATH_END; }
-                        thr /= q2;
-                    }
-                    if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
-                    prev_pdf = hg_phase(dot(rd, wi), g);
-                    min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
-                    prev_n = 0.0f;
-                    prev_recv = 64u;
-                    pflags = 4u | 32u;
-                    after_scatter = true;
-                    if (!full) vol_term = true;
-                    vs = vsg;
-                    ro = p;
-                    back = 0.0f;
-                    self = NO_TRI;
-                    rd = wi;
-                    continue;
+            // 散乱した点（両方の方法で共通の後始末）
+            bool sc_ok = false;
+            float sc_t = 0.0f;
+            VolCoef sc_c;
+            sc_c.s = 0.0f; sc_c.a = 0.0f; sc_c.e = 0.0f; sc_c.gs = 0.0f;
+            VolTrk vk = vol_trk(S, U, vsg);
+            if (!inf && vk.n > 0u && vk.ok) {
+                // 場所で変わるボリューム（段階 81）: ヌル衝突の方法で、偏りなく 1 回たどる
+                bool emis = any(U.vol_we.xyz != 0.0f);
+                for (uint i = 0; i < vsg.n; i++) emis = emis || (vol_flags(S, vsg.mat[i]) & 4u) != 0u;
+                uint nb = emis ? n : (scat ? min(n, VOL_NEE_PTS) : 0u);
+                uint seed = hash_u(as_type<uint>(sp.next().x) ^ hash_u(as_type<uint>(ro.x + rd.y)));
+                VolTrack vt = vol_track(S, U, vk, vsg, ro, rd, t0, t0 + len, nb, uj.x, vpi, max(thr, 0.0f), scat, emis, analog, seed);
+                if (any(vt.E != 0.0f)) L += clamp_wl(thr * vt.E, limit_hit, wl_on, wl);
+                if (vt.f_ok && max3(vt.f_c.s) > 0.0f) {
+                    PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
+                    LgOut lgm = lgo;
+                    lgm.scale = thr * vt.f_w;
+                    lgm.limit = limit;
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vt.f_t, rd, sp, fpi, vol_g(vt.f_c), vsg, lgm, wl_on, wl);
+                    L += clamp_wl(thr * vt.f_w * ins, limit, wl_on, wl);
                 }
-                // 区間を通り抜けた
-                float pdf = dot(pa, T_end);
-                if (pdf <= 0.0f) { term = 6; PATH_END; }
-                thr *= T_end / pdf;
+                // 上限の升目を超える係数があると重みが負になりうる。その分は捨てる（升目は余裕を持たせてあり、まれ）
+                thr *= max(vt.beta, 0.0f);
+                if (analog && vt.a_ok) { sc_ok = true; sc_t = vt.a_t; sc_c = vt.a_c; }
             } else {
-                thr *= T_end;
+                VolMarch vm = vol_march(S, U, vsg, ro, rd, t0, dt, n, uj.x, vpi, scat ? max(thr, 0.0f) : float3(0.0f),
+                                        uj.y, a_ch, a_target);
+                float3 T_end = exp(-vm.tau);
+                if (any(vm.E != 0.0f)) L += clamp_wl(thr * vm.E, limit_hit, wl_on, wl);
+                // (2) 区間の中の 1 点で散乱して届く直接光（点は thr·透過率の減り に比例して選んである）
+                if (vm.f_ok && max3(vm.f.c.s) > 0.0f) {
+                    PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
+                    LgOut lgm = lgo;
+                    lgm.scale = thr * vm.f.c.s * vm.f.T / vm.f_pdf;
+                    lgm.limit = limit;
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, ro + rd * vm.f.t, rd, sp, fpi, vol_g(vm.f.c), vsg, lgm, wl_on, wl);
+                    L += clamp_wl(thr * vm.f.c.s * vm.f.T * ins / vm.f_pdf, limit, wl_on, wl);
+                }
+                if (analog) {
+                    if (vm.a_ok) {
+                        // 区間の中で散乱した
+                        float3 st = vm.a.c.s + vm.a.c.a;
+                        float pdf = dot(pa, st * vm.a.T);
+                        if (pdf <= 0.0f) { term = 6; PATH_END; }
+                        thr *= vm.a.c.s * vm.a.T / pdf;
+                        sc_ok = true; sc_t = vm.a.t; sc_c = vm.a.c;
+                    } else {
+                        // 区間を通り抜けた
+                        float pdf = dot(pa, T_end);
+                        if (pdf <= 0.0f) { term = 6; PATH_END; }
+                        thr *= T_end / pdf;
+                    }
+                } else {
+                    thr *= T_end;
+                }
+            }
+            if (sc_ok) {
+                float3 st = sc_c.s + sc_c.a;
+                float3 p = ro + rd * sc_t;
+                path_len += sc_t;
+                if (!aov_done) {
+                    aov_albedo = clamp(aov_thr * sc_c.s / max(st, 1e-30f), 0.0f, 1.0f);
+                    aov_normal = 0.0f;
+                    aov_done = true;
+                }
+                float g = vol_g(sc_c);
+                float2 uph = sp.next();
+                float3 wi = sample_hg(rd, g, uph);
+                bounce++;
+                vb++;
+                if (bounce >= 4u) {
+                    float q2 = min(max3(thr), 1.0f);
+                    if (sp.next().x >= q2) { term = 6; PATH_END; }
+                    thr /= q2;
+                }
+                if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
+                prev_pdf = hg_phase(dot(rd, wi), g);
+                min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
+                prev_n = 0.0f;
+                prev_recv = 64u;
+                pflags = 4u | 32u;
+                after_scatter = true;
+                if (!full) vol_term = true;
+                vs = vsg;
+                ro = p;
+                back = 0.0f;
+                self = NO_TRI;
+                rd = wi;
+                continue;
             }
             if (max3(thr) <= 0.0f) { term = 6; PATH_END; }
         }
@@ -10989,6 +11380,28 @@ kernel void ghost_merged(uint id [[thread_position_in_grid]], constant Uniforms&
 // progs: プログラムごとに [命令の位置・長さ・定数の位置・フラグ, (結果のオペランド, 0, 0, 0)]。
 // out: 変位のベクトル（ワールド）
 // ---------------------------------------------------------------------------
+// 場所で変わるボリュームの上限の升目（段階 81）: 升目の 1 辺を k に分けた格子の点で、消散係数（3 色の大きいほう）を求める
+struct VolMajJob {
+    uint grid;
+    uint nx, ny, nz;
+    uint k;
+    uint off;
+    uint pad0, pad1;
+};
+kernel void vol_majorant(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]], constant Scene& S [[buffer(2)]],
+                         constant VolMajJob& J [[buffer(3)]], device float* out [[buffer(4)]]) {
+    if (id >= J.nx * J.ny * J.nz) return;
+    uint ix = id % J.nx, iy = (id / J.nx) % J.ny, iz = id / (J.nx * J.ny);
+    GVolGrid G = S.vgrids[J.grid];
+    float3 p = G.lo.xyz + (float3(float(ix), float(iy), float(iz)) / float(J.k)) / G.inv.xyz;
+    VolCoef c;
+    c.s = 0.0f; c.a = 0.0f; c.e = 0.0f; c.gs = 0.0f;
+    PathInfo pi = shadow_path_info();
+    vol_coef_add(S, U, G.key.x, G.key.y, p, float3(0.0f, 0.0f, -1.0f), pi, c);
+    float v = max3(c.s + c.a);
+    out[J.off + id] = isfinite(v) ? v : 3.0e38f;
+}
+
 kernel void displace(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]], constant Scene& S [[buffer(2)]],
                      device const uint4* items [[buffer(3)]], device const float4* nrm [[buffer(4)]],
                      device const uint4* progs [[buffer(5)]], device float4* out [[buffer(6)]], constant uint& n [[buffer(7)]]) {

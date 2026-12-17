@@ -1719,6 +1719,8 @@ pub struct LightFx {
     pub guide: f32,
     /// 拡散で跳ね返った後の点でもバンプを計算する（段階 70。既定では省く）
     pub bump_all: bool,
+    /// 場所で変わるボリュームを、段階 80 までのレイマーチング（速いが、細かい模様では明るく偏る）で描く（段階 81。既定では偏りのない方法）
+    pub vol_march: bool,
 }
 
 /// 向きの学習で、学習した向きを選ぶ確率の既定
@@ -2098,7 +2100,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_i = |k: &str, d: i32| cy.get(k).map(|v| *v as i32).unwrap_or(d);
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
-    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）・向きの学習（段階 43）・拡散の後のバンプ（段階 70）だけ
+    // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）・向きの学習（段階 43）・拡散の後のバンプ（段階 70）・ボリュームのレイマーチング（段階 81）だけ
     let mut light_fx = LightFx { time: ld.frame / ld.fps, frame_len: 1.0 / ld.fps, guide: -GUIDE_DEFAULT, ..Default::default() };
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
@@ -2107,6 +2109,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         let (mut guide_on, mut guide, mut guide_mode) = (false, GUIDE_DEFAULT, 0.0);
         let mut eye_on = false;
         let mut bump_all = false;
+        let mut vol_march = false;
         let mut eye = [1.0, NIGHT_BLUE_DEFAULT, 1.0];
         let (mut n, mut r, mut rough) = (CAUSTIC_PHOTONS_DEFAULT as f64, 1.0, CAUSTIC_ROUGHNESS_DEFAULT as f64);
         for p in idprop_children(&g) {
@@ -2125,6 +2128,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("night_blue"), Some(v)) => eye[1] = v as f32,
                 (Some("night_blur"), Some(v)) => eye[2] = v as f32,
                 (Some("bump_all"), Some(v)) => bump_all = v != 0.0,
+                (Some("vol_march"), Some(v)) => vol_march = v != 0.0,
                 _ => {}
             }
         }
@@ -2133,6 +2137,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         }
         light_fx.spectral = spectral;
         light_fx.bump_all = bump_all;
+        light_fx.vol_march = vol_march;
         light_fx.guide = match guide_mode as i32 {
             2 => 0.0,
             0 if !guide_on => -guide,

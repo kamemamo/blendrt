@@ -352,14 +352,50 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 37],
+    ptrs: [u64; 39],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 37] }
+        SceneTable { ptrs: [0; 39] }
     }
 }
+
+/// シェーダーの `GVolGrid`: 場所で変わるボリュームの上限の升目（段階 81）
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GVolGrid {
+    /// xyz 箱の下の角（ワールド）
+    lo: [f32; 4],
+    /// xyz 升目の数 / 箱の大きさ
+    inv: [f32; 4],
+    /// xyz 升目の数, w 上限の表の先頭
+    dims: [u32; 4],
+    /// x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（u32::MAX = なし）
+    key: [u32; 4],
+}
+
+/// シェーダーの `VolMajJob`: 上限の升目 1 つの格子の点で係数を求める仕事
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VolMajJob {
+    grid: u32,
+    n: [u32; 3],
+    k: u32,
+    off: u32,
+    pad: [u32; 2],
+}
+
+/// 上限の升目の 1 辺を、係数を調べる格子でいくつに分けるか（段階 81）
+const VOL_MAJ_SUB: u32 = 8;
+/// 上限の升目の 1 辺の長さ（オブジェクトの歩幅の何倍か）と、1 辺の升目の数の上限
+const VOL_MAJ_CELL: f32 = 2.0;
+const VOL_MAJ_DIM: u32 = 32;
+/// 升目の上限 = （格子の点の最大 + となり合う格子の点の差の最大）× 余裕 + 床（箱全体の最大に対する割合）。
+/// 格子の点の間に細い山があっても、そのまわりで値が大きく変わるので、差を足すと山を越えやすい。
+/// 上限を超える係数があると、その分だけ明るく偏る（重みが負になる分を捨てるため）
+const VOL_MAJ_MARGIN: f32 = 1.1;
+const VOL_MAJ_FLOOR: f32 = 0.02;
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
 #[repr(C)]
@@ -500,6 +536,7 @@ fn make_pipeline(
             "tl_probe_inst",
             "tl_probe_merged",
             "guide_build",
+            "vol_majorant",
         ][mode],
     );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
@@ -907,6 +944,8 @@ pub struct Renderer {
     tl_probed: bool,
     /// 形を動かす変位のパイプライン（段階 25。使うときに作る）
     disp_pipe: Option<Pipeline>,
+    /// 場所で変わるボリュームの上限の升目を作るカーネル（段階 81）
+    vmaj_pipe: Option<Pipeline>,
     /// レンズのゴースト（段階 23。描かなければ None）
     ghost: Option<GhostState>,
     /// 細氷のきらめき（段階 76）: 光源ごとの位置・大きさ（半径 m。サンは見かけの半径 rad）・種類（カメラが動いたら表を作り直す）
@@ -1283,6 +1322,7 @@ impl Renderer {
             tl_areas: Vec::new(),
             tl_probed: true,
             disp_pipe: None,
+            vmaj_pipe: None,
             kira_lights: Vec::new(),
             halo_buf: None,
         };
@@ -1746,7 +1786,7 @@ impl Renderer {
         // ボリューム（段階 8）。影の光線はボリュームの境界やボリュームの中を通るので、アルファと同じ遅い経路にする
         let obj_volumes = sc.materials.iter().any(|m| m.volume.is_some());
         let world_volume = w.volume.is_some();
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2];
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2 | (st.light_fx.vol_march as u32) << 3];
         match &w.volume {
             Some(v) => {
                 u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.99, 0.99)];
@@ -2251,6 +2291,10 @@ impl Renderer {
             (build_tlas(device, &self.queue, &accels, &descs)?, 1)
         };
 
+        // --- 場所で変わるボリュームの上限の升目（段階 81）: （オブジェクト, マテリアル）ごとのワールドの箱 ---
+        // （段階 80 までのレイマーチングで描く設定なら作らない。シェーダーは升目のないボリュームをレイマーチングで描く）
+        let (vgrids, gobjs) = if self.uniforms.misc[3] & 8 != 0 { (Vec::new(), f.gobjs.clone()) } else { vol_grids(f, gpu, &ginsts) };
+
         // --- バッファ（シェーダーの Scene の順） ---
         let tex = self.tex.as_ref().context("テクスチャがまだ GPU にありません")?;
         let bufs = vec![
@@ -2271,7 +2315,7 @@ impl Renderer {
             self.filter.clone(),
             new_buffer(device, &f.prog_code)?,
             new_buffer(device, &f.prog_consts)?,
-            new_buffer(device, &f.gobjs)?,
+            new_buffer(device, &gobjs)?,
             self.bsdf_tab.clone(),
             new_buffer(device, &gnodes)?,
             new_buffer(device, &gemit)?,
@@ -2298,11 +2342,23 @@ impl Renderer {
         // 段階 71: 物ごとに当たった回数（物ごとに u32 が 8 つ）。数えないときは読まない空のバッファ
         self.hit_buf = if self.hit_on { Some(new_buffer(device, &vec![0u32; f.gobjs.len().max(1) * 8])?) } else { None };
         table.ptrs[bufs.len()] = self.hit_buf.as_ref().unwrap_or(&self.ph_dummy).gpuAddress();
+        let nvg = vgrids.len();
+        let mut bufs = bufs;
+        if nvg > 0 {
+            bufs.push(new_buffer(device, &vgrids)?);
+        } else {
+            bufs.push(self.ph_dummy.clone());
+        }
+        table.ptrs[37] = bufs.last().unwrap().gpuAddress();
+        table.ptrs[38] = self.ph_dummy.gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
         self.mode = mode;
         self.scene_bufs = bufs;
         self.table = table;
+        if nvg > 0 {
+            self.vol_majorants(&vgrids)?;
+        }
         self.uniforms.misc[2] = n_emit;
         self.uniforms.tl[0] = tl.n;
         self.tl_probed = tl.n == 0;
@@ -2697,6 +2753,102 @@ impl Renderer {
         self.use_scene_resources(enc);
     }
 
+    /// 場所で変わるボリュームの上限の升目（段階 81）: 升目の 1 辺を VOL_MAJ_SUB に分けた格子の点で係数を GPU で求め、
+    /// 升目ごとに（その升目の角と中の格子の点の）（最大 + となりとの差の最大）× 余裕 + 床 を上限、最小 × 0.9 を下限の見積もりにする
+    fn vol_majorants(&mut self, grids: &[GVolGrid]) -> Result<()> {
+        let t0 = Instant::now();
+        if self.vmaj_pipe.is_none() {
+            self.vmaj_pipe = Some(make_pipeline(&self.device, &self.library, 14, None)?);
+        }
+        let pipe = self.vmaj_pipe.clone().unwrap();
+        let k = VOL_MAJ_SUB;
+        let mut jobs = Vec::with_capacity(grids.len());
+        let mut total = 0usize;
+        for (i, g) in grids.iter().enumerate() {
+            let n = [g.dims[0] * k + 1, g.dims[1] * k + 1, g.dims[2] * k + 1];
+            jobs.push(VolMajJob { grid: i as u32, n, k, off: total as u32, pad: [0; 2] });
+            total += (n[0] * n[1] * n[2]) as usize;
+        }
+        let out = new_buffer(&self.device, &vec![0f32; total.max(1)])?;
+        let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
+        let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
+        enc.setComputePipelineState(&pipe);
+        unsafe {
+            enc.setBytes_length_atIndex(NonNull::from(&self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
+            enc.setBuffer_offset_atIndex(Some(&out), 0, 4);
+        }
+        self.use_scene_resources(&enc);
+        for j in &jobs {
+            unsafe { enc.setBytes_length_atIndex(NonNull::from(j).cast(), std::mem::size_of::<VolMajJob>(), 3) };
+            let n = (j.n[0] * j.n[1] * j.n[2]) as usize;
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        }
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        check_cb(&cb)?;
+        let v = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, total) };
+        let mut maj: Vec<[f32; 2]> = Vec::new();
+        for (g, j) in grids.iter().zip(&jobs) {
+            let [nx, ny, _] = j.n.map(|x| x as usize);
+            let d = g.dims.map(|x| x as usize);
+            let ku = k as usize;
+            let lat = &v[j.off as usize..];
+            let nz = j.n[2] as usize;
+            let at = |x: usize, y: usize, z: usize| lat[(z * ny + y) * nx + x];
+            let mut cells = vec![[0f32; 2]; d[0] * d[1] * d[2]];
+            for cz in 0..d[2] {
+                for cy in 0..d[1] {
+                    for cx in 0..d[0] {
+                        let (mut m, mut mn, mut df) = (0f32, f32::INFINITY, 0f32);
+                        for z in cz * ku..=cz * ku + ku {
+                            for y in cy * ku..=cy * ku + ku {
+                                for x in cx * ku..=cx * ku + ku {
+                                    let v = at(x, y, z);
+                                    m = m.max(v);
+                                    mn = mn.min(v);
+                                    if x + 1 < nx {
+                                        df = df.max((at(x + 1, y, z) - v).abs());
+                                    }
+                                    if y + 1 < ny {
+                                        df = df.max((at(x, y + 1, z) - v).abs());
+                                    }
+                                    if z + 1 < nz {
+                                        df = df.max((at(x, y, z + 1) - v).abs());
+                                    }
+                                }
+                            }
+                        }
+                        // 下限（比の残りのトラッキングの見積もり）は、格子の点の最小 − 差の最大（0 より下なら 0）を少し控えめに
+                        cells[(cz * d[1] + cy) * d[0] + cx] = [m + df, (mn * 0.9).max(0.0)];
+                    }
+                }
+            }
+            let gmax = cells.iter().map(|c| c[0]).fold(0f32, f32::max);
+            maj.extend(cells.iter().map(|&[m, mn]| {
+                let hi = (m * VOL_MAJ_MARGIN + gmax * VOL_MAJ_FLOOR).min(3.0e38);
+                [hi, mn.min(hi)]
+            }));
+        }
+        let b = new_buffer(&self.device, &maj)?;
+        self.table.ptrs[38] = b.gpuAddress();
+        self.scene_bufs.push(b);
+        if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+            // 格子の点の係数の平均と、升目の上限の平均（上限が平均よりずっと大きいほど、仮の衝突が無駄になる）
+            let lm = v.iter().sum::<f32>() / v.len().max(1) as f32;
+            let mean = maj.iter().map(|m| m[0]).sum::<f32>() / maj.len().max(1) as f32;
+            eprintln!(
+                "ボリュームの上限の升目: {} 個、升目 {} 個、格子の点 {} 個（{:.3} 秒）。係数の平均 {lm:.3}、上限の平均 {mean:.3}",
+                grids.len(),
+                maj.len(),
+                total,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        Ok(())
+    }
+
     /// シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS を使うと宣言する
     fn use_scene_resources(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
@@ -3013,6 +3165,74 @@ fn new_buffer<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) -> Re
         }
     };
     b.context("GPU バッファを確保できません")
+}
+
+/// 場所で変わるボリューム（段階 81）: （オブジェクト, マテリアル）ごとに、その三角形を囲むワールドの箱を升目に分けた表の頭を作る。
+/// 升目の 1 辺はオブジェクトの歩幅（大きさ × 0.025 × Volume Step Rate）の VOL_MAJ_CELL 倍（1 辺 VOL_MAJ_DIM まで）。
+/// オブジェクトの link[3] に最初の升目の番号 + 1 を入れた GObject の並びも返す
+fn vol_grids(f: &Frame, gpu: &[GpuMesh], ginsts: &[GInstance]) -> (Vec<GVolGrid>, Vec<GObject>) {
+    let mut gobjs = f.gobjs.clone();
+    let het: Vec<bool> = f.gmats.iter().map(|m| m.vol_a[3] as u32 & 2 != 0).collect();
+    if !het.iter().any(|&h| h) {
+        return (Vec::new(), gobjs);
+    }
+    let mut boxes: std::collections::BTreeMap<(u32, u32), ([f32; 3], [f32; 3])> = std::collections::BTreeMap::new();
+    for gi in ginsts {
+        if gi.info[3] & 2 != 0 {
+            continue; // 合わせた形状（メンバーのほうで数える）
+        }
+        let ms = &f.slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
+        if ms.is_empty() || !ms.iter().any(|&k| het.get(k as usize) == Some(&true)) {
+            continue;
+        }
+        let g = &gpu[gi.info[0] as usize];
+        let pos = g.positions();
+        let ts = g.slots();
+        let srcs = g.srcs();
+        for t in 0..g.ntri {
+            let k = ms[(ts[t] as usize).min(ms.len() - 1)];
+            if het.get(k as usize) != Some(&true) {
+                continue;
+            }
+            let ob = srcs.map(|s| s[t]).unwrap_or(gi.emit[1]);
+            let e = boxes.entry((ob, k)).or_insert(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
+            for c in 0..3 {
+                let p = pos[3 * t + c];
+                for r in 0..3 {
+                    let w = gi.m[r][0] * p[0] + gi.m[r][1] * p[1] + gi.m[r][2] * p[2] + gi.m[r][3];
+                    if w.is_finite() {
+                        e.0[r] = e.0[r].min(w);
+                        e.1[r] = e.1[r].max(w);
+                    }
+                }
+            }
+        }
+    }
+    let mut grids: Vec<GVolGrid> = Vec::new();
+    let mut off = 0u32;
+    for ((ob, k), (mut lo, mut hi)) in boxes {
+        if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) || ob as usize >= gobjs.len() {
+            continue;
+        }
+        let step = gobjs[ob as usize].pass[2].max(1e-5);
+        let ext = (0..3).map(|r| hi[r] - lo[r]).fold(0f32, f32::max);
+        let pad = ext * 1e-3 + 1e-5;
+        let mut dims = [1u32; 4];
+        let mut inv = [0f32; 4];
+        for r in 0..3 {
+            lo[r] -= pad;
+            hi[r] += pad;
+            dims[r] = ((hi[r] - lo[r]) / (VOL_MAJ_CELL * step)).ceil().clamp(1.0, VOL_MAJ_DIM as f32) as u32;
+            inv[r] = dims[r] as f32 / (hi[r] - lo[r]);
+        }
+        dims[3] = off;
+        off += dims[0] * dims[1] * dims[2];
+        let first = gobjs[ob as usize].link[3];
+        let next = if first == 0 { u32::MAX } else { first - 1 };
+        gobjs[ob as usize].link[3] = grids.len() as u32 + 1;
+        grids.push(GVolGrid { lo: [lo[0], lo[1], lo[2], 0.0], inv, dims, key: [ob, k, next, 0] });
+    }
+    (grids, gobjs)
 }
 
 /// 形状を 1 つのバッファ（頂点 | 法線 | UV | 接線 | スロット番号 | 元のオブジェクト）に載せる

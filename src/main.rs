@@ -31,6 +31,7 @@ struct Args {
     diffraction: Option<f32>,
     spectral: bool,
     rgb: bool,
+    vol_march: bool,
     /// 夜の目の強さ
     night_eye: Option<f32>,
 }
@@ -86,6 +87,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --diffraction <x>  絞りの回折（光芒）をかける。x は強さ（1 = 物理的な量）。絞りはカメラの F 値と羽根
       --spectral         スペクトルで描く（RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。既定: .blend の設定）
       --rgb              .blend の設定がスペクトルでも RGB で描く
+      --vol-march        場所で変わるボリュームを、段階 80 までのレイマーチングで描く（速いが、細かい模様では偏る）
       --night-eye <x>    夜の目をかける。x は強さ（0〜1。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
@@ -120,6 +122,7 @@ fn parse_args() -> Result<Args> {
         diffraction: None,
         spectral: false,
         rgb: false,
+        vol_march: false,
         night_eye: None,
     };
     let mut have_input = false;
@@ -150,6 +153,7 @@ fn parse_args() -> Result<Args> {
             "--diffraction" => a.diffraction = Some(it.next().context("--diffraction の後に強さ")?.parse()?),
             "--spectral" => a.spectral = true,
             "--rgb" => a.rgb = true,
+            "--vol-march" => a.vol_march = true,
             "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -219,6 +223,9 @@ fn run() -> Result<()> {
     }
     if let Some(x) = args.guide {
         sc.settings.light_fx.guide = x;
+    }
+    if args.vol_march {
+        sc.settings.light_fx.vol_march = true;
     }
     if args.spectral || args.rgb {
         sc.settings.light_fx.spectral = args.spectral;

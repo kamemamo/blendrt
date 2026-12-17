@@ -194,6 +194,12 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         "切ると、その点ではバンプを省いて速く描く（ぼけた光では凹凸の向きはほとんど見えない）。カメラから直接見える所と、鏡に映る所はいつも計算する",
         default=False)
 
+    # ---- 場所で変わるボリューム（段階 81） ----
+    vol_march: BoolProperty(
+        name="ボリュームをレイマーチングで", description="場所で変わるボリュームを、刻んだ点で係数を一定とみなすレイマーチングで描く（段階 80 までの方法）。"
+        "速いが、刻みより細かい模様では明るく偏る。切ると（既定）、係数の上限の升目を作り、ヌル衝突の方法で偏りなく描く",
+        default=False)
+
 
 def post_settings(scene):
     """描いた後にかける効果（Renderer.set_post の引数）"""
@@ -1983,6 +1989,7 @@ class RENDER_PT_blendrt_light_paths(BlendrtPanel, bpy.types.Panel):
 
         col = layout.column()
         col.prop(cycles, "volume_step_rate", text="ボリュームの刻み")
+        col.prop(context.scene.blendrt, "vol_march")
         col.prop(context.scene.blendrt, "bump_all")
 
         col = layout.column(align=True)

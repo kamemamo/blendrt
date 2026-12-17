@@ -451,6 +451,7 @@ def light_fx_settings(scene):
         time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋・炎のゆらぎ
         frame_len=scene.render.fps_base / scene.render.fps,
         bump_all=b.bump_all,   # 拡散の後でもバンプを計算する（段階 70）
+        vol_march=b.vol_march,   # 場所で変わるボリュームをレイマーチングで描く（段階 81）
     )
 
 
