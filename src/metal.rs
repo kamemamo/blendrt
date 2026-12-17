@@ -356,12 +356,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 39],
+    ptrs: [u64; 40],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 39] }
+        SceneTable { ptrs: [0; 40] }
     }
 }
 
@@ -371,11 +371,11 @@ impl Default for SceneTable {
 struct GVolGrid {
     /// xyz 箱の下の角（ワールド）
     lo: [f32; 4],
-    /// xyz 升目の数 / 箱の大きさ
+    /// xyz 升目の数 / 箱の大きさ, w 細かい上限の升目の割り方 F（升目 1 辺を F に分ける。段階 83）
     inv: [f32; 4],
     /// xyz 升目の数, w 上限の表の先頭
     dims: [u32; 4],
-    /// x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（u32::MAX = なし）
+    /// x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（u32::MAX = なし）, w 細かい上限の表の先頭（段階 83）
     key: [u32; 4],
 }
 
@@ -400,6 +400,10 @@ const VOL_MAJ_DIM: u32 = 32;
 /// 上限を超える係数があると、その分だけ明るく偏る（重みが負になる分を捨てるため）
 const VOL_MAJ_MARGIN: f32 = 1.1;
 const VOL_MAJ_FLOOR: f32 = 0.02;
+/// 細かい上限の升目（段階 83）: 升目 1 辺を何に分けるか（VOL_MAJ_SUB を割り切る数）と、1 つのボリュームの細かい升目の数の上限。
+/// 仮の衝突の所で細かい上限を読み、細かい上限 / 升目の上限 の確率でだけ係数を求める（ほかは係数を求めずに仮の衝突とする）
+const VOL_MAJ_FINE: u32 = 4;
+const VOL_MAJ_FINE_MAX: u64 = 1 << 21;
 
 /// シェーダーの `GMesh`: 1 つの形状のバッファ（ローカル座標、三角形のコーナーごと）
 #[repr(C)]
@@ -2364,6 +2368,7 @@ impl Renderer {
         }
         table.ptrs[37] = bufs.last().unwrap().gpuAddress();
         table.ptrs[38] = self.ph_dummy.gpuAddress();
+        table.ptrs[39] = self.ph_dummy.gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
         self.mode = mode;
@@ -2803,56 +2808,83 @@ impl Renderer {
         check_cb(&cb)?;
         let v = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, total) };
         let mut maj: Vec<[f32; 2]> = Vec::new();
+        let mut majf: Vec<f32> = Vec::new();
         for (g, j) in grids.iter().zip(&jobs) {
-            let [nx, ny, _] = j.n.map(|x| x as usize);
+            let [nx, ny, nz] = j.n.map(|x| x as usize);
             let d = g.dims.map(|x| x as usize);
             let ku = k as usize;
+            let fine = g.inv[3] as usize;
+            let kf = ku / fine;   // 細かい升目 1 辺の格子の間の数
             let lat = &v[j.off as usize..];
-            let nz = j.n[2] as usize;
             let at = |x: usize, y: usize, z: usize| lat[(z * ny + y) * nx + x];
+            // 格子の点の範囲（両端を含む）の（最大 + となりとの差の最大, 最小）。差は範囲の外のとなりも見る
+            let range = |x0: usize, y0: usize, z0: usize, n: usize| {
+                let (mut m, mut mn, mut df) = (0f32, f32::INFINITY, 0f32);
+                for z in z0..=z0 + n {
+                    for y in y0..=y0 + n {
+                        for x in x0..=x0 + n {
+                            let v = at(x, y, z);
+                            m = m.max(v);
+                            mn = mn.min(v);
+                            if x + 1 < nx {
+                                df = df.max((at(x + 1, y, z) - v).abs());
+                            }
+                            if y + 1 < ny {
+                                df = df.max((at(x, y + 1, z) - v).abs());
+                            }
+                            if z + 1 < nz {
+                                df = df.max((at(x, y, z + 1) - v).abs());
+                            }
+                        }
+                    }
+                }
+                (m + df, mn)
+            };
             let mut cells = vec![[0f32; 2]; d[0] * d[1] * d[2]];
             for cz in 0..d[2] {
                 for cy in 0..d[1] {
                     for cx in 0..d[0] {
-                        let (mut m, mut mn, mut df) = (0f32, f32::INFINITY, 0f32);
-                        for z in cz * ku..=cz * ku + ku {
-                            for y in cy * ku..=cy * ku + ku {
-                                for x in cx * ku..=cx * ku + ku {
-                                    let v = at(x, y, z);
-                                    m = m.max(v);
-                                    mn = mn.min(v);
-                                    if x + 1 < nx {
-                                        df = df.max((at(x + 1, y, z) - v).abs());
-                                    }
-                                    if y + 1 < ny {
-                                        df = df.max((at(x, y + 1, z) - v).abs());
-                                    }
-                                    if z + 1 < nz {
-                                        df = df.max((at(x, y, z + 1) - v).abs());
-                                    }
-                                }
-                            }
-                        }
-                        // 下限（比の残りのトラッキングの見積もり）は、格子の点の最小 − 差の最大（0 より下なら 0）を少し控えめに
-                        cells[(cz * d[1] + cy) * d[0] + cx] = [m + df, (mn * 0.9).max(0.0)];
+                        let (m, mn) = range(cx * ku, cy * ku, cz * ku, ku);
+                        // 下限（比の残りのトラッキングの見積もり）は、格子の点の最小を少し控えめに
+                        cells[(cz * d[1] + cy) * d[0] + cx] = [m, (mn * 0.9).max(0.0)];
                     }
                 }
             }
             let gmax = cells.iter().map(|c| c[0]).fold(0f32, f32::max);
+            // 上限 = 値 × 余裕 + 床。床は格子の点がどれも 0 の升目（段階 83 から）には足さない
+            let hi_of = |m: f32| if m > 0.0 { (m * VOL_MAJ_MARGIN + gmax * VOL_MAJ_FLOOR).min(3.0e38) } else { 0.0 };
+            let base = maj.len();
             maj.extend(cells.iter().map(|&[m, mn]| {
-                let hi = (m * VOL_MAJ_MARGIN + gmax * VOL_MAJ_FLOOR).min(3.0e38);
+                let hi = hi_of(m);
                 [hi, mn.min(hi)]
             }));
+            // 細かい上限（升目の上限を超えない）
+            let fd = [d[0] * fine, d[1] * fine, d[2] * fine];
+            let fbase = majf.len();
+            majf.resize(fbase + fd[0] * fd[1] * fd[2], 0.0);
+            for fz in 0..fd[2] {
+                for fy in 0..fd[1] {
+                    for fx in 0..fd[0] {
+                        let (m, _) = range(fx * kf, fy * kf, fz * kf, kf);
+                        let c = maj[base + ((fz / fine) * d[1] + fy / fine) * d[0] + fx / fine][0];
+                        majf[fbase + (fz * fd[1] + fy) * fd[0] + fx] = hi_of(m).min(c);
+                    }
+                }
+            }
         }
         let b = new_buffer(&self.device, &maj)?;
         self.table.ptrs[38] = b.gpuAddress();
         self.scene_bufs.push(b);
+        let bf = new_buffer(&self.device, &majf)?;
+        self.table.ptrs[39] = bf.gpuAddress();
+        self.scene_bufs.push(bf);
         if std::env::var_os("BLENDRT_VERBOSE").is_some() {
             // 格子の点の係数の平均と、升目の上限の平均（上限が平均よりずっと大きいほど、仮の衝突が無駄になる）
             let lm = v.iter().sum::<f32>() / v.len().max(1) as f32;
             let mean = maj.iter().map(|m| m[0]).sum::<f32>() / maj.len().max(1) as f32;
+            let fmean = majf.iter().sum::<f32>() / majf.len().max(1) as f32;
             eprintln!(
-                "ボリュームの上限の升目: {} 個、升目 {} 個、格子の点 {} 個（{:.3} 秒）。係数の平均 {lm:.3}、上限の平均 {mean:.3}",
+                "ボリュームの上限の升目: {} 個、升目 {} 個、格子の点 {} 個（{:.3} 秒）。係数の平均 {lm:.3}、上限の平均 {mean:.3}、細かい上限の平均 {fmean:.3}",
                 grids.len(),
                 maj.len(),
                 total,
@@ -3223,6 +3255,7 @@ fn vol_grids(f: &Frame, gpu: &[GpuMesh], ginsts: &[GInstance]) -> (Vec<GVolGrid>
     }
     let mut grids: Vec<GVolGrid> = Vec::new();
     let mut off = 0u32;
+    let mut foff = 0u32;
     for ((ob, k), (mut lo, mut hi)) in boxes {
         if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) || ob as usize >= gobjs.len() {
             continue;
@@ -3239,11 +3272,20 @@ fn vol_grids(f: &Frame, gpu: &[GpuMesh], ginsts: &[GInstance]) -> (Vec<GVolGrid>
             inv[r] = dims[r] as f32 / (hi[r] - lo[r]);
         }
         dims[3] = off;
-        off += dims[0] * dims[1] * dims[2];
+        let cells = dims[0] * dims[1] * dims[2];
+        off += cells;
+        // 細かい上限の升目（段階 83）: 升目 1 辺を F に分ける（表が大きくなりすぎないよう、細かい升目は VOL_MAJ_FINE_MAX 個まで）
+        let mut fine = VOL_MAJ_FINE;
+        while fine > 1 && cells as u64 * (fine as u64).pow(3) > VOL_MAJ_FINE_MAX {
+            fine /= 2;
+        }
+        inv[3] = fine as f32;
+        let fo = foff;
+        foff += cells * fine * fine * fine;
         let first = gobjs[ob as usize].link[3];
         let next = if first == 0 { u32::MAX } else { first - 1 };
         gobjs[ob as usize].link[3] = grids.len() as u32 + 1;
-        grids.push(GVolGrid { lo: [lo[0], lo[1], lo[2], 0.0], inv, dims, key: [ob, k, next, 0] });
+        grids.push(GVolGrid { lo: [lo[0], lo[1], lo[2], 0.0], inv, dims, key: [ob, k, next, fo] });
     }
     (grids, gobjs)
 }

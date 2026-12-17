@@ -270,9 +270,9 @@ struct GObject {
 // 升目ごとに消散係数（3 色の大きいほう）の上限を持つ。デルタトラッキング・比のトラッキングの多数派の係数に使う
 struct GVolGrid {
     float4 lo;     // xyz 箱の下の角
-    float4 inv;    // xyz 升目の数 / 箱の大きさ
+    float4 inv;    // xyz 升目の数 / 箱の大きさ, w 細かい上限の升目の割り方 F（段階 83）
     uint4  dims;   // xyz 升目の数, w 上限の表（vmaj）の先頭
-    uint4  key;    // x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（0xffffffff = なし）
+    uint4  key;    // x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（0xffffffff = なし）, w 細かい上限の表（vmajf）の先頭
 };
 
 // 形状を置くインスタンス
@@ -330,6 +330,7 @@ struct Scene {
     device atomic_uint*         hit_stats;  // 物ごとに当たった回数（段階 71。hit_count。数えないときは使わない）
     device const GVolGrid*      vgrids;     // 場所で変わるボリュームの上限の升目（段階 81。GObject.link.w = 先頭 + 1）
     device const float2*        vmaj;       // 升目ごとの消散係数の（上限, 下限）
+    device const float*         vmajf;      // 升目を F³ に分けた細かい升目ごとの上限（段階 83。升目の上限を超えない）
 };
 
 // ---------------------------------------------------------------------------
@@ -6302,6 +6303,8 @@ struct MajWalk {
     float3 r0, v;
     int3   gd;      // 升目の数
     uint   goff;    // 上限の表の先頭
+    uint   foff;    // 細かい上限の表の先頭
+    int    fine;    // 細かい升目の割り方 F
 };
 inline float2 walk_cell(constant Scene& S, thread const MajWalk& w) {
     return S.vmaj[w.goff + uint((w.c.z * w.gd.y + w.c.y) * w.gd.x + w.c.x)];
@@ -6333,6 +6336,8 @@ inline void walk_init(constant Scene& S, thread const VolTrk& k, float3 o, float
     float3 dims = float3(G.dims.xyz);
     w.gd = int3(G.dims.xyz);
     w.goff = G.dims.w;
+    w.foff = G.key.w;
+    w.fine = int(G.inv.w);
     w.r0 = (o - G.lo.xyz) * G.inv.xyz;
     w.v = d * G.inv.xyz;
     // 箱（升目の単位で [0, dims]）に入る・出る t
@@ -6380,11 +6385,22 @@ inline void walk_next(constant Scene& S, thread const VolTrk& k, float3 o, float
     w.st = 2u; w.m = k.mh; w.mn = 0.0f; w.tn = t1;
 }
 
-// 比のトラッキングの重みが小さくなったら、確率で打ち切る（生き残ったら割り戻す。期待値は変わらない）
+// 仮の衝突の所 t の、場所で変わるボリュームの細かい上限（段階 83）。升目の上限 w.m − k.mh を超えない。
+// 升目 1 つで箱の中のときだけ（ほかは升目の上限のまま）
+inline float walk_fine(constant Scene& S, thread const VolTrk& k, thread const MajWalk& w, float t) {
+    if (k.n != 1u || w.st != 1u) return w.m - k.mh;
+    float3 r = (w.r0 + w.v * t) * float(w.fine);
+    int3 lo = w.c * w.fine;
+    int3 fc = clamp(int3(floor(r)), lo, lo + (w.fine - 1));
+    int3 fd = w.gd * w.fine;
+    return S.vmajf[w.foff + uint((fc.z * fd.y + fc.y) * fd.x + fc.x)];
+}
+
+// 比のトラッキングの重みが 0.1 より小さくなったら、確率で打ち切る（生き残ったら割り戻す。期待値は変わらない。段階 83 で 0.01 から 0.1 に）
 inline bool trk_roulette(thread float3& beta, thread TrkRng& rng) {
     float mb = max3(abs(beta));
-    if (mb >= 0.01f) return true;
-    float q = mb * 100.0f;
+    if (mb >= 0.1f) return true;
+    float q = mb * 10.0f;
     if (!(rng.next() < q)) { beta = 0.0f; return false; }
     beta /= q;
     return true;
@@ -6412,11 +6428,14 @@ __attribute__((noinline)) float3 vol_ratio(constant Scene& S, constant Uniforms&
             float dt = tau / mr;
             t += dt;
             tauc += sc * dt;
+            tau = -log(1.0f - rng.next());
+            // 細かい上限 mf で間引く（確率 1 − mf/mr で、係数を求めずに仮の衝突とする。細かい上限でたどるのと同じ）
+            float mf = max(walk_fine(S, k, w, t) - w.mn, 0.0f);
+            if (!(rng.next() * mr < mf)) continue;
             VolCoef c = vol_coef(S, U, vs, o + d * t, d, spi);
-            beta *= exp(-tauc) * (1.0f - (c.s + c.a - sc) / mr);
+            beta *= exp(-tauc) * (1.0f - (c.s + c.a - sc) / mf);
             tauc = 0.0f;
             if (!trk_roulette(beta, rng)) break;
-            tau = -log(1.0f - rng.next());
         } else {
             tau -= avail;
             tauc += sc * (w.tn - t);
@@ -6490,8 +6509,10 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
         } else if (a_here) {
             // 仮の衝突
             t = tc;
-            float m = mr;
             if (!analog) { r.beta *= exp(-sc * (t - tl)); tl = t; }
+            // 細かい上限 m で間引く（確率 1 − m/mr で、係数を求めずに仮の衝突とする。段階 83）
+            float m = analog ? k.mh + walk_fine(S, k, w, t) : max(walk_fine(S, k, w, t) - w.mn, 0.0f);
+            if (!(rng.next() * mr < m)) { tau = -log(1.0f - rng.next()); continue; }
             VolCoef c = vol_coef(S, U, vs, o + d * t, d, pi);
             float3 st = c.s + c.a - sc;
             float3 sn = m - st;
