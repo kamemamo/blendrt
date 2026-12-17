@@ -356,12 +356,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 40],
+    ptrs: [u64; 41],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 40] }
+        SceneTable { ptrs: [0; 41] }
     }
 }
 
@@ -369,7 +369,7 @@ impl Default for SceneTable {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct GVolGrid {
-    /// xyz 箱の下の角（ワールド）
+    /// xyz 箱の下の角（ワールド）, w 太陽までの透過率の表の先頭（段階 84。負 = なし）
     lo: [f32; 4],
     /// xyz 升目の数 / 箱の大きさ, w 細かい上限の升目の割り方 F（升目 1 辺を F に分ける。段階 83）
     inv: [f32; 4],
@@ -2369,13 +2369,21 @@ impl Renderer {
         table.ptrs[37] = bufs.last().unwrap().gpuAddress();
         table.ptrs[38] = self.ph_dummy.gpuAddress();
         table.ptrs[39] = self.ph_dummy.gpuAddress();
+        table.ptrs[40] = self.ph_dummy.gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
         self.mode = mode;
         self.scene_bufs = bufs;
         self.table = table;
         if nvg > 0 {
-            self.vol_majorants(&vgrids)?;
+            // いちばん強い太陽へ向かう向き（段階 84。直接光を見積もる点を、太陽までのおおよその透過率で選ぶのに使う）
+            let sun = f
+                .glights
+                .iter()
+                .filter(|l| l.pos[3] == 1.0)
+                .max_by(|a, b| (a.strength[0] + a.strength[1] + a.strength[2]).total_cmp(&(b.strength[0] + b.strength[1] + b.strength[2])))
+                .map(|l| [-l.dir[0], -l.dir[1], -l.dir[2]]);
+            self.vol_majorants(&vgrids, sun)?;
         }
         self.uniforms.misc[2] = n_emit;
         self.uniforms.tl[0] = tl.n;
@@ -2773,7 +2781,7 @@ impl Renderer {
 
     /// 場所で変わるボリュームの上限の升目（段階 81）: 升目の 1 辺を VOL_MAJ_SUB に分けた格子の点で係数を GPU で求め、
     /// 升目ごとに（その升目の角と中の格子の点の）（最大 + となりとの差の最大）× 余裕 + 床 を上限、最小 × 0.9 を下限の見積もりにする
-    fn vol_majorants(&mut self, grids: &[GVolGrid]) -> Result<()> {
+    fn vol_majorants(&mut self, grids: &[GVolGrid], sun: Option<[f32; 3]>) -> Result<()> {
         let t0 = Instant::now();
         if self.vmaj_pipe.is_none() {
             self.vmaj_pipe = Some(make_pipeline(&self.device, &self.library, 14, None)?);
@@ -2809,6 +2817,8 @@ impl Renderer {
         let v = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, total) };
         let mut maj: Vec<[f32; 2]> = Vec::new();
         let mut majf: Vec<f32> = Vec::new();
+        let mut sunt: Vec<f32> = Vec::new();
+        let mut sun_off: Vec<f32> = Vec::new();
         for (g, j) in grids.iter().zip(&jobs) {
             let [nx, ny, nz] = j.n.map(|x| x as usize);
             let d = g.dims.map(|x| x as usize);
@@ -2871,6 +2881,61 @@ impl Renderer {
                     }
                 }
             }
+            // 太陽までの透過率（段階 84）: 升目の角ごとに、格子の点の係数を 2 目ずつたどって箱の外まで光学的厚さを足す。
+            // 箱の中のこのボリュームだけを見たおおよその値（ほかの物の影は数えない）で、点を選ぶ重みにだけ使う
+            match sun {
+                Some(sd) => {
+                    sun_off.push(sunt.len() as f32);
+                    let lat_at = |r: [f32; 3]| {
+                        // 格子の単位の位置で三重線形補間
+                        let c = [0, 1, 2].map(|a| r[a].clamp(0.0, [nx, ny, nz][a] as f32 - 1.0001));
+                        let i = c.map(|x| x.floor() as usize);
+                        let f = [c[0] - i[0] as f32, c[1] - i[1] as f32, c[2] - i[2] as f32];
+                        let mut s = 0.0;
+                        for dz in 0..2 {
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let w = (if dx == 1 { f[0] } else { 1.0 - f[0] })
+                                        * (if dy == 1 { f[1] } else { 1.0 - f[1] })
+                                        * (if dz == 1 { f[2] } else { 1.0 - f[2] });
+                                    s += w * at(i[0] + dx, i[1] + dy, i[2] + dz);
+                                }
+                            }
+                        }
+                        s
+                    };
+                    // 格子の単位での向きと、1 歩（格子 2 目）のワールドの長さ
+                    let sc = [0, 1, 2].map(|a| g.inv[a] * ku as f32);
+                    let v = [sd[0] * sc[0], sd[1] * sc[1], sd[2] * sc[2]];
+                    let vm = v.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-12);
+                    let dl = 2.0 / vm;   // ワールドの長さ
+                    let vs = [v[0] * dl, v[1] * dl, v[2] * dl];
+                    let lim = [(nx - 1) as f32, (ny - 1) as f32, (nz - 1) as f32];
+                    for cz in 0..=d[2] {
+                        for cy in 0..=d[1] {
+                            for cx in 0..=d[0] {
+                                let mut r = [(cx * ku) as f32, (cy * ku) as f32, (cz * ku) as f32];
+                                let mut tau = 0.0;
+                                // 半歩ずらした所から
+                                for a in 0..3 {
+                                    r[a] += vs[a] * 0.5;
+                                }
+                                for _ in 0..4096 {
+                                    if (0..3).any(|a| r[a] < 0.0 || r[a] > lim[a]) {
+                                        break;
+                                    }
+                                    tau += lat_at(r) * dl;
+                                    for a in 0..3 {
+                                        r[a] += vs[a];
+                                    }
+                                }
+                                sunt.push((-tau).exp());
+                            }
+                        }
+                    }
+                }
+                None => sun_off.push(-1.0),
+            }
         }
         let b = new_buffer(&self.device, &maj)?;
         self.table.ptrs[38] = b.gpuAddress();
@@ -2878,6 +2943,17 @@ impl Renderer {
         let bf = new_buffer(&self.device, &majf)?;
         self.table.ptrs[39] = bf.gpuAddress();
         self.scene_bufs.push(bf);
+        // 太陽までの透過率の表の先頭は、升目の lo.w に入れ直す
+        let mut gs = grids.to_vec();
+        for (g, o) in gs.iter_mut().zip(&sun_off) {
+            g.lo[3] = *o;
+        }
+        let gb = new_buffer(&self.device, &gs)?;
+        self.table.ptrs[37] = gb.gpuAddress();
+        self.scene_bufs.push(gb);
+        let sb = new_buffer(&self.device, if sunt.is_empty() { &[0f32][..] } else { &sunt })?;
+        self.table.ptrs[40] = sb.gpuAddress();
+        self.scene_bufs.push(sb);
         if std::env::var_os("BLENDRT_VERBOSE").is_some() {
             // 格子の点の係数の平均と、升目の上限の平均（上限が平均よりずっと大きいほど、仮の衝突が無駄になる）
             let lm = v.iter().sum::<f32>() / v.len().max(1) as f32;

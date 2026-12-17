@@ -269,7 +269,7 @@ struct GObject {
 // 場所で変わるボリュームの上限の升目（段階 81）: （オブジェクト, マテリアル）の組ごとに、ワールドの箱を升目に分け、
 // 升目ごとに消散係数（3 色の大きいほう）の上限を持つ。デルタトラッキング・比のトラッキングの多数派の係数に使う
 struct GVolGrid {
-    float4 lo;     // xyz 箱の下の角
+    float4 lo;     // xyz 箱の下の角, w 太陽までの透過率の表（vsunt）の先頭（段階 84。負 = なし）
     float4 inv;    // xyz 升目の数 / 箱の大きさ, w 細かい上限の升目の割り方 F（段階 83）
     uint4  dims;   // xyz 升目の数, w 上限の表（vmaj）の先頭
     uint4  key;    // x オブジェクト（GObject）, y マテリアル, z 同じオブジェクトの次の升目（0xffffffff = なし）, w 細かい上限の表（vmajf）の先頭
@@ -331,6 +331,7 @@ struct Scene {
     device const GVolGrid*      vgrids;     // 場所で変わるボリュームの上限の升目（段階 81。GObject.link.w = 先頭 + 1）
     device const float2*        vmaj;       // 升目ごとの消散係数の（上限, 下限）
     device const float*         vmajf;      // 升目を F³ に分けた細かい升目ごとの上限（段階 83。升目の上限を超えない）
+    device const float*         vsunt;      // 升目の角ごとの、いちばん強い太陽までのおおよその透過率（段階 84）
 };
 
 // ---------------------------------------------------------------------------
@@ -6396,6 +6397,25 @@ inline float walk_fine(constant Scene& S, thread const VolTrk& k, thread const M
     return S.vmajf[w.foff + uint((fc.z * fd.y + fc.y) * fd.x + fc.x)];
 }
 
+// 場所 p での、いちばん強い太陽までのおおよその透過率（段階 84。升目の角の表を三重線形補間。表がなければ 1）。
+// 直接光を見積もる点を選ぶ重みにだけ使う
+constant float VOL_SUN_EPS = 0.1f;   // 影の中の点も選ばれるように足す分
+inline float vol_sun_t(constant Scene& S, thread const VolTrk& k, float3 p) {
+    if (k.n != 1u) return 1.0f;
+    GVolGrid G = S.vgrids[k.g[0]];
+    if (G.lo.w < 0.0f) return 1.0f;
+    float3 dims = float3(G.dims.xyz);
+    float3 r = clamp((p - G.lo.xyz) * G.inv.xyz, 0.0f, dims - 1e-4f);
+    uint3 i = uint3(floor(r));
+    float3 f = r - float3(i);
+    uint3 n = G.dims.xyz + 1u;
+    uint b = uint(G.lo.w) + (i.z * n.y + i.y) * n.x + i.x;
+    device const float* T = S.vsunt + b;
+    float c00 = mix(T[0], T[1], f.x), c10 = mix(T[n.x], T[n.x + 1u], f.x);
+    float c01 = mix(T[n.x * n.y], T[n.x * n.y + 1u], f.x), c11 = mix(T[n.x * n.y + n.x], T[n.x * n.y + n.x + 1u], f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
 // 比のトラッキングの重みが 0.1 より小さくなったら、確率で打ち切る（生き残ったら割り戻す。期待値は変わらない。段階 83 で 0.01 から 0.1 に）
 inline bool trk_roulette(thread float3& beta, thread TrkRng& rng) {
     float mb = max3(abs(beta));
@@ -6481,6 +6501,23 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
     float t = t0;
     float tl = t0;   // 透過率だけを数えるとき: 見積もり σc の分を beta に掛けた所
     MajWalk w;
+    // 発光がなければ、直接光を見積もる点は上限の光学的厚さ τ̄ を等しく刻んだ所に置く（段階 84。上限 0 の空の所に点を置かない）。
+    // 点 i の重みの長さは (τ̄ / nb) / σ̄(点)（σ̄ に比べた密度で選んだ層別のサンプル。平均は変わらない）
+    bool btau = !emis && nb > 0u;
+    float bstep = 0.0f, bnext = 0.0f, bacc = 0.0f, tseg = t0;
+    if (btau) {
+        float tt = t0, tb_all = 0.0f;
+        walk_init(S, k, o, d, tt, t1, w);
+        for (uint it = 0; it < 8192u; it++) {
+            tb_all += w.m * (w.tn - tt);
+            tt = w.tn;
+            if (!(w.tn < t1)) break;
+            walk_next(S, k, o, d, t1, w);
+        }
+        bstep = tb_all / float(nb);
+        bnext = uj * bstep;
+        if (!(bstep > 0.0f)) nb = 0u;
+    }
     walk_init(S, k, o, d, t, t1, w);
     float tau = -log(1.0f - rng.next());
     for (uint it = 0; it < 8192u; it++) {
@@ -6490,6 +6527,11 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
         float avail = mr * (w.tn - t);
         bool a_here = tau < avail;
         float tc = a_here ? t + tau / mr : w.tn;
+        if (btau) {
+            float sb = w.m * (w.tn - tseg);
+            tb = (ib < nb && bnext < bacc + sb) ? tseg + (bnext - bacc) / w.m : TRK_FAR;
+            dtb = bstep / max(w.m, 1e-30f);
+        }
         if (tb < tc) {
             // 等しく刻んだ点: 発光と、直接光を見積もる点の候補（重み thr·beta·σs·dt に比べて 1 つ選ぶ）
             if (!analog) { r.beta *= exp(-sc * (tb - tl)); tl = tb; }
@@ -6498,14 +6540,16 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
             if (want_f) {
                 float3 a = r.beta * c.s * dtb;
                 float3 aw = abs(thr * a);
-                float wv = aw.x + aw.y + aw.z;
+                // 太陽までのおおよその透過率も重みに掛ける（段階 84。選んだ点の重み a·W/wv で割り戻すので、平均は変わらない）
+                float wv = (aw.x + aw.y + aw.z) * (VOL_SUN_EPS + vol_sun_t(S, k, o + d * tb));
                 if (wv > 0.0f) {
                     W += wv;
                     if (rng.next() * W < wv) { r.f_ok = true; r.f_t = tb; r.f_c = c; fa = a; fsel = wv; }
                 }
             }
             ib++;
-            tb = ib < nb ? t0 + (float(ib) + uj) * dtb : TRK_FAR;
+            if (btau) bnext += bstep;
+            else tb = ib < nb ? t0 + (float(ib) + uj) * dtb : TRK_FAR;
         } else if (a_here) {
             // 仮の衝突
             t = tc;
@@ -6534,6 +6578,8 @@ inline VolTrack vol_track(constant Scene& S, constant Uniforms& U, thread const 
             tau = -log(1.0f - rng.next());
         } else if (w.tn < t1) {
             tau -= avail;
+            bacc += w.m * (w.tn - tseg);
+            tseg = w.tn;
             t = w.tn;
             if (!analog) {
                 r.beta *= exp(-sc * (t - tl));
