@@ -6038,7 +6038,9 @@ inline Phase vol_phase(constant Scene& S, constant Uniforms& U, VolCoef c) {
 }
 
 // 1 つのボリューム（オブジェクト obj のマテリアル mi）のこの点の係数を c に足す
-inline void vol_coef_add(constant Scene& S, constant Uniforms& U, uint obj, uint mi, float3 p, float3 rd, thread const PathInfo& pi,
+// noinline は M6 のため（段階 89）: 面にノードがない場面では、ノードの実行器を呼ぶのがここだけになり、vol_coef に埋め込まれる。
+// すると M6 の GPU コンパイラが誤って訳し、雲が 1.8%（計算の設定や機能の組み合わせによっては 31%）明るくなった
+__attribute__((noinline)) void vol_coef_add(constant Scene& S, constant Uniforms& U, uint obj, uint mi, float3 p, float3 rd, thread const PathInfo& pi,
                          thread VolCoef& c) {
     {
         device const GMaterial& m = S.mats[mi];
