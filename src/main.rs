@@ -1,7 +1,9 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[cfg(target_os = "macos")]
 use blendrt::metal;
-use blendrt::{blend, denoise, post, scene};
+use blendrt::{blend, denoise, part, post, scene};
+#[cfg(target_os = "macos")]
+use blendrt::share;
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
@@ -34,6 +36,63 @@ struct Args {
     vol_march: bool,
     /// 夜の目の強さ
     night_eye: Option<f32>,
+    /// 1 枚の絵のサンプルを分けて描く（段階 86）: 最初の番号、途中結果の出力先、足し合わせる途中結果
+    start: Option<u32>,
+    part: Option<PathBuf>,
+    merge: Vec<PathBuf>,
+    /// 手伝う Mac にサンプルを配りながら描く / 描いている Mac（名前かアドレス）を手伝う
+    share: bool,
+    worker: Option<String>,
+    port: u16,
+}
+
+impl Args {
+    /// 描く値を変える設定の印（段階 86）。サンプルの数や出力先のように、分けた描画どうしで違ってよいものは入れない
+    fn image_key(&self) -> String {
+        let view = self.view.as_ref().map(|v| (v.view_to_world, v.proj, v.clip_start));
+        format!(
+            "{:?}",
+            (
+                &self.scene,
+                view,
+                (self.caustics, self.caustic_radius, self.guide, self.time, self.ghosts),
+                (self.spectral, self.rgb, self.vol_march, self.night_eye)
+            )
+        )
+    }
+}
+
+impl Args {
+    /// 手伝う Mac に渡す引数（段階 86）。絵の値を決めるものだけで、image_key が同じになるように作る
+    fn image_args(&self, w: u32, h: u32) -> Vec<String> {
+        let mut v: Vec<String> = vec!["--size".into(), w.to_string(), h.to_string()];
+        let mut put = |k: &str, x: Option<String>| {
+            if let Some(x) = x {
+                v.extend([k.to_string(), x]);
+            }
+        };
+        put("--scene", self.scene.clone());
+        put("--caustics", self.caustics.map(|x| x.to_string()));
+        put("--caustic-radius", self.caustic_radius.map(|x| x.to_string()));
+        put("--guide", self.guide.map(|x| x.to_string()));
+        put("--time", self.time.map(|x| x.to_string()));
+        put("--ghosts", self.ghosts.map(|x| x.to_string()));
+        put("--night-eye", self.night_eye.map(|x| x.to_string()));
+        put(
+            "--view",
+            self.view.as_ref().map(|v| {
+                let n: Vec<String> =
+                    v.view_to_world.iter().chain(&v.proj).flatten().chain([&v.clip_start]).map(|x| x.to_string()).collect();
+                n.join(",")
+            }),
+        );
+        for (k, on) in [("--spectral", self.spectral), ("--rgb", self.rgb), ("--vol-march", self.vol_march)] {
+            if on {
+                v.push(k.into());
+            }
+        }
+        v
+    }
 }
 
 /// --view で渡すビューポートの視点
@@ -94,11 +153,19 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
       --hits <file.csv>  物ごとに、光線が当たった回数・影の光線を遮った回数・実行したノードの命令の数を数えて
                          CSV に書き、名前の頭（数字の前まで）でまとめた表を出す（数えると描くのは遅くなる）
+      --start <n>        描き始めるサンプルの番号（既定 0）。1 枚の絵のサンプルを何台かで分けて描くときに使う
+      --part <file>      平均にする前の途中結果だけを保存する（デノイズも PNG もしない）
+      --merge <file>     描かずに、--part で保存した途中結果を足して仕上げる（何度でも指定できる）
+                         例: 1 台目 -s 192 --part a.part、2 台目 --start 192 -s 64 --part b.part、
+                             仕上げ --merge a.part --merge b.part -o out.png
+      --share            手伝いに来た Mac にサンプルを配りながら描く。だれも来なければ 1 台で描く
+      --worker <相手>    描いている Mac（名前かアドレス。例: mymac.local）を手伝う。止めるまで、絵が変わっても手伝い続ける。
+                         合言葉（--share が初めに作って表示する）を環境変数 BLENDRT_SHARE_KEY で渡す
+      --port <n>         --share と --worker の使うポート（既定 47600）
   -h, --help             このヘルプ
 ";
 
-fn parse_args() -> Result<Args> {
-    let mut it = std::env::args().skip(1);
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut a = Args {
         input: PathBuf::new(),
         output: PathBuf::from("render.png"),
@@ -124,6 +191,12 @@ fn parse_args() -> Result<Args> {
         rgb: false,
         vol_march: false,
         night_eye: None,
+        start: None,
+        part: None,
+        merge: Vec::new(),
+        share: false,
+        worker: None,
+        port: 47600,
     };
     let mut have_input = false;
     while let Some(s) = it.next() {
@@ -155,6 +228,12 @@ fn parse_args() -> Result<Args> {
             "--rgb" => a.rgb = true,
             "--vol-march" => a.vol_march = true,
             "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
+            "--start" => a.start = Some(it.next().context("--start の後に番号")?.parse()?),
+            "--part" => a.part = Some(it.next().context("--part の後にファイル名")?.into()),
+            "--share" => a.share = true,
+            "--worker" => a.worker = Some(it.next().context("--worker の後に、描いている Mac の名前かアドレス")?),
+            "--port" => a.port = it.next().context("--port の後に番号")?.parse()?,
+            "--merge" => a.merge.push(it.next().context("--merge の後にファイル名")?.into()),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -166,8 +245,23 @@ fn parse_args() -> Result<Args> {
             _ => bail!("不明な引数: {s}\n\n{USAGE}"),
         }
     }
+    if a.worker.is_some() {
+        if have_input || a.share {
+            bail!("--worker は手伝うだけなので、.blend や --share とは一緒に使えません");
+        }
+        return Ok(a);
+    }
     if !have_input {
         bail!("{USAGE}");
+    }
+    if a.share && (!a.merge.is_empty() || a.hits.is_some()) {
+        bail!("--share は --merge・--hits とは一緒に使えません");
+    }
+    if !a.merge.is_empty() && (a.start.is_some() || a.spp.is_some() || a.hits.is_some()) {
+        bail!("--merge は途中結果を足すだけなので、--start・-s・--hits とは一緒に使えません");
+    }
+    if a.part.is_some() && (a.exr.is_some() || a.raw.is_some() || a.no_png) {
+        bail!("--part は途中結果だけを書くので、--exr・--raw・--no-png とは一緒に使えません");
     }
     if a.no_png && a.exr.is_none() && a.raw.is_none() && !a.info {
         bail!("--no-png のときは --exr か --raw で出力先を指定してください");
@@ -183,11 +277,31 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let args = parse_args()?;
+    let args = parse_args(std::env::args().skip(1))?;
+    #[cfg(target_os = "macos")]
+    if let Some(host) = &args.worker {
+        return worker(host, args.port);
+    }
+    let (sc, key) = load_scene(&args)?;
+    if args.info {
+        return Ok(());
+    }
+    render(&sc, &args, key)
+}
+
+/// .blend を読み、引数の設定を入れて、描ける形にする。途中結果に付ける印も返す
+fn load_scene(args: &Args) -> Result<(scene::Scene, u64)> {
     let t0 = Instant::now();
     let file = blend::BlendFile::open(&args.input)?;
     let mut sc = scene::load(&file, args.scene.as_deref())?;
     drop(file);
+    // 途中結果（段階 86）に付ける印: .blend の中身と、描く値を変える設定
+    let key = if args.part.is_some() || !args.merge.is_empty() || args.share || args.worker.is_some() {
+        let blend = std::fs::read(&args.input)?;
+        part::hash(part::hash(0, &blend), args.image_key().as_bytes())
+    } else {
+        0
+    };
     let t_load = t0.elapsed();
 
     if let Some(p) = args.scale {
@@ -206,6 +320,11 @@ fn run() -> Result<()> {
     match args.spp {
         Some(n) => sc.settings.samples = n.max(1),
         None => sc.settings.samples = sc.settings.samples.min(1024),
+    }
+
+    // 2^30 番から後は、光子の最初の半径を決める下見が使う
+    if args.start.unwrap_or(0) as u64 + sc.settings.samples as u64 > 1 << 30 {
+        bail!("サンプルの番号（--start + -s）は 2^30 までです");
     }
 
     if let Some(n) = args.caustics {
@@ -256,11 +375,7 @@ fn run() -> Result<()> {
     for w in &sc.warnings {
         eprintln!("警告: {w}");
     }
-    if args.info {
-        return Ok(());
-    }
-
-    render(&sc, &args)
+    Ok((sc, key))
 }
 
 fn print_summary(sc: &scene::Scene, load_s: f64) {
@@ -321,30 +436,68 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 }
 
 #[cfg(target_os = "macos")]
-fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
+fn render(sc: &scene::Scene, args: &Args, key: u64) -> Result<()> {
     let t0 = Instant::now();
     let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some())?;
-    r.prepare()?;
+    if args.merge.is_empty() {
+        r.prepare()?;
+    }
     let t_build = t0.elapsed();
     println!("GPU: {}（準備 {:.2} 秒、メモリ {:.2} GB）", r.device_name(), t_build.as_secs_f64(), r.gpu_bytes() as f64 / 1e9);
 
     let t1 = Instant::now();
-    let out = r.render(sc.settings.samples, |done, total| {
-        if args.progress {
-            eprintln!("PROGRESS {done} {total}");
-        } else if done % 32 == 0 || done == total {
-            eprint!("\r  サンプル {done}/{total}");
+    let key = part::hash(key, &metal::shader_key().to_le_bytes());
+    let warnings = sc.warnings.len() as u32;
+    if args.merge.is_empty() {
+        let total = sc.settings.samples;
+        let show = |done: u32, last: bool| {
+            if args.progress {
+                eprintln!("PROGRESS {done} {total}");
+            } else if done % 32 == 0 || last {
+                eprint!("\r  サンプル {done}/{total}");
+            }
+        };
+        let start = args.start.unwrap_or(0);
+        if args.share {
+            share_render(&mut r, args, start, total, (sc.settings.width, sc.settings.height, key, warnings), |done| show(done, true))?;
+        } else {
+            r.render_range(start, total, |done| show(done, done == total))?;
         }
-    })?;
-    let t_render = t1.elapsed();
-    if !args.progress {
-        eprintln!();
+        let t_render = t1.elapsed();
+        if !args.progress {
+            eprintln!();
+        }
+        println!(
+            "レンダリング: {:.2} 秒（{:.1} M サンプル/秒）",
+            t_render.as_secs_f64(),
+            (sc.settings.width as f64 * sc.settings.height as f64 * sc.settings.samples as f64) / t_render.as_secs_f64() / 1e6
+        );
     }
-    println!(
-        "レンダリング: {:.2} 秒（{:.1} M サンプル/秒）",
-        t_render.as_secs_f64(),
-        (sc.settings.width as f64 * sc.settings.height as f64 * sc.settings.samples as f64) / t_render.as_secs_f64() / 1e6
-    );
+    if args.part.is_some() || !args.merge.is_empty() {
+        let mut sum = r.part(key, warnings);
+        if let Some((first, rest)) = args.merge.split_first() {
+            // この Mac で読んだ場面と合うかも確かめるため、1 つも入っていない途中結果に足していく
+            sum.ranges.clear();
+            for p in std::iter::once(first).chain(rest) {
+                let q = part::Part::load(p)?;
+                sum.add(&q).with_context(|| format!("{} を足せません", p.display()))?;
+                let r: Vec<String> = q.ranges.iter().map(|&r| part::show(r)).collect();
+                println!("途中結果: {}（{}）", p.display(), r.join("、"));
+            }
+            println!("合成: {} spp（{:.2} 秒）", sum.samples(), t1.elapsed().as_secs_f64());
+            if !sum.is_contiguous() {
+                eprintln!("警告: サンプルの番号に抜けがあります（絵は正しいが、足りない途中結果があるかもしれません）");
+            }
+            r.load_part(&sum)?;
+        }
+        if let Some(p) = &args.part {
+            sum.save(p)?;
+            println!("途中結果を保存: {}（{} spp、{:.0} MB）", p.display(), sum.samples(), std::fs::metadata(p)?.len() as f64 / 1e6);
+            println!("合計 {:.2} 秒", t0.elapsed().as_secs_f64());
+            return Ok(());
+        }
+    }
+    let out = r.read();
     if let Some(path) = &args.hits {
         write_hits(path, &r.hit_stats())?;
     }
@@ -408,8 +561,148 @@ fn render(sc: &scene::Scene, args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// 合言葉。BLENDRT_SHARE_KEY がなければ、初めに作ってしまっておいたもの
+#[cfg(target_os = "macos")]
+fn share_key() -> Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Ok(k) = std::env::var("BLENDRT_SHARE_KEY") {
+        if k.trim().len() < 8 {
+            bail!("BLENDRT_SHARE_KEY は 8 文字以上にしてください");
+        }
+        return Ok(k.trim().into());
+    }
+    let dir = PathBuf::from(std::env::var("HOME").context("HOME がありません")?).join("Library/Application Support/blendrt");
+    let path = dir.join("share_key");
+    if let Ok(k) = std::fs::read_to_string(&path) {
+        if k.trim().len() >= 8 {
+            return Ok(k.trim().into());
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    let k = share::new_key()?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    writeln!(f, "{k}")?;
+    Ok(k)
+}
+
+/// 実行ファイルの印（同じ版どうしだけで分ける）
+#[cfg(target_os = "macos")]
+fn exe_key() -> Result<u64> {
+    Ok(part::hash(0, &std::fs::read(std::env::current_exe()?)?))
+}
+
+/// 手伝いに来た Mac にサンプルを配りながら描く（段階 86）
+#[cfg(target_os = "macos")]
+fn share_render(r: &mut metal::Renderer, args: &Args, start: u32, spp: u32, want: (u32, u32, u64, u32), mut show: impl FnMut(u32)) -> Result<()> {
+    let key = share_key()?;
+    let job = share::Job { exe: exe_key()?, args: args.image_args(want.0, want.1), blend: std::fs::read(&args.input)? };
+    let host = share::Host::start(args.port, &key, job, start, spp, want)?;
+    let name = std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output();
+    let name = name.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    println!("手伝いを待ちながら描きます。手伝う Mac で: BLENDRT_SHARE_KEY={key} ./blendrt --worker {name}.local --port {}", host.port);
+    let say = |show: &mut dyn FnMut(u32), mine: u32| {
+        for n in host.notes() {
+            eprintln!("\r  {n}");
+        }
+        show(host.progress(mine));
+    };
+    let mut last = None;
+    while let Some((a, n)) = host.next(last) {
+        let t = Instant::now();
+        r.render_range(a, n, |mine| say(&mut show, mine))?;
+        last = Some((n, t.elapsed().as_secs_f64()));
+    }
+    let mine = r.samples_done();
+    say(&mut show, mine);
+    if let Some(p) = host.finish() {
+        eprintln!("\n  この Mac {mine} サンプル、手伝い {} サンプル", p.samples());
+        let mut sum = r.part(want.2, want.3);
+        sum.add(&p)?;
+        r.load_part(&sum)?;
+    }
+    if r.samples_done() != spp {
+        bail!("サンプルが足りません（{} / {spp}）", r.samples_done());
+    }
+    Ok(())
+}
+
+/// 手伝う側の描き手
+#[cfg(target_os = "macos")]
+struct Helper {
+    r: metal::Renderer,
+    key: u64,
+    warnings: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl share::Painter for Helper {
+    fn paint(&mut self, start: u32, n: u32, done: &std::sync::atomic::AtomicU32) -> Result<()> {
+        self.r.render_range(start, n, |d| done.store(d, std::sync::atomic::Ordering::Relaxed))
+    }
+    fn part(&self) -> part::Part {
+        self.r.part(self.key, self.warnings)
+    }
+}
+
+/// 送られてきた場面を読んで、描く用意をする
+#[cfg(target_os = "macos")]
+fn load_job(job: share::Job, exe: u64) -> Result<Helper> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if job.exe != exe {
+        bail!("実行ファイルの版が違います（描いている Mac の blendrt を、手伝う Mac にコピーしてください）");
+    }
+    let path = std::env::temp_dir().join(format!("blendrt_share_{}.blend", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let load = || -> Result<(scene::Scene, u64)> {
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(&job.blend)?;
+        // 使うのは絵を決める引数だけ。出力先などが入っていても見ない
+        let mut a = parse_args([path.to_string_lossy().into_owned()].into_iter().chain(job.args.iter().cloned()))?;
+        a.share = true;
+        load_scene(&a)
+    };
+    let got = load();
+    let _ = std::fs::remove_file(&path);
+    let (sc, key) = got?;
+    let mut r = metal::Renderer::new_opts(&sc, true, false)?;
+    r.prepare()?;
+    Ok(Helper { r, key: part::hash(key, &metal::shader_key().to_le_bytes()), warnings: sc.warnings.len() as u32 })
+}
+
+/// 描いている Mac を手伝い続ける（段階 86。Ctrl+C で止める）
+#[cfg(target_os = "macos")]
+fn worker(host: &str, port: u16) -> Result<()> {
+    use std::net::ToSocketAddrs as _;
+    let key = std::env::var("BLENDRT_SHARE_KEY").context("合言葉を環境変数 BLENDRT_SHARE_KEY で渡してください（--share が表示します）")?;
+    let exe = exe_key()?;
+    // 手伝っている間は眠らせない
+    let _awake = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn();
+    println!("{host} が描き始めるのを待っています（Ctrl+C で止める）");
+    loop {
+        let addrs: Vec<_> = (host, port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+        let t = Instant::now();
+        let wait = match share::work(&addrs, key.trim(), |job| {
+            println!("場面を受け取りました（{:.1} MB、{:.2} 秒）", job.blend.len() as f64 / 1e6, t.elapsed().as_secs_f64());
+            load_job(job, exe)
+        }) {
+            Ok(share::Worked::NoHost) => 1,
+            Ok(share::Worked::Nothing) => 2,
+            Ok(share::Worked::Done(n)) => {
+                println!("{n} サンプルを描いて返しました（{:.2} 秒）", t.elapsed().as_secs_f64());
+                1
+            }
+            Err(e) => {
+                eprintln!("手伝えませんでした: {e:#}");
+                5
+            }
+        };
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
-fn render(_sc: &scene::Scene, _args: &Args) -> Result<()> {
+fn render(_sc: &scene::Scene, _args: &Args, _key: u64) -> Result<()> {
     bail!("レンダリングは macOS（Metal）でのみ動きます。--info でシーンの確認だけできます")
 }
 

@@ -24,6 +24,11 @@ const NODES: &str = include_str!("shaders/nodes.metal");
 /// スペクトルの表（`tools/spectral_basis.py` で作る。pathtrace.metal の `// @SPECTRAL@` の所に入れる）
 const SPECTRAL: &str = include_str!("shaders/spectral.metal");
 
+/// シェーダーの版の印（段階 86。違う版で描いた途中結果を足さないため）
+pub fn shader_key() -> u64 {
+    [SHADER, NODES, SPECTRAL].iter().fold(0, |h, s| crate::part::hash(h, s.as_bytes()))
+}
+
 type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 // --- GPU 構造体（pathtrace.metal と同じ並び） ---
@@ -929,6 +934,9 @@ pub struct Renderer {
     height: usize,
     /// 累積バッファに入っているサンプル数
     samples_done: u32,
+    /// サンプルの番号 − 累積で何番目か（段階 86。1 枚の絵のサンプルを分けて描くとき。ふつうは 0）と、累積に入っている番号
+    sample_start: u32,
+    ranges: Vec<(u32, u32)>,
     /// 今のシーン（並べ直し用）
     frame: Option<Frame>,
     /// 止まっているインスタンスを合わせた形状（今のシーンで使えるとは限らない）
@@ -1319,6 +1327,8 @@ impl Renderer {
             width: st.width as usize,
             height: st.height as usize,
             samples_done: 0,
+            sample_start: 0,
+            ranges: Vec::new(),
             frame: None,
             merged: None,
             merged_in_use: false,
@@ -2587,6 +2597,8 @@ impl Renderer {
             g.acc = None;
         }
         self.samples_done = 0;
+        self.sample_start = 0;
+        self.ranges.clear();
     }
 
     pub fn samples_done(&self) -> u32 {
@@ -3006,7 +3018,7 @@ impl Renderer {
             None
         };
         if let Some(ph) = self.photon.as_mut() {
-            kz_extend(&mut ph.shrink, (self.samples_done + n) as usize);
+            kz_extend(&mut ph.shrink, (self.sample_start.wrapping_add(self.samples_done) + n) as usize);
         }
         let ph_map = self.photon.as_ref().and_then(|p| p.map.clone());
         self.tl_prepare()?;
@@ -3063,18 +3075,19 @@ impl Renderer {
             let mut k = 0;
             while k < n {
                 let mut u = self.uniforms;
-                u.dims[2] = base + s + k;
+                // 乱数と光子の半径は絵を通した番号で、向きの学習はこの累積で何番目かで決める（学習の表は分けた描画ごとに作る）
+                let i = base + s + k;
+                u.dims[2] = self.sample_start.wrapping_add(i);
                 // 1 回の呼び出しで続けて描くサンプルの数（段階 52。パスが終わった席で、すぐ次のサンプルを始める）。光子は
                 // サンプルごとに飛ばし直すので 1 つずつ、向きの学習は表を作り直す所で区切る
                 let mut m = if ph_pipes.is_some() { 1 } else { n - k };
-                if gd_pipe.is_some() && u.dims[2] < GUIDE_TRAIN {
-                    m = m.min((u.dims[2] + 1).next_power_of_two() - u.dims[2]);
+                if gd_pipe.is_some() && i < GUIDE_TRAIN {
+                    m = m.min((i + 1).next_power_of_two() - i);
                 }
                 u.tl[3] = m;
                 k += m;
                 if let Some(gp) = &gd_pipe {
                     // 最初に表を空にし、サンプルの数が 2 の累乗になるたびに、積んだ分から選ぶ表を作り直す
-                    let i = u.dims[2];
                     if i == 0 || (i.is_power_of_two() && i <= GUIDE_TRAIN) {
                         u.gd_i[3] = (i == 0) as u32;
                         unsafe { enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0) };
@@ -3160,6 +3173,52 @@ impl Renderer {
             blur: e[2],
             px_per_deg: 1f32.to_radians() / pixel_angle(&self.uniforms),
         })
+    }
+
+    /// start 番から n 個のサンプルを累積に足す（段階 86）。番号は続いていなくてよい。progress には累積に入っている数が渡る
+    pub fn render_range(&mut self, start: u32, n: u32, progress: impl FnMut(u32)) -> Result<()> {
+        self.sample_start = start.wrapping_sub(self.samples_done);
+        self.render_more(n, progress)?;
+        self.ranges.push((start, n));
+        crate::part::join(&mut self.ranges);
+        Ok(())
+    }
+
+    /// 今の累積（サンプルの和。render_range で描いたもの）を途中結果にする（段階 86）。key と警告の数は呼ぶ側が入れる
+    pub fn part(&self, key: u64, warnings: u32) -> crate::part::Part {
+        let npx = self.width * self.height;
+        let get = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], npx) }.to_vec();
+        let mut planes: Vec<_> = self.acc[..4].iter().map(get).collect();
+        if let Some(g) = &self.ghost {
+            planes.push(g.acc.as_ref().map_or_else(|| vec![[0f32; 4]; npx], get));
+        }
+        crate::part::Part {
+            width: self.width as u32,
+            height: self.height as u32,
+            key,
+            warnings,
+            ranges: self.ranges.clone(),
+            planes,
+        }
+    }
+
+    /// 途中結果を累積に入れる（段階 86）。このあと read で、描いたときと同じように読める
+    pub fn load_part(&mut self, p: &crate::part::Part) -> Result<()> {
+        let npx = self.width * self.height;
+        let want = 4 + self.ghost.is_some() as usize;
+        if (p.width as usize, p.height as usize) != (self.width, self.height) || p.planes.len() != want {
+            anyhow::bail!("途中結果の大きさか面の数が、この場面と合いません");
+        }
+        self.reset();
+        for (b, v) in self.acc[..4].iter().zip(&p.planes) {
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), b.contents().as_ptr() as *mut [f32; 4], npx) };
+        }
+        if let Some(g) = self.ghost.as_mut() {
+            g.acc = Some(new_buffer(&self.device, &p.planes[4])?);
+        }
+        self.samples_done = p.samples();
+        self.ranges = p.ranges.clone();
+        Ok(())
     }
 
     /// 今の累積の平均（色・アルベド・法線）を読む

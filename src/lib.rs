@@ -24,10 +24,13 @@ pub mod mikktspace;
 pub mod kama;
 pub mod karakami;
 pub mod night;
+pub mod part;
 pub mod post;
 pub mod raden;
 pub mod yu;
 pub mod scene;
+#[cfg(unix)]
+pub mod share;
 pub mod sky;
 mod sky_hosek_data;
 pub mod twilight;

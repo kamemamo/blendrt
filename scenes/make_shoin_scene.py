@@ -341,8 +341,11 @@ for i in range(1, 13):
 # 東: 敷居・鴨居・長押、その上の小壁
 box("Shikii", W - 0.07, W + 0.02, 0.0, L, 0.0, 0.045, M_WOOD)
 box("Kamoi", W - 0.07, W + 0.02, 0.0, L, UCHI, UCHI + 0.06, M_WOOD)
-box("Nageshi", W - 0.10, W - 0.06, 0.0, L, UCHI + 0.06, UCHI + 0.16, M_WOOD)
-box("KokabeE", W - 0.06, W + 0.02, 0.0, L, UCHI + 0.06, H, M_TSUCHI)
+# 小壁の面は、柱の面（W - P）より 5 mm 引っ込める（段階 86。同じ位置だと、柱と壁のどちらに当たるかが丸めで変わり、色が混ざる）。
+# 長押は、小壁との間にすき間ができないように、その分だけ奥へ延ばす
+CHIRI = 0.005
+box("Nageshi", W - 0.10, W - P + CHIRI, 0.0, L, UCHI + 0.06, UCHI + 0.16, M_WOOD)
+box("KokabeE", W - P + CHIRI, W + 0.02, 0.0, L, UCHI + 0.06, H, M_TSUCHI)
 
 
 # 障子 6 枚（腰付き。紙は外側の面、組子は部屋の側）
