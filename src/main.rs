@@ -282,18 +282,25 @@ fn run() -> Result<()> {
     if let Some(host) = &args.worker {
         return worker(host, args.port);
     }
-    let (sc, key) = load_scene(&args)?;
+    let (sc, key, files) = load_scene(&args, None)?;
     if args.info {
         return Ok(());
     }
-    render(&sc, &args, key)
+    render(&sc, &args, key, files)
 }
 
-/// .blend を読み、引数の設定を入れて、描ける形にする。途中結果に付ける印も返す
-fn load_scene(args: &Args) -> Result<(scene::Scene, u64)> {
+/// .blend を読み、引数の設定を入れて、描ける形にする。途中結果に付ける印と、--share なら読んだ外のファイルも返す。
+/// given は、送られてきた外のファイル（手伝う側）
+fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene, u64, blend::Files)> {
     let t0 = Instant::now();
-    let file = blend::BlendFile::open(&args.input)?;
+    let mut file = blend::BlendFile::open(&args.input)?;
+    match given {
+        Some(f) => file.give_files(f),
+        None if args.share => file.keep_files(),
+        None => {}
+    }
     let mut sc = scene::load(&file, args.scene.as_deref())?;
+    let files = file.take_files();
     drop(file);
     // 途中結果（段階 86）に付ける印: .blend の中身と、描く値を変える設定
     let key = if args.part.is_some() || !args.merge.is_empty() || args.share || args.worker.is_some() {
@@ -375,7 +382,7 @@ fn load_scene(args: &Args) -> Result<(scene::Scene, u64)> {
     for w in &sc.warnings {
         eprintln!("警告: {w}");
     }
-    Ok((sc, key))
+    Ok((sc, key, files))
 }
 
 fn print_summary(sc: &scene::Scene, load_s: f64) {
@@ -436,7 +443,7 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 }
 
 #[cfg(target_os = "macos")]
-fn render(sc: &scene::Scene, args: &Args, key: u64) -> Result<()> {
+fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Result<()> {
     let t0 = Instant::now();
     let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some())?;
     if args.merge.is_empty() {
@@ -459,7 +466,7 @@ fn render(sc: &scene::Scene, args: &Args, key: u64) -> Result<()> {
         };
         let start = args.start.unwrap_or(0);
         if args.share {
-            share_render(&mut r, args, start, total, (sc.settings.width, sc.settings.height, key, warnings), |done| show(done, true))?;
+            share_render(&mut r, args, files, start, total, (sc.settings.width, sc.settings.height, key, warnings), |done| show(done, true))?;
         } else {
             r.render_range(start, total, |done| show(done, done == total))?;
         }
@@ -561,49 +568,25 @@ fn render(sc: &scene::Scene, args: &Args, key: u64) -> Result<()> {
     Ok(())
 }
 
-/// 合言葉。BLENDRT_SHARE_KEY がなければ、初めに作ってしまっておいたもの
-#[cfg(target_os = "macos")]
-fn share_key() -> Result<String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Ok(k) = std::env::var("BLENDRT_SHARE_KEY") {
-        if k.trim().len() < 8 {
-            bail!("BLENDRT_SHARE_KEY は 8 文字以上にしてください");
-        }
-        return Ok(k.trim().into());
-    }
-    let dir = PathBuf::from(std::env::var("HOME").context("HOME がありません")?).join("Library/Application Support/blendrt");
-    let path = dir.join("share_key");
-    if let Ok(k) = std::fs::read_to_string(&path) {
-        if k.trim().len() >= 8 {
-            return Ok(k.trim().into());
-        }
-    }
-    std::fs::create_dir_all(&dir)?;
-    let k = share::new_key()?;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-    writeln!(f, "{k}")?;
-    Ok(k)
-}
-
-/// 実行ファイルの印（同じ版どうしだけで分ける）
-#[cfg(target_os = "macos")]
-fn exe_key() -> Result<u64> {
-    Ok(part::hash(0, &std::fs::read(std::env::current_exe()?)?))
-}
-
 /// 手伝いに来た Mac にサンプルを配りながら描く（段階 86）
 #[cfg(target_os = "macos")]
-fn share_render(r: &mut metal::Renderer, args: &Args, start: u32, spp: u32, want: (u32, u32, u64, u32), mut show: impl FnMut(u32)) -> Result<()> {
-    let key = share_key()?;
-    let job = share::Job { exe: exe_key()?, args: args.image_args(want.0, want.1), blend: std::fs::read(&args.input)? };
-    let host = share::Host::start(args.port, &key, job, start, spp, want)?;
-    let name = std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output();
-    let name = name.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    println!("手伝いを待ちながら描きます。手伝う Mac で: BLENDRT_SHARE_KEY={key} ./blendrt --worker {name}.local --port {}", host.port);
+fn share_render(
+    r: &mut metal::Renderer,
+    args: &Args,
+    files: blend::Files,
+    start: u32,
+    spp: u32,
+    want: (u32, u32, u64, u32),
+    mut show: impl FnMut(u32),
+) -> Result<()> {
+    let key = share::stored_key()?;
+    let task = share::FileTask { args: args.image_args(want.0, want.1), blend: std::fs::read(&args.input)?, files };
+    let job = share::Job { build: share::build_key(), body: task.body() };
+    let host = share::Host::start(args.port, &key, job, start, spp, want, r.planes())?;
+    println!("手伝いを待ちながら描きます。手伝う Mac で: {}", share::worker_command(&key, host.port));
     let say = |show: &mut dyn FnMut(u32), mine: u32| {
         for n in host.notes() {
-            eprintln!("\r  {n}");
+            eprintln!("\r  {}", n.text);
         }
         show(host.progress(mine));
     };
@@ -647,27 +630,48 @@ impl share::Painter for Helper {
 
 /// 送られてきた場面を読んで、描く用意をする
 #[cfg(target_os = "macos")]
-fn load_job(job: share::Job, exe: u64) -> Result<Helper> {
+fn load_job(job: share::Job) -> Result<Helper> {
+    let (mut r, key, warnings) = match job.task()? {
+        share::Task::File(t) => load_file_task(t)?,
+        share::Task::Scene(t) => {
+            // Blender の F12（段階 87）。拡張（py/src/lib.rs）の Renderer と同じ手順で組み立てる
+            let key = part::hash(0, &job.body);
+            drop(job);
+            let (mut sc, _) = t.scene.into_scene()?;
+            sc.prepare();
+            sc.flatten();
+            println!("Blender の場面: {} 三角形、{}x{}", sc.tri_count(), sc.settings.width, sc.settings.height);
+            let mut r = metal::Renderer::new_with(&sc, true)?;
+            if let Some([x, y, w, h]) = t.window {
+                r.set_window(x, y, w, h)?;
+            }
+            if let Some(f) = &t.film {
+                r.set_film(f)?;
+            }
+            (r, key, sc.warnings.len())
+        }
+    };
+    r.prepare()?;
+    Ok(Helper { r, key: part::hash(key, &metal::shader_key().to_le_bytes()), warnings: warnings as u32 })
+}
+
+#[cfg(target_os = "macos")]
+fn load_file_task(t: share::FileTask) -> Result<(metal::Renderer, u64, usize)> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    if job.exe != exe {
-        bail!("実行ファイルの版が違います（描いている Mac の blendrt を、手伝う Mac にコピーしてください）");
-    }
     let path = std::env::temp_dir().join(format!("blendrt_share_{}.blend", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let load = || -> Result<(scene::Scene, u64)> {
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(&job.blend)?;
+    let load = || {
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(&t.blend)?;
         // 使うのは絵を決める引数だけ。出力先などが入っていても見ない
-        let mut a = parse_args([path.to_string_lossy().into_owned()].into_iter().chain(job.args.iter().cloned()))?;
+        let mut a = parse_args([path.to_string_lossy().into_owned()].into_iter().chain(t.args))?;
         a.share = true;
-        load_scene(&a)
+        load_scene(&a, Some(t.files))
     };
     let got = load();
     let _ = std::fs::remove_file(&path);
-    let (sc, key) = got?;
-    let mut r = metal::Renderer::new_opts(&sc, true, false)?;
-    r.prepare()?;
-    Ok(Helper { r, key: part::hash(key, &metal::shader_key().to_le_bytes()), warnings: sc.warnings.len() as u32 })
+    let (sc, key, _) = got?;
+    Ok((metal::Renderer::new_opts(&sc, true, false)?, key, sc.warnings.len()))
 }
 
 /// 描いている Mac を手伝い続ける（段階 86。Ctrl+C で止める）
@@ -675,7 +679,6 @@ fn load_job(job: share::Job, exe: u64) -> Result<Helper> {
 fn worker(host: &str, port: u16) -> Result<()> {
     use std::net::ToSocketAddrs as _;
     let key = std::env::var("BLENDRT_SHARE_KEY").context("合言葉を環境変数 BLENDRT_SHARE_KEY で渡してください（--share が表示します）")?;
-    let exe = exe_key()?;
     // 手伝っている間は眠らせない
     let _awake = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn();
     println!("{host} が描き始めるのを待っています（Ctrl+C で止める）");
@@ -683,8 +686,8 @@ fn worker(host: &str, port: u16) -> Result<()> {
         let addrs: Vec<_> = (host, port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
         let t = Instant::now();
         let wait = match share::work(&addrs, key.trim(), |job| {
-            println!("場面を受け取りました（{:.1} MB、{:.2} 秒）", job.blend.len() as f64 / 1e6, t.elapsed().as_secs_f64());
-            load_job(job, exe)
+            println!("場面を受け取りました（{:.1} MB、{:.2} 秒）", job.body.len() as f64 / 1e6, t.elapsed().as_secs_f64());
+            load_job(job)
         }) {
             Ok(share::Worked::NoHost) => 1,
             Ok(share::Worked::Nothing) => 2,
@@ -702,7 +705,7 @@ fn worker(host: &str, port: u16) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn render(_sc: &scene::Scene, _args: &Args, _key: u64) -> Result<()> {
+fn render(_sc: &scene::Scene, _args: &Args, _key: u64, _files: blend::Files) -> Result<()> {
     bail!("レンダリングは macOS（Metal）でのみ動きます。--info でシーンの確認だけできます")
 }
 

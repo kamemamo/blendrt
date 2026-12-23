@@ -631,8 +631,9 @@ fn mesh_cache<'a>(ld: &mut Loader<'a>, md: &View<'a>, pm: &mut PolyMesh, name: &
             _ => md.f32_or("eval_factor", 0.0),
         }
     };
-    let path = ld.f.resolve_path(&md.string("filepath").unwrap_or_default());
-    let Ok(bytes) = std::fs::read(&path) else {
+    let file = md.string("filepath").unwrap_or_default();
+    let path = ld.f.resolve_path(&file);
+    let Ok(bytes) = ld.f.read_file(&file) else {
         ld.warn(format!("オブジェクト「{}」: Mesh Cache のファイル {} を読めません", name, path.display()));
         return true; // Blender も読めなければ形を変えない
     };

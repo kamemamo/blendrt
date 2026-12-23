@@ -324,6 +324,9 @@ def add_light(sc, ob, matrix, lightgroup=0):
         kw["flame"] = [st.flame_height, st.flame_width, st.flame_candela, st.flame_temperature]
         if st.use_flicker:   # 炎のゆらぎ（段階 44）
             kw["flicker"] = [st.flame_flicker, st.flame_draught]
+    if st is not None:
+        # 灯のスペクトル（段階 73）。項目の順が CLI の番号
+        kw["akari"] = st.bl_rna.properties["akari"].enum_items.find(st.akari)
     if la.type == "SPOT":
         kw["spot_size"] = la.spot_size
         kw["spot_blend"] = la.spot_blend
@@ -509,9 +512,10 @@ def instance_cache_key(inst, ob):
 
 
 def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None, lightgroups=False,
-                dicing_view=None):
+                dicing_view=None, share=False):
     """depsgraph から blendrt_core.Scene を作る。
 
+    share: 手伝う Mac に送れるようにする（F12 用）
     cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
     dicing_view: 適応的な細分化の細かさを決める視点 (視点→ワールド行列, 投影行列, ニアクリップ, 幅, 高さ)（ビューポート用。
     無ければシーンのカメラ）
@@ -660,6 +664,8 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     wname = world.name if world else None
     if cache is None or cache.materials_dirty or cache.materials is None or not names <= cache.materials or cache.world != wname:
         path = os.path.join(tmpdir, "materials.blend")
+        if share:
+            sc.keep_source()  # 画像なども手伝う Mac に送れるように
         if write_materials(path, used, world):
             sc.load_materials(path, wname)
         if cache is not None:

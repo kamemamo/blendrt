@@ -3184,6 +3184,15 @@ impl Renderer {
         Ok(())
     }
 
+    fn data_planes(&self) -> usize {
+        if self.data_passes() { 4 } else { 0 }
+    }
+
+    /// 途中結果に入る面の数
+    pub fn planes(&self) -> usize {
+        4 + self.ghost.is_some() as usize + self.data_planes() + self.uniforms.pass[2] as usize
+    }
+
     /// 今の累積（サンプルの和。render_range で描いたもの）を途中結果にする（段階 86）。key と警告の数は呼ぶ側が入れる
     pub fn part(&self, key: u64, warnings: u32) -> crate::part::Part {
         let npx = self.width * self.height;
@@ -3191,6 +3200,11 @@ impl Renderer {
         let mut planes: Vec<_> = self.acc[..4].iter().map(get).collect();
         if let Some(g) = &self.ghost {
             planes.push(g.acc.as_ref().map_or_else(|| vec![[0f32; 4]; npx], get));
+        }
+        // データパスとライトグループ（段階 87）。位置とインデックスは 0 番のサンプルだけが書くので、これも足すだけでよい
+        for (b, n) in [(&self.acc[4], self.data_planes()), (&self.acc[5], self.uniforms.pass[2] as usize)] {
+            let v = unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], n * npx) };
+            planes.extend(v.chunks_exact(npx).map(|p| p.to_vec()));
         }
         crate::part::Part {
             width: self.width as u32,
@@ -3205,7 +3219,7 @@ impl Renderer {
     /// 途中結果を累積に入れる（段階 86）。このあと read で、描いたときと同じように読める
     pub fn load_part(&mut self, p: &crate::part::Part) -> Result<()> {
         let npx = self.width * self.height;
-        let want = 4 + self.ghost.is_some() as usize;
+        let want = self.planes();
         if (p.width as usize, p.height as usize) != (self.width, self.height) || p.planes.len() != want {
             anyhow::bail!("途中結果の大きさか面の数が、この場面と合いません");
         }
@@ -3215,6 +3229,13 @@ impl Renderer {
         }
         if let Some(g) = self.ghost.as_mut() {
             g.acc = Some(new_buffer(&self.device, &p.planes[4])?);
+        }
+        let rest = &p.planes[4 + self.ghost.is_some() as usize..];
+        let (data, groups) = rest.split_at(self.data_planes());
+        for (b, ps) in [(&self.acc[4], data), (&self.acc[5], groups)] {
+            for (i, v) in ps.iter().enumerate() {
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), (b.contents().as_ptr() as *mut [f32; 4]).add(i * npx), npx) };
+            }
         }
         self.samples_done = p.samples();
         self.ranges = p.ranges.clone();

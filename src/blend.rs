@@ -74,6 +74,20 @@ pub struct BlendFile {
     pub sdna: Sdna,
     local: HashMap<(u32, u64), usize>,
     global: HashMap<u64, usize>,
+    ext: External,
+}
+
+/// .blend の外のファイル（画像・レンズ・Mesh Cache）の、.blend に書いてある名前と中身。読めなかったものは None
+pub type Files = Vec<(String, Option<Vec<u8>>)>;
+
+/// 外のファイルの読み方（段階 87）
+enum External {
+    /// ディスクから読む
+    Disk,
+    /// ディスクから読み、手伝う Mac に送れるよう覚えておく
+    Keep(std::sync::Mutex<Files>),
+    /// 送られてきたものだけを使う（この Mac のファイルは見ない）
+    Given(Files),
 }
 
 fn rd_u32(d: &[u8], o: usize) -> u32 {
@@ -94,7 +108,11 @@ fn rd_i16(d: &[u8], o: usize) -> i16 {
 
 impl BlendFile {
     pub fn open(path: &Path) -> Result<Self> {
-        let raw = std::fs::read(path).with_context(|| format!("{} を読めません", path.display()))?;
+        Self::from_bytes(path, std::fs::read(path).with_context(|| format!("{} を読めません", path.display()))?)
+    }
+
+    /// 中身から読む。path は「//」で始まる名前の元になる場所
+    pub fn from_bytes(path: &Path, raw: Vec<u8>) -> Result<Self> {
         let data = if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
             zstd::decode_all(&raw[..]).context("zstd の展開に失敗")?
         } else if raw.starts_with(&[0x1f, 0x8b]) {
@@ -186,7 +204,7 @@ impl BlendFile {
             global.entry(b.old).or_insert(i);
         }
 
-        Ok(BlendFile { path, data, version, blocks, sdna, local, global })
+        Ok(BlendFile { path, data, version, blocks, sdna, local, global, ext: External::Disk })
     }
 
     pub fn block_bytes(&self, b: &Block) -> &[u8] {
@@ -229,6 +247,40 @@ impl BlendFile {
     }
 
     /// "//" で始まる相対パスを .blend の場所からの絶対パスにする
+    /// これから読む外のファイルを覚えておく（take_files で取り出す）
+    pub fn keep_files(&mut self) {
+        self.ext = External::Keep(Default::default());
+    }
+
+    /// 外のファイルとして、送られてきたものを使う
+    pub fn give_files(&mut self, files: Files) {
+        self.ext = External::Given(files);
+    }
+
+    pub fn take_files(&mut self) -> Files {
+        match &mut self.ext {
+            External::Keep(m) => std::mem::take(m.get_mut().unwrap_or_else(|e| e.into_inner())),
+            _ => Vec::new(),
+        }
+    }
+
+    /// .blend に書いてある名前のファイルを読む
+    pub fn read_file(&self, name: &str) -> std::io::Result<Vec<u8>> {
+        let find = |f: &Files| f.iter().find(|x| x.0 == name).map(|x| x.1.clone().ok_or_else(|| std::io::ErrorKind::NotFound.into()));
+        match &self.ext {
+            External::Disk => std::fs::read(self.resolve_path(name)),
+            External::Keep(m) => {
+                let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+                find(&m).unwrap_or_else(|| {
+                    let r = std::fs::read(self.resolve_path(name));
+                    m.push((name.to_string(), r.as_ref().ok().cloned()));
+                    r
+                })
+            }
+            External::Given(f) => find(f).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())),
+        }
+    }
+
     pub fn resolve_path(&self, p: &str) -> PathBuf {
         if let Some(rest) = p.strip_prefix("//") {
             let base = self.path.parent().unwrap_or(Path::new("."));

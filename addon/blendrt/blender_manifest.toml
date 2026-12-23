@@ -16,4 +16,5 @@ license = ["SPDX:GPL-3.0-or-later"]
 platforms = ["macos-arm64"]
 
 [permissions]
+network = "設定したときだけ、家の中のほかの Mac と分けて描く"
 files = "描画のためにマテリアルとワールドを一時フォルダに書き出す"

@@ -27,6 +27,7 @@ pub mod night;
 pub mod part;
 pub mod post;
 pub mod raden;
+pub mod wire;
 pub mod yu;
 pub mod scene;
 #[cfg(unix)]

@@ -50,12 +50,44 @@ except ImportError as e:  # ビルドしていない、または別の環境向�
 class BlendrtPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
+    # .blend でなく Blender の設定に持つ（人からもらった .blend を開いただけで待ち受けないように）
+    share: BoolProperty(
+        name="ほかの Mac と分けて描く",
+        description="F12 で描いている間、手伝いに来た Mac にサンプルを分ける。家の中のネットワークか Thunderbolt の直結で使う（通信は暗号にしない）",
+        default=False,
+    )
+
     def draw(self, context):
         layout = self.layout
+        layout.prop(self, "share")
         if core is None:
             layout.label(text=f"blendrt_core を読み込めません: {CORE_ERROR}", icon="ERROR")
         else:
             layout.label(text=f"blendrt_core {core.__version__}", icon="CHECKMARK")
+
+
+def preferences():
+    """アドオンの設定。スクリプトから直接登録したときなどは None"""
+    a = bpy.context.preferences.addons.get(__package__)
+    return a.preferences if a else None
+
+
+class RENDER_OT_blendrt_worker_command(bpy.types.Operator):
+    bl_idname = "render.blendrt_worker_command"
+    bl_label = "手伝う Mac で打つコマンドをコピー"
+    bl_description = "手伝う Mac のターミナルで、blendrt を置いたフォルダに移ってから貼り付ける。合言葉が入っているので人に見せない"
+
+    def execute(self, context):
+        if core is None:
+            self.report({"ERROR"}, f"Utsuroi: blendrt_core を読み込めません（{CORE_ERROR}）")
+            return {"CANCELLED"}
+        try:
+            context.window_manager.clipboard = core.worker_command()
+        except Exception as e:
+            self.report({"ERROR"}, f"Utsuroi: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, "コマンドをコピーしました")
+        return {"FINISHED"}
 
 
 class BlendrtSceneSettings(bpy.types.PropertyGroup):
@@ -1577,11 +1609,13 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         spp = final_samples(scene, view_layer)
         t0 = time.perf_counter()
         self.update_stats("Utsuroi", "シーンを集めています")
-        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=True)
+        prefs = preferences()
+        share = prefs is not None and prefs.share
+        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=True, share=share)
         t1 = time.perf_counter()
         self.update_stats("Utsuroi", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
-        r = core.Renderer(sc, flatten=True)
+        r = core.Renderer(sc, flatten=True, share=share)
         t2 = time.perf_counter()
         for msg in r.warnings():
             self.report({"WARNING"}, "Utsuroi: " + msg)
@@ -1603,7 +1637,19 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             alpha_threshold=view_layer.pass_alpha_threshold,
         )
 
-        done = 0
+        if share:
+            try:
+                r.start_share(spp)
+            except Exception as e:
+                share = False
+                self.report({"WARNING"}, f"Utsuroi: この Mac だけで描きます: {e}")
+        if share:
+            try:
+                if not self._render_shared(r, spp):
+                    return
+            finally:
+                r.stop_share()
+        done = spp if share else 0
         while done < spp:
             if self.test_break():
                 return
@@ -1638,6 +1684,22 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         t4 = time.perf_counter()
         print(f"Utsuroi: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
               f"GPU 準備 {t2 - t1:.2f} 秒, 描画 {t3 - t2:.2f} 秒, デノイズと保存 {t4 - t3:.2f} 秒")
+
+    def _render_shared(self, r, spp):
+        """手伝いに来た Mac と分けて描く（段階 87）。途中でやめたら False"""
+        end = False
+        while not end:
+            if self.test_break():
+                return False
+            done, mine, helpers, end, notes = r.share_step(16)
+            for text, bad in notes:
+                print(f"Utsuroi: {text}")
+                if bad:
+                    self.report({"WARNING"}, f"Utsuroi: {text}")
+            self.update_progress(min(done / spp, 1.0))
+            self.update_stats("Utsuroi", f"サンプル {done}/{spp}（" + (f"手伝う Mac {helpers} 台" if helpers else "手伝いを待っています") + "）")
+        print(f"Utsuroi: この Mac {mine} サンプル、手伝い {spp - mine} サンプル")
+        return True
 
     # ---- ビューポート（レンダープレビュー） ----
 
@@ -3388,6 +3450,27 @@ class RENDER_PT_blendrt_guide(BlendrtFxSubPanel, bpy.types.Panel):
         col.label(text="自動では、障子や炎のある場面で使います", icon="INFO")
 
 
+class RENDER_PT_blendrt_share(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ほかの Mac と分けて描く（Utsuroi）"
+    bl_parent_id = "RENDER_PT_blendrt_sampling"
+    bl_context = "render"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and preferences() is not None
+
+    def draw_header(self, context):
+        self.layout.prop(preferences(), "share", text="")
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.active = preferences().share
+        col.label(text="F12 で描く間、手伝いに来た Mac（何台でも）と分けます", icon="INFO")
+        col.label(text="手伝う Mac にも、同じ版の blendrt が要ります")
+        col.operator("render.blendrt_worker_command", icon="COPYDOWN")
+
+
 class VIEWLAYER_PT_blendrt_passes(BlendrtPanel, bpy.types.Panel):
     bl_label = "パス"
     bl_context = "view_layer"
@@ -3710,6 +3793,8 @@ classes = (
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
     RENDER_PT_blendrt_guide,
+    RENDER_OT_blendrt_worker_command,
+    RENDER_PT_blendrt_share,
     RENDER_PT_blendrt_light_paths,
     RENDER_PT_blendrt_film,
     RENDER_PT_blendrt_light_fx,

@@ -3,7 +3,9 @@
 //! 手伝う Mac が、描いている Mac へつなぎに行く。合言葉をお互いに確かめてから、場面を受け取り、サンプルの番号を少しずつもらって
 //! 描き、最後に累積（part::Part）を 1 回だけ返す。途中で切れた Mac に渡した番号は、ほかの Mac が描き直す。
 //! 通信は暗号にしないので、家の中のネットワークや Thunderbolt の直結で使う。
+use crate::blend::Files;
 use crate::part::Part;
+use crate::wire::{Rd, Wire};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -13,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47600;
-const HELLO: &[u8; 8] = b"UTSUSHR2";
+const HELLO: &[u8; 8] = b"UTSUSHR3";
 /// これだけ何も届かなければ、切れたとみなす（手伝う側は 1 秒ごとに合図を送る）
 const TIMEOUT: Duration = Duration::from_secs(15);
 const BEAT: Duration = Duration::from_secs(1);
@@ -21,6 +23,8 @@ const BEAT: Duration = Duration::from_secs(1);
 const FIRST: u32 = 4;
 /// 1 回に渡す分の、短いほうの限り（秒）
 const MIN_SECS: f64 = 0.25;
+/// 手伝う側が、やめたかどうかを確かめずに続けて描く数
+const PIECE: u32 = 16;
 /// 送る速さを測る荷物の大きさ（バイト）
 const PROBE_BYTES: usize = 4 << 20;
 
@@ -106,6 +110,35 @@ pub fn new_key() -> Result<String> {
     Ok(random::<16>()?.iter().map(|b| C[(b & 31) as usize] as char).collect())
 }
 
+/// この Mac の合言葉。環境変数 BLENDRT_SHARE_KEY がなければ、初めに作ってしまっておいたもの
+pub fn stored_key() -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Ok(k) = std::env::var("BLENDRT_SHARE_KEY") {
+        ensure!(k.trim().len() >= 8, "BLENDRT_SHARE_KEY は 8 文字以上にしてください");
+        return Ok(k.trim().into());
+    }
+    let dir = std::path::PathBuf::from(std::env::var("HOME").context("HOME がありません")?).join("Library/Application Support/blendrt");
+    let path = dir.join("share_key");
+    if let Ok(k) = std::fs::read_to_string(&path) {
+        if k.trim().len() >= 8 {
+            return Ok(k.trim().into());
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    let k = new_key()?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    writeln!(f, "{k}")?;
+    Ok(k)
+}
+
+/// 手伝う Mac で打つコマンド
+pub fn worker_command(key: &str, port: u16) -> String {
+    let name = std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output();
+    let name = name.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let port = if port == PORT { String::new() } else { format!(" --port {port}") };
+    format!("BLENDRT_SHARE_KEY={key} ./blendrt --worker {name}.local{port}")
+}
+
 /// 相手が合言葉を知っているかを、お互いに確かめる
 fn handshake(s: &mut TcpStream, key: &str, host: bool) -> Result<()> {
     let mine = random::<32>()?;
@@ -114,7 +147,8 @@ fn handshake(s: &mut TcpStream, key: &str, host: bool) -> Result<()> {
     let (mut hello, mut theirs) = ([0u8; 8], [0u8; 32]);
     s.read_exact(&mut hello)?;
     s.read_exact(&mut theirs)?;
-    ensure!(&hello == HELLO, "Utsuroi ではない相手です");
+    ensure!(hello[..7] == HELLO[..7], "Utsuroi ではない相手です");
+    ensure!(&hello == HELLO, "Utsuroi の版が違います（手伝う Mac の blendrt を、この Mac と同じ版に入れ替えてください）");
     let both = if host { [mine, theirs].concat() } else { [theirs, mine].concat() };
     let proof = |who: &[u8]| hmac(key.as_bytes(), &[who, &both].concat());
     let (me, you) = if host { (proof(b"host"), proof(b"work")) } else { (proof(b"work"), proof(b"host")) };
@@ -134,11 +168,15 @@ fn handshake(s: &mut TcpStream, key: &str, host: bool) -> Result<()> {
 // ---------------------------------------------------------------------------
 // 知らせのやり取り
 // ---------------------------------------------------------------------------
-fn send(mut s: &TcpStream, kind: u8, body: &[&[u8]]) -> std::io::Result<()> {
+fn send_head(mut s: &TcpStream, kind: u8, len: u64) -> std::io::Result<()> {
     let mut h = [0u8; 9];
     h[0] = kind;
-    h[1..].copy_from_slice(&(body.iter().map(|b| b.len() as u64).sum::<u64>()).to_le_bytes());
-    s.write_all(&h)?;
+    h[1..].copy_from_slice(&len.to_le_bytes());
+    s.write_all(&h)
+}
+
+fn send(mut s: &TcpStream, kind: u8, body: &[&[u8]]) -> std::io::Result<()> {
+    send_head(s, kind, body.iter().map(|b| b.len() as u64).sum())?;
     body.iter().try_for_each(|b| s.write_all(b))
 }
 
@@ -167,29 +205,88 @@ fn setup(s: &TcpStream) -> Result<()> {
     Ok(())
 }
 
-/// 描く仕事: 場面のファイルと、絵を決める引数
+/// 版の印（build.rs がソースから作る）。CLI と Blender の拡張でも、同じソースなら同じ
+pub fn build_key() -> u64 {
+    env!("BLENDRT_BUILD_KEY").parse().unwrap()
+}
+
+/// 描く仕事
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
-    /// 実行ファイルの印（違う版で描いたものを混ぜない）
-    pub exe: u64,
+    /// 版の印（違う版で描いたものを混ぜない）
+    pub build: u64,
+    /// CLI なら FileTask、Blender なら SceneTask をバイト列にしたもの。最後の 1 バイトで見分ける
+    pub body: Vec<u8>,
+}
+
+/// CLI の仕事: 場面のファイル、絵を決める引数、.blend の外のファイル
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileTask {
     pub args: Vec<String>,
     pub blend: Vec<u8>,
+    pub files: Files,
+}
+crate::wire::wire!(FileTask { args, blend, files });
+
+/// Blender の F12 の仕事（段階 87）: Blender が計算し終えた場面と、描く窓・フィルムの設定
+#[cfg(target_os = "macos")]
+pub struct SceneTask {
+    pub scene: crate::host::HostScene,
+    pub window: Option<[u32; 4]>,
+    pub film: Option<crate::metal::Film>,
+}
+
+#[cfg(target_os = "macos")]
+impl SceneTask {
+    /// scene は HostScene::to_bytes の結果
+    pub fn body(mut scene: Vec<u8>, window: Option<[u32; 4]>, film: Option<crate::metal::Film>) -> Vec<u8> {
+        window.put(&mut scene);
+        film.put(&mut scene);
+        scene.push(1);
+        scene
+    }
+}
+
+pub enum Task {
+    File(FileTask),
+    #[cfg(target_os = "macos")]
+    Scene(Box<SceneTask>),
+}
+
+impl FileTask {
+    pub fn body(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        self.put(&mut b);
+        b.push(0);
+        b
+    }
 }
 
 impl Job {
     fn parse(mut b: Vec<u8>) -> Result<Job> {
-        let mut at = 0;
-        let mut u64s = |b: &[u8]| -> Result<u64> {
-            let v = b.get(at..at + 8).context("仕事の形式が違います")?;
-            at += 8;
-            Ok(u64::from_le_bytes(v.try_into().unwrap()))
+        let build = u64::from_le_bytes(b.first_chunk().copied().context("仕事の形式が違います")?);
+        b.drain(..8);
+        Ok(Job { build, body: b })
+    }
+
+    /// 中身を読む。版の違うものは断る
+    pub fn task(&self) -> Result<Task> {
+        ensure!(self.build == build_key(), "Utsuroi の版が違います（描いている Mac と同じ版の blendrt を、手伝う Mac にコピーしてください）");
+        // 種類は最後の 1 バイト（場面をコピーせずに書き足せるように）
+        let (kind, b) = self.body.split_last().context("仕事の形式が違います")?;
+        let mut r = Rd::new(b);
+        let t = match kind {
+            0 => Task::File(FileTask::get(&mut r)?),
+            #[cfg(target_os = "macos")]
+            1 => Task::Scene(Box::new(SceneTask {
+                scene: crate::host::HostScene::read(&mut r)?,
+                window: Wire::get(&mut r)?,
+                film: Wire::get(&mut r)?,
+            })),
+            _ => bail!("仕事の形式が違います"),
         };
-        let (exe, n) = (u64s(&b)?, u64s(&b)? as usize);
-        let end = 16usize.checked_add(n).filter(|&e| e <= b.len()).context("仕事の形式が違います")?;
-        let t = std::str::from_utf8(&b[16..end])?;
-        let args = if t.is_empty() { Vec::new() } else { t.split('\0').map(String::from).collect() };
-        b.drain(..end);
-        Ok(Job { exe, args, blend: b })
+        r.end()?;
+        Ok(t)
     }
 }
 
@@ -208,8 +305,32 @@ struct Pool {
     waiting: usize,
     sum: Option<Part>,
     refused: HashSet<IpAddr>,
-    notes: Vec<String>,
+    notes: Vec<Note>,
+    /// 今つながっている、手伝う Mac の数
+    helpers: u32,
+    /// もう新しい Mac を受け付けない
     closed: bool,
+    /// 途中でやめた。手伝う Mac との接続を切る
+    cancelled: bool,
+}
+
+/// 手伝いの出入りの知らせ
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub text: String,
+    /// うまくいかなかった知らせか
+    pub bad: bool,
+}
+
+/// 配る側が次にすること
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// この番号を描く（始まり, 数）
+    Paint(u32, u32),
+    /// 手伝う Mac の累積を待っている
+    Wait,
+    /// 手伝う Mac の分も含めて、全部描けた
+    End,
 }
 
 impl Pool {
@@ -263,6 +384,7 @@ struct Shared {
     /// 累積の大きさの上限（バイト）と、合うはずの印
     max_part: u64,
     want: (u32, u32, u64, u32),
+    planes: usize,
 }
 
 impl Shared {
@@ -275,11 +397,27 @@ impl Shared {
 pub struct Host {
     sh: Arc<Shared>,
     pub port: u16,
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Host {
+    /// 途中でやめたら、手伝う Mac との接続も切る。待ち受けをやめるまで待つので、すぐに次の描画を始められる
+    fn drop(&mut self) {
+        {
+            let mut p = self.sh.lock();
+            p.cancelled = p.waiting > 0 || p.remaining() > 0;
+            p.closed = true;
+            p.left.clear();
+        }
+        if let Some(t) = self.accept.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Host {
-    /// 番号 start から spp 個を配り始める。want = (幅, 高さ, 場面の印, 警告の数)
-    pub fn start(port: u16, key: &str, job: Job, start: u32, spp: u32, want: (u32, u32, u64, u32)) -> Result<Host> {
+    /// 番号 start から spp 個を配り始める。want = (幅, 高さ, 場面の印, 警告の数)、planes は累積の面の数
+    pub fn start(port: u16, key: &str, job: Job, start: u32, spp: u32, want: (u32, u32, u64, u32), planes: usize) -> Result<Host> {
         let l = TcpListener::bind(("::", port))
             .or_else(|_| TcpListener::bind(("0.0.0.0", port)))
             .with_context(|| format!("ポート {port} で待ち受けられません（ほかの描画が使っているかもしれません）"))?;
@@ -294,12 +432,14 @@ impl Host {
             sum: None,
             refused: HashSet::new(),
             notes: Vec::new(),
+            helpers: 0,
             closed: false,
+            cancelled: false,
         };
-        let max_part = want.0 as u64 * want.1 as u64 * 16 * 5 + (1 << 20) + PROBE_BYTES as u64;
-        let sh = Arc::new(Shared { pool: Mutex::new(pool), changed: Condvar::new(), job, key: key.into(), max_part, want });
+        let max_part = want.0 as u64 * want.1 as u64 * 16 * planes as u64 + (1 << 20) + PROBE_BYTES as u64;
+        let sh = Arc::new(Shared { pool: Mutex::new(pool), changed: Condvar::new(), job, key: key.into(), max_part, want, planes });
         let s2 = sh.clone();
-        std::thread::spawn(move || {
+        let accept = std::thread::spawn(move || {
             while !s2.lock().closed {
                 match l.accept() {
                     Ok((s, from)) => {
@@ -311,26 +451,47 @@ impl Host {
                 }
             }
         });
-        Ok(Host { sh, port })
+        Ok(Host { sh, port, accept: Some(accept) })
     }
 
     /// 配る側自身が次に描く分。last は前の分の（数, 秒）。None なら、手伝う Mac の分も含めて全部描けた
-    pub fn next(&self, last: Option<(u32, f64)>) -> Option<(u32, u32)> {
+    pub fn next(&self, mut last: Option<(u32, f64)>) -> Option<(u32, u32)> {
+        loop {
+            match self.step(last.take(), Duration::from_secs(1)) {
+                Step::Paint(a, n) => return Some((a, n)),
+                Step::Wait => {}
+                Step::End => return None,
+            }
+        }
+    }
+
+    /// next と同じだが、手伝う Mac を待つのは wait まで（Blender が中止を確かめられるように）
+    pub fn step(&self, last: Option<(u32, f64)>, wait: Duration) -> Step {
         let mut p = self.sh.lock();
         if let Some((n, s)) = last {
             p.learn(0, n, s);
         }
+        let end = Instant::now() + wait;
         loop {
-            if let Some(r) = p.take(0) {
-                return Some(r);
+            if let Some((a, n)) = p.take(0) {
+                return Step::Paint(a, n);
             }
             if p.waiting == 0 {
                 p.closed = true;
-                return None;
+                return Step::End;
             }
             // 手伝う Mac の累積を待つ。切れたら番号が戻ってくるので、また描く
-            p = self.sh.changed.wait(p).unwrap_or_else(|e| e.into_inner());
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Step::Wait;
+            }
+            p = self.sh.changed.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// 今つながっている、手伝う Mac の数
+    pub fn helpers(&self) -> u32 {
+        self.sh.lock().helpers
     }
 
     /// 配る側が描けた数を入れ、全部の Mac の合計を返す
@@ -341,7 +502,7 @@ impl Host {
     }
 
     /// 手伝いの出入りの知らせ（前に取り出した後の分）
-    pub fn notes(&self) -> Vec<String> {
+    pub fn notes(&self) -> Vec<Note> {
         std::mem::take(&mut self.sh.lock().notes)
     }
 
@@ -355,10 +516,9 @@ impl Host {
 fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
     // 名前は累積や失敗の知らせに使うだけなので、アドレスで足りる
     let name = ip.to_canonical().to_string();
-    let note = |t: String| sh.lock().notes.push(t);
     let _ = s.set_nonblocking(false);
     if let Err(e) = setup(&s).and_then(|_| handshake(&mut s, &sh.key, true)) {
-        note(format!("{name} の接続を断りました: {e:#}"));
+        sh.lock().notes.push(Note { text: format!("{name} の接続を断りました: {e:#}"), bad: true });
         return;
     }
     let who = {
@@ -371,7 +531,8 @@ fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
         p.rates.push(None);
         p.done.push(Arc::default());
         p.back.push(0.0);
-        p.notes.push(format!("{name} が手伝いに来ました"));
+        p.helpers += 1;
+        p.notes.push(Note { text: format!("{name} が手伝いに来ました"), bad: false });
         p.rates.len() - 1
     };
     let mut granted: Vec<(u32, u32)> = Vec::new();
@@ -379,30 +540,38 @@ fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
     let _ = s.shutdown(Shutdown::Both);
     let mut p = sh.lock();
     p.rates[who] = None;
+    p.helpers -= 1;
     let n: u32 = granted.iter().map(|r| r.1).sum();
     if !granted.is_empty() {
         p.waiting -= 1;
     }
     match res {
-        Ok(()) if n > 0 => p.notes.push(format!("{name}: {n} サンプルを受け取りました")),
-        Ok(()) => p.notes.push(format!("{name} は用意が間に合いませんでした")),
+        Ok(()) if n > 0 => p.notes.push(Note { text: format!("{name}: {n} サンプルを受け取りました"), bad: false }),
+        Ok(()) => p.notes.push(Note { text: format!("{name} は用意が間に合いませんでした"), bad: false }),
+        Err(_) if p.cancelled || p.closed && n == 0 => {}
         Err(e) => {
             // 渡した番号を戻して、ほかの Mac に描かせる
             p.done[who].store(0, Ordering::Relaxed);
             p.left.extend(granted);
-            p.notes.push(format!("{name} の分は使えません: {e:#}{}", if n > 0 { format!("（{n} サンプルを描き直します）") } else { String::new() }));
+            let again = if n > 0 { format!("（{n} サンプルを描き直します）") } else { String::new() };
+            p.notes.push(Note { text: format!("{name} の分は使えません: {e:#}{again}"), bad: true });
         }
     }
     sh.changed.notify_all();
 }
 
 fn serve_loop(sh: &Shared, s: &TcpStream, who: usize, granted: &mut Vec<(u32, u32)>) -> Result<()> {
-    let args = sh.job.args.join("\0");
-    send(s, JOB, &[&sh.job.exe.to_le_bytes(), &(args.len() as u64).to_le_bytes(), args.as_bytes(), &sh.job.blend]).context("場面を送れません")?;
+    // 大きな場面は細かく分けて送り、途中でやめたらすぐ止める
+    send_head(s, JOB, 8 + sh.job.body.len() as u64).and_then(|_| (&*s).write_all(&sh.job.build.to_le_bytes())).context("場面を送れません")?;
+    for c in sh.job.body.chunks(16 << 20) {
+        ensure!(!sh.lock().cancelled, "描画をやめました");
+        (&*s).write_all(c).context("場面を送れません")?;
+    }
     let done = sh.lock().done[who].clone();
     let mut last = 0;
     loop {
         let (kind, b, took) = recv_timed(s, sh.max_part)?;
+        ensure!(!sh.lock().cancelled, "描画をやめました");
         match kind {
             BEATING if b.len() == 4 => done.store(u32::from_le_bytes(b[..].try_into().unwrap()), Ordering::Relaxed),
             ASK if b.len() == 8 => {
@@ -433,16 +602,16 @@ fn serve_loop(sh: &Shared, s: &TcpStream, who: usize, granted: &mut Vec<(u32, u3
                 }
             }
             PROBE => {
-                // 重みと補助の面はたいてい 1 つの値になるので、送るのは 1 画素に 9 成分ほど
+                // 重みと補助の面はたいてい 1 つの値になるので、送るのは 1 画素に 9 成分ほど。ほかの面は 3 成分ずつ
                 let (w, h, ..) = sh.want;
-                let t = took * (w as f64 * h as f64 * 36.0) / b.len().max(1) as f64;
+                let t = took * (w as f64 * h as f64 * (36.0 + 12.0 * (sh.planes - 4) as f64)) / b.len().max(1) as f64;
                 sh.lock().back[who] = t * 1.2 + 0.05;
             }
             SUM => {
                 let (w, h, key, warn) = sh.want;
                 let part = Part::unpack(&b, w, h)?;
                 ensure!((part.width, part.height, part.key) == (w, h, key), "場面か設定が合いません");
-                ensure!(part.warnings == warn, "場面の警告の数が違います（画像を .blend に埋め込んでください）");
+                ensure!(part.warnings == warn && part.planes.len() == sh.planes, "場面を読んだ結果が違います（警告かパスの数）");
                 let mut want = granted.clone();
                 crate::part::join(&mut want);
                 ensure!(part.ranges == want, "描いた番号が、渡した番号と違います");
@@ -506,6 +675,8 @@ pub fn work<P: Painter>(addrs: &[std::net::SocketAddr], key: &str, load: impl Fn
         let beat = sc.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 if put(BEATING, &[&done.load(Ordering::Relaxed).to_le_bytes()]).is_err() {
+                    // 相手がいなくなった（描画をやめたなど）。描きかけの分もやめる
+                    stop.store(true, Ordering::Relaxed);
                     break;
                 }
                 std::thread::park_timeout(BEAT);
@@ -528,9 +699,12 @@ pub fn work<P: Painter>(addrs: &[std::net::SocketAddr], key: &str, load: impl Fn
                     GRANT if b.len() == 8 => {
                         let (a, n) = (u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..].try_into().unwrap()));
                         let t = Instant::now();
-                        if let Err(e) = p.paint(a, n, &done) {
-                            let _ = put(FAIL, &[format!("{e:#}").as_bytes()]);
-                            return Err(e);
+                        for i in (0..n).step_by(PIECE as usize) {
+                            ensure!(!stop.load(Ordering::Relaxed), "描いている Mac が、途中でやめました");
+                            if let Err(e) = p.paint(a + i, PIECE.min(n - i), &done) {
+                                let _ = put(FAIL, &[format!("{e:#}").as_bytes()]);
+                                return Err(e);
+                            }
                         }
                         secs = t.elapsed().as_secs_f64();
                         total += n;
@@ -566,7 +740,9 @@ mod tests {
             sum: None,
             refused: HashSet::new(),
             notes: Vec::new(),
+            helpers: 0,
             closed: false,
+            cancelled: false,
         }
     }
 
@@ -631,12 +807,12 @@ mod tests {
     }
 
     fn job() -> Job {
-        Job { exe: 5, args: vec!["--time".into(), "1.5".into()], blend: vec![1, 2, 3] }
+        Job { build: 5, body: vec![1, 2, 3] }
     }
 
     /// 配る側（1 つ ms ミリ秒）と手伝う側（1 つあたりのミリ秒, 切れるまでの回数）を動かし、和と、手伝った数を返す
     fn run(ms: u64, workers: &[(u64, usize)], key: &str) -> (Part, u32) {
-        let h = Host::start(0, "himitsu", job(), 10, 300, (2, 1, 9, 0)).unwrap();
+        let h = Host::start(0, "himitsu", job(), 10, 300, (2, 1, 9, 0), 4).unwrap();
         let addr = [std::net::SocketAddr::from(([127, 0, 0, 1], h.port))];
         let ts: Vec<_> = workers
             .iter()
@@ -676,6 +852,41 @@ mod tests {
         let (p, n) = run(8, &[(8, usize::MAX), (24, usize::MAX)], "himitsu");
         check(&p);
         assert!(n > 60, "手伝った数 {n}");
+    }
+
+    #[test]
+    fn stops_midway() {
+        // 描いている途中でやめると、手伝う側も描き終える前にやめ、同じポートですぐ次を始められる
+        let h = Host::start(0, "himitsu", job(), 0, 4000, (2, 1, 9, 0), 4).unwrap();
+        let port = h.port;
+        let addr = [std::net::SocketAddr::from(([127, 0, 0, 1], port))];
+        let t = std::thread::spawn(move || work(&addr, "himitsu", |_| Ok(Fake::new(5, usize::MAX))).is_err());
+        let mut last = None;
+        for _ in 0..3 {
+            let Step::Paint(_, n) = h.step(last, Duration::ZERO) else { panic!() };
+            let n = n.min(40);
+            std::thread::sleep(Duration::from_millis(5 * n as u64));
+            last = Some((n, 0.005 * n as f64));
+        }
+        assert_eq!(h.helpers(), 1);
+        drop(h);
+        let t0 = Instant::now();
+        Host::start(port, "himitsu", job(), 0, 1, (2, 1, 9, 0), 4).unwrap();
+        assert!(t.join().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn file_task_round_trip() {
+        let f = FileTask {
+            args: vec!["--time".into(), "1.5".into()],
+            blend: vec![1, 2, 3],
+            files: vec![("//a.png".into(), Some(vec![4])), ("b".into(), None)],
+        };
+        let j = Job { build: build_key(), body: f.body() };
+        let Ok(Task::File(g)) = j.task() else { panic!() };
+        assert_eq!(f, g);
+        assert!(Job { build: 5, ..j }.task().is_err());
     }
 
     #[test]

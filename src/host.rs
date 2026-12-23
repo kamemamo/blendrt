@@ -3,7 +3,8 @@
 //! 形状・ライト・カメラは Blender が評価した後のもの（モディファイア・ジオメトリノード・
 //! アニメーション込み）を受け取り、マテリアルとワールドだけを .blend から読む。
 
-use crate::blend::BlendFile;
+use crate::blend::{BlendFile, Files};
+use crate::wire::{Rd, Wire, wire};
 use crate::math::*;
 use crate::scene::{
     adaptive_geometry, compute_tangents, dice::DiceCamera, load_material_lib, make_light, resolve_links, AdaptiveMeshIn, AdaptiveSpec,
@@ -90,7 +91,25 @@ pub struct HostScene {
     dicing: (f32, i32, f32),
     /// 適応的な細分化の細かさを決める視点と画素数（ビューポート。無ければシーンのカメラと出力の画素数）
     dicing_view: Option<(Camera, u32, u32)>,
+    /// 手伝う Mac に送れるよう、読んだマテリアルの元を取っておく（段階 87）
+    keep_source: bool,
+    source: Option<MatSource>,
 }
+
+/// マテリアルとワールドの元: .blend の中身・ワールドの名前・外のファイル
+struct MatSource {
+    blend: Vec<u8>,
+    world: Option<String>,
+    files: Files,
+}
+
+wire!(MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs, adaptive, texspace });
+wire!(AdaptiveData { face_off, face_slot, face_smooth, edges, edge_crease, vert_crease, spec });
+wire!(Instance { mesh, matrix, slots, random, pass_index, name, color, lightgroup, terminator });
+wire!(HostMesh { key, data });
+wire!(MatSource { blend, world, files });
+// マテリアルは元から読み直す
+wire!(HostScene { meshes, instances, lights, links, camera, settings, warnings, dicing, dicing_view, source } skip { lib: None, keep_textures: false, keep_source: false });
 
 /// 行優先の 16 個（mathutils.Matrix の並び）を列ごとの M4 にする
 pub fn m4_from_row_major(a: &[f32; 16]) -> M4 {
@@ -149,7 +168,36 @@ impl HostScene {
             warnings: Vec::new(),
             dicing: (1.0, 12, 4.0),
             dicing_view: None,
+            keep_source: false,
+            source: None,
         }
+    }
+
+    /// 手伝う Mac に送れるようにする（段階 87）。load_materials の前に呼ぶ
+    pub fn keep_source(&mut self) {
+        self.keep_source = true;
+    }
+
+    /// 手伝う Mac に送る形
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.lib.is_some() && self.source.is_none() || self.meshes.iter().any(|m| m.data.is_none()) {
+            bail!("この場面は送れません（使い回した形状かマテリアルがあります）");
+        }
+        let mut b = Vec::new();
+        self.put(&mut b);
+        Ok(b)
+    }
+
+    /// to_bytes の逆。マテリアルも読む
+    pub fn read(r: &mut Rd) -> Result<HostScene> {
+        let mut h = HostScene::get(r)?;
+        if let Some(s) = h.source.take() {
+            let mut f = BlendFile::from_bytes(Path::new("materials.blend"), s.blend)?;
+            f.give_files(s.files);
+            // 警告は、送った側のものがもう入っている
+            h.lib = Some(load_material_lib(&f, s.world.as_deref()));
+        }
+        Ok(h)
     }
 
     pub fn settings_mut(&mut self) -> &mut Settings {
@@ -330,8 +378,15 @@ impl HostScene {
 
     /// マテリアルとワールドを .blend から読む
     pub fn load_materials(&mut self, path: &Path, world_name: Option<&str>) -> Result<()> {
-        let f = BlendFile::open(path)?;
+        let mut f = BlendFile::open(path)?;
+        if self.keep_source {
+            f.keep_files();
+        }
         let lib = load_material_lib(&f, world_name);
+        self.source = self.keep_source.then(|| {
+            let files = f.take_files();
+            MatSource { blend: std::mem::take(&mut f.data), world: world_name.map(String::from), files }
+        });
         for w in &lib.warnings {
             self.warn(w.clone());
         }

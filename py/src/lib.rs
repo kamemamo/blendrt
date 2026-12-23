@@ -17,13 +17,14 @@
 use blendrt::host::{AdaptiveData, HostScene, MeshData};
 use blendrt::scene::AdaptiveSpec;
 use blendrt::scene::{LightKind, LightShape, MaterialLib};
-use blendrt::{denoise, post};
+use blendrt::{denoise, part, post, share};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 fn err(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
@@ -261,8 +262,8 @@ impl PyScene {
 
     /// ライトを足す。kind は POINT / SUN / SPOT / AREA、strength は 色 × 強さ（W, サンは W/m²）、temperature は色温度（K。0 = 使わない）。
     /// flame（高さ m, 太さ m, 光度 cd, 色温度 K）を渡すと、点のライトを炎にする（段階 36）。
-    /// flicker（光度のゆらぎの大きさ, 空気の流れ m/s）は炎のゆらぎ（段階 44）
-    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0, temperature=0.0, flame=None, flicker=None))]
+    /// flicker（光度のゆらぎの大きさ, 空気の流れ m/s）は炎のゆらぎ（段階 44）。akari は灯のスペクトル（段階 73。0 = なし、1〜7）
+    #[pyo3(signature = (name, kind, matrix, strength, radius=0.0, spot_size=0.785, spot_blend=0.15, sun_angle=0.00918, size_x=1.0, size_y=1.0, ellipse=false, soft_falloff=true, lightgroup=0, temperature=0.0, flame=None, flicker=None, akari=0))]
     #[allow(clippy::too_many_arguments)]
     fn add_light(
         &self,
@@ -282,6 +283,7 @@ impl PyScene {
         temperature: f32,
         flame: Option<[f32; 4]>,
         flicker: Option<[f32; 2]>,
+        akari: u32,
     ) -> PyResult<()> {
         let kind = match kind {
             "POINT" => LightKind::Point,
@@ -292,7 +294,7 @@ impl PyScene {
         };
         let m = mat16(matrix, "matrix")?;
         let flame = flame.map(|f| blendrt::scene::Flame { height: f[0], width: f[1], candela: f[2], temperature: f[3], flicker: flicker.map_or(0.0, |k| k[0]), draught: flicker.map_or(0.0, |k| k[1]), ..Default::default() });
-        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff, temperature, flame, hanabi: None };   // 花火の玉（段階 68）はアドオンからはまだ渡さない
+        let shape = LightShape { strength, radius, spot_size, spot_blend, sun_angle, size_x, size_y, ellipse, soft_falloff, temperature, akari, flame, hanabi: None };   // 花火の玉（段階 68）はアドオンからはまだ渡さない
         self.with(|h| {
             h.add_light(name, kind, &m, shape, lightgroup);
             Ok(())
@@ -465,6 +467,14 @@ impl PyScene {
         py.detach(|| h.load_materials(&path, world.as_deref())).map_err(err)
     }
 
+    /// 手伝う Mac に送れるようにする（段階 87）。load_materials の前に呼ぶ
+    fn keep_source(&self) -> PyResult<()> {
+        self.with(|h| {
+            h.keep_source();
+            Ok(())
+        })
+    }
+
     /// 警告（未対応の機能など）
     fn add_warning(&self, text: String) -> PyResult<()> {
         self.with(|h| {
@@ -495,6 +505,23 @@ struct State {
     aperture: Option<blendrt::diffraction::Aperture>,
     /// 前回読んだマテリアル（テクスチャは GPU にある）。マテリアルを読まない更新で使い回す
     lib: Option<MaterialLib>,
+    /// 手伝う Mac に送る場面（段階 87。start_share まで持つ）と、そのときに合わせる描く窓・フィルム
+    scene: Option<Vec<u8>>,
+    window: Option<[u32; 4]>,
+    film: Option<blendrt::metal::Film>,
+    share: Option<Share>,
+}
+
+/// 何台かで分けて描いている途中の状態
+struct Share {
+    host: share::Host,
+    key: u64,
+    warnings: u32,
+    /// 今もらっている番号（次に描く番号, 残り）
+    now: (u32, u32),
+    /// もらった数と、かかった秒
+    got: (u32, f64),
+    spp: u32,
 }
 unsafe impl Send for State {}
 
@@ -534,13 +561,15 @@ struct PyRenderer {
 #[pymethods]
 impl PyRenderer {
     /// Scene を GPU に載せる（アクセラレーション構造を作る）。Scene は使い切り。
-    /// flatten=True ならインスタンスをワールド座標に展開して速く描く（大きくなりすぎるときは展開しない。F12 用）
+    /// flatten=True ならインスタンスをワールド座標に展開して速く描く（大きくなりすぎるときは展開しない。F12 用）。
+    /// share=True なら、start_share で手伝う Mac に送れるよう、場面を取っておく（flatten=True のときだけ）
     #[new]
-    #[pyo3(signature = (scene, flatten=false))]
-    fn new(py: Python<'_>, scene: &PyScene, flatten: bool) -> PyResult<Self> {
+    #[pyo3(signature = (scene, flatten=false, share=false))]
+    fn new(py: Python<'_>, scene: &PyScene, flatten: bool, share: bool) -> PyResult<Self> {
         let host = take_host(scene)?;
         let (state, info) = py
             .detach(|| -> anyhow::Result<_> {
+                let bytes = if share && flatten { Some(host.to_bytes()?) } else { None };
                 let (mut sc, lib) = host.into_scene()?;
                 sc.prepare();
                 if flatten {
@@ -554,7 +583,7 @@ impl PyRenderer {
                 } else {
                     None
                 };
-                Ok((State { r, lib, post: Default::default(), aperture }, info))
+                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -642,7 +671,9 @@ impl PyRenderer {
 
     /// 全体の画像のうち、左上 (x, y)（上の行から数える）から w × h だけを描く（ボーダー描画）。累積はやり直す
     fn set_window(&self, x: u32, y: u32, w: u32, h: u32) -> PyResult<()> {
-        lock(&self.inner).r.set_window(x, y, w, h).map_err(err)
+        let mut g = lock(&self.inner);
+        g.window = Some([x, y, w, h]);
+        g.r.set_window(x, y, w, h).map_err(err)
     }
 
     /// フィルムの設定（F12 用）。mist_falloff は指数（Quadratic 2, Linear 1, Inverse Quadratic 0.5）。累積はやり直す
@@ -657,7 +688,83 @@ impl PyRenderer {
         alpha_threshold: f32,
     ) -> PyResult<()> {
         let film = blendrt::metal::Film { transparent, data_passes, mist_start, mist_depth, mist_falloff, alpha_threshold };
-        lock(&self.inner).r.set_film(&film).map_err(err)
+        let mut g = lock(&self.inner);
+        g.r.set_film(&film).map_err(err)?;
+        g.film = Some(film);
+        Ok(())
+    }
+
+    /// spp サンプルを、手伝いに来た Mac と分けて描き始める（段階 87）。待ち受けられなければエラーで、そのまま render で描ける
+    #[pyo3(signature = (spp, port=share::PORT))]
+    fn start_share(&self, py: Python<'_>, spp: u32, port: u16) -> PyResult<()> {
+        let warnings = lock(&self.info).warnings.len() as u32;
+        py.detach(|| -> anyhow::Result<()> {
+            let mut g = lock(&self.inner);
+            let secret = share::stored_key()?;
+            let scene = g.scene.take().ok_or_else(|| anyhow::anyhow!("share=True で作ったレンダラーではありません"))?;
+            let body = share::SceneTask::body(scene, g.window, g.film);
+            let key = part::hash(part::hash(0, &body), &blendrt::metal::shader_key().to_le_bytes());
+            let (w, h) = g.r.size();
+            let job = share::Job { build: share::build_key(), body };
+            let host = share::Host::start(port, &secret, job, 0, spp, (w as u32, h as u32, key, warnings), g.r.planes())?;
+            g.r.reset();
+            g.share = Some(Share { host, key, warnings, now: (0, 0), got: (0, 0.0), spp });
+            Ok(())
+        })
+        .map_err(err)
+    }
+
+    /// 自分の分を n サンプルまで描き、(全部の Mac で描けた数, この Mac が描いた数, 手伝っている Mac の数, 終わったか,
+    /// 知らせ [(文, うまくいかなかったか)]) を返す。
+    /// 自分の分が済めば、手伝う Mac を 0.1 秒だけ待って戻る。終わったときには、手伝った分も累積に入っている
+    fn share_step(&self, py: Python<'_>, n: u32) -> PyResult<(u32, u32, u32, bool, Vec<(String, bool)>)> {
+        py.detach(|| {
+            let mut g = lock(&self.inner);
+            let State { r, share, .. } = &mut *g;
+            let s = share.as_mut().ok_or_else(|| anyhow::anyhow!("start_share を呼んでいません"))?;
+            let mut end = false;
+            if s.now.1 == 0 {
+                let last = (s.got.0 > 0).then_some(s.got);
+                s.got = (0, 0.0);
+                match s.host.step(last, Duration::from_millis(100)) {
+                    share::Step::Paint(a, k) => {
+                        s.now = (a, k);
+                        s.got = (k, 0.0);
+                    }
+                    share::Step::Wait => {}
+                    share::Step::End => end = true,
+                }
+            }
+            if s.now.1 > 0 {
+                let k = s.now.1.min(n.max(1));
+                let t = Instant::now();
+                r.render_range(s.now.0, k, |_| {})?;
+                s.got.1 += t.elapsed().as_secs_f64();
+                s.now = (s.now.0 + k, s.now.1 - k);
+            }
+            let mine = r.samples_done();
+            let (all, helpers) = (s.host.progress(mine), s.host.helpers());
+            let notes = s.host.notes().into_iter().map(|n| (n.text, n.bad)).collect();
+            if end {
+                let s = share.take().unwrap();
+                if let Some(p) = s.host.finish() {
+                    let mut sum = r.part(s.key, s.warnings);
+                    sum.add(&p)?;
+                    r.load_part(&sum)?;
+                }
+                anyhow::ensure!(r.samples_done() == s.spp, "サンプルが足りません（{} / {}）", r.samples_done(), s.spp);
+            }
+            Ok((all, mine, helpers, end, notes))
+        })
+        .map_err(err)
+    }
+
+    /// 分けて描くのを途中でやめ、手伝う Mac との接続を切る
+    fn stop_share(&self, py: Python<'_>) {
+        py.detach(|| {
+            let s = lock(&self.inner).share.take();
+            drop(s);
+        });
     }
 
     /// 今の累積をパスごとの float32（上の行から）の bytes にして、パス名 → bytes の dict で返す。
@@ -673,15 +780,16 @@ impl PyRenderer {
                     let (w, h) = g.r.size();
                     (g.r.read_passes(), w, h, g.post_fx(), g.r.night_eye())
                 };
+                let mut keep_f = Vec::new();
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
                     let alpha: Vec<f32> = p.combined.iter().map(|c| c[3]).collect();
-                    denoise::run_keep(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.keep)?;
+                    keep_f = denoise::run_keep(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.keep)?.1;
                     for (c, a) in p.combined.iter_mut().zip(alpha) {
                         c[3] = a;
                     }
                 }
-                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, eye, |c| {
+                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, &keep_f, eye, |c| {
                     blendrt::effects::apply(w, h, c, &post)
                 })?;
                 Ok(p)
@@ -766,10 +874,11 @@ impl PyRenderer {
             (g.r.read(), w, h, g.post_fx(), g.r.night_eye())
         };
         let mut color = out.color;
+        let mut keep_f = Vec::new();
         if mode != "off" {
-            denoise::run_keep(mode, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
+            keep_f = denoise::run_keep(mode, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?.1;
         }
-        blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
+        blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
         Ok(color)
     }
 }
@@ -781,9 +890,16 @@ fn kama_report(base: u32, v: [f32; 13], thick: f32) -> Vec<String> {
     blendrt::kama::report(&blendrt::kama::Kama { base, fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body, spot, spot_size, ..Default::default() }, thick)
 }
 
+/// 手伝う Mac で打つコマンド（段階 87。合言葉が入っている）
+#[pyfunction]
+fn worker_command() -> PyResult<String> {
+    share::stored_key().map(|k| share::worker_command(&k, share::PORT)).map_err(err)
+}
+
 #[pymodule]
 fn blendrt_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(kama_report, m)?)?;
+    m.add_function(wrap_pyfunction!(worker_command, m)?)?;
     m.add_class::<PyScene>()?;
     m.add_class::<PyRenderer>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

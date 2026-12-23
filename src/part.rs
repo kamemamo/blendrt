@@ -6,6 +6,8 @@ use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"UTSUPART";
 const VERSION: u32 = 1;
+/// 面の数の範囲（ゴースト・データパス・64 個までのライトグループ）
+const PLANES: std::ops::RangeInclusive<u32> = 4..=4 + 1 + 4 + 64;
 
 /// 累積（色・アルベド・法線・補助、レンズのゴースト）と、それが何番のサンプルの和か
 #[derive(Clone, Debug, PartialEq)]
@@ -18,7 +20,7 @@ pub struct Part {
     pub warnings: u32,
     /// 入っているサンプルの番号（始まり, 数）。始まりの順
     pub ranges: Vec<(u32, u32)>,
-    /// 色・アルベド・法線・補助の面。ゴーストを描いたときは 5 枚目がある
+    /// 色・アルベド・法線・補助の 4 枚。続けて、あればゴースト 1 枚、データパス 4 枚、ライトグループの数だけ
     pub planes: Vec<Vec<[f32; 4]>>,
 }
 
@@ -114,7 +116,7 @@ impl Part {
         // 大きさを確かめてからメモリーを取る（壊れたファイルで大きすぎる確保をしない）
         let npx = width as u64 * height as u64;
         let want = npx.checked_mul(16 * np).and_then(|v| v.checked_add(8 + 32 + nr * 8 + 8));
-        ensure!((4..=5).contains(&np) && nr > 0 && want == Some(len), "大きさが合いません（転送が途中で切れたかもしれません）");
+        ensure!(PLANES.contains(&h[4]) && nr > 0 && want == Some(len), "大きさが合いません（転送が途中で切れたかもしれません）");
         let ranges: Vec<(u32, u32)> = u32s(nr as usize * 2)?.chunks_exact(2).map(|c| (c[0], c[1])).collect();
         let mut planes = Vec::new();
         for _ in 0..np {
@@ -170,7 +172,7 @@ impl Part {
         let n = u(get(4)?) as usize;
         let head: Vec<u32> = get(n)?.chunks_exact(4).map(u).collect();
         ensure!(head.len() >= 8 && head[0] == VERSION && head.len() == 8 + 2 * head[5] as usize, "形式が違います");
-        ensure!((head[1], head[2]) == (w, h) && (4..=5).contains(&head[4]), "絵の大きさが違います");
+        ensure!((head[1], head[2]) == (w, h) && PLANES.contains(&head[4]), "絵の大きさが違います");
         let npx = w as usize * h as usize;
         let mut planes = vec![vec![[0f32; 4]; npx]; head[4] as usize];
         for p in &mut planes {
@@ -199,7 +201,7 @@ impl Part {
         );
         ensure!(self.key == o.key, "場面のファイル・描く設定・レンダラーの版のどれかが違います");
         ensure!(self.warnings == o.warnings, "場面を読んだときの警告の数が違います（片方の Mac に画像などが足りないかもしれません）");
-        ensure!(self.planes.len() == o.planes.len(), "ゴーストの有無が違います");
+        ensure!(self.planes.len() == o.planes.len(), "面の数（ゴースト・パスの有無）が違います");
         let mut r = [&self.ranges[..], &o.ranges[..]].concat();
         r.sort_unstable();
         for w in r.windows(2) {

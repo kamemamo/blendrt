@@ -2653,7 +2653,8 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
                 return None;
             }
             let path = ld.f.resolve_path(&file);
-            let text = match std::fs::read_to_string(&path) {
+            let read = ld.f.read_file(&file).and_then(|b| String::from_utf8(b).map_err(|_| std::io::ErrorKind::InvalidData.into()));
+            let text = match read {
                 Ok(t) => t,
                 Err(e) => {
                     ld.warn(format!("レンズのファイル {} を読めないので、薄いレンズで描きます（{e}）", path.display()));
@@ -5880,7 +5881,11 @@ fn load_image(ld: &mut Loader, ima: &View, closest: bool, extension: u32) -> Res
     } else {
         let p = ima.string("name").or_else(|| ima.string("filepath")).unwrap_or_default();
         let path = ld.f.resolve_path(&p);
-        image::open(&path).with_context(|| format!("{}", path.display()))?
+        // image::open と同じく、形式は名前の拡張子で決める
+        ld.f.read_file(&p)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(image::load_from_memory_with_format(&b, image::ImageFormat::from_path(&path)?)?))
+            .with_context(|| format!("{}", path.display()))?
     };
     let (w, h) = (dynimg.width(), dynimg.height());
     let is_float = matches!(dynimg, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
