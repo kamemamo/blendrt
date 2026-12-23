@@ -1565,6 +1565,48 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
     )
 
 
+class _Progress:
+    """F12 の途中の絵（デノイズなし）を描画ウィンドウに出す。描く時間の 5% ほどまでしか使わない"""
+
+    def __init__(self, engine, r, w, h, layer, transparent):
+        self.engine, self.r, self.size, self.layer, self.transparent = engine, r, (w, h), layer, transparent
+        self.result = None
+        self.start = time.perf_counter()
+        # 画面のない描画（blender -b）では出さない
+        self.next = math.inf if bpy.app.background and not os.environ.get("BLENDRT_PROGRESS") else 0.0
+
+    def show(self):
+        t = time.perf_counter()
+        if t < self.next:
+            return
+        ww, wh = self.r.size()
+        buf = self.r.read_passes("off")["Combined"] if self.transparent else self.r.read("off")
+        a = np.frombuffer(buf, np.float32).reshape(wh, ww, 4)[::-1]
+        if self.result is None:
+            self.result = self.engine.begin_result(0, 0, *self.size, layer=self.layer)
+        if (self.result.resolution_x, self.result.resolution_y) == (ww, wh):
+            for rp in self.result.layers[0].passes:
+                if rp.name == "Combined":
+                    rp.rect.foreach_set(np.ascontiguousarray(a).ravel())
+            self.engine.update_result(self.result)
+        now = time.perf_counter()
+        self.next = now + max(1.0, 20.0 * (now - t))
+
+    def step(self, done):
+        """次に続けて描く数。重い場面では少なくして、途中の絵と中止を早くする"""
+        return 16 if done and (time.perf_counter() - self.start) / done < 0.05 else 4
+
+    def take(self):
+        """仕上げの絵を入れるために渡す（出していなければ None）"""
+        x, self.result = self.result, None
+        return x
+
+    def close(self, cancel=False):
+        x = self.take()
+        if x is not None:
+            self.engine.end_result(x, cancel=cancel)
+
+
 class BlendrtRenderEngine(bpy.types.RenderEngine):
     bl_idname = ENGINE_ID
     bl_label = "Utsuroi"
@@ -1588,6 +1630,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         except Exception as e:
             self.report({"ERROR"}, f"Utsuroi: {e}")
         finally:
+            # やめたか失敗したとき、途中の絵が残っていれば片付ける
+            p = getattr(self, "_progress", None)
+            if p is not None:
+                p.close(cancel=True)
+                self._progress = None
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def update_render_passes(self, scene=None, renderlayer=None):
@@ -1637,25 +1684,8 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             alpha_threshold=view_layer.pass_alpha_threshold,
         )
 
-        if share:
-            try:
-                r.start_share(spp)
-            except Exception as e:
-                share = False
-                self.report({"WARNING"}, f"Utsuroi: この Mac だけで描きます: {e}")
-        if share:
-            try:
-                if not self._render_shared(r, spp):
-                    return
-            finally:
-                r.stop_share()
-        done = spp if share else 0
-        while done < spp:
-            if self.test_break():
-                return
-            done = r.render(min(16, spp - done))
-            self.update_progress(done / spp)
-            self.update_stats("Utsuroi", f"サンプル {done}/{spp}")
+        progress = self._progress = _Progress(self, r, w, h, view_layer.name, scene.render.film_transparent)
+        self._paint(r, spp, share, progress)
         t3 = time.perf_counter()
         if self.test_break():
             return
@@ -1666,7 +1696,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         # ライトグループ: RGBA → RGB にして Combined_<名前> に
         for lg, buf in zip(view_layer.lightgroups, passes.pop("Lightgroups", [])):
             passes[f"Combined_{lg.name}"] = np.frombuffer(buf, np.float32).reshape(-1, 4)[:, :3].tobytes()
-        result = self.begin_result(0, 0, w, h, layer=view_layer.name)
+        result = progress.take() or self.begin_result(0, 0, w, h, layer=view_layer.name)
         try:
             rw, rh = result.resolution_x, result.resolution_y
             if (rw, rh) != (ww, wh):
@@ -1685,19 +1715,46 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         print(f"Utsuroi: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
               f"GPU 準備 {t2 - t1:.2f} 秒, 描画 {t3 - t2:.2f} 秒, デノイズと保存 {t4 - t3:.2f} 秒")
 
-    def _render_shared(self, r, spp):
+    def _paint(self, r, spp, share, progress):
+        """spp サンプル描く（途中でやめたら戻るだけ）"""
+        if share:
+            try:
+                r.start_share(spp)
+            except Exception as e:
+                share = False
+                self.report({"WARNING"}, f"Utsuroi: この Mac だけで描きます: {e}")
+        if share:
+            try:
+                if not self._render_shared(r, spp, progress):
+                    return
+            finally:
+                r.stop_share()
+        done = spp if share else 0
+        while done < spp:
+            if self.test_break():
+                return
+            done = r.render(min(progress.step(done), spp - done))
+            self.update_progress(done / spp)
+            self.update_stats("Utsuroi", f"サンプル {done}/{spp}")
+            if done < spp:
+                progress.show()
+
+    def _render_shared(self, r, spp, progress):
         """手伝いに来た Mac と分けて描く（段階 87）。途中でやめたら False"""
         end = False
+        mine = 0
         while not end:
             if self.test_break():
                 return False
-            done, mine, helpers, end, notes = r.share_step(16)
+            done, mine, helpers, end, notes = r.share_step(progress.step(mine))
             for text, bad in notes:
                 print(f"Utsuroi: {text}")
                 if bad:
                     self.report({"WARNING"}, f"Utsuroi: {text}")
             self.update_progress(min(done / spp, 1.0))
             self.update_stats("Utsuroi", f"サンプル {done}/{spp}（" + (f"手伝う Mac {helpers} 台" if helpers else "手伝いを待っています") + "）")
+            if mine and not end:
+                progress.show()  # この Mac の分だけの絵（手伝いの分は、最後に入る）
         print(f"Utsuroi: この Mac {mine} サンプル、手伝い {spp - mine} サンプル")
         return True
 
