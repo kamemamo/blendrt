@@ -327,6 +327,13 @@ def add_light(sc, ob, matrix, lightgroup=0):
     if st is not None:
         # 灯のスペクトル（段階 73）。項目の順が CLI の番号
         kw["akari"] = st.bl_rna.properties["akari"].enum_items.find(st.akari)
+    if la.type == "POINT":
+        # 花火の玉（段階 68）。画面の項目にはない設定なので、データから直接読む（CLI と同じ読み方をするよう、そのまま渡す）
+        g = la.bl_system_properties_get()
+        g = g.get("blendrt") if g else None
+        if g and g.get("use_hanabi"):
+            kw["hanabi"] = [(k, [float(x) for x in (v if hasattr(v, "__len__") else [v])])
+                            for k, v in g.to_dict().items() if (k == "use_hanabi" or k.startswith("hanabi_"))]
     if la.type == "SPOT":
         kw["spot_size"] = la.spot_size
         kw["spot_blend"] = la.spot_blend

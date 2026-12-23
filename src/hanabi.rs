@@ -151,6 +151,47 @@ pub struct Shell {
     pub eye: f32,
 }
 
+impl Shell {
+    /// ライトの設定（名前と値の並び）から作る。CLI（.blend）とアドオンで同じ読み方をする。名前は addon/blendrt/hanabi.py の hanabi_light と同じ。
+    /// 色は「赤」から 0〜5、金 6、銀 7 の番号。花火でなければ None
+    pub fn from_props(props: &[(String, Vec<f64>)]) -> Option<Shell> {
+        let mut s = Shell::default();
+        let mut on = false;
+        let mut n_shin = None;
+        let code = |v: f64| (v as i64).clamp(0, GIN as i64) as u32;
+        for (name, vals) in props {
+            if name == "hanabi_iro_list" || name == "hanabi_shin" {
+                let (arr, n) = if name == "hanabi_iro_list" { (&mut s.iro, &mut s.n_iro) } else { (&mut s.shin, &mut s.n_shin) };
+                *n = vals.len().min(3) as u32;
+                for (a, x) in arr.iter_mut().zip(vals) {
+                    *a = code(*x);
+                }
+                continue;
+            }
+            let &[v] = vals.as_slice() else { continue };
+            match name.as_str() {
+                "use_hanabi" => on = v != 0.0,
+                "hanabi_gou" => s.gou = (v as f32).clamp(2.0, 10.0),
+                "hanabi_kiku" => s.kiku = v != 0.0,
+                "hanabi_launch" => s.launch = v as f32,
+                "hanabi_efficacy" => s.efficacy = (v as f32).max(0.0),
+                "hanabi_flame" => s.flame = (v as f32).max(1e-3),
+                "hanabi_exposure" => s.exposure = (v as f32).max(0.0),
+                "hanabi_eye" => s.eye = (v as f32).max(0.0),
+                "hanabi_seed" => s.seed = v.max(0.0) as u32,
+                "hanabi_n_shin" => n_shin = Some((v as i64).clamp(0, 3) as u32),
+                "hanabi_kyokudo" => s.kyokudo = if v < 0.0 { 0 } else { code(v) + 1 },
+                _ => {}
+            }
+        }
+        s.n_iro = s.n_iro.max(1);
+        if let Some(n) = n_shin {
+            s.n_shin = s.n_shin.min(n);
+        }
+        on.then_some(s)
+    }
+}
+
 impl Default for Shell {
     fn default() -> Self {
         Shell { gou: 5.0, kiku: true, iro: [0; 3], n_iro: 1, shin: [0; 3], n_shin: 0, launch: 0.0, efficacy: 1000.0, flame: 0.05, seed: 0, kyokudo: 0, exposure: 0.0, eye: 0.0 }

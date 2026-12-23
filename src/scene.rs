@@ -2767,46 +2767,17 @@ fn read_flame(la: &View) -> Option<Flame> {
     on.then_some(f)
 }
 
-/// 花火の玉の設定（段階 68）を読む。名前はアドオンの BlendrtLightSettings と同じ。色は「赤」から 0〜5、金 6、銀 7 の番号
+/// 花火の玉の設定（段階 68）を読む
 fn read_hanabi_shell(la: &View) -> Option<crate::hanabi::Shell> {
     let g = idprop_group(la, "blendrt")?;
-    let mut s = crate::hanabi::Shell::default();
-    let mut on = false;
-    let mut n_shin = None;
-    let code = |v: f64| (v as i64).clamp(0, crate::hanabi::GIN as i64) as u32;
-    for p in idprop_children(&g) {
-        let name = p.string("name");
-        if matches!(name.as_deref(), Some("hanabi_iro_list") | Some("hanabi_shin")) {
-            let v = idprop_floats(&p);
-            let (arr, n) = if name.as_deref() == Some("hanabi_iro_list") { (&mut s.iro, &mut s.n_iro) } else { (&mut s.shin, &mut s.n_shin) };
-            *n = 0;
-            for (i, x) in v.iter().take(3).enumerate() {
-                arr[i] = code(*x as f64);
-                *n = i as u32 + 1;
-            }
-            continue;
-        }
-        let Some(v) = idprop_number(&p) else { continue };
-        match name.as_deref() {
-            Some("use_hanabi") => on = v != 0.0,
-            Some("hanabi_gou") => s.gou = (v as f32).clamp(2.0, 10.0),
-            Some("hanabi_kiku") => s.kiku = v != 0.0,
-            Some("hanabi_launch") => s.launch = v as f32,
-            Some("hanabi_efficacy") => s.efficacy = (v as f32).max(0.0),
-            Some("hanabi_flame") => s.flame = (v as f32).max(1e-3),
-            Some("hanabi_exposure") => s.exposure = (v as f32).max(0.0),
-            Some("hanabi_eye") => s.eye = (v as f32).max(0.0),
-            Some("hanabi_seed") => s.seed = v.max(0.0) as u32,
-            Some("hanabi_n_shin") => n_shin = Some((v as i64).clamp(0, 3) as u32),
-            Some("hanabi_kyokudo") => s.kyokudo = if v < 0.0 { 0 } else { code(v) + 1 },
-            _ => {}
-        }
-    }
-    s.n_iro = s.n_iro.max(1);
-    if let Some(n) = n_shin {
-        s.n_shin = s.n_shin.min(n);
-    }
-    on.then_some(s)
+    let props: Vec<_> = idprop_children(&g)
+        .iter()
+        .filter_map(|p| {
+            let v = idprop_number(p).map_or_else(|| idprop_floats(p).iter().map(|&x| x as f64).collect(), |v| vec![v]);
+            Some((p.string("name")?, v))
+        })
+        .collect();
+    crate::hanabi::Shell::from_props(&props)
 }
 
 /// ライトの形と強さ（Blender の UI の値）

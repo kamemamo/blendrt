@@ -4779,9 +4779,8 @@ fn build_lights(sc: &Scene) -> (Vec<GLight>, MakiData) {
                 gl.u = ids.map(f32::from_bits);
                 // 遠くの星は画素より細いので、カメラから見るときは、画素の半分の角度 × 距離 まで太らせる（光の量は変えない）
                 let cam = &sc.camera;
-                let focal = if cam.focal_mm > 0.0 { cam.focal_mm } else { cam.lens_mm };
-                let (sw, px) = if sc.settings.width >= sc.settings.height { (cam.sensor_x, sc.settings.width) } else { (cam.sensor_y.max(cam.sensor_x), sc.settings.height) };
-                let kappa = if cam.ortho || focal <= 0.0 { 0.0 } else { 0.5 * sw / focal / px.max(1) as f32 };
+                let (w, hw) = (sc.settings.width.max(1), cam.half_extent(sc.settings.width.max(1), sc.settings.height.max(1)).0);
+                let kappa = if cam.ortho { 0.0 } else { hw / w as f32 };
                 gl.v = [h.flame, kappa, 0.0, 0.0];
                 gl.ext[2] = 0;
                 gl.ext[3] = 0;
