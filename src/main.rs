@@ -648,9 +648,7 @@ fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, ar
     let t = Instant::now();
     let (w, h) = (sc.settings.width as usize, sc.settings.height as usize);
     let p = r.read_passes();
-    let Some((rest, times)) = p.lightgroups.split_last() else { bail!("時刻ごとの絵がありません") };
-    for (hour, img) in day.hours.iter().zip(times) {
-        let mut color: Vec<[f32; 4]> = img.iter().zip(rest).map(|(a, b)| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3]]).collect();
+    for (hour, mut color) in day.hours.iter().zip(p.day_images()) {
         denoise::run_keep(&args.denoise, w, h, &mut color, &p.albedo, &p.denoise_normal, &[])?;
         let name = |f: &std::path::Path| {
             let s = |x: Option<&std::ffi::OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();
@@ -664,7 +662,7 @@ fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, ar
             println!("保存: {}", name(&args.output).display());
         }
     }
-    println!("デノイズと保存: {} 枚（{:.2} 秒）", times.len(), t.elapsed().as_secs_f64());
+    println!("デノイズと保存: {} 枚（{:.2} 秒）", day.hours.len(), t.elapsed().as_secs_f64());
     Ok(())
 }
 

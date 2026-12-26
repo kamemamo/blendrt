@@ -867,6 +867,14 @@ pub struct Passes {
     pub lightgroups: Vec<Vec<[f32; 4]>>,
 }
 
+impl Passes {
+    /// 一日を一度に描いた（段階 92）絵を、時刻ごとに取り出す（最後のグループは、時刻によらない光）
+    pub fn day_images(&self) -> Vec<Vec<[f32; 4]>> {
+        let Some((rest, times)) = self.lightgroups.split_last() else { return Vec::new() };
+        times.iter().map(|t| t.iter().zip(rest).map(|(a, b)| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3]]).collect()).collect()
+    }
+}
+
 /// フィルムの設定（F12 用）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Film {

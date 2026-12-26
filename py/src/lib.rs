@@ -512,6 +512,8 @@ struct State {
     window: Option<[u32; 4]>,
     film: Option<blendrt::metal::Film>,
     share: Option<Share>,
+    /// 一日を一度に描く（段階 92）とき、Combined に入れる時刻の番号（0 から）
+    day: Option<usize>,
 }
 
 /// 何台かで分けて描いている途中の状態
@@ -531,6 +533,17 @@ impl State {
     /// 読むときの効果（回折の絞りはカメラから）
     fn post_fx(&self) -> blendrt::effects::PostFx {
         blendrt::effects::PostFx { aperture: self.aperture, ..self.post }
+    }
+
+    /// 今の累積のパス。一日を一度に描くときは、Combined を選んだ時刻の絵にして、全部の時刻の絵も返す
+    fn passes(&self) -> (blendrt::metal::Passes, Vec<Vec<[f32; 4]>>) {
+        let mut p = self.r.read_passes();
+        let Some(show) = self.day else { return (p, Vec::new()) };
+        let days = p.day_images();
+        p.lightgroups.clear();
+        p.keep.clear();
+        p.combined = days[show].clone();
+        (p, days)
     }
 }
 
@@ -564,15 +577,22 @@ struct PyRenderer {
 impl PyRenderer {
     /// Scene を GPU に載せる（アクセラレーション構造を作る）。Scene は使い切り。
     /// flatten=True ならインスタンスをワールド座標に展開して速く描く（大きくなりすぎるときは展開しない。F12 用）。
-    /// share=True なら、start_share で手伝う Mac に送れるよう、場面を取っておく（flatten=True のときだけ）
+    /// share=True なら、start_share で手伝う Mac に送れるよう、場面を取っておく（flatten=True のときだけ）。
+    /// day=(時刻の並び, Combined に入れる番号) なら、一日を一度に描く（段階 92。日付と場所はワールドの設定）
     #[new]
-    #[pyo3(signature = (scene, flatten=false, share=false))]
-    fn new(py: Python<'_>, scene: &PyScene, flatten: bool, share: bool) -> PyResult<Self> {
+    #[pyo3(signature = (scene, flatten=false, share=false, day=None))]
+    fn new(py: Python<'_>, scene: &PyScene, flatten: bool, share: bool, day: Option<(Vec<f64>, usize)>) -> PyResult<Self> {
         let host = take_host(scene)?;
         let (state, info) = py
             .detach(|| -> anyhow::Result<_> {
                 let bytes = if share && flatten { Some(host.to_bytes()?) } else { None };
                 let (mut sc, lib) = host.into_scene()?;
+                if let Some((hours, show)) = &day {
+                    anyhow::ensure!(*show < hours.len(), "見せる時刻の番号が、時刻の数を超えています");
+                    let when = sc.world.when.unwrap_or_default();
+                    sc.set_day(&when, hours)?;
+                }
+                let day = day.map(|d| d.1);
                 sc.prepare();
                 if flatten {
                     sc.flatten();
@@ -585,7 +605,7 @@ impl PyRenderer {
                 } else {
                     None
                 };
-                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None }, info))
+                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, day }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -772,16 +792,30 @@ impl PyRenderer {
     /// 今の累積をパスごとの float32（上の行から）の bytes にして、パス名 → bytes の dict で返す。
     /// Combined（RGBA）は denoise でデノイズする。データパスを有効にしていれば
     /// Depth, Mist（1 個）, Normal, Position, UV（3 個）, Object Index, Material Index（1 個）も入る。
-    /// Denoising Albedo / Denoising Normal（3 個）もいつも入る
+    /// Denoising Albedo / Denoising Normal（3 個）もいつも入る。
+    /// 一日を一度に描いたときは、Day に時刻ごとの RGBA（デノイズと効果をかけたもの）が並び、Combined はその 1 つ
     #[pyo3(signature = (denoise="auto"))]
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let p = py
+        let (p, days) = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, w, h, post, eye) = {
+                let (mut p, mut days, w, h, post, eye, show) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
-                    (g.r.read_passes(), w, h, g.post_fx(), g.r.night_eye())
+                    let (p, days) = g.passes();
+                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day)
                 };
+                if let Some(show) = show {
+                    for c in &mut days {
+                        if denoise != "off" {
+                            let alpha: Vec<f32> = c.iter().map(|c| c[3]).collect();
+                            denoise::run_keep(denoise, w, h, c, &p.albedo, &p.denoise_normal, &[])?;
+                            c.iter_mut().zip(alpha).for_each(|(c, a)| c[3] = a);
+                        }
+                        blendrt::effects::apply(w, h, c, &post);
+                    }
+                    p.combined = days[show].clone();
+                    return Ok((p, days));
+                }
                 let mut keep_f = Vec::new();
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
@@ -794,7 +828,7 @@ impl PyRenderer {
                 blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, &keep_f, eye, |c| {
                     blendrt::effects::apply(w, h, c, &post)
                 })?;
-                Ok(p)
+                Ok((p, days))
             })
             .map_err(err)?;
         fn to_bytes<const N: usize>(v: &[[f32; N]]) -> Vec<u8> {
@@ -820,6 +854,9 @@ impl PyRenderer {
         // ライトグループ（グループ 1 から順に、RGBA。デノイズしない）
         let groups: Vec<Bound<'py, PyBytes>> = p.lightgroups.iter().map(|g| PyBytes::new(py, &to_bytes(g))).collect();
         d.set_item("Lightgroups", groups)?;
+        if !days.is_empty() {
+            d.set_item("Day", days.iter().map(|g| PyBytes::new(py, &to_bytes(g))).collect::<Vec<_>>())?;
+        }
         Ok(d)
     }
 
@@ -873,6 +910,10 @@ impl PyRenderer {
         let (out, w, h, post, eye) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
+            if g.day.is_some() {
+                // 途中の絵（F12）用。デノイズと効果はかけない
+                return Ok(g.passes().0.combined);
+            }
             (g.r.read(), w, h, g.post_fx(), g.r.night_eye())
         };
         let mut color = out.color;

@@ -90,6 +90,102 @@ class RENDER_OT_blendrt_worker_command(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---- 一日を一度に描く（段階 92） ----
+
+DAY_MAX = 16  # day.rs の DAY_MAX と同じ
+
+
+def day_hours(b):
+    """描く時刻の並び（地方時）。使わないなら空"""
+    if not b.use_day:
+        return []
+    n = b.day_count
+    return [b.day_from + (b.day_to - b.day_from) * i / (n - 1) if n > 1 else b.day_from for i in range(n)]
+
+
+def day_clock(hour):
+    """7.5 → 0730（day.rs の clock と同じ）"""
+    m = math.floor(hour * 60.0 + 0.5)
+    return f"{m // 60:02}{m % 60:02}"
+
+
+def day_show(b, hours):
+    """描画結果にそのまま出す（Combined に入れる）時刻の番号"""
+    return min(range(len(hours)), key=lambda i: abs(hours[i] - b.day_show))
+
+
+def _day_changed(self, context):
+    """時刻ごとのパスを、コンポジターの Render Layers ノードの出力にも反映する"""
+    if context is not None and context.view_layer is not None:
+        context.view_layer.update_render_passes()
+
+
+_day_shots = []  # 保存を待つ時刻ごとの絵（レイヤー名, 時刻, 幅, 高さ, 下の行からの RGBA）
+DAY_IMAGE = ".blendrt_day"  # 保存に使う画像の名前
+
+
+def _day_image_free():
+    im = bpy.data.images.get(DAY_IMAGE)
+    if im is not None:
+        bpy.data.images.remove(im)
+
+
+@bpy.app.handlers.persistent
+def _day_begin(scene, *_):
+    """描き始める前に、保存に使う画像を作る。フレームの合間に画像を作ったり消したりすると、アニメーションの途中で Blender が落ちる"""
+    _day_shots.clear()
+    b = scene.blendrt
+    if scene.render.engine == ENGINE_ID and b.use_day and b.day_save and bpy.data.images.get(DAY_IMAGE) is None:
+        im = bpy.data.images.new(DAY_IMAGE, 1, 1, alpha=True, float_buffer=True)
+        im.alpha_mode = "PREMUL"
+
+
+@bpy.app.handlers.persistent
+def _day_end(scene, *_):
+    _day_shots.clear()
+    if bpy.app.background:
+        _day_image_free()
+    else:
+        bpy.app.timers.register(_day_image_free)  # 画面のスレッドで消す
+
+
+@bpy.app.handlers.persistent
+def _day_clear(scene, *_):
+    _day_shots.clear()
+
+
+@bpy.app.handlers.persistent
+def _day_save(scene, *_):
+    """1 フレーム描き終わるたびに、時刻ごとの絵を出力先に保存する。色の変換と形式は、シーンの設定のまま"""
+    if not _day_shots:
+        return
+    im = bpy.data.images.get(DAY_IMAGE)
+    base, ext = os.path.splitext(bpy.path.abspath(scene.render.frame_path(frame=scene.frame_current)))
+    many = len({s[0] for s in _day_shots}) > 1
+    try:
+        if scene.render.is_movie_format:
+            raise RuntimeError("出力の形式が動画です")
+        if im is None:
+            raise RuntimeError("保存に使う画像がありません")
+        os.makedirs(os.path.dirname(base) or ".", exist_ok=True)
+        for layer, clock, w, h, px in _day_shots:
+            path = f"{base}_{bpy.path.clean_name(layer) + '_' if many else ''}{clock}{ext}"
+            if tuple(im.size) != (w, h):
+                im.scale(w, h)
+            im.pixels.foreach_set(px)
+            im.save_render(path, scene=scene)
+            print(f"Utsuroi: 保存 {path}")
+    except (OSError, RuntimeError) as e:
+        print(f"Utsuroi: 時刻ごとの絵を保存できません: {e}")
+    finally:
+        _day_shots.clear()
+
+
+# 描画の始めと終わり、フレームの前後に呼ばれるもの
+DAY_HANDLERS = (("render_init", _day_begin), ("render_pre", _day_clear), ("render_post", _day_save), ("render_complete", _day_end),
+                ("render_cancel", _day_end))
+
+
 class BlendrtSceneSettings(bpy.types.PropertyGroup):
     denoise: EnumProperty(
         name="デノイズ",
@@ -219,6 +315,23 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
     guide: FloatProperty(
         name="学習した向きの割合", description="拡散の面で、次の向きを覚えた分布から選ぶ確率。残りは素材の反射のしかたから選ぶ",
         default=0.75, min=0.05, max=0.9, subtype="FACTOR")
+
+    # ---- 一日を一度に描く（段階 92） ----
+    use_day: BoolProperty(
+        name="一日を一度に描く", description="F12 の 1 回の描画で、太陽の動く一日のいろいろな時刻の絵をまとめて作る。光の道を全部の時刻で"
+        "共有するので、1 枚ずつ描くよりずっと速い。時刻ごとの絵は、描画結果のパス（Time_0730 など）に入る", default=False, update=_day_changed)
+    day_from: FloatProperty(
+        name="始めの時刻", description="時（地方時。6.5 = 6 時 30 分）", default=7.0, min=0.0, max=24.0, step=25, precision=2, update=_day_changed)
+    day_to: FloatProperty(
+        name="終わりの時刻", description="時（地方時。16.5 = 16 時 30 分）", default=17.0, min=0.0, max=24.0, step=25, precision=2, update=_day_changed)
+    day_count: IntProperty(
+        name="枚数", description="始めから終わりまでを等しく分けて描く時刻の数", default=5, min=1, max=DAY_MAX, update=_day_changed)
+    day_show: FloatProperty(
+        name="見せる時刻", description="描画結果にそのまま出す（Combined に入れる）時刻。いちばん近い時刻を使う", default=12.0, min=0.0, max=24.0,
+        step=25, precision=2)
+    day_save: BoolProperty(
+        name="ファイルに保存", description="描き終わったら、時刻ごとの絵をシーンの出力先に、出力の形式で保存する（0001_0730.png など）。"
+        "コンポジターの結果は入らない", default=False)
 
     # ---- 拡散の後のバンプ（段階 70） ----
     bump_all: BoolProperty(
@@ -1646,6 +1759,12 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if store_denoise_passes(renderlayer):
             for name, n, chans, kind in DENOISE_PASSES:
                 self.register_pass(scene, renderlayer, name, n, chans, kind)
+        hours = day_hours(scene.blendrt) if scene is not None else []
+        if hours:
+            # 時刻ごとの絵。ライトグループの仕組みを使うので、グループのパスは作れない
+            for name in dict.fromkeys(f"Time_{day_clock(x)}" for x in hours):
+                self.register_pass(scene, renderlayer, name, 4, "RGBA", "COLOR")
+            return
         # ライトグループ（Cycles と同じ名前）
         for lg in getattr(renderlayer, "lightgroups", []):
             self.register_pass(scene, renderlayer, f"Combined_{lg.name}", 3, "RGB", "COLOR")
@@ -1658,11 +1777,21 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         self.update_stats("Utsuroi", "シーンを集めています")
         prefs = preferences()
         share = prefs is not None and prefs.share
-        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=True, share=share)
+        b = scene.blendrt
+        hours = day_hours(b)
+        if hours:
+            if len({day_clock(x) for x in hours}) < len(hours):
+                raise RuntimeError("「一日を一度に描く」の時刻が重なっています。始めと終わりを離すか、枚数を減らしてください")
+            if share:
+                share = False
+                self.report({"WARNING"}, "Utsuroi: 一日を一度に描くときは、この Mac だけで描きます")
+            if len(view_layer.lightgroups):
+                self.report({"WARNING"}, "Utsuroi: 一日を一度に描くときは、ライトグループのパスを作りません")
+        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=not hours, share=share)
         t1 = time.perf_counter()
         self.update_stats("Utsuroi", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
-        r = core.Renderer(sc, flatten=True, share=share)
+        r = core.Renderer(sc, flatten=True, share=share, day=(hours, day_show(b, hours)) if hours else None)
         t2 = time.perf_counter()
         for msg in r.warnings():
             self.report({"WARNING"}, "Utsuroi: " + msg)
@@ -1696,6 +1825,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         # ライトグループ: RGBA → RGB にして Combined_<名前> に
         for lg, buf in zip(view_layer.lightgroups, passes.pop("Lightgroups", [])):
             passes[f"Combined_{lg.name}"] = np.frombuffer(buf, np.float32).reshape(-1, 4)[:, :3].tobytes()
+        for x, buf in zip(hours, passes.pop("Day", [])):
+            passes[f"Time_{day_clock(x)}"] = buf
+            if b.day_save:
+                px = np.ascontiguousarray(np.frombuffer(buf, np.float32).reshape(wh, ww, 4)[::-1]).ravel()
+                _day_shots.append((view_layer.name, day_clock(x), ww, wh, px))
         result = progress.take() or self.begin_result(0, 0, w, h, layer=view_layer.name)
         try:
             rw, rh = result.resolution_x, result.resolution_y
@@ -3289,13 +3423,14 @@ class WORLD_PT_blendrt_surface(BlendrtPanel, bpy.types.Panel):
         draw_node_view(self.layout, context.world, "ShaderNodeOutputWorld", "Surface")
 
 
-def draw_place(layout, b):
-    """月夜と薄明で使う、日時と場所"""
+def draw_place(layout, b, hour=True):
+    """月夜と薄明、一日を一度に描くときに使う、日時と場所"""
     sub = layout.column(align=True)
     sub.prop(b, "year")
     sub.prop(b, "month")
     sub.prop(b, "day")
-    sub.prop(b, "hour")
+    if hour:
+        sub.prop(b, "hour")
     sub.prop(b, "utc_offset")
     sub = layout.column(align=True)
     sub.prop(b, "latitude")
@@ -3505,6 +3640,33 @@ class RENDER_PT_blendrt_guide(BlendrtFxSubPanel, bpy.types.Panel):
         sub.active = b.guide_mode != "OFF"
         sub.prop(b, "guide")
         col.label(text="自動では、障子や炎のある場面で使います", icon="INFO")
+
+
+class RENDER_PT_blendrt_day(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "一日を一度に描く（Utsuroi）"
+    bl_parent_id = "RENDER_PT_blendrt_sampling"
+    toggle = "use_day"
+
+    def draw_props(self, col, b):
+        sub = col.column(align=True)
+        sub.prop(b, "day_from")
+        sub.prop(b, "day_to")
+        sub.prop(b, "day_count")
+        hours = day_hours(b)
+        if hours:
+            t = [day_clock(x) for x in hours]
+            for i in range(0, len(t), 6):
+                col.label(text="  ".join(f"{int(x[:2])}:{x[2:]}" for x in t[i:i + 6]))
+        col.prop(b, "day_show")
+        col.prop(b, "day_save")
+        world = bpy.context.scene.world
+        nt = world.node_tree if world else None
+        if not (nt and any(n.bl_idname == "ShaderNodeTexSky" and n.sky_type in {"SINGLE_SCATTERING", "MULTIPLE_SCATTERING"} for n in nt.nodes)):
+            col.label(text="ワールドに Sky Texture（Single / Multiple Scattering）が要ります", icon="ERROR")
+            return
+        col.label(text="日付と場所（ワールドの設定）")
+        draw_place(col, world.blendrt, hour=False)
+        col.label(text="絵は、描画結果のパスで切り替え", icon="INFO")
 
 
 class RENDER_PT_blendrt_share(BlendrtPanel, bpy.types.Panel):
@@ -3850,6 +4012,7 @@ classes = (
     BlendrtRenderEngine,
     RENDER_PT_blendrt_sampling,
     RENDER_PT_blendrt_guide,
+    RENDER_PT_blendrt_day,
     RENDER_OT_blendrt_worker_command,
     RENDER_PT_blendrt_share,
     RENDER_PT_blendrt_light_paths,
@@ -3923,9 +4086,14 @@ def register():
     add_compat()
     setup_env()
     bpy.app.timers.register(_redraw_timer, persistent=True)
+    for name, h in DAY_HANDLERS:
+        getattr(bpy.app.handlers, name).append(h)
 
 
 def unregister():
+    for name, h in DAY_HANDLERS:
+        if h in getattr(bpy.app.handlers, name):
+            getattr(bpy.app.handlers, name).remove(h)
     if bpy.app.timers.is_registered(_redraw_timer):
         bpy.app.timers.unregister(_redraw_timer)
     for s in list(_live_sessions):

@@ -53,9 +53,9 @@ fn input_at(base: &SkyInput, moon: bool, when: &NightInput, hour: f64) -> SkyInp
 impl Scene {
     /// 場面の空の設定。使えなければその理由
     fn day_base(&self) -> Result<(SkyInput, bool)> {
-        let Some(sky) = &self.world.sky else { bail!("--day には、ワールドの Sky Texture が要ります") };
+        let Some(sky) = &self.world.sky else { bail!("一日を一度に描くには、ワールドの Sky Texture が要ります") };
         if sky.kind < SKY_SINGLE_SCATTERING {
-            bail!("--day は Single / Multiple Scattering の Sky Texture だけで使えます");
+            bail!("一日を一度に描けるのは、Single / Multiple Scattering の Sky Texture だけです");
         }
         Ok((*sky.input(), sky.night.is_some()))
     }
@@ -78,27 +78,27 @@ impl Scene {
     pub fn set_day(&mut self, when: &NightInput, hours: &[f64]) -> Result<()> {
         let n = hours.len();
         if n == 0 || n > DAY_MAX {
-            bail!("--day の時刻の数は 1〜{DAY_MAX} です");
+            bail!("一日を一度に描く時刻の数は 1〜{DAY_MAX} です");
         }
         let (base, moon) = self.day_base()?;
         if self.world.sampling == 0 {
-            bail!("--day は、ワールドの Sampling が None の場面では使えません");
+            bail!("ワールドの Sampling が None の場面は、一日を一度に描けません");
         }
         if self.world.kouchu.is_some() {
-            bail!("--day は、光柱・細氷・ハロのある場面にはまだ使えません");
+            bail!("光柱・細氷・ハロのある場面は、まだ一日を一度に描けません");
         }
         let glow = |v: &[f32; 3]| v.iter().any(|&x| x != 0.0);
         if self.world.volume.as_ref().is_some_and(|v| glow(&v.emission)) {
-            bail!("--day は、光るボリュームのある場面にはまだ使えません");
+            bail!("光るボリュームのある場面は、まだ一日を一度に描けません");
         }
         let fx = &mut self.settings.light_fx;
         if fx.spectral {
             fx.spectral = false;
-            self.warnings.push("--day は RGB で描きます".into());
+            self.warnings.push("一日を一度に描くときは、RGB で描きます".into());
         }
         if fx.caustic_photons > 0 {
             fx.caustic_photons = 0;
-            self.warnings.push("--day ではコースティクスの光子を使いません".into());
+            self.warnings.push("一日を一度に描くときは、コースティクスの光子を使いません".into());
         }
         fx.night_eye = 0.0;
 
