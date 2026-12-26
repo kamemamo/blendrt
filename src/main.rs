@@ -36,6 +36,12 @@ struct Args {
     vol_march: bool,
     /// 夜の目の強さ
     night_eye: Option<f32>,
+    /// 一日を一度に描く（段階 92）: 始めと終わりの時刻と数
+    day: Option<(f64, f64, usize)>,
+    hour: Option<f64>,
+    date: Option<(i32, i32, i32)>,
+    place: Option<[f64; 3]>,
+    north: Option<f64>,
     /// 1 枚の絵のサンプルを分けて描く（段階 86）: 最初の番号、途中結果の出力先、足し合わせる途中結果
     start: Option<u32>,
     part: Option<PathBuf>,
@@ -147,6 +153,12 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --spectral         スペクトルで描く（RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。既定: .blend の設定）
       --rgb              .blend の設定がスペクトルでも RGB で描く
       --vol-march        場所で変わるボリュームを、段階 80 までのレイマーチングで描く（速いが、細かい模様では偏る）
+      --day <始め> <終わり> <数>  一日を一度に描く。始めから終わりの時刻（地方時。6.5 = 6 時半）を等しく分けた時刻
+                         （16 まで）の絵を、1 回の描画でまとめて作る。絵の名前には時刻が付く（render_0630.png）
+      --hour <時>        ワールドの空を、その時刻の太陽の空にして 1 枚だけ描く
+      --date <年-月-日>  --day・--hour の日付（既定: .blend のワールドの日付）
+      --place <緯度> <経度> <時差>  --day・--hour の場所（既定: .blend のワールドの場所。なければ京都）
+      --north <度>       --day・--hour の北の向き（0 = +Y、上から見て時計回り。既定: .blend の設定）
       --night-eye <x>    夜の目をかける。x は強さ（0〜1。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
@@ -191,6 +203,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         rgb: false,
         vol_march: false,
         night_eye: None,
+        day: None,
+        hour: None,
+        date: None,
+        place: None,
+        north: None,
         start: None,
         part: None,
         merge: Vec::new(),
@@ -228,6 +245,30 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--rgb" => a.rgb = true,
             "--vol-march" => a.vol_march = true,
             "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
+            "--day" => {
+                let mut v = [0f64; 3];
+                for x in &mut v {
+                    *x = it.next().context("--day の後に、始めの時刻・終わりの時刻・数")?.parse()?;
+                }
+                a.day = Some((v[0], v[1], v[2] as usize));
+            }
+            "--hour" => a.hour = Some(it.next().context("--hour の後に時刻")?.parse()?),
+            "--date" => {
+                let s = it.next().context("--date の後に 年-月-日")?;
+                let v: Vec<i32> = s.split('-').map(str::parse).collect::<Result<_, _>>().context("--date は 2026-03-21 の形で書いてください")?;
+                match v[..] {
+                    [y, m @ 1..=12, d @ 1..=31] => a.date = Some((y, m, d)),
+                    _ => bail!("--date は 2026-03-21 の形で書いてください"),
+                }
+            }
+            "--place" => {
+                let mut v = [0f64; 3];
+                for x in &mut v {
+                    *x = it.next().context("--place の後に、緯度・経度・時差")?.parse()?;
+                }
+                a.place = Some(v);
+            }
+            "--north" => a.north = Some(it.next().context("--north の後に角度")?.parse()?),
             "--start" => a.start = Some(it.next().context("--start の後に番号")?.parse()?),
             "--part" => a.part = Some(it.next().context("--part の後にファイル名")?.into()),
             "--share" => a.share = true,
@@ -265,6 +306,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     }
     if a.no_png && a.exr.is_none() && a.raw.is_none() && !a.info {
         bail!("--no-png のときは --exr か --raw で出力先を指定してください");
+    }
+    if a.day.is_some() && (a.hour.is_some() || a.share || a.part.is_some() || !a.merge.is_empty() || a.hits.is_some() || a.raw.is_some() || a.diffraction.is_some()) {
+        bail!("--day は、--hour・--share・--part・--merge・--hits・--raw・--diffraction とは一緒に使えません");
+    }
+    if a.hour.is_some() && (a.share || a.part.is_some() || !a.merge.is_empty()) {
+        bail!("--hour は、--share・--part・--merge とは一緒に使えません");
     }
     Ok(a)
 }
@@ -365,6 +412,28 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
     }
     if let (Some(n), Some(l)) = (args.ghosts, sc.camera.lens.as_mut()) {
         l.ghost.rays = n;
+    }
+    if args.day.is_some() || args.hour.is_some() {
+        let mut when = sc.world.when.unwrap_or_default();
+        if let Some((y, m, d)) = args.date {
+            (when.year, when.month, when.day) = (y, m, d);
+        }
+        if let Some([lat, lon, off]) = args.place {
+            (when.latitude, when.longitude, when.utc_offset) = (lat, lon, off);
+        }
+        if let Some(n) = args.north {
+            when.north = n.to_radians();
+        }
+        let hours = args.day.map_or(vec![args.hour.unwrap_or(12.0)], |(a, b, n)| blendrt::day::hours(a, b, n));
+        println!("太陽: {}-{:02}-{:02}、北緯 {:.2}°・東経 {:.2}°", when.year, when.month, when.day, when.latitude, when.longitude);
+        for &h in &hours {
+            let d = blendrt::night::sun_dir(&blendrt::night::NightInput { hour: h, ..when });
+            println!("  {} 高さ {:5.1}°、方位 {:5.1}°", blendrt::day::clock(h), d[2].asin().to_degrees(), (d[0].atan2(d[1]) - when.north).to_degrees().rem_euclid(360.0));
+        }
+        match args.hour {
+            Some(h) => sc.set_hour(&when, h)?,
+            None => sc.set_day(&when, &hours)?,
+        }
     }
     sc.prepare();
     print_summary(&sc, t_load.as_secs_f64());
@@ -504,6 +573,11 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
             return Ok(());
         }
     }
+    if let Some(day) = &sc.world.day {
+        write_day(&r, day, sc, args)?;
+        println!("合計 {:.2} 秒", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let out = r.read();
     if let Some(path) = &args.hits {
         write_hits(path, &r.hit_stats())?;
@@ -565,6 +639,32 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
         println!("保存: {}", args.output.display());
     }
     println!("合計 {:.2} 秒", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// 一日を一度に描いた（段階 92）絵を、時刻ごとにデノイズして保存する
+#[cfg(target_os = "macos")]
+fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, args: &Args) -> Result<()> {
+    let t = Instant::now();
+    let (w, h) = (sc.settings.width as usize, sc.settings.height as usize);
+    let p = r.read_passes();
+    let Some((rest, times)) = p.lightgroups.split_last() else { bail!("時刻ごとの絵がありません") };
+    for (hour, img) in day.hours.iter().zip(times) {
+        let mut color: Vec<[f32; 4]> = img.iter().zip(rest).map(|(a, b)| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3]]).collect();
+        denoise::run_keep(&args.denoise, w, h, &mut color, &p.albedo, &p.denoise_normal, &[])?;
+        let name = |f: &std::path::Path| {
+            let s = |x: Option<&std::ffi::OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();
+            f.with_file_name(format!("{}_{}.{}", s(f.file_stem()), blendrt::day::clock(*hour), s(f.extension())))
+        };
+        if let Some(f) = &args.exr {
+            post::save_exr(&name(f), w, h, &color)?;
+        }
+        if !args.no_png {
+            post::save_png(&name(&args.output), w, h, &color, &sc.settings)?;
+            println!("保存: {}", name(&args.output).display());
+        }
+    }
+    println!("デノイズと保存: {} 枚（{:.2} 秒）", times.len(), t.elapsed().as_secs_f64());
     Ok(())
 }
 

@@ -362,6 +362,21 @@ fn glow_spectrum() -> [f64; GLOW_N] {
     std::array::from_fn(|i| air[i] + k * s[i])
 }
 
+/// 場所と日時の太陽の向き（シーンの座標。段階 92）
+pub fn sun_dir(inp: &NightInput) -> D3 {
+    let jd = julian_day(inp.year, inp.month, inp.day, inp.hour - inp.utc_offset);
+    let t = (jd + 69.0 / 86400.0 - 2451545.0) / 36525.0;
+    let tu = (jd - 2451545.0) / 36525.0;
+    let eps = (23.439291 - 0.0130042 * t).to_radians();
+    let lst = (280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * tu * tu + inp.longitude).to_radians();
+    let v = sph(sun_position(t).0, 0.0);
+    let v = [v[0], v[1] * eps.cos(), v[1] * eps.sin()];
+    let ((sl, cl), (sp, cp), (sn, cn)) = (lst.sin_cos(), inp.latitude.to_radians().sin_cos(), inp.north.sin_cos());
+    let (x, e) = (v[0] * cl + v[1] * sl, -v[0] * sl + v[1] * cl);
+    let n = v[2] * cp - x * sp;
+    unit([e * cn + n * sn, -e * sn + n * cn, v[2] * sp + x * cp])
+}
+
 /// 場所・日時から夜空を作る。manual は、月の位置を日時で決めないときの月の高さ・方位（シーンの +Y から時計回り）。
 /// trans は高さ（ラジアン）→ 20 nm ごとの大気の透過率
 pub fn build(inp: &NightInput, manual: (f64, f64), trans: &dyn Fn(f32) -> [f32; crate::sky::SPEC_N]) -> Night {

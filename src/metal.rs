@@ -144,6 +144,8 @@ struct Uniforms {
     halo2: [f32; 4],
     /// ワールドのボリュームの HG でない位相関数（段階 82。scene::Volume::phase と同じ形）
     vol_wp: [f32; 4],
+    /// 一日を一度に描く（段階 92）: x 時刻の数
+    day: [u32; 4],
 }
 
 impl Default for Uniforms {
@@ -521,7 +523,8 @@ const FC_KEMURI: u64 = 1 << 38; // 煙（段階 66）
 const FC_KOUCHU: u64 = 1 << 39; // 光柱（段階 74）
 const FC_KUUKI: u64 = 1 << 40; // 空気の澄み具合（段階 77）
 const FC_PHASE: u64 = 1 << 41; // HG でない位相関数（段階 82）
-const FC_COUNT: usize = 42;
+const FC_DAY: u64 = 1 << 42; // 一日を一度に描く（段階 92）
+const FC_COUNT: usize = 43;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
@@ -915,6 +918,8 @@ pub struct Renderer {
     sky_spec: Option<(std::sync::Arc<crate::sky::SkySpec>, Buf)>,
     /// 月夜の空の表（段階 37）
     night: Option<(std::sync::Arc<crate::night::Night>, Buf)>,
+    /// 一日を一度に描く（段階 92）の空の表。月夜の空の表と同じ場所（S.night）に置く
+    day: Option<(std::sync::Arc<crate::day::Day>, Buf)>,
     /// シェーダーの Scene の順に並べたバッファ
     scene_bufs: Vec<Buf>,
     table: SceneTable,
@@ -1315,6 +1320,7 @@ impl Renderer {
             nure_tab: None,
             sky_spec: None,
             night: None,
+            day: None,
             scene_bufs: Vec::new(),
             table: SceneTable::default(),
             hit_on: false,
@@ -1442,6 +1448,9 @@ impl Renderer {
         }
         if u.vol_wp[3] != 0.0 {
             f |= FC_PHASE;
+        }
+        if u.day[0] != 0 {
+            f |= FC_DAY;
         }
         f
     }
@@ -1628,6 +1637,16 @@ impl Renderer {
                 Some(n) => {
                     let b = new_buffer(device, &n.table)?;
                     Some((n, b))
+                }
+                None => None,
+            };
+        }
+
+        if sc.world.day.as_ref().map(std::sync::Arc::as_ptr) != self.day.as_ref().map(|s| std::sync::Arc::as_ptr(&s.0)) {
+            self.day = match sc.world.day.clone() {
+                Some(d) => {
+                    let b = new_buffer(device, &d.table)?;
+                    Some((d, b))
                 }
                 None => None,
             };
@@ -1851,6 +1870,7 @@ impl Renderer {
         // ライトグループのパス: z グループ数, w ワールドのグループ
         u.pass[2] = st.lightgroups;
         u.pass[3] = if st.world_lightgroup <= st.lightgroups { st.world_lightgroup } else { 0 };
+        u.day = [self.day.as_ref().map_or(0, |d| d.0.hours.len() as u32), 0, 0, 0];
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
         match &w.sky {
             Some(sky) => {
@@ -2351,7 +2371,7 @@ impl Renderer {
             new_buffer(device, &tl.cdf)?,
             new_buffer(device, &tl.tri)?,
             self.sky_spec.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
-            self.night.as_ref().map_or(&self.ph_dummy, |s| &s.1).clone(),
+            self.day.as_ref().map(|s| &s.1).or(self.night.as_ref().map(|s| &s.1)).unwrap_or(&self.ph_dummy).clone(),
             new_buffer(device, &f.maki.blob)?,
             new_buffer(device, &f.maki.gpu_chunks())?,
             new_buffer(device, &f.maki.cdf)?,
@@ -2662,7 +2682,7 @@ impl Renderer {
                 p
             }
         };
-        let out = new_buffer(&self.device, &vec![0f32; n])?;
+        let out = new_buffer(&self.device, &vec![0f32; n * self.uniforms.day[0].max(1) as usize])?;
         let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
         let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
         enc.setComputePipelineState(&pipe);
@@ -2678,8 +2698,18 @@ impl Renderer {
         cb.commit();
         cb.waitUntilCompleted();
         check_cb(&cb)?;
-        let e = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, n) };
+        // 一日を一度に描くとき（段階 92）は時刻ごとの照度なので、時刻ごとの平均で割ってから足す（そろえないと、明るい時刻に
+        // 日の当たるセルばかりを選ぶ）
+        let nt = self.uniforms.day[0].max(1) as usize;
+        let raw = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const f32, n * nt) };
         let area: f64 = self.tl_areas.iter().sum();
+        let day: Vec<f32> = if self.uniforms.day[0] > 0 {
+            let m: Vec<f64> = (0..nt).map(|k| (0..n).map(|i| self.tl_areas[i] * raw[i * nt + k].max(0.0) as f64).sum::<f64>() / area.max(1e-30)).collect();
+            (0..n).map(|i| (0..nt).filter(|&k| m[k] > 0.0).map(|k| (raw[i * nt + k].max(0.0) as f64 / m[k]) as f32).sum()).collect()
+        } else {
+            Vec::new()
+        };
+        let e = if day.is_empty() { raw } else { &day[..] };
         let mean = self.tl_areas.iter().zip(e).map(|(&a, &v)| a * v.max(0.0) as f64).sum::<f64>() / area.max(1e-30);
         if !mean.is_finite() || mean <= 0.0 {
             return Ok(()); // 光が届いていない: 面積で選ぶまま
@@ -3912,12 +3942,13 @@ fn upload_textures(device: &ProtocolObject<dyn MTLDevice>, sc: &Scene) -> Result
         let (mw, mh) = if w.sampling == 2 {
             (w.map_resolution as usize, (w.map_resolution / 2).max(1) as usize)
         } else if w.sky.is_some() {
-            if w.sky_sun[3] > 0.0 { (512, 256) } else { (4096, 2048) }
+            if w.sky_sun[3] > 0.0 || w.day.is_some() { (512, 256) } else { (4096, 2048) }
         } else {
             let t = &sc.textures[w.env_tex as usize];
             ((t.width as usize).max(4096), (t.height as usize).max(2048))
         };
         let map = match &w.sky {
+            _ if w.day.is_some() => day_importance(&w.day.as_ref().unwrap().skies, mw, mh),
             Some(sky) => sky_importance(sky, w.sky_sun[3] > 0.0, mw, mh),
             None => env_importance(&sc.textures[w.env_tex as usize], w.rotation_z, mw, mh),
         };
@@ -4890,6 +4921,17 @@ fn sky_importance(sky: &crate::sky::Sky, sun_guiding: bool, w: usize, h: usize) 
         return None;
     }
     Some(importance_cdf(w, h, lum))
+}
+
+/// 一日を一度に描く（段階 92）ときの重点マップ: 時刻ごとの空（円盤を除く）を、同じ明るさにそろえて足す
+/// （そろえないと、暗い朝夕の時刻に合った向きへ光線が回らない）
+fn day_importance(skies: &[crate::sky::Sky], w: usize, h: usize) -> Option<(u32, u32, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let mut lum = vec![0f32; w * h];
+    for s in skies {
+        let Some((.., pdf)) = sky_importance(s, true, w, h) else { continue };
+        lum.iter_mut().zip(&pdf).for_each(|(a, b)| *a += b);
+    }
+    lum.iter().any(|&v| v > 0.0).then(|| importance_cdf(w, h, lum))
 }
 
 /// 明るさ × sin θ の表（w×h、行 0 が上）から、周辺分布・条件付き分布の CDF と画素の pdf を作る

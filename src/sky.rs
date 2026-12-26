@@ -178,6 +178,17 @@ impl Sky {
         (sky, inp)
     }
 
+    /// 作った設定
+    pub fn input(&self) -> &SkyInput {
+        &self.inp
+    }
+
+    /// 空の表の左半分（256 × 256、右半分は鏡写し）の RGB（段階 92）。Single / Multiple Scattering だけ
+    pub fn half_rgb(&self) -> Vec<V3> {
+        let Some(lut) = &self.lut else { return Vec::new() };
+        lut.chunks(LUT_W).flat_map(|r| r[..LUT_W / 2].iter().map(|c| xyz_to_rgb_clamped([c[0], c[1], c[2]]))).collect()
+    }
+
     /// 円盤（太陽か月）の光が空の明るさの半分より明るければ、円盤を別に選ぶ（sun guiding）。薄明の空だけで使う
     pub fn disc_guided(&self) -> bool {
         let p = &self.p;

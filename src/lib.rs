@@ -5,6 +5,7 @@
 pub mod ame;
 pub mod honoo;
 pub mod blend;
+pub mod day;
 pub mod bsdf_tables;
 pub mod denoise;
 pub mod diffraction;

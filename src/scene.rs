@@ -1326,6 +1326,10 @@ pub struct World {
     pub kouchu: Option<Kouchu>,
     /// 空気の澄み具合（段階 77。アドオンの設定）
     pub kuuki: Option<Kuuki>,
+    /// ワールドの場所と日時の設定（月夜・薄明を使わなくても読む。段階 92）
+    pub when: Option<crate::night::NightInput>,
+    /// 一日を一度に描く（段階 92。CLI の --day）
+    pub day: Option<std::sync::Arc<crate::day::Day>>,
 }
 
 /// 空気の澄み具合（段階 77）: 気温・湿度・乾いた空気の見通しから、空気の分子と細かい粒が光を散らす量を決める（metal.rs の kuuki_uniforms）
@@ -2301,7 +2305,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- ワールド ---
     let world = match sc.deref("world") {
         Some(w) => read_world(&mut ld, &w),
-        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None },
+        None => World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None, when: None, day: None },
     };
 
     let shared: Vec<Geometry> = shared.into_iter().map(Option::unwrap_or_default).collect();
@@ -2370,7 +2374,7 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
     let world = world_name
         .and_then(|n| f.ids("WO").into_iter().find(|w| w.id_name() == n))
         .map(|w| read_world(&mut ld, &w))
-        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None });
+        .unwrap_or(World { color: [0.0; 3], strength: 1.0, env_tex: -1, rotation_z: 0.0, volume: None, ao_distance: NO_WORLD_AO_DISTANCE, sky: None, sky_tex: -1, sky_sun: [0.0; 4], sampling: 1, map_resolution: 1024, rain: None, kouchu: None, kuuki: None, when: None, day: None });
     MaterialLib { materials: ld.materials, textures: ld.textures, by_name, world, warnings: ld.warnings }
 }
 
@@ -5642,6 +5646,8 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
         sky_sun: [0.0; 4],
         sampling: 1,
         map_resolution: 1024,
+        when: world_when(w),
+        day: None,
     };
     {
         let cy = cycles_props(w);
@@ -5756,6 +5762,11 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
 
 /// ワールドの「月夜」（段階 37）と「薄明」（段階 39）の設定（アドオンの IDProperty）
 fn night_input(w: &View) -> Option<crate::night::NightInput> {
+    world_when(w).filter(|n| n.moon || n.twilight.is_some())
+}
+
+/// ワールドの場所と日時（段階 92。月夜・薄明を使わない場面でも読む）
+fn world_when(w: &View) -> Option<crate::night::NightInput> {
     let g = idprop_group(w, "blendrt")?;
     let mut n = crate::night::NightInput::default();
     let (mut twilight, mut strat) = (false, 1.0);
@@ -5784,7 +5795,7 @@ fn night_input(w: &View) -> Option<crate::night::NightInput> {
         }
     }
     n.twilight = twilight.then_some(strat);
-    (n.moon || twilight).then_some(n)
+    Some(n)
 }
 
 /// Sky Texture ノードの設定（DNA の NodeTexSky）

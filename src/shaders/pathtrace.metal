@@ -68,6 +68,7 @@ FEATURE(FC_KEMURI, 38) // 煙（段階 66）
 FEATURE(FC_KOUCHU, 39) // 光柱（段階 74）
 FEATURE(FC_KUUKI, 40)  // 空気の澄み具合（段階 77）
 FEATURE(FC_PHASE, 41)  // HG でない位相関数（段階 82）
+FEATURE(FC_DAY, 42)    // 一日を一度に描く（段階 92）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -136,6 +137,7 @@ struct Uniforms {
     uint4  halo_g[2];    // 光の点で描く灯の番号（8 つまで。0xffffffff = なし）
     float4 halo2;        // x 光の点で描く灯の、結晶の数の上限の重みの和 B_h（0 = 光の点なし）, y その灯の数
     float4 vol_wp;       // ワールドのボリュームの HG でない位相関数（段階 82。GMaterial.vol_p と同じ形）
+    uint4  day;          // 一日を一度に描く（段階 92）: x 時刻の数（0 = 使わない）
 };
 
 struct GMaterial {
@@ -668,7 +670,42 @@ inline float3 dusk_rgb(constant Scene& s, constant Uniforms& U, float3 d) {
     return mix(mix(float3(q[a.c.x]), float3(q[a.c.y]), a.f.x), mix(float3(q[a.c.z]), float3(q[a.c.w]), a.f.x), a.f.y);
 }
 
+// 一日を一度に描く（段階 92）: S.night に、時刻ごとの空の回転（DAY_MAX 個）と、時刻ごとの左半分の空の表（256 × 256 × RGB）を置く
+#define DAY_MAX 16u
+inline bool day_on(constant Uniforms& U) { return FC_DAY && U.day.x != 0u; }
+// 光源を 1 つだけ選ばずに、全部を調べる数の上限
+inline uint light_all(constant Uniforms& U) { return day_on(U) ? 64u : 8u; }
+struct DayAt { float az, f; uint2 row; };   // 時刻によらない分: 方位と、表の行
+inline DayAt day_at(float3 d) {
+    DayAt a;
+    float e = 0.5f * PI - acos(clamp(d.z, -1.0f, 1.0f));
+    a.az = -atan2(d.y, d.x) - 0.5f * PI;
+    float y = (copysign(sqrt(abs(e) * (2.0f / PI)), e) * 0.5f + 0.5f) * 256.0f - 0.5f;
+    float b = floor(y);
+    a.f = y - b;
+    a.row = uint2(clamp(int2(int(b), int(b) + 1), 0, 255)) * 256u;
+    return a;
+}
+// k 番目の時刻の空（太陽の円盤を除く。ワールドの強さを掛けてある）
+inline float3 day_sky(constant Scene& s, DayAt a, uint k) {
+    float x = (a.az + s.night[k]) * 0.1591549430918953f;
+    x = (x - floor(x)) * 512.0f - 0.5f;
+    float b = floor(x);
+    int2 c = clamp(int2(int(b), int(b) + 1), 0, 511);
+    uint2 u = uint2(select(c, 511 - c, c >= 256));
+    device const packed_float3* q = (device const packed_float3*)(s.night + DAY_MAX) + k * 65536u;
+    float fx = x - b;
+    return mix(mix(float3(q[a.row.x + u.x]), float3(q[a.row.x + u.y]), fx),
+               mix(float3(q[a.row.y + u.x]), float3(q[a.row.y + u.y]), fx), a.f);
+}
+
 inline float3 env_eval(constant Scene& s, constant Uniforms& U, float3 d) {
+    if (day_on(U)) {
+        DayAt a = day_at(d);
+        float3 c = 0.0f;
+        for (uint k = 0; k < U.day.x; k++) c += day_sky(s, a, k);
+        return c;
+    }
     if (FC_SKY && night_on(U)) {
         float3 c = sky_eval(s, (constant float*)&U.sky[0], U.skyi.x - 1u, int(U.skyi.y), d, night_moon(s, U, d)) * U.night[3].xyz;
         if (d.z > 0.0f) c += U.night[4].xyz * night_ratio(U, d) + U.night[6].xyz;
@@ -7781,6 +7818,18 @@ struct LgOut {
     }
 };
 
+// すべての時刻の空の光を、時刻ごとの組に足す（段階 92）。c は空の色に掛ける値、返すのは全時刻の和
+inline float3 day_add(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, float limit) {
+    DayAt a = day_at(d);
+    float3 sum = 0.0f;
+    for (uint k = 0; k < U.day.x; k++) {
+        float3 v = clamp_contrib(c * day_sky(S, a, k), limit);
+        lg.add(k + 1u, v);
+        sum += v;
+    }
+    return sum;
+}
+
 // ライトツリーで選んだ光源の上の点（光源サンプリング）
 struct EmitPick {
     float3 wi;
@@ -8636,9 +8685,9 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
     float3 c = 0.0f;
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
-    float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
+    float n_light_inv = nlights > light_all(U) && !lt_l ? 1.0f / float(nlights) : 1.0f;
     uint first = 0, count = lt_l ? U.lt.z : nlights;
-    if (nlights > 8u && !lt_l) {
+    if (nlights > light_all(U) && !lt_l) {
         float2 us = sp.next();
         first = min(uint(us.x * float(nlights)), nlights - 1u);
         count = 1;
@@ -8668,9 +8717,16 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             float ph = phase_eval(g, dot(rd, wi));
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
             if (max3(vis) > 0.0f) {
-                float3 ce = ph * wl_env(S, U, wl_on, wl, wi) * vis * power_heuristic(pe, ph) / pe;
+                float3 ce;
+                if (day_on(U)) {
+                    float3 k = ph * vis * power_heuristic(pe, ph) / pe;
+                    ce = env_eval(S, U, wi) * k;
+                    day_add(S, U, lg, wi, lg.scale * k, lg.limit);
+                } else {
+                    ce = ph * wl_env(S, U, wl_on, wl, wi) * vis * power_heuristic(pe, ph) / pe;
+                    if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
+                }
                 c += ce;
-                if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
             }
         }
         float2 up = sp.next();
@@ -8680,7 +8736,8 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         if (max3(vis) > 0.0f) {
             float3 ce = wl_env(S, U, wl_on, wl, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
             c += ce;
-            if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
+            if (day_on(U)) day_add(S, U, lg, wp, lg.scale * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f), lg.limit);
+            else if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
         }
     }
     if (FC_LT && U.lt.x > 0u) {
@@ -9541,11 +9598,12 @@ kernel void guide_build(uint id [[thread_position_in_grid]], constant Uniforms& 
 
 // 障子越しの光（段階 31）: セル C の上の点 y（セルの中の重心座標 cu・cv、x から向き yw・距離 yd）から x の向きへ出る、
 // 空・太陽の光の光源サンプリング 1 回ぶんの見積もり（y の面の BSDF の重み・MIS 込み）。
+// 一日を一度に描くとき（段階 92）は、時刻ごとの分を dl[0..K)、時刻によらない光を dl[K] に入れる
 // （noinline にして本体のカーネルの外に出すと 1 割遅かった）
 template <typename Accel, typename Isect, bool Inst>
 inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCell C, float cu, float cv,
                      float3 yw, float yd, float2 ue2, float2 ul2, uint bounce, uint nd, uint ng, uint ntr, uint nt,
-                     bool wl_on, Wl wl, device atomic_uint* gd_keys, device const float* gd_cdf) {
+                     bool wl_on, Wl wl, device atomic_uint* gd_keys, device const float* gd_cdf, thread float3* dl) {
     uint yi = as_type<uint>(C.v0.w), yt = as_type<uint>(C.v1.w);
     // y の面（障子）: 当たったときと同じように面を作り、x へ向かう向きを wo にする
     device const GInstance& YI = S.insts[yi];
@@ -9590,13 +9648,21 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
         RayOrg o2 = shadow_org<Inst>(S, hy, by, ty.x, wi2, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, wi2, INFINITY, vs);
-        if (max3(vis2) > 0.0f) ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+        if (max3(vis2) > 0.0f) {
+            if (day_on(U)) {
+                float3 c = sy.bsdf_w * fy * vis2 * (power_heuristic(pe2, pb2) / pe2);
+                DayAt a = day_at(wi2);
+                for (uint k = 0; k < U.day.x; k++) dl[k] += c * day_sky(S, a, k);
+            } else {
+                ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+            }
+        }
     }
     // サン（Sun ランプ）と炎（段階 36。行灯の紙越しの光）: 本体の光源のループと同じ MIS の重み（光源を 1 つ選ぶ確率も入れた
     // pdf と BSDF の pdf）で、すべて数える。ライトツリーで選ぶときは、炎は本体の側だけで数える
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
-    float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
+    float n_light_inv = nlights > light_all(U) && !lt_l ? 1.0f / float(nlights) : 1.0f;
     uint count = lt_l ? U.lt.z : nlights;
     for (uint k = 0; k < count; k++) {
         GLight Lt = S.lights[k];
@@ -9612,7 +9678,8 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         RayOrg o2 = shadow_org<Inst>(S, hy, by, ty.x, ls.wi, po, pi_);
         float3 vis2 = shadow<Accel, Isect, Inst>(S, U, accel, o2, ls.wi, ls.dist * 0.9999f, vs);
         if (max3(vis2) <= 0.0f) continue;
-        ly += ls.pdf == 0.0f ? f * ls.Li * vis2 : f * ls.Li * vis2 * power_heuristic(ls.pdf * n_light_inv, pb) / ls.pdf;
+        if (day_on(U)) dl[Lt.ext.y - 1u] += sy.bsdf_w * f * ls.Li * vis2 * (ls.pdf == 0.0f ? 1.0f : power_heuristic(ls.pdf * n_light_inv, pb) / ls.pdf);
+        else ly += ls.pdf == 0.0f ? f * ls.Li * vis2 : f * ls.Li * vis2 * power_heuristic(ls.pdf * n_light_inv, pb) / ls.pdf;
     }
     return sy.bsdf_w * ly;
 }
@@ -9658,7 +9725,7 @@ inline void render_impl(
     isect.accept_any_intersection(false);
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;   // 点・スポット・エリアはライトツリーで選ぶ（サンだけ全部サンプル）
-    float n_light_inv = nlights > 8u && !lt_l ? 1.0f / float(nlights) : 1.0f;
+    float n_light_inv = nlights > light_all(U) && !lt_l ? 1.0f / float(nlights) : 1.0f;
     float pix_k = 2.0f * length(U.cam_right.xyz) / float(W);
     bool ortho = U.cam_shift.z > 0.5f;
     bool film_transparent = FC_FILM && (U.pass.x & 1u) != 0u;
@@ -10355,7 +10422,8 @@ inline void render_impl(
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * lew * w;
-            if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
+            if (day_on(U)) day_add(S, U, lgo, rd, thr * w, limit_hit);
+            else if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
                 GLight Lt = S.lights[i];
@@ -10650,7 +10718,7 @@ inline void render_impl(
             if (!smooth_only) {
                 // --- 解析的な光源（ライトツリーのときはサンだけ） ---
                 uint first = 0, count = lt_l ? U.lt.z : nlights;
-                if (nlights > 8u && !lt_l) {
+                if (nlights > light_all(U) && !lt_l) {
                     float2 us = sp.next();
                     first = min(uint(us.x * float(nlights)), nlights - 1u);
                     count = 1;
@@ -10660,7 +10728,7 @@ inline void render_impl(
                     LightSample ls;
                     float2 ulg = sp.next();
                     if (!mask_has(Lt.link.xy, recv) || ph_drop) continue;
-                    uint gs = nlights > 8u && !lt_l ? 3u : 3u + min(k, 7u);
+                    uint gs = nlights > light_all(U) && !lt_l ? 3u : 3u + min(k, 7u);
                     float gq = gl_on ? gd_nee(U, gd_cdf, gslot, gs, thr, gd_I) : 1.0f;
                     if (gq < 1.0f && fract(ugl + 0.6180340f * float(gs)) >= gq) continue;
                     if (!sample_light(S, Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
@@ -10714,12 +10782,16 @@ inline void render_impl(
                             RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
-                                float3 le = wl_env(S, U, wl_on, wl, wi);
-                                float3 ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
+                                float3 ce;
+                                if (day_on(U)) ce = day_add(S, U, lgo, wi, thr * f * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / (pe * gq), limit);
+                                else {
+                                    float3 le = wl_env(S, U, wl_on, wl, wi);
+                                    ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
+                                }
                                 if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 0u, thr, ce, gq);
                                 L += ce;
                                 if (fg > 0.0f && bounce == 0u) L_pt += ce * (fg / max3(f));
-                                if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));
+                                if (lg_on && !day_on(U)) lgo.add(U.pass.w, wl_o(wl_on, wl, ce));
                             }
                         }
                     }
@@ -10814,8 +10886,20 @@ inline void render_impl(
                         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, yw, yd, dot(yw, bc.ng) > 0.0f ? vs : vs_in,
                                                                 uint2(0xffffffffu), uint2(yi, yt));
                         if (max3(vis) > 0.0f) {
-                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl, gd_keys, gd_cdf);
-                            if (max3(ly) > 0.0f) {
+                            float3 dl[DAY_MAX + 1u];
+                            if (FC_DAY) for (uint k = 0; k <= DAY_MAX; k++) dl[k] = 0.0f;
+                            float3 ly = tl_far<Accel, Isect, Inst>(S, U, accel, C, cu, cv, yw, yd, ue2, ul2, bounce, nd, ng, ntr, nt, wl_on, wl, gd_keys, gd_cdf, dl);
+                            if (day_on(U)) {
+                                float3 c = thr * fx * vis * (power_heuristic(pB, pa) / pB);
+                                float3 sum = 0.0f;
+                                for (uint k = 0; k <= U.day.x; k++) {
+                                    float3 v = clamp_contrib(c * dl[k], U.clampv.y) / gq;
+                                    lgo.add(k + 1u, v);
+                                    sum += v;
+                                }
+                                L += sum;
+                                if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 1u, thr, sum, gq);
+                            } else if (max3(ly) > 0.0f) {
                                 float3 cc = clamp_wl(thr * fx * vis * ly * (power_heuristic(pB, pa) / pB), U.clampv.y, wl_on, wl) / gq;
                                 L += cc;
                                 if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 1u, thr, cc, gq);
@@ -11359,7 +11443,10 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
     GTlCell C = S.tl_cells[id];
     float3 N = cross(C.v1.xyz - C.v0.xyz, C.v2.xyz - C.v0.xyz);
     float ln = length(N);
-    if (!(C.v2.w > 0.0f) || !(ln > 0.0f)) { out[id] = 0.0f; return; }
+    if (!(C.v2.w > 0.0f) || !(ln > 0.0f)) {
+        if (!day_on(U)) out[id] = 0.0f;   // 一日を一度に描くときの表は、0 で始めてある
+        return;
+    }
     N /= ln;
     VolStack vs;
     vs.n = 0u;
@@ -11367,6 +11454,8 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
     vs.thit = U.misc.x;
     const uint K = 32u;
     float sum = 0.0f;
+    float ds[DAY_MAX];   // 一日を一度に描くとき（段階 92）: 時刻ごとの照度
+    if (FC_DAY) for (uint k = 0; k < DAY_MAX; k++) ds[k] = 0.0f;
     uint2 ct = uint2(as_type<uint>(C.v0.w), as_type<uint>(C.v1.w));   // セルのある三角形
     float eps = tri_eps<Inst>(S, ct.x, ct.y);
     for (uint k = 0; k < K; k++) {
@@ -11379,7 +11468,22 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
         if (pe > 0.0f) {
             float c = dot(N, wi);
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, wi, INFINITY, vs);
-            if (max3(vis) > 0.0f) sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
+            if (max3(vis) > 0.0f) {
+                if (day_on(U)) {
+                    DayAt a = day_at(wi);
+                    for (uint i = 0; i < U.day.x; i++) ds[i] += luminance(day_sky(S, a, i) * vis) * abs(c) / pe;
+                } else {
+                    sum += luminance(env_eval(S, U, wi) * vis) * abs(c) / pe;
+                }
+            }
+        }
+        for (uint i = 0; day_on(U) && i < U.dims.w; i++) {
+            GLight Lt = S.lights[i];
+            LightSample ls;
+            if (Lt.pos.w != 1.0f || Lt.ext.y > U.day.x || !sample_light(S, Lt, p, float3(0.0f), float2(probe_u(h ^ 0x9e3779b9u), probe_u(h ^ 0x7f4a7c15u)), ls)) continue;
+            float c = dot(N, ls.wi);
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, ls.wi, INFINITY, vs);
+            if (max3(vis) > 0.0f) ds[Lt.ext.y - 1u] += luminance(ls.Li * vis) * abs(c) / (ls.pdf > 0.0f ? ls.pdf : 1.0f);
         }
         // 炎（段階 36）。ライトツリーで選ぶときは tl_far が数えないので、ここでも見ない
         if (!FC_FLAME || (U.tl.z & 1u) == 0u || (U.lt.y & 1u) != 0u) continue;
@@ -11391,6 +11495,11 @@ inline void tl_probe_impl(uint id, constant Uniforms& U, Accel accel, constant S
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, RayOrg{p + (c > 0.0f ? eps : -eps) * N, ct}, ls.wi, ls.dist * 0.9999f, vs);
             if (max3(vis) > 0.0f) sum += luminance(ls.Li * vis) * abs(c) / (ls.pdf > 0.0f ? ls.pdf : 1.0f);
         }
+    }
+    if (day_on(U)) {
+        // 炎の光は時刻によらないので、どの時刻にも足す
+        for (uint i = 0; i < U.day.x; i++) out[id * U.day.x + i] = isfinite(ds[i] + sum) ? (ds[i] + sum) / float(K) : 0.0f;
+        return;
     }
     out[id] = isfinite(sum) ? sum / float(K) : 0.0f;
 }
