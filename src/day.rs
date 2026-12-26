@@ -88,9 +88,6 @@ impl Scene {
         if self.world.kouchu.is_some() {
             bail!("光柱・細氷・ハロのある場面は、まだ一日を一度に描けません");
         }
-        if self.world.kuuki.is_some() {
-            bail!("ワールドの「空気」のある場面は、まだ一日を一度に描けません");
-        }
         let glow = |v: &[f32; 3]| v.iter().any(|&x| x != 0.0);
         if self.world.volume.as_ref().is_some_and(|v| glow(&v.emission)) {
             bail!("ワールドのボリュームが光る場面は、まだ一日を一度に描けません");

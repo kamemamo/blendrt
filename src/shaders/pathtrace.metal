@@ -8648,6 +8648,8 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
         GLight Lt = S.lights[i];
         int ty = int(Lt.pos.w);
         if (ty < 0 || ty > 3) continue;
+        // 一日を一度に描くとき（段階 96）の時刻ごとの太陽は、ふつうの描画では空の一部で、空からの光は散らさないので、それに合わせて外す
+        if (day_on(U) && Lt.ext.y - 1u < U.day.x) continue;
         float lum = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f));
         float w;
         if (ty == 1) {
@@ -9757,6 +9759,11 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     VolStack vs;
     vs.n = 0u;
     vs.ku = 0.0f;
+    if (FC_KUUKI && U.kuuki.x > 0.0f) {
+        // 障子の外の光も、空気（段階 77）で弱まる（段階 96 で直した）
+        float3 sr, sa;
+        vs.ku = kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+    }
     vs.thit = U.misc.x;
     float3 ly = 0.0f;
     if (pe2 > 0.0f && max3(fy) > 0.0f) {
@@ -10426,7 +10433,7 @@ inline void render_impl(
         if (FC_KUUKI && max3(vs.ku) > 0.0f && !blocked) {
             kua = kuuki_span(U, ro, rd, seg0, best);
             if (kua.y > kua.x && bounce == 0u && !term_after && direct_w > 0.0f) {
-                bool kl = U.dims.w > 0u, ke = FC_EMIT && U.misc.z > 0u;
+                bool kl = U.dims.w > (day_on(U) ? U.day.w : 0u), ke = FC_EMIT && U.misc.z > 0u;
                 if (kl || ke) {
                     float3 sr, sa;
                     kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
@@ -10434,7 +10441,9 @@ inline void render_impl(
                     float sel = (kl && ke) ? 0.5f : 1.0f;
                     float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl)
                                       : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl);
-                    L += clamp_wl(thr * ka / sel, limit, wl_on, wl);
+                    float3 kc = clamp_wl(thr * ka / sel, limit, wl_on, wl);
+                    L += kc;
+                    if (day_on(U)) lgo.add(U.day.x + 1u, wl_o(wl_on, wl, kc));   // 灯と発光面の光は、時刻によらない
                 }
             }
         }

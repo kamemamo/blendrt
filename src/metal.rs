@@ -1879,6 +1879,8 @@ impl Renderer {
         u.pass[2] = st.lightgroups;
         u.pass[3] = if st.world_lightgroup <= st.lightgroups { st.world_lightgroup } else { 0 };
         u.day = [self.day.as_ref().map_or(0, |d| d.0.hours.len() as u32), 0, 0, 0];
+        // 時刻ごとの太陽の数（段階 96）
+        u.day[3] = glights[..nlights as usize].iter().filter(|l| (1..=u.day[0]).contains(&l.ext[1])).count() as u32;
         u.world = [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, w.rotation_z];
         match &w.sky {
             Some(sky) => {
