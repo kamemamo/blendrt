@@ -8648,7 +8648,7 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
         GLight Lt = S.lights[i];
         int ty = int(Lt.pos.w);
         if (ty < 0 || ty > 3) continue;
-        // 一日を一度に描くとき（段階 96）の時刻ごとの太陽は、ふつうの描画では空の一部で、空からの光は散らさないので、それに合わせて外す
+        // 一日を一度に描くとき（段階 96）の時刻ごとの太陽は、kuuki_sky で数える
         if (day_on(U) && Lt.ext.y - 1u < U.day.x) continue;
         float lum = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f));
         float w;
@@ -8735,6 +8735,69 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
     float g = abs(dot(c.n, wi)) / (dist * dist);
     vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
     return kuuki_phase(U, sr, sa, dot(wi, rd)) * le * vis * g * exp(-vs.ku * (t - ta)) / (pa * pt);
+}
+
+// 空気（段階 97）: 光線の区間 ta〜tb で、空と、空の中の太陽の光が空気に散らされて視線に入る分（1 回散乱）。どこも同じように
+// 照らされるので、距離は透過率に比べて選ぶ。向きは、空の明るさと位相関数の両方から選んで MIS で合わせる。
+// 一日を一度に描くときの時刻ごとの太陽はライトなので、1 つずつ影の光線を飛ばす。w は道の重みで、上限を掛けて組に足した後の和を返す
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) float3 kuuki_sky(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
+                                           float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, LgOut lg, float3 w, float limit,
+                                           bool wl_on, Wl wl) {
+    float2 u = sp.next(), ue = sp.next(), up = sp.next();
+    // ごく薄い区間（部屋の中など）では、桁落ちしないように一様に選ぶ
+    float k = vs.ku.y, len = tb - ta, s = u.x * len, pt = 1.0f / len;
+    if (k * len > 0.01f) {
+        float m = 1.0f - exp(-k * len);
+        s = min(-log(1.0f - u.x * m) / k, len);
+        pt = k * exp(-k * s) / m;
+    }
+    float t = ta + s;
+    float3 p = ro + rd * t;
+    w *= exp(-vs.ku * s) * kouchu_tr(U, ro, rd, 0.0f, t) / pt;
+    float3 sum = 0.0f;
+    // 位相関数の pdf: 分子の分は球の上で一様に、粒の分はヘニエイ・グリーンスタインのとおりに選ぶ
+    float q = sr.y / max(sr.y + sa.y, 1e-20f), g = U.kuuki2.x;
+    bool nee = env_light_on(U);
+    for (uint i = nee ? 0u : 1u; i < 2u; i++) {
+        float3 wi;
+        float pe = 0.0f;
+        if (i == 0u) {
+            wi = env_sample(S, U, ue, pe);
+            if (!(pe > 0.0f)) continue;
+        } else {
+            wi = sample_hg(rd, u.y < q ? 0.0f : g, up);
+            if (nee) pe = env_pdf(S, U, wi);
+        }
+        float c = dot(wi, rd);
+        float pp = q * 0.0795774715f + (1.0f - q) * hg_phase(c, g);
+        float mw = i == 0u ? power_heuristic(pe, pp) / pe : (nee ? power_heuristic(pp, pe) : 1.0f) / pp;
+        float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
+        if (max3(vis) <= 0.0f) continue;
+        float3 v = w * kuuki_phase(U, sr, sa, c) * vis * mw;
+        if (day_on(U)) {
+            sum += day_add(S, U, lg, wi, v, limit, wl_on, wl);
+        } else {
+            v = clamp_wl(v * wl_env(S, U, wl_on, wl, wi), limit, wl_on, wl);
+            if (FC_LG) lg.add(U.pass.w, wl_o(wl_on, wl, v));
+            sum += v;
+        }
+    }
+    if (day_on(U)) {
+        for (uint i = 0; i < U.dims.w; i++) {
+            GLight Lt = S.lights[i];
+            if (Lt.ext.y - 1u >= U.day.x) continue;
+            LightSample ls;
+            if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) continue;
+            float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
+            if (max3(vis) <= 0.0f) continue;
+            float3 li = wl_lamp(S, U, wl_on, wl, Lt.ext.y, ls.bb, ls.Li);
+            float3 v = clamp_wl(w * kuuki_phase(U, sr, sa, dot(ls.wi, rd)) * li * vis / (ls.pdf > 0.0f ? ls.pdf : 1.0f), limit, wl_on, wl);
+            lg.add(Lt.ext.y, wl_o(wl_on, wl, v));
+            sum += v;
+        }
+    }
+    return sum;
 }
 
 // 霧・ボリュームの中の点 p で散乱して視線（向き rd）に入る直接光（光源・環境・発光面）。位相関数（異方性 g）を掛けたもの。
@@ -10445,6 +10508,12 @@ inline void render_impl(
                     L += kc;
                     if (day_on(U)) lgo.add(U.day.x + 1u, wl_o(wl_on, wl, kc));   // 灯と発光面の光は、時刻によらない
                 }
+            }
+            // 空と、空の中の太陽の光（段階 97）。最初の粗い面までの道なら、鏡・水面・窓ガラスの先の区間でも足す
+            if (kua.y > kua.x && !aov_done && !term_after && direct_w > 0.0f && (U.misc.y != 0u || max3(U.world.xyz) > 0.0f)) {
+                float3 sr, sa;
+                kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                L += kuuki_sky<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, lgo, thr, limit, wl_on, wl);
             }
         }
 

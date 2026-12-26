@@ -1592,7 +1592,7 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         name="むらの大きさ", description="結晶のかたまりの横の大きさ（縦はその 3 分の 1）", default=150.0, min=1.0, soft_max=1000.0, unit="LENGTH")
     # 空気の澄み具合（段階 77）。名前は CLI の scene.rs の read_kuuki と同じ
     use_kuuki: BoolProperty(
-        name="空気", description="カメラのまわりの空気が光を弱め、灯の光を散らして光のにじみと遠くのかすみを出す（Cycles にはない）。"
+        name="空気", description="カメラのまわりの空気が光を弱め、灯・空・太陽の光を散らして光のにじみと遠くのかすみを出す（Cycles にはない）。"
         "湿度が高いほど、空気の細かい粒が水を吸ってふくらみ、かすむ", default=False)
     kuuki_temp: FloatProperty(
         name="気温", description="気温（℃）。空気の分子の密度（青いかすみ）が変わる。冬と夏の違いの多くは、湿度と粒の量から来る",
