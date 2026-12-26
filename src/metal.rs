@@ -1613,7 +1613,7 @@ impl Renderer {
         };
 
         // --- 波長ごとの空（段階 35）: スペクトルで描く Single / Multiple Scattering の空だけ ---
-        let spec = if sc.settings.light_fx.spectral { sc.world.sky.as_ref().and_then(|s| s.spectral()) } else { None };
+        let spec = if sc.settings.light_fx.spectral && sc.world.day.is_none() { sc.world.sky.as_ref().and_then(|s| s.spectral()) } else { None };
         if spec.as_ref().map(std::sync::Arc::as_ptr) != self.sky_spec.as_ref().map(|s| std::sync::Arc::as_ptr(&s.0)) {
             self.sky_spec = match spec {
                 Some(s) => {

@@ -1876,7 +1876,7 @@ impl Scene {
         }
     }
 
-    fn check_spectral(&mut self) {
+    pub(crate) fn check_spectral(&mut self) {
         let fx = &mut self.settings.light_fx;
         if !fx.spectral {
             return;

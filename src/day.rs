@@ -8,7 +8,7 @@
 use crate::night::NightInput;
 use crate::scene::ObjLink;
 use crate::scene::{Light, LightKind, Scene};
-use crate::sky::{SKY_SINGLE_SCATTERING, Sky, SkyInput, sun_guide};
+use crate::sky::{SKY_SINGLE_SCATTERING, SPEC_N, Sky, SkyInput, sun_guide};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::f32::consts::PI;
@@ -24,7 +24,8 @@ pub struct Day {
     /// 地方時（時）
     pub hours: Vec<f64>,
     pub skies: Vec<Sky>,
-    /// シェーダーの表: 時刻ごとの空の回転が DAY_MAX 個、続けて時刻ごとの空の色（TAB × TAB × RGB、行 0 が真下）
+    /// シェーダーの表: 時刻ごとの空の回転が DAY_MAX 個、続けて時刻ごとの空の色（TAB × TAB × RGB、行 0 が真下）。
+    /// スペクトルで描くとき（段階 94）は、時刻ごとの波長の表（TAB × TAB × 18）と、時刻ごとの太陽の分光分布（18）が続く
     pub table: Vec<f32>,
 }
 
@@ -87,20 +88,22 @@ impl Scene {
         if self.world.kouchu.is_some() {
             bail!("光柱・細氷・ハロのある場面は、まだ一日を一度に描けません");
         }
+        if self.world.kuuki.is_some() {
+            bail!("ワールドの「空気」のある場面は、まだ一日を一度に描けません");
+        }
         let glow = |v: &[f32; 3]| v.iter().any(|&x| x != 0.0);
         if self.world.volume.as_ref().is_some_and(|v| glow(&v.emission)) {
-            bail!("光るボリュームのある場面は、まだ一日を一度に描けません");
+            bail!("ワールドのボリュームが光る場面は、まだ一日を一度に描けません");
         }
         let fx = &mut self.settings.light_fx;
-        if fx.spectral {
-            fx.spectral = false;
-            self.warnings.push("一日を一度に描くときは、RGB で描きます".into());
-        }
         if fx.caustic_photons > 0 {
             fx.caustic_photons = 0;
             self.warnings.push("一日を一度に描くときは、コースティクスの光子を使いません".into());
         }
         fx.night_eye = 0.0;
+        // ボリュームや霧があって RGB で描くなら、波長の表は作らない
+        self.check_spectral();
+        let spectral = self.settings.light_fx.spectral;
 
         let inputs: Vec<SkyInput> = hours.iter().map(|&h| input_at(&base, moon, when, h)).collect();
         let skies: Vec<Sky> = inputs.par_iter().map(Sky::new).collect();
@@ -115,14 +118,20 @@ impl Scene {
 
         // 太陽
         let k = self.world.strength;
+        let mut suns = vec![[0f32; SPEC_N]; n];
         for (i, (inp, sky)) in inputs.iter().zip(&skies).enumerate() {
             if !inp.sun_disc || inp.sun_size <= 0.0 {
                 continue;
             }
             let g = sun_guide(inp);
-            let e = disc_radiance(sky, [g[0], g[1], g[2]], g[3]).map(|v| v * k * PI * g[3].sin().powi(2));
+            let e = disc_mean(g, |d| disc_radiance(sky, d)).map(|v| v * k * PI * g[3].sin().powi(2));
             if e.iter().all(|&v| v <= 0.0) {
                 continue;
+            }
+            if spectral && let Some(s) = sky.spectral() {
+                // RGB の和を 1 とした分光分布（シェーダーは、サンの光の RGB の和に掛ける）
+                let w = k * PI * g[3].sin().powi(2) / (e[0] + e[1] + e[2]);
+                suns[i] = disc_mean(g, |d| disc_spectrum(sky, &s.sun, d)).map(|v| v * w);
             }
             self.lights.push(Light {
                 name: format!("太陽 {}", clock(hours[i])),
@@ -153,6 +162,14 @@ impl Scene {
             table.extend(s.half_rgb().iter().flatten().map(|v| v * k));
         }
         debug_assert_eq!(table.len(), DAY_MAX + n * TAB * TAB * 3);
+        if spectral {
+            // 波長ごとの空（段階 35 と同じ表）と、太陽の分光分布
+            for s in &skies {
+                let Some(s) = s.spectral() else { bail!("波長ごとの空の表を作れません") };
+                table.extend(s.lut.iter().flatten().map(|v| v * k));
+            }
+            table.extend(suns.iter().flatten());
+        }
         self.world.sky_sun = [0.0; 4];
         // ワールドの空は、表のないときの見積もりにだけ使う（円盤は消しておく）
         self.world.sky = Some(Arc::new(Sky::new(&SkyInput { sun_disc: false, ..inputs[n / 2] })));
@@ -161,22 +178,42 @@ impl Scene {
     }
 }
 
-/// 太陽の円盤の平均の色（周辺減光と、地平線に隠れた分を含む）
-fn disc_radiance(sky: &Sky, m: [f32; 3], half: f32) -> [f32; 3] {
+/// 太陽の円盤（向きと角の半径が g）の中の平均
+fn disc_mean<const N: usize>(g: [f32; 4], f: impl Fn([f32; 3]) -> [f32; N]) -> [f32; N] {
+    let m = [g[0], g[1], g[2]];
     let t = if m[2].abs() < 0.9 { [-m[1], m[0], 0.0] } else { [0.0, -m[2], m[1]] };
     let l = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
     let t = t.map(|v| v / l);
     let b = [m[1] * t[2] - m[2] * t[1], m[2] * t[0] - m[0] * t[2], m[0] * t[1] - m[1] * t[0]];
     let (nr, na) = (32, 64);
-    let mut s = [0f64; 3];
+    let mut s = [0f64; N];
     for i in 0..nr * na {
-        let r = half * (((i / na) as f32 + 0.5) / nr as f32).sqrt();
+        let r = g[3] * (((i / na) as f32 + 0.5) / nr as f32).sqrt();
         let (sa, ca) = (2.0 * PI * ((i % na) as f32 + 0.5) / na as f32).sin_cos();
-        let d: [f32; 3] = std::array::from_fn(|k| m[k] * r.cos() + (t[k] * ca + b[k] * sa) * r.sin());
-        let (a, c) = (sky.eval_ex(d, true), sky.eval_ex(d, false));
-        (0..3).for_each(|k| s[k] += (a[k] - c[k]) as f64);
+        let v = f(std::array::from_fn(|k| m[k] * r.cos() + (t[k] * ca + b[k] * sa) * r.sin()));
+        (0..N).for_each(|k| s[k] += v[k] as f64);
     }
     s.map(|v| (v / (nr * na) as f64) as f32)
+}
+
+/// 太陽の円盤の色（周辺減光と、地平線に隠れた分を含む）
+fn disc_radiance(sky: &Sky, d: [f32; 3]) -> [f32; 3] {
+    let (a, c) = (sky.eval_ex(d, true), sky.eval_ex(d, false));
+    std::array::from_fn(|k| a[k] - c[k])
+}
+
+/// 太陽の円盤の、波長ごとの放射輝度（シェーダーの wl_sky の円盤と同じ式。sun は円盤の下端・上端）
+fn disc_spectrum(sky: &Sky, sun: &[[f32; SPEC_N]; 2], d: [f32; 3]) -> [f32; SPEC_N] {
+    let (elev, angular, earth) = (sky.p[6], sky.p[8], sky.p[10]);
+    let g = sun_guide(sky.input());
+    let dist = |s: f32| (0..3).map(|k| (d[k] + s * g[k]).powi(2)).sum::<f32>().sqrt();
+    let r = 2.0 * dist(-1.0).atan2(dist(1.0)) / (0.5 * angular);
+    let e = d[2].clamp(-1.0, 1.0).asin();
+    if r >= 1.0 || e <= earth {
+        return [0.0; SPEC_N];
+    }
+    let (y, k) = ((e - elev) / angular + 0.5, sky.p[9] * (1.0 - 0.6 * (1.0 - (1.0 - r * r).sqrt())));
+    std::array::from_fn(|i| k * (sun[0][i] + (sun[1][i] - sun[0][i]) * y))
 }
 
 #[cfg(test)]

@@ -670,7 +670,8 @@ inline float3 dusk_rgb(constant Scene& s, constant Uniforms& U, float3 d) {
     return mix(mix(float3(q[a.c.x]), float3(q[a.c.y]), a.f.x), mix(float3(q[a.c.z]), float3(q[a.c.w]), a.f.x), a.f.y);
 }
 
-// 一日を一度に描く（段階 92）: S.night に、時刻ごとの空の回転（DAY_MAX 個）と、時刻ごとの左半分の空の表（256 × 256 × RGB）を置く
+// 一日を一度に描く（段階 92）: S.night に、時刻ごとの空の回転（DAY_MAX 個）と、時刻ごとの左半分の空の表（256 × 256 × RGB）を置く。
+// スペクトルで描くとき（段階 94）は、その後ろに、時刻ごとの波長の表（256 × 256 × 18 波長）と、太陽の分光分布（18 波長）が続く
 #define DAY_MAX 16u
 inline bool day_on(constant Uniforms& U) { return FC_DAY && U.day.x != 0u; }
 // 光源を 1 つだけ選ばずに、全部を調べる数の上限
@@ -5738,6 +5739,52 @@ inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, flo
     if (on && FC_SKY && U.skyi.z != 0u) return wl_sky(s, U, w, d) * U.world.x;
     return wl_c(on, w, env_eval(s, U, d));
 }
+// 一日を一度に描くとき（段階 94）の、波長の表を引く所と、太陽の細かい形（吸収線）/ D65
+struct DayWl { uint3 k; float3 t, e; };
+inline DayWl day_wl(bool on, Wl w) {
+    DayWl r;
+    r.k = 0u;
+    r.t = 0.0f;
+    r.e = 0.0f;
+    if (!on) return r;
+    float3 l = clamp((w.lam - 380.0f) * 0.05f, 0.0f, 17.0f);
+    r.k = min(uint3(l), 16u);
+    r.t = l - float3(r.k);
+    for (uint i = 0; i < 3u; i++) r.e[i] = wl_tab10(WL_SUN, w.lam[i]) / wl_tab10(WL_D65, w.lam[i]);
+    return r;
+}
+// k 番目の時刻の空（太陽の円盤を除く。ワールドの強さを掛けてある）。スペクトルなら 3 つの波長の値
+inline float3 day_env(constant Scene& s, constant Uniforms& U, bool on, DayWl w, DayAt a, uint k) {
+    if (!on) return day_sky(s, a, k);
+    float x = (a.az + s.night[k]) * 0.1591549430918953f;
+    x = (x - floor(x)) * 512.0f - 0.5f;
+    float b = floor(x), fx = x - b;
+    int2 c = clamp(int2(int(b), int(b) + 1), 0, 511);
+    uint2 u = uint2(select(c, 511 - c, c >= 256));
+    device const float* q = s.night + DAY_MAX + (U.day.x * 3u + k * 18u) * 65536u;
+    device const float* c00 = q + (a.row.x + u.x) * 18u;
+    device const float* c10 = q + (a.row.x + u.y) * 18u;
+    device const float* c01 = q + (a.row.y + u.x) * 18u;
+    device const float* c11 = q + (a.row.y + u.y) * 18u;
+    float3 r;
+    for (uint i = 0; i < 3u; i++) {
+        uint j = w.k[i];
+        float4 v = mix(float4(c00[j], c10[j], c01[j], c11[j]), float4(c00[j + 1u], c10[j + 1u], c01[j + 1u], c11[j + 1u]), w.t[i]);
+        r[i] = mix(mix(v.x, v.y, fx), mix(v.z, v.w, fx), a.f);
+    }
+    return r * w.e;
+}
+// ライトの光（wl_light）。一日を一度に描くときの太陽は、RGB から作らずに、円盤の分光分布（RGB の和を 1 としたもの）を使う
+inline float3 wl_lamp(constant Scene& s, constant Uniforms& U, bool on, Wl w, uint group, uint2 bb, float3 c) {
+    if (FC_DAY && on && day_on(U) && group - 1u < U.day.x) {
+        DayWl d = day_wl(true, w);
+        device const float* q = s.night + DAY_MAX + U.day.x * 21u * 65536u + (group - 1u) * 18u;
+        float3 r;
+        for (uint i = 0; i < 3u; i++) r[i] = mix(q[d.k[i]], q[d.k[i] + 1u], d.t[i]);
+        return r * d.e * (c.x + c.y + c.z);
+    }
+    return wl_light(on, w, bb, c);
+}
 inline Wl wl_none() {
     Wl s;
     s.up = float3x3(1.0f);
@@ -7813,18 +7860,31 @@ struct LgOut {
         if (FC_LG && g != 0u && g <= n && all(isfinite(c))) buf[(g - 1u) * npx + pix] += float4(c, 0.0f);
     }
     // medium_inscatter の中: 倍率と上限を掛けて足す
-    void add_s(uint g, float3 c) const {
-        if (g != 0u && g <= n) add(g, clamp_contrib(scale * c, limit));
+    void add_s(uint g, float3 c, bool wl_on, Wl wl) const {
+        if (g != 0u && g <= n) add(g, wl_o(wl_on, wl, clamp_wl(scale * c, limit, wl_on, wl)));
     }
 };
 
 // すべての時刻の空の光を、時刻ごとの組に足す（段階 92）。c は空の色に掛ける値、返すのは全時刻の和
-inline float3 day_add(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, float limit) {
+inline float3 day_add(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, float limit, bool wl_on, Wl wl) {
     DayAt a = day_at(d);
+    DayWl w = day_wl(wl_on, wl);
     float3 sum = 0.0f;
     for (uint k = 0; k < U.day.x; k++) {
-        float3 v = clamp_contrib(c * day_sky(S, a, k), limit);
-        lg.add(k + 1u, v);
+        float3 v = clamp_wl(c * day_env(S, U, wl_on, w, a, k), limit, wl_on, wl);
+        lg.add(k + 1u, wl_o(wl_on, wl, v));
+        sum += v;
+    }
+    return sum;
+}
+// medium_inscatter の中: 倍率と上限は組に足すときに掛ける
+inline float3 day_add_s(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, bool wl_on, Wl wl) {
+    DayAt a = day_at(d);
+    DayWl w = day_wl(wl_on, wl);
+    float3 sum = 0.0f;
+    for (uint k = 0; k < U.day.x; k++) {
+        float3 v = c * day_env(S, U, wl_on, w, a, k);
+        lg.add_s(k + 1u, v, wl_on, wl);
         sum += v;
     }
     return sum;
@@ -8697,13 +8757,13 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         LightSample ls;
         float2 ulg = sp.next();
         if (!sample_light(S, Lt, p, float3(0.0f), ulg, ls)) continue;
-        ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
+        ls.Li = wl_lamp(S, U, wl_on, wl, Lt.ext.y, ls.bb, ls.Li);
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
         if (max3(vis) <= 0.0f) continue;
         float ph = phase_eval(g, dot(rd, ls.wi));
         float3 cl = ph * ls.Li * vis / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * n_light_inv);
         c += cl;
-        if (FC_LG && lg.n > 0u) lg.add_s(Lt.ext.y, cl);
+        if (FC_LG && lg.n > 0u) lg.add_s(Lt.ext.y, cl, wl_on, wl);
     }
     if (U.misc.y != 0u || max3(U.world.xyz) > 0.0f) {
         // 環境光: 環境の重点サンプリングと位相関数のサンプリングを MIS で合わせる
@@ -8719,12 +8779,10 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             if (max3(vis) > 0.0f) {
                 float3 ce;
                 if (day_on(U)) {
-                    float3 k = ph * vis * power_heuristic(pe, ph) / pe;
-                    ce = env_eval(S, U, wi) * k;
-                    day_add(S, U, lg, wi, lg.scale * k, lg.limit);
+                    ce = day_add_s(S, U, lg, wi, ph * vis * power_heuristic(pe, ph) / pe, wl_on, wl);
                 } else {
                     ce = ph * wl_env(S, U, wl_on, wl, wi) * vis * power_heuristic(pe, ph) / pe;
-                    if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
+                    if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce, wl_on, wl);
                 }
                 c += ce;
             }
@@ -8734,10 +8792,13 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float pp = phase_eval(g, dot(rd, wp));
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wp, INFINITY, vs);
         if (max3(vis) > 0.0f) {
-            float3 ce = wl_env(S, U, wl_on, wl, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
-            c += ce;
-            if (day_on(U)) day_add(S, U, lg, wp, lg.scale * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f), lg.limit);
-            else if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce);
+            if (day_on(U)) {
+                c += day_add_s(S, U, lg, wp, vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f), wl_on, wl);
+            } else {
+                float3 ce = wl_env(S, U, wl_on, wl, wp) * vis * (env_nee ? power_heuristic(pp, env_pdf(S, U, wp)) : 1.0f);
+                c += ce;
+                if (FC_LG && lg.n > 0u) lg.add_s(U.pass.w, ce, wl_on, wl);
+            }
         }
     }
     if (FC_LT && U.lt.x > 0u) {
@@ -8751,7 +8812,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
                 float3 ce = phase_eval(g, dot(rd, ep.wi)) * le * vis / ep.pdf;
                 c += ce;
-                if (FC_LG && lg.n > 0u) lg.add_s(ep.lg, ce);
+                if (FC_LG && lg.n > 0u) lg.add_s(ep.lg, ce, wl_on, wl);
             }
         }
     }
@@ -8768,7 +8829,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
                 if (max3(vis) > 0.0f) {
                     float3 ce = phase_eval(g, dot(rd, ts.wi)) * emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl) * vis / pl;
                     c += ce;
-                    if (FC_LG && lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce);
+                    if (FC_LG && lg.n > 0u) lg.add_s(S.objects[eo].link.z, ce, wl_on, wl);
                 }
             }
         }
@@ -9652,7 +9713,8 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
             if (day_on(U)) {
                 float3 c = sy.bsdf_w * fy * vis2 * (power_heuristic(pe2, pb2) / pe2);
                 DayAt a = day_at(wi2);
-                for (uint k = 0; k < U.day.x; k++) dl[k] += c * day_sky(S, a, k);
+                DayWl w = day_wl(wl_on, wl);
+                for (uint k = 0; k < U.day.x; k++) dl[k] += c * day_env(S, U, wl_on, w, a, k);
             } else {
                 ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
             }
@@ -9670,7 +9732,7 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
         LightSample ls;
         float2 ul = float2(fract(ue2.x + 0.6180340f * float(k + 1u)), fract(ue2.y + 0.7548777f * float(k + 1u)));
         if (!sample_light(S, Lt, hy.p, float3(0.0f), ul, ls)) continue;
-        ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
+        ls.Li = wl_lamp(S, U, wl_on, wl, Lt.ext.y, ls.bb, ls.Li);
         float pb;
         float3 f = bsdf_eval(by, sy, -yw, ls.wi, pb);
         pb = gd_mix(gd_cdf, gsl, ggy, ls.wi, pb);
@@ -10128,7 +10190,10 @@ inline void render_impl(
                 uint nb = emis ? n : (scat ? min(n, VOL_NEE_PTS) : 0u);
                 uint seed = hash_u(as_type<uint>(sp.next().x) ^ hash_u(as_type<uint>(ro.x + rd.y)));
                 VolTrack vt = vol_track(S, U, vk, vsg, ro, rd, t0, t0 + len, nb, uj.x, vpi, max(thr, 0.0f), scat, emis, analog, seed);
-                if (any(vt.E != 0.0f)) L += clamp_wl(thr * vt.E, limit_hit, wl_on, wl);
+                if (any(vt.E != 0.0f)) {
+                    L += clamp_wl(thr * vt.E, limit_hit, wl_on, wl);
+                    if (day_on(U)) lgo.add(U.day.x + 1u, wl_o(wl_on, wl, clamp_wl(thr * vt.E, limit_hit, wl_on, wl)));
+                }
                 if (vt.f_ok && max3(vt.f_c.s) > 0.0f) {
                     PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
                     LgOut lgm = lgo;
@@ -10144,7 +10209,10 @@ inline void render_impl(
                 VolMarch vm = vol_march(S, U, vsg, ro, rd, t0, dt, n, uj.x, vpi, scat ? max(thr, 0.0f) : float3(0.0f),
                                         uj.y, a_ch, a_target);
                 float3 T_end = exp(-vm.tau);
-                if (any(vm.E != 0.0f)) L += clamp_wl(thr * vm.E, limit_hit, wl_on, wl);
+                if (any(vm.E != 0.0f)) {
+                    L += clamp_wl(thr * vm.E, limit_hit, wl_on, wl);
+                    if (day_on(U)) lgo.add(U.day.x + 1u, wl_o(wl_on, wl, clamp_wl(thr * vm.E, limit_hit, wl_on, wl)));
+                }
                 // (2) 区間の中の 1 点で散乱して届く直接光（点は thr·透過率の減り に比例して選んである）
                 if (vm.f_ok && max3(vm.f.c.s) > 0.0f) {
                     PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
@@ -10410,7 +10478,7 @@ inline void render_impl(
             }
             // スペクトルでは、デノイズ用のアルベドにだけ RGB の色を使う
             float3 le = !wl_on || !aov_done ? env_eval(S, U, rd) : float3(0.0f);
-            float3 lew = wl_on ? wl_env(S, U, true, wl, rd) : le;
+            float3 lew = day_on(U) ? float3(0.0f) : wl_on ? wl_env(S, U, true, wl, rd) : le;
             if (FC_SKY && night_on(U) && (prev_pdf == 0.0f || (pflags & 16u) != 0u)) {
                 lew += wl_c(wl_on, wl, night_stars(S, U, rd) * U.world.xyz);
                 if (length(rd - U.night[5].xyz) < U.night[0].w) {
@@ -10422,7 +10490,7 @@ inline void render_impl(
             float w = ph_drop ? 0.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * lew * w;
-            if (day_on(U)) day_add(S, U, lgo, rd, thr * w, limit_hit);
+            if (day_on(U)) c = day_add(S, U, lgo, rd, thr * w, limit_hit, wl_on, wl);
             else if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
@@ -10432,7 +10500,7 @@ inline void render_impl(
                 float3 ls; float pl;
                 if (hit_sun(Lt, rd, ls, pl) && !ph_drop) {
                     float ws = (prev_pdf > 0.0f ? power_heuristic(prev_pdf, pl * n_light_inv) : 1.0f) * direct_w;
-                    ls = wl_light(wl_on, wl, Lt.ext.zw, ls);
+                    ls = wl_lamp(S, U, wl_on, wl, Lt.ext.y, Lt.ext.zw, ls);
                     c += thr * ls * ws;
                     if (lg_on) lgo.add(Lt.ext.y, wl_o(wl_on, wl, clamp_wl(thr * ls * ws, limit_hit, wl_on, wl)));
                 }
@@ -10732,7 +10800,7 @@ inline void render_impl(
                     float gq = gl_on ? gd_nee(U, gd_cdf, gslot, gs, thr, gd_I) : 1.0f;
                     if (gq < 1.0f && fract(ugl + 0.6180340f * float(gs)) >= gq) continue;
                     if (!sample_light(S, Lt, h.p, two_sided ? float3(0.0f) : bc.n, ulg, ls)) continue;
-                    ls.Li = wl_light(wl_on, wl, ls.bb, ls.Li);
+                    ls.Li = wl_lamp(S, U, wl_on, wl, Lt.ext.y, ls.bb, ls.Li);
                     float pb;
                     float3 f = bsdf_eval(bc, sf, wo, ls.wi, pb);
                     float fg = 0.0f;
@@ -10783,7 +10851,7 @@ inline void render_impl(
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 ce;
-                                if (day_on(U)) ce = day_add(S, U, lgo, wi, thr * f * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / (pe * gq), limit);
+                                if (day_on(U)) ce = day_add(S, U, lgo, wi, thr * f * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / (pe * gq), limit, wl_on, wl);
                                 else {
                                     float3 le = wl_env(S, U, wl_on, wl, wi);
                                     ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
@@ -10893,8 +10961,8 @@ inline void render_impl(
                                 float3 c = thr * fx * vis * (power_heuristic(pB, pa) / pB);
                                 float3 sum = 0.0f;
                                 for (uint k = 0; k <= U.day.x; k++) {
-                                    float3 v = clamp_contrib(c * dl[k], U.clampv.y) / gq;
-                                    lgo.add(k + 1u, v);
+                                    float3 v = clamp_wl(c * dl[k], U.clampv.y, wl_on, wl) / gq;
+                                    lgo.add(k + 1u, wl_o(wl_on, wl, v));
                                     sum += v;
                                 }
                                 L += sum;
