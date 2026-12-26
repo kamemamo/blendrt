@@ -9349,6 +9349,19 @@ inline uint ph_hash(constant Uniforms& U, int3 c) {
     return hash_u(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u) & U.ph_i.y;
 }
 
+// 水たまり（段階 42）の点は、鏡のような水面と、下の濡れた地面の 2 つの面の重なり（段階 91）。どちらか 1 つを確率で選んで、
+// 選んだ方だけの面として扱う。水面なら鏡・ガラス、地面なら拡散面とみなせるので、光子とカメラのパスで数え方がそろう。
+// 水面とみなすのは、光源を選んでもほとんど当たらないほどなめらかな膜だけ（smooth_only と同じ境目。粗い膜はパスで描ける）
+inline bool ph_is_film(Surf sf) { return FC_NURE && (sf.flags & SF_NURE) != 0u && sf.film_t > 0.0f && sf.coat_alpha < 0.002f; }
+// 水面すれすれに来た光が、波紋で高く返るとき、光子の重み（下の余弦の比）は大きくなり、1 個の光子が丸い点になって残る。
+// 比が 10 を超える反射は光子では数えず、カメラのパスで数える。ng: 幾何法線, wl: 光の来る向き, wc: カメラの側の向き
+inline bool ph_film_ok(float3 ng, float3 wl, float3 wc) { return abs(dot(wl, ng)) >= 0.1f * abs(dot(wc, ng)); }
+// 選ばなかった方のローブを消す（選ぶ確率の逆数は、呼ぶ側で重みに掛ける）
+inline void ph_pick(thread BsdfCtx& bc, bool film) {
+    float k = film ? bc.p[L_COAT] : 1.0f - bc.p[L_COAT];
+    for (int i = 0; i < 7; i++) bc.p[i] = (i == L_COAT) == film ? bc.p[i] / k : 0.0f;
+}
+
 // 最初の拡散面で光子を集める: Σ f(wo, wi_p)·Φ_p / (πr²)。bsdf_eval は f·cos（シェーディング法線）を返すので、
 // 光束を測った面（幾何法線）の cos で割る
 inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device const uint* heads, float3 p,
@@ -10553,6 +10566,7 @@ inline void render_impl(
         }
 
         apply_normal_map(S, h);
+        bool ph_wet = ph_on && ph_is_film(sf);   // Filter Glossy でぼかす前の粗さで決める（光子の側と同じにする）
         // Filter Glossy: 粗い反射の後の光沢・ガラスをぼかしてコースティクスを収束させる（Cycles と同じ式）
         if (U.clampv.w > 0.0f) {
             float blur_pdf = U.clampv.w * min_pdf;
@@ -10579,8 +10593,17 @@ inline void render_impl(
         bool smooth_only = (bc.p[L_DIFFUSE] == 0.0f) && (bc.p[L_SSS] == 0.0f) && (bc.p[L_SHEEN] == 0.0f) && bc.ax * bc.ay < 0.002f * 0.002f && (bc.p[L_COAT] == 0.0f || sf.coat_alpha < 0.002f) && !is_uru_g(sf.flags);
 
         // コースティクスの光子: 最初の拡散面で集める。その後の鏡・ガラスでは、光源・環境の光を足さない
+        bool ph_film = false;
         if (ph_on) {
-            if (lm.reg1.w == 1u) {
+            // 水たまり（段階 91）: 水面の反射か、下の地面かを先に選ぶ
+            if (ph_wet && bc.p[L_COAT] > 0.0f) {
+                float q = bc.p[L_COAT];
+                ph_film = sp.next().x < q;
+                ph_pick(bc, ph_film);
+                thr /= ph_film ? q : 1.0f - q;
+                if (ph_film) smooth_only = true;
+            }
+            if (lm.reg1.w == 1u || ph_film) {
                 ph_drop = ph_cs == 1u && (U.ph_n.z & 2u) == 0u;
             } else {
                 if (ph_cs == 0u && (U.ph_n.z & 1u) == 0u) L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
@@ -10589,7 +10612,7 @@ inline void render_impl(
             }
         }
 
-        if (!aov_done && (!smooth_only || bounce >= 4u)) {
+        if (!aov_done && (!smooth_only || ph_film || bounce >= 4u)) {
             float3 alb = wl_on ? alb_rgb : surf_albedo(sf);
             aov_albedo = clamp(aov_thr * sf.bsdf_w * alb, 0.0f, 1.0f);
             aov_normal = bc.n;
@@ -10886,6 +10909,8 @@ inline void render_impl(
             vs_in = vs;
         }
         if (dead) { term = 1; PATH_END; }
+        // 光子では数えなかった水面の反射（段階 91）: この先の光は、ふつうに足す
+        if (ph_film && ph_cs == 1u && !ph_film_ok(h.ng, wi, wo)) { ph_cs = 2u; ph_drop = false; }
         bool transmit = dot(wi, bc.ng) < 0.0f;
         {
             bool diffuse_lobe = lobe == L_DIFFUSE || lobe == L_SHEEN;   // シーンは Cycles でも拡散のラベル
@@ -11099,7 +11124,18 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         float3 ws;
         float pe;
         if (env_light_on(U)) {
-            ws = env_sample(S, U, u1, pe);
+            // 沈んだ太陽の空（段階 39）は重点マップに入っていない。カメラのパスは BSDF で選んだ向きと MIS で補えるが、光子には
+            // 補うものがなく、薄明の明るい向きがまれに大きな重みで選ばれてしまうので、半分は球の上で一様に選ぶ（段階 91）
+            float un = dusk_on(U) ? 0.5f : 0.0f;
+            if (u1.x < un) {
+                float z = 1.0f - 4.0f * u1.x, rr = sqrt(max(0.0f, 1.0f - z * z)), ph = 2.0f * PI * u1.y;
+                ws = float3(rr * cos(ph), rr * sin(ph), z);
+                pe = env_pdf(S, U, ws);
+            } else {
+                if (un > 0.0f) u1.x = min((u1.x - un) / (1.0f - un), 0.99999994f);
+                ws = env_sample(S, U, u1, pe);
+            }
+            if (un > 0.0f) pe = (1.0f - un) * pe + un / (4.0f * PI);
         } else {
             float z = 1.0f - 2.0f * u1.x, rr = sqrt(max(0.0f, 1.0f - z * z)), ph = 2.0f * PI * u1.y;
             ws = float3(rr * cos(ph), rr * sin(ph), z);
@@ -11212,7 +11248,22 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             continue;
         }
         device const GMaterial& lm = S.mats[h.leaf];
-        if (lm.reg1.w != 1u) {
+        // 水たまり（段階 91）: 水面で反射するか、下の地面に着くかを選ぶ。まだ鏡・ガラスを通っていない光子は、地面に着いても
+        // 置かないので、いつも水面で反射させる
+        BsdfCtx bc;
+        bool film = ph_is_film(sf);
+        if (film) {
+            apply_normal_map(S, h);
+            bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, -d, S.bsdf_tab);
+            float q = bc.p[L_COAT];
+            film = q > 0.0f;
+            if (film && spec) {
+                film = sp.next().x < q;
+                beta /= film ? q : 1.0f - q;
+            }
+            if (film) ph_pick(bc, true);
+        }
+        if (lm.reg1.w != 1u && !film) {
             // 拡散面: 鏡・ガラスを通ってきた光子だけ置く
             if (!spec) return;
             uint idx = atomic_fetch_add_explicit(&heads[0], 1u, memory_order_relaxed);
@@ -11244,15 +11295,23 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             }
             sf.ior = dispersive_ior(sf.ior, disp, lambda);
         }
-        apply_normal_map(S, h);
         float3 wo = -d;
-        BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
+        if (!film) {
+            apply_normal_map(S, h);
+            bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab);
+        }
         float2 ub = sp.next(), ulb = sp.next();
         float3 wi, f;
         float pdf;
         int lobe;
         if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) return;
         beta *= f / pdf;
+        // 波紋で水面の法線が地面の形とちがうとき、光の側からたどると向きの入れ替えで値が変わる（Veach 1997 の 5.3 節）。
+        // 鏡の反射では、法線との余弦は行きと帰りで同じなので、幾何法線との余弦の比だけが残る
+        if (film) {
+            if (!ph_film_ok(h.ng, wo, wi)) return;
+            beta *= abs(dot(wi, h.ng)) / max(abs(dot(wo, h.ng)), 1e-6f);
+        }
         if (!all(isfinite(beta)) || max3(beta) <= 0.0f) return;
         if (nb > 3u) {
             float q = min(max3(beta), 1.0f);

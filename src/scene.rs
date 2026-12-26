@@ -770,6 +770,13 @@ impl Material {
     }
 }
 
+impl Material {
+    /// 濡れ（段階 42）の水面で光子が反射するか（段階 91）: 水たまりがあるか、膜がほぼ鏡のようになめらか（GGX の α < 0.002）
+    pub fn caustic_film(&self) -> bool {
+        nure_ok(self) && self.nure.is_some_and(|g| g.puddle > 0.0 || (g.amount > 0.0 && g.rough * g.rough < 0.002))
+    }
+}
+
 /// 1 つのマテリアルで足し合わせる BSDF の数の上限（シェーダーの選び方の都合）
 pub const MAX_LEAVES: usize = 8;
 
@@ -1900,13 +1907,16 @@ impl Scene {
             });
         let volumes = self.world.volume.is_some() || self.materials.iter().any(|m| m.volume.is_some()) || (fx.fog_density > 0.0 && fx.fog_radius > 0.0);
         let tau = fx.caustic_roughness;
-        let any_spec = self.materials.iter().any(|m| m.caustic_specular(tau) || m.leaves.iter().any(|l| l.m.caustic_specular(tau)));
+        let any_spec = self.materials.iter().any(|m| {
+            let ok = |m: &Material| m.caustic_specular(tau) || m.caustic_film();
+            ok(m) || m.leaves.iter().any(|l| ok(&l.m))
+        });
         let msg = if volumes {
             "ボリューム・霧のあるシーンではコースティクスの光子を使えないので、使わずに描きます"
         } else if links {
             "ライトリンク・シャドウリンクのあるシーンではコースティクスの光子を使えないので、使わずに描きます"
         } else if !any_spec {
-            "鏡・ガラス（粗さが小さく拡散のないマテリアル）がないので、コースティクスの光子は使いません"
+            "鏡・ガラス（粗さが小さく拡散のないマテリアル）も水たまりもないので、コースティクスの光子は使いません"
         } else {
             return;
         };

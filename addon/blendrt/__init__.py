@@ -193,7 +193,7 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
 
     # ---- コースティクスの光子（段階 22） ----
     use_caustics: BoolProperty(
-        name="コースティクス", description="ガラスや鏡で集まった光（コースティクス）を光子で描く。"
+        name="コースティクス", description="ガラスや鏡で集まった光（コースティクス）と、「濡れ」の水たまりの照り返しを光子で描く。"
         "パストレーシングではノイズのまま残る小さな光源のコースティクスも収束する",
         default=False)
     caustic_photons: IntProperty(

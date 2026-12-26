@@ -1962,7 +1962,7 @@ impl Renderer {
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
-        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex) } else { None };
+        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex, self.night.as_ref().map(|n| &*n.0)) } else { None };
         u.ph = [0.0, 0.0, 0.0, if fx.caustic_radius > 0.0 { fx.caustic_radius } else { 1.0 }];
         u.ph_i = [0; 4];
         u.ph_n = [0; 4];
@@ -5063,12 +5063,24 @@ fn photon_setup(
     glights: &[GLight],
     sc: &Scene,
     tex: &TexState,
+    night: Option<&crate::night::Night>,
 ) -> Option<PhotonSetup> {
     use std::f32::consts::PI;
     // 鏡・ガラスのマテリアル（足し合わせる BSDF は葉のどれかが鏡・ガラスなら的に入れる）
     let is_spec: Vec<bool> = gmats
         .iter()
         .map(|g| g.reg1[3] == 1 || (g.mix[1] > 0 && (g.mix[0]..g.mix[0] + g.mix[1]).any(|l| gmats.get(l as usize).is_some_and(|m| m.reg1[3] == 1))))
+        .collect();
+    // 濡れ（段階 91）: 2 = 膜の全体が水面のようになめらか, 1 = 水たまりだけ（上を向いた面にだけできる）
+    let film_of = |g: &GMaterial| match () {
+        _ if g.aniso[2] as u32 & BSDF_NURE == 0 => 0,
+        _ if g.ita[0][0] > -1e8 && g.ita[1][0] < 0.002 => 2,
+        _ if g.ita[1][1] > -1e8 => 1,
+        _ => 0,
+    };
+    let film: Vec<u8> = gmats
+        .iter()
+        .map(|g| (g.mix[0]..g.mix[0] + g.mix[1]).filter_map(|l| gmats.get(l as usize)).map(film_of).fold(film_of(g), u8::max))
         .collect();
     let xf = |m: &[[f32; 4]; 3], p: [f32; 3]| -> V3 {
         let r = |k: usize| m[k][0] * p[0] + m[k][1] * p[1] + m[k][2] * p[2] + m[k][3];
@@ -5106,7 +5118,7 @@ fn photon_setup(
         }
         // 的: このインスタンスの鏡・ガラスの三角形を囲む箱
         let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
-        if !ms.iter().any(|&k| is_spec[k as usize]) {
+        if !ms.iter().any(|&k| is_spec[k as usize] || film[k as usize] > 0) {
             continue;
         }
         let tsl = g.slots();
@@ -5114,8 +5126,17 @@ fn photon_setup(
         let mut hi = [f32::NEG_INFINITY; 3];
         for t in 0..g.ntri {
             let sl = (tsl[t] as usize).min(ms.len() - 1);
-            if !is_spec[ms[sl] as usize] {
+            let k = ms[sl] as usize;
+            if !is_spec[k] && film[k] == 0 {
                 continue;
+            }
+            if !is_spec[k] && film[k] == 1 {
+                // 水たまりは、なめらかな法線がほぼ真上（z > 0.94）の所にだけできる。形の法線では少し広めに取る
+                let [a, b, c] = [0, 1, 2].map(|j| xf(&gi.m, pos[3 * t + j]));
+                let n = cross(sub(b, a), sub(c, a));
+                if n[2].abs() < 0.85 * length(n) {
+                    continue;
+                }
             }
             for p in &pos[3 * t..3 * t + 3] {
                 let w = xf(&gi.m, *p);
@@ -5191,7 +5212,7 @@ fn photon_setup(
         }
     }
     // 環境: 平均の放射輝度 × 4π × Σ πR²
-    let env_l = env_average(sc, tex);
+    let env_l = sky_average(sc, night).unwrap_or_else(|| env_average(sc, tex));
     if env_l > 0.0 {
         srcs.push((1.0, 0.0, env_l * 4.0 * PI * PI * sum_r2));
     }
@@ -5222,6 +5243,39 @@ fn kz_extend(t: &mut Vec<f32>, n: usize) {
         let v = if i == 0 { 1.0 } else { t[i - 1] as f64 * (i as f64 + ALPHA) / (i as f64 + 1.0) };
         t.push(v as f32);
     }
+}
+
+/// 空（Sky Texture・月夜・薄明）の平均の放射輝度（RGB の平均。太陽・月の円盤を含む）。env_average は空の明るさを見ないので、
+/// 夜空を 10 万倍ほど明るく見積もってしまい、灯の光子がほとんど飛ばなくなる（段階 91）
+fn sky_average(sc: &Scene, night: Option<&crate::night::Night>) -> Option<f32> {
+    use std::f32::consts::PI;
+    let w = &sc.world;
+    let sky = w.sky.as_ref()?;
+    let mean = |c: V3| (c[0].max(0.0) + c[1].max(0.0) + c[2].max(0.0)) / 3.0;
+    let scale = night.map_or([1.0; 3], |n| n.scale());
+    let (nw, nh) = (128, 128);
+    let mut sum = 0.0f32;
+    for i in 0..nw * nh {
+        // 球の上で一様な升目
+        let z: f32 = 1.0 - 2.0 * ((i / nw) as f32 + 0.5) / nh as f32;
+        let (r, ph) = ((1.0 - z * z).sqrt(), 2.0 * PI * ((i % nw) as f32 + 0.5) / nw as f32);
+        let d = [r * ph.cos(), r * ph.sin(), z];
+        let c = sky.eval_ex(d, false);
+        let mut c: V3 = std::array::from_fn(|k| c[k] * scale[k]);
+        if let Some(n) = night {
+            c = add(c, add(n.glow(d), n.dusk(d)));
+        }
+        sum += mean(c);
+    }
+    let mut avg = sum / (nw * nh) as f32;
+    // 円盤（周辺減光・欠け方は見ない）
+    let sun = w.sky_sun;
+    if sun[3] > 0.0 {
+        let d = [sun[0], sun[1], sun[2]];
+        let (a, b) = (sky.eval_ex(d, true), sky.eval_ex(d, false));
+        avg += mean(std::array::from_fn(|k| (a[k] - b[k]) * scale[k])) * 0.5 * (1.0 - sun[3].cos());
+    }
+    Some(avg * (w.color[0] + w.color[1] + w.color[2]) / 3.0 * w.strength)
 }
 
 /// ワールドの平均の放射輝度（RGB の平均）
