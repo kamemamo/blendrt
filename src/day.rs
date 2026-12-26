@@ -95,12 +95,9 @@ impl Scene {
         if self.world.volume.as_ref().is_some_and(|v| glow(&v.emission)) {
             bail!("ワールドのボリュームが光る場面は、まだ一日を一度に描けません");
         }
-        let fx = &mut self.settings.light_fx;
-        if fx.caustic_photons > 0 {
-            fx.caustic_photons = 0;
-            self.warnings.push("一日を一度に描くときは、コースティクスの光子を使いません".into());
-        }
-        fx.night_eye = 0.0;
+        self.settings.light_fx.night_eye = 0.0;
+        // 光子を使えない場面なら、ここで切っておく（光子があると RGB で描くので、波長の表を作るかを決める前に）
+        self.prepare_caustics();
         // ボリュームや霧があって RGB で描くなら、波長の表は作らない
         self.check_spectral();
         let spectral = self.settings.light_fx.spectral;

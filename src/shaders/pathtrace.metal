@@ -9509,6 +9509,59 @@ inline float3 ph_gather(constant Uniforms& U, device const Photon* map, device c
     return sum * U.ph.z;
 }
 
+// 一日を一度に描くとき（段階 95）の光子の印: ハッシュの表の後ろ（U.day.y 番から）に、光子ごとに 2 つ並べる。
+// [光の組（1〜K 時刻ごとの太陽, K + 1 時刻によらない光, 0 空）][空のとき、光の来た元の向き（八面体）]。
+// 空の光子は、空の色を掛けずに置き、集めるときに時刻ごとの空を引いて掛けるので、1 個の光子がすべての時刻で使える。
+// 印の後ろ（U.day.z 番から）には、時刻ごとの半径の 2 乗（一番大きい時刻に対する比）を置く。半径は 1 枚ずつ描くときと同じになる
+inline float3 ph_gather_day(constant Scene& S, constant Uniforms& U, device const Photon* map, device const uint* heads, thread const LgOut& lg,
+                            float3 p, thread const BsdfCtx& bc, Surf sf, float3 wo, float3 thr) {
+    float r2 = U.ph.x * U.ph.x;
+    int3 c0 = int3(floor(p * U.ph.y - 0.5f));
+    float3 dl[DAY_MAX + 1u];
+    for (uint k = 0; k <= DAY_MAX; k++) dl[k] = 0.0f;
+    device const float* rk = (device const float*)(heads + U.day.z);
+    uint budget = 1u << 16;
+    for (int k = 0; k < 8; k++) {
+        int3 c = c0 + int3(k & 1, (k >> 1) & 1, k >> 2);
+        uint i = heads[1u + ph_hash(U, c)];
+        while (i != 0xffffffffu && budget > 0u) {
+            budget--;
+            Photon P = map[i];
+            device const uint* tag = heads + U.day.y + 2u * i;
+            i = P.next;
+            float3 q = float3(P.p);
+            if (any(ph_cell(U, q) != c)) continue;
+            float3 dv = q - p;
+            float d2 = dot(dv, dv);
+            uint g = tag[0];
+            bool one = g - 1u < U.day.x;
+            if (d2 > (one ? r2 * rk[g - 1u] : r2)) continue;
+            if (abs(dot(oct_decode(P.n), bc.ng)) < 0.7f) continue;
+            float3 wi = oct_decode(P.wi);
+            float pb;
+            float3 v = bsdf_eval(bc, sf, wo, wi, pb) * float3(P.flux) / max(abs(dot(wi, bc.ng)), 1e-2f);
+            if (one) {
+                dl[g - 1u] += v;
+            } else if (g != 0u) {
+                // 時刻によらない光は、一番大きい半径で 1 度だけ数える
+                dl[U.day.x] += v;
+            } else {
+                DayAt a = day_at(oct_decode(tag[1]));
+                for (uint j = 0; j < U.day.x; j++) {
+                    if (d2 <= r2 * rk[j]) dl[j] += v * day_sky(S, a, j);
+                }
+            }
+        }
+    }
+    float3 sum = 0.0f;
+    for (uint k = 0; k <= U.day.x; k++) {
+        float3 v = thr * dl[k] * (U.ph.z / (k < U.day.x ? rk[k] : 1.0f));
+        lg.add(k + 1u, v);
+        sum += v;
+    }
+    return sum;
+}
+
 // ---------------------------------------------------------------------------
 // 光の来る向きの学習（段階 43）
 // ---------------------------------------------------------------------------
@@ -10742,7 +10795,10 @@ inline void render_impl(
             if (lm.reg1.w == 1u || ph_film) {
                 ph_drop = ph_cs == 1u && (U.ph_n.z & 2u) == 0u;
             } else {
-                if (ph_cs == 0u && (U.ph_n.z & 1u) == 0u) L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
+                if (ph_cs == 0u && (U.ph_n.z & 1u) == 0u) {
+                    if (day_on(U)) L += ph_gather_day(S, U, ph_map, ph_heads, lgo, h.p, bc, sf, wo, thr);
+                    else L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
+                }
                 ph_cs = ph_cs == 0u ? 1u : 2u;
                 ph_drop = false;
             }
@@ -11271,6 +11327,7 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
     float4 sk = src[lo];
     float2 u1 = sp.next(), u2 = sp.next();
     float3 o, d, flux;
+    uint2 tag = 0u;   // 一日を一度に描くとき（段階 95）の光子の印
     if (sk.x == 1.0f) {
         // 環境
         float3 ws;
@@ -11297,9 +11354,15 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         d = -ws;
         float pa;
         if (!ph_sample_disk(U, tg, d, u2, us.y, o, pa)) return;
-        flux = env_eval(S, U, ws) / (pe * pa);
+        if (day_on(U)) {
+            flux = 1.0f / (pe * pa);
+            tag.y = oct_encode(ws);
+        } else {
+            flux = env_eval(S, U, ws) / (pe * pa);
+        }
     } else {
         GLight L = S.lights[uint(sk.y)];
+        tag.x = L.ext.y;
         int type = int(L.pos.w);
         if (type == 1) {
             // サン: 放射照度 E（円盤なら放射輝度 × 立体角）
@@ -11428,6 +11491,10 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             P.next = 0xffffffffu;
             if (U.ph_i.z != 0u) P.next = atomic_exchange_explicit(&heads[1u + ph_hash(U, ph_cell(U, h.p))], idx, memory_order_relaxed);
             map[idx] = P;
+            if (day_on(U)) {
+                atomic_store_explicit(&heads[U.day.y + 2u * idx], tag.x, memory_order_relaxed);
+                atomic_store_explicit(&heads[U.day.y + 2u * idx + 1u], tag.y, memory_order_relaxed);
+            }
             return;
         }
         // 鏡・ガラス: BSDF で次の向きを選ぶ（光の進む向きを wo の逆にして選ぶ。鏡・ガラスは向きを入れ替えても同じ）

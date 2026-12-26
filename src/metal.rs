@@ -1990,7 +1990,7 @@ impl Renderer {
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
-        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex, self.night.as_ref().map(|n| &*n.0)) } else { None };
+        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex, self.night.as_ref().map(|n| &*n.0), fx.caustic_photons) } else { None };
         u.ph = [0.0, 0.0, 0.0, if fx.caustic_radius > 0.0 { fx.caustic_radius } else { 1.0 }];
         u.ph_i = [0; 4];
         u.ph_n = [0; 4];
@@ -2005,7 +2005,12 @@ impl Renderer {
             .and_then(|v| v.split_once(',').and_then(|(a, b)| Some(a.trim().parse::<u32>().ok()? * 64 + b.trim().parse::<u32>().ok()? + 1)))
             .unwrap_or(0);
         if let Some(p) = &ph_setup {
-            u.ph_i[0] = fx.caustic_photons;
+            u.ph_i[0] = p.n;
+            if u.day[0] > 0 {
+                // 光子の印（段階 95）を置く所: ハッシュの表の後ろ
+                u.day[1] = photon_cells(p.n) as u32 + 1;
+                u.day[2] = u.day[1] + 2 * p.n;
+            }
             // BLENDRT_PH_DEBUG: bit0 集めない, bit1 光源の光を落とさない（確かめる用）
             let dbg = std::env::var("BLENDRT_PH_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, 0];
@@ -2762,10 +2767,11 @@ impl Renderer {
         let Some(ph) = self.photon.as_mut() else { return Ok(()) };
         if ph.map.is_none() {
             let cap = ph.n as usize;
-            let h = (2 * cap).next_power_of_two().clamp(1 << 16, 1 << 24);
+            let h = photon_cells(ph.n);
+            let tags = if self.uniforms.day[0] > 0 { 2 * cap + crate::day::DAY_MAX } else { 0 };
             let opts = MTLResourceOptions::StorageModeShared;
             let map = self.device.newBufferWithLength_options(cap.max(1) * PHOTON_BYTES, opts).context("光子の表を作れません")?;
-            let heads = self.device.newBufferWithLength_options((h + 1) * 4, opts).context("光子のハッシュの表を作れません")?;
+            let heads = self.device.newBufferWithLength_options((h + 1 + tags) * 4, opts).context("光子のハッシュの表を作れません")?;
             ph.map = Some((map, heads, h as u32 - 1));
         }
         if ph.r0_2 > 0.0 {
@@ -2792,7 +2798,28 @@ impl Renderer {
             .map(|i| unsafe { *((map.contents().as_ptr() as *const u8).add(i * PHOTON_BYTES) as *const [f32; 3]) })
             .collect();
         let ph = self.photon.as_mut().unwrap();
-        ph.r0_2 = photon_r0_2(&pos, ph.bound, ph.radius_scale);
+        ph.r0_2 = match u.day[0] {
+            0 => photon_r0_2(&pos, ph.bound, ph.radius_scale),
+            // 一日を一度に描くとき（段階 95）: 時刻ごとに、その時刻に使う光子だけで半径を決める。
+            // 表の升は一番大きい半径に合わせる（桁ちがいに大きい時刻があると遅くなるので、相乗平均の 3 倍まで）
+            k => {
+                let tag = |i: usize| unsafe { *(heads.contents().as_ptr() as *const u32).add(u.day[1] as usize + 2 * i) };
+                let tags: Vec<u32> = (0..count).map(tag).collect();
+                let r2: Vec<f32> = (1..=k)
+                    .into_par_iter()
+                    .map(|g| {
+                        let p: Vec<[f32; 3]> = pos.iter().zip(&tags).filter(|(_, t)| **t == g || **t == 0 || **t > k).map(|(p, _)| *p).collect();
+                        photon_r0_2(&p, ph.bound, ph.radius_scale)
+                    })
+                    .collect();
+                let mean = (r2.iter().map(|v| v.ln()).sum::<f32>() / k as f32).exp();
+                let max = r2.iter().fold(0.0f32, |a, &b| a.max(b)).min(9.0 * mean);
+                for (j, v) in r2.iter().enumerate() {
+                    unsafe { *(heads.contents().as_ptr() as *mut f32).add(u.day[2] as usize + j) = v.min(max) / max };
+                }
+                max
+            }
+        };
         if std::env::var_os("BLENDRT_VERBOSE").is_some() {
             eprintln!(
                 "光子: 1 パス {} 個のうち {} 個が拡散面に届いた・的 {} 個・光源 {} 個・最初の半径 {:.4} m",
@@ -5038,6 +5065,13 @@ struct PhotonSetup {
     targets: Vec<[f32; 4]>,
     sources: Vec<[f32; 4]>,
     bound: [f32; 4],
+    /// 1 サンプルごとに飛ばす数
+    n: u32,
+}
+
+/// 光子のハッシュの表の升の数
+fn photon_cells(n: u32) -> usize {
+    (2 * n as usize).next_power_of_two().clamp(1 << 16, 1 << 24)
 }
 
 /// 点 x から中心 c・半径 r の球が占める立体角
@@ -5114,6 +5148,7 @@ fn photon_setup(
     sc: &Scene,
     tex: &TexState,
     night: Option<&crate::night::Night>,
+    n_photons: u32,
 ) -> Option<PhotonSetup> {
     use std::f32::consts::PI;
     // 鏡・ガラスのマテリアル（足し合わせる BSDF は葉のどれかが鏡・ガラスなら的に入れる）
@@ -5262,9 +5297,35 @@ fn photon_setup(
         }
     }
     // 環境: 平均の放射輝度 × 4π × Σ πR²
-    let env_l = sky_average(sc, night).unwrap_or_else(|| env_average(sc, tex));
-    if env_l > 0.0 {
-        srcs.push((1.0, 0.0, env_l * 4.0 * PI * PI * sum_r2));
+    let env_p = 4.0 * PI * PI * sum_r2;
+    let mut n_photons = n_photons;
+    if let Some(day) = &sc.world.day {
+        // 一日を一度に描くとき（段階 95）: どの時刻も、1 枚ずつ描くときと同じ数の光子を受け取るようにする。時刻ごとに分けた割合の、
+        // 太陽はそのまま、空と灯は最も多い時刻のものを取り、その和の分だけ全体の数を増やす
+        let env: Vec<f32> = day.skies.iter().map(|s| sphere_mean(|d| s.eval_ex(d, false)) * sc.world.strength * env_p).collect();
+        let k = env.len();
+        let mut total = env.clone();
+        let group = |i: f32| glights[i as usize].ext[1] as usize;
+        for s in &srcs {
+            let g = group(s.1);
+            (1..=k).filter(|&t| g > k || g == t).for_each(|t| total[t - 1] += s.2);
+        }
+        let share = |p: f32, t: usize| if total[t] > 0.0 { p / total[t] } else { 0.0 };
+        for s in &mut srcs {
+            let g = group(s.1);
+            s.2 = if g > k { (0..k).map(|t| share(s.2, t)).fold(0.0, f32::max) } else { share(s.2, g - 1) };
+        }
+        let e = (0..k).map(|t| share(env[t], t)).fold(0.0, f32::max);
+        if e > 0.0 {
+            srcs.push((1.0, 0.0, e));
+        }
+        let sum: f32 = srcs.iter().map(|s| s.2).sum();
+        n_photons = ((n_photons as f64 * sum.max(1.0) as f64) as u32).min(n_photons.max(1 << 24));
+    } else {
+        let env_l = sky_average(sc, night).unwrap_or_else(|| env_average(sc, tex));
+        if env_l > 0.0 {
+            srcs.push((1.0, 0.0, env_l * env_p));
+        }
     }
     let total: f32 = srcs.iter().map(|s| s.2).sum();
     if srcs.is_empty() || total.is_nan() || total <= 0.0 {
@@ -5281,7 +5342,21 @@ fn photon_setup(
             [kind, idx, q, if k + 1 == n { 1.0 } else { acc }]
         })
         .collect();
-    Some(PhotonSetup { targets, sources, bound })
+    Some(PhotonSetup { targets, sources, bound, n: n_photons })
+}
+
+/// 球の上の平均（RGB の平均）
+fn sphere_mean(f: impl Fn(V3) -> V3) -> f32 {
+    let (nw, nh) = (128, 128);
+    let mut sum = 0.0f32;
+    for i in 0..nw * nh {
+        // 球の上で一様な升目
+        let z: f32 = 1.0 - 2.0 * ((i / nw) as f32 + 0.5) / nh as f32;
+        let (r, ph) = ((1.0 - z * z).sqrt(), 2.0 * std::f32::consts::PI * ((i % nw) as f32 + 0.5) / nw as f32);
+        let c = f([r * ph.cos(), r * ph.sin(), z]);
+        sum += (c[0].max(0.0) + c[1].max(0.0) + c[2].max(0.0)) / 3.0;
+    }
+    sum / (nw * nh) as f32
 }
 
 /// Knaus-Zwicker の半径の縮め方（α = 2/3）: r²_{i+1} = r²_i (i + α) / (i + 1)。
@@ -5298,26 +5373,18 @@ fn kz_extend(t: &mut Vec<f32>, n: usize) {
 /// 空（Sky Texture・月夜・薄明）の平均の放射輝度（RGB の平均。太陽・月の円盤を含む）。env_average は空の明るさを見ないので、
 /// 夜空を 10 万倍ほど明るく見積もってしまい、灯の光子がほとんど飛ばなくなる（段階 91）
 fn sky_average(sc: &Scene, night: Option<&crate::night::Night>) -> Option<f32> {
-    use std::f32::consts::PI;
     let w = &sc.world;
     let sky = w.sky.as_ref()?;
     let mean = |c: V3| (c[0].max(0.0) + c[1].max(0.0) + c[2].max(0.0)) / 3.0;
     let scale = night.map_or([1.0; 3], |n| n.scale());
-    let (nw, nh) = (128, 128);
-    let mut sum = 0.0f32;
-    for i in 0..nw * nh {
-        // 球の上で一様な升目
-        let z: f32 = 1.0 - 2.0 * ((i / nw) as f32 + 0.5) / nh as f32;
-        let (r, ph) = ((1.0 - z * z).sqrt(), 2.0 * PI * ((i % nw) as f32 + 0.5) / nw as f32);
-        let d = [r * ph.cos(), r * ph.sin(), z];
+    let mut avg = sphere_mean(|d| {
         let c = sky.eval_ex(d, false);
         let mut c: V3 = std::array::from_fn(|k| c[k] * scale[k]);
         if let Some(n) = night {
             c = add(c, add(n.glow(d), n.dusk(d)));
         }
-        sum += mean(c);
-    }
-    let mut avg = sum / (nw * nh) as f32;
+        c
+    });
     // 円盤（周辺減光・欠け方は見ない）
     let sun = w.sky_sun;
     if sun[3] > 0.0 {
