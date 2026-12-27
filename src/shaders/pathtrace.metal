@@ -6351,6 +6351,7 @@ inline bool kiri_walk(constant Uniforms& U, float3 ku, float kf, float3 o, float
     if (!FC_MURA) return kiri_free(U, ku, kf, o, d, r, thr, false, sp.next(), t, w);
     float km = kf * (1.0f + U.mura.x);
     w = 1.0f;
+    if (!(max3(abs(thr)) > 1e-20f)) return false;   // 重みのない道（上の注意と同じ）
     for (uint i = 0u; i < 100000u; i++) {
         float3 w1;
         bool hit = kiri_free(U, ku, km, o, d, r, thr * w, false, sp.next(), t, w1);
@@ -11143,6 +11144,9 @@ inline void render_impl(
                     kp_ntr = ntr;
                 }
             } else if (kua.y > kua.x && !kfirst && !term_after) {
+                // 霧のむらで透過率が 0 になった道は、ここで終える（段階 103）。重み 0 のまま進むと、kiri_free が 0 で割った大きな重みが
+                // むらの中を進むたびに掛け重なって無限大になり、0 × 無限大 で、それまでに集めた光ごとサンプルが捨てられていた
+                if (aov_done && !(max3(thr) > 1e-20f)) { term = 6; PATH_END; }
                 // 粗い面で反射した後や、空気で散った後の区間（段階 98）: 透過率の確率で散らし、散った点で直接光を取って、道を続ける
                 float s;
                 float3 w;
