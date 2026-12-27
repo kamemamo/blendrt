@@ -1969,6 +1969,14 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         if fx != vp.fx:
             vp.scene_dirty = vp.scene_dirty or vp.fx is not None
             vp.fx = fx
+        # ワールドの blendrt の設定（霧・雨など）も同じ
+        wfx = world_settings(scene)
+        if wfx != vp.world_fx:
+            if vp.world_fx is not None:
+                vp.cache.materials_dirty = True
+                vp.scene_dirty = True
+            vp.world_fx = wfx
+        vp.scene_name = scene.name
         new_scene = None
         if vp.scene_dirty:
             vp.scene_dirty = False
@@ -2012,6 +2020,16 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             vp.close()
 
 
+def world_settings(scene):
+    """ワールドの blendrt の設定の値（変わったかを見るため。文字列にして比べる）"""
+    w = scene.world
+    if w is None:
+        return ""
+    b = w.blendrt
+    vals = (getattr(b, p.identifier) for p in b.bl_rna.properties if p.identifier not in {"rna_type", "name"})
+    return repr([w.name] + [tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v for v in vals])
+
+
 def viewport_view(context, scene):
     """ビューポートの視点（視点→ワールド行列, 投影行列, ニアクリップ）を数の tuple にする"""
     rv3d = context.region_data
@@ -2049,6 +2067,8 @@ class ViewportSession:
         self.scene_dirty = True
         self.key = None
         self.fx = None  # 最後に見た blendrt の光の設定
+        self.world_fx = None  # 最後に見た、ワールドの blendrt の設定
+        self.scene_name = None  # 最後に描いたシーン
         self.renderer = None
         self.thread = None
         self.gen = 0
@@ -2195,6 +2215,10 @@ def _redraw_timer():
         # 操作が止まったら元の解像度で描き直す
         if s.moving and now - s.last_change >= NAV_HOLD:
             s.moving = False
+            s.needs_redraw = True
+        # スクリプトで設定を変えたときは、再描画も届かないので、ここで気づいて描き直させる
+        scene = bpy.data.scenes.get(s.scene_name) if s.scene_name else None
+        if scene is not None and (world_settings(scene) != s.world_fx or str(export.light_fx_settings(scene)) != s.fx):
             s.needs_redraw = True
     if any(s.needs_redraw for s in list(_live_sessions)):
         for s in list(_live_sessions):
