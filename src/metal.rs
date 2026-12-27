@@ -146,6 +146,8 @@ struct Uniforms {
     vol_wp: [f32; 4],
     /// 一日を一度に描く（段階 92）: x 時刻の数
     day: [u32; 4],
+    /// 水滴の霧（段階 99）: x 消散係数（1/m。0 = なし）, y この高さまで濃さ 1, z この高さで消える（ワールドの z、m）, w 位相関数の g
+    kiri: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -363,12 +365,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 41],
+    ptrs: [u64; 42],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 41] }
+        SceneTable { ptrs: [0; 42] }
     }
 }
 
@@ -524,6 +526,7 @@ const FC_KOUCHU: u64 = 1 << 39; // 光柱（段階 74）
 const FC_KUUKI: u64 = 1 << 40; // 空気の澄み具合（段階 77）
 const FC_PHASE: u64 = 1 << 41; // HG でない位相関数（段階 82）
 const FC_DAY: u64 = 1 << 42; // 一日を一度に描く（段階 92）
+const FC_KIRI: u64 = 1 << 43; // 水滴の霧（段階 99）
 const FC_COUNT: usize = 43;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 
@@ -985,6 +988,8 @@ pub struct Renderer {
     kira_lights: Vec<[f32; 10]>,
     /// ハロ（段階 78）の表（halo::table）。使う場面になって初めて作る
     halo_buf: Option<Buf>,
+    /// 水滴の霧（段階 99）の表（kiri::table）と、それを作った水滴の大きさ・ばらつき
+    kiri_buf: Option<(Buf, [f32; 2])>,
 }
 
 /// レンズのゴースト（段階 23）
@@ -1361,6 +1366,7 @@ impl Renderer {
             vmaj_pipe: None,
             kira_lights: Vec::new(),
             halo_buf: None,
+            kiri_buf: None,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.hit_on = hits;
@@ -1454,6 +1460,9 @@ impl Renderer {
         if u.kuuki[0] > 0.0 {
             // 何度も散る光（段階 98）は、分子の散乱の向きをレイリーの位相関数で選ぶ
             f |= FC_KUUKI | FC_PHASE;
+            if u.kiri[0] > 0.0 {
+                f |= FC_KIRI;
+            }
         }
         if u.vol_wp[3] != 0.0 {
             f |= FC_PHASE;
@@ -1973,6 +1982,17 @@ impl Renderer {
         kira_table(&mut u, &self.kira_lights);
         // 空気の澄み具合（段階 77）
         (u.kuuki, u.kuuki2) = sc.world.kuuki.map(kuuki_uniforms).unwrap_or(([0.0; 4], [0.0; 4]));
+        // 水滴の霧（段階 99）。消散係数は空気の粒と同じくコシュミーダーの式。水滴は波長よりずっと大きいので、波長によらない
+        u.kiri = [0.0; 4];
+        if let Some(k) = sc.world.kuuki.filter(|k| k.kiri[0] > 0.0) {
+            let [vis, top, soft, size, spread] = k.kiri;
+            let (tab, g) = crate::kiri::table(size, spread);
+            u.kiri = [3.912 / vis, top - soft, top, g];
+            if self.kiri_buf.as_ref().is_none_or(|b| b.1 != [size, spread]) {
+                self.kiri_buf = Some((new_buffer(device, &tab)?, [size, spread]));
+            }
+            self.table.ptrs[41] = self.kiri_buf.as_ref().map_or(0, |b| b.0.gpuAddress());
+        }
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
@@ -2416,6 +2436,7 @@ impl Renderer {
         table.ptrs[38] = self.ph_dummy.gpuAddress();
         table.ptrs[39] = self.ph_dummy.gpuAddress();
         table.ptrs[40] = self.ph_dummy.gpuAddress();
+        table.ptrs[41] = self.kiri_buf.as_ref().map_or(&self.ph_dummy, |k| &k.0).gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
         self.mode = mode;
@@ -3053,7 +3074,7 @@ impl Renderer {
     /// シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS を使うと宣言する
     fn use_scene_resources(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
-        for b in &self.scene_bufs {
+        for b in self.scene_bufs.iter().chain(self.kiri_buf.iter().map(|k| &k.0)) {
             res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
         }
         for m in &self.meshes {

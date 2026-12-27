@@ -13,6 +13,7 @@ pub mod displace;
 pub mod effects;
 pub mod hanabi;
 pub mod halo;
+pub mod kiri;
 pub mod akari;
 pub mod host;
 pub mod lens;

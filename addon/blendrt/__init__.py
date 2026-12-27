@@ -1598,7 +1598,7 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         name="気温", description="気温（℃）。空気の分子の密度（青いかすみ）が変わる。冬と夏の違いの多くは、湿度と粒の量から来る",
         default=10.0, min=-60.0, max=50.0)
     kuuki_humidity: FloatProperty(
-        name="湿度", description="相対湿度（%）。40% を超えると粒が水を吸ってふくらみ、光を散らす量が増える（90% で約 2.6 倍）。97% で止める",
+        name="湿度", description="相対湿度（%）。40% を超えると粒が水を吸ってふくらみ、光を散らす量が増える（90% で約 2.6 倍）。97% で止める。水滴の霧は、下の「霧」で足す",
         default=60.0, min=0.0, max=100.0, subtype="PERCENTAGE")
     kuuki_vis: FloatProperty(
         name="乾いた空気の見通し", description="湿度 40% 以下のときに見通せる距離（km）。空気の細かい粒の量を決める。"
@@ -1607,6 +1607,23 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         name="層の上", description="空気の層の上の高さ（ワールドの Z）。冷え込んだ夜は低い", default=1000.0, unit="LENGTH")
     kuuki_radius: FloatProperty(
         name="半径", description="カメラからこの距離（km）までの空気を数える（その先は空の色に任せる）", default=20.0, min=0.01, soft_max=100.0)
+    # 水滴の霧（段階 99）
+    use_kiri: BoolProperty(
+        name="霧", description="湿った空気が冷えて水滴になった霧を、「空気」に足す。灯のまわりの光の輪や、日を背にしたときの白虹も、"
+        "水滴の大きさに応じて出る", default=False)
+    kiri_vis: FloatProperty(
+        name="霧の見通し", description="霧の中で見通せる距離。濃い霧で 50 m、ふつうの霧で 200〜1000 m、もやで数 km",
+        default=200.0, min=5.0, soft_max=2000.0, max=10000.0, unit="LENGTH")
+    kiri_top: FloatProperty(
+        name="霧の上", description="霧が消える高さ（ワールドの Z）。カメラより低くすると、霧を見おろす雲海になる", default=100.0, unit="LENGTH")
+    kiri_soft: FloatProperty(
+        name="上のぼけ", description="霧の上の端で、だんだん薄くなる厚さ。0 なら、はっきりした面になる", default=30.0, min=0.0, soft_max=200.0, unit="LENGTH")
+    kiri_size: FloatProperty(
+        name="水滴の直径", description="水滴の平均の直径（µm）。野の霧で 5〜20、海の霧や雲で 15〜30。小さいほど灯のまわりの輪が大きくぼんやりし、"
+        "大きいほど白虹がはっきりする", default=15.0, min=2.0, max=60.0)
+    kiri_spread: FloatProperty(
+        name="大きさのばらつき", description="水滴の大きさのばらつき（有効分散）。小さいほど、光の輪や白虹の縞と色がはっきりする",
+        default=0.1, min=0.02, max=0.3)
     kouchu_kira: FloatProperty(
         name="きらめき", description="カメラの近くで、向きのばらばらな結晶が灯の光を返して光る点（細氷のきらめき。段階 76）の結晶の量"
         "（面積の和。1/km）。0 なら描かない。層の中だけに浮かぶ", default=0.0, min=0.0, soft_max=30.0, max=1000.0)
@@ -3757,6 +3774,15 @@ class WORLD_PT_blendrt_kuuki(BlendrtPanel, bpy.types.Panel):
         col = layout.column(align=True)
         col.prop(b, "kuuki_top")
         col.prop(b, "kuuki_radius")
+        layout.separator()
+        layout.prop(b, "use_kiri")
+        col = layout.column(align=True)
+        col.active = b.use_kiri
+        col.prop(b, "kiri_vis")
+        col.prop(b, "kiri_top")
+        col.prop(b, "kiri_soft")
+        col.prop(b, "kiri_size")
+        col.prop(b, "kiri_spread")
 
 
 class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):

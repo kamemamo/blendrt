@@ -1344,11 +1344,14 @@ pub struct Kuuki {
     /// 空気の層の上の高さ（ワールドの z、m）と、カメラからの半径（m）
     pub top: f32,
     pub radius: f32,
+    /// 水滴の霧（段階 99）: 見通し（m。0 = 霧なし）, 上の高さ（ワールドの z、m）, 上の端のぼけ（m。この高さの幅で薄くなって消える）,
+    /// 水滴の有効直径（µm）, 大きさのばらつき（有効分散）
+    pub kiri: [f32; 5],
 }
 
 impl Default for Kuuki {
     fn default() -> Self {
-        Kuuki { temp: 10.0, humidity: 0.6, vis_dry: 50_000.0, top: 1000.0, radius: 20_000.0 }
+        Kuuki { temp: 10.0, humidity: 0.6, vis_dry: 50_000.0, top: 1000.0, radius: 20_000.0, kiri: [0.0, 100.0, 30.0, 15.0, 0.1] }
     }
 }
 
@@ -4831,6 +4834,7 @@ fn read_kuuki(w: &View) -> Option<Kuuki> {
     let g = idprop_group(w, "blendrt")?;
     let mut k = Kuuki::default();
     let mut on = false;
+    let (mut kiri_on, mut kiri_vis) = (false, 200.0f32);
     for p in idprop_children(&g) {
         let Some(v) = idprop_number(&p) else { continue };
         let f = v as f32;
@@ -4843,8 +4847,17 @@ fn read_kuuki(w: &View) -> Option<Kuuki> {
             Some("kuuki_vis") => k.vis_dry = (f * 1000.0).clamp(100.0, 300_000.0),
             Some("kuuki_top") => k.top = f,
             Some("kuuki_radius") => k.radius = (f * 1000.0).max(10.0),
+            Some("use_kiri") => kiri_on = v != 0.0,
+            Some("kiri_vis") => kiri_vis = f.clamp(5.0, 10_000.0),
+            Some("kiri_top") => k.kiri[1] = f,
+            Some("kiri_soft") => k.kiri[2] = f.max(0.0),
+            Some("kiri_size") => k.kiri[3] = f.clamp(2.0, 60.0),
+            Some("kiri_spread") => k.kiri[4] = f.clamp(0.02, 0.3),
             _ => {}
         }
+    }
+    if kiri_on {
+        k.kiri[0] = kiri_vis;
     }
     on.then_some(k)
 }
