@@ -8,6 +8,8 @@ Blender の `.blend` ファイルを **Blender を通さずに Rust で直接読
 光源の単位、BSDF、色管理（AgX）、デノイザー（OIDN）を Cycles に合わせてあり、
 同じ `.blend` から Cycles とほぼ同じ絵が出ます。
 
+**[マニュアル](https://kamemamo.github.io/blendrt/)**: アドオンの全 316 項目の設定を、値を変えて描いた絵と一緒にまとめています（段階 105）。
+
 ```
 cargo build --release
 ./target/release/blendrt scenes/test.blend -o render.png -s 256
@@ -305,6 +307,7 @@ blendrt <scene.blend> [-o out.png] [オプション]
 
 レンダーエンジンの一覧に「Utsuroi」が増え、F12 の描画結果がそのまま Blender の画像エディタに出ます。
 3D ビューのシェーディングを「レンダー」にすると、ビューポートにも blendrt の絵が出ます。
+設定を 1 つずつ調べたいときは、[マニュアル](https://kamemamo.github.io/blendrt/)を見てください。
 
 ```
 ./addon/build.sh        # Rust をビルドして dist/blendrt-0.1.0.zip を作る
