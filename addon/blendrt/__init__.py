@@ -1707,6 +1707,18 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
     )
 
 
+CHUNK_SEC = 0.5  # 続けて描く時間の目安（秒）。プレビューの操作と F12 の中止は、この切れ目で効く
+
+
+def render_chunk(r, done, goal, per_sample):
+    """goal サンプルまでのうち、CHUNK_SEC 秒ほどで描ける分だけ描く。per_sample は 1 サンプルにかかった時間（秒）で、
+    まだ分からない（None）ときは 1 サンプルだけ描いて測る。描いた後のサンプル数と、1 サンプルの時間を返す"""
+    n = 1 if per_sample is None else int(CHUNK_SEC / max(per_sample, 1e-6))
+    t = time.perf_counter()
+    now = r.render(max(1, min(n, goal - done, 16)))
+    return now, (time.perf_counter() - t) / max(now - done, 1)
+
+
 class _Progress:
     """F12 の途中の絵（デノイズなし）を描画ウィンドウに出す。描く時間の 5% ほどまでしか使わない"""
 
@@ -1735,7 +1747,7 @@ class _Progress:
         self.next = now + max(1.0, 20.0 * (now - t))
 
     def step(self, done):
-        """次に続けて描く数。重い場面では少なくして、途中の絵と中止を早くする"""
+        """手伝いの Mac と分けて描くときに、次に続けて描く数。重い場面では少なくして、途中の絵と中止を早くする"""
         return 16 if done and (time.perf_counter() - self.start) / done < 0.05 else 4
 
     def take(self):
@@ -1893,10 +1905,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             finally:
                 r.stop_share()
         done = spp if share else 0
+        per_sample = None
         while done < spp:
             if self.test_break():
                 return
-            done = r.render(min(progress.step(done), spp - done))
+            done, per_sample = render_chunk(r, done, spp, per_sample)
             self.update_progress(done / spp)
             self.update_stats("Utsuroi", f"サンプル {done}/{spp}")
             if done < spp:
@@ -2051,7 +2064,6 @@ def viewport_view(context, scene):
 
 # 最後に視点やシーンが変わってから、この秒数は「操作中」として解像度を下げる
 NAV_HOLD = 0.25
-VP_CHUNK = 0.5  # プレビューで続けて描く時間の目安（秒）。操作はこの切れ目で反映する
 
 # マテリアルとして読み直す必要があるデータの種類
 MATERIAL_TYPES = (bpy.types.Material, bpy.types.World, bpy.types.Image, bpy.types.NodeTree, bpy.types.Texture)
@@ -2161,18 +2173,11 @@ class ViewportSession:
                 if gen != self.gen and not first:
                     return
                 if done < target:
-                    # 次に絵を出すまでの step サンプルを、1 回が VP_CHUNK 秒ほどに収まるように分けて描く。
+                    # 次に絵を出すまでの step サンプルを、1 回が CHUNK_SEC 秒ほどに収まるように分けて描く。
                     # 重い場面でまとめて描くと、操作しても、描き終わるまで（霧の夜道で 8 秒）次の描き直しが始まらない
                     goal = min(done + step, target)
                     while done < goal:
-                        n = goal - done
-                        if per_sample is not None:
-                            n = max(1, min(n, int(VP_CHUNK / max(per_sample, 1e-6))))
-                        else:
-                            n = 1  # 最初は 1 サンプルで、かかる時間を見る
-                        t0, before = time.monotonic(), done
-                        done = r.render(n)
-                        per_sample = (time.monotonic() - t0) / max(done - before, 1)
+                        done, per_sample = render_chunk(r, done, goal, per_sample)
                         if gen != self.gen:
                             break
                     step = min(step * 2, 16)

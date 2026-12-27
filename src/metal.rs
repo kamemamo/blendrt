@@ -3201,7 +3201,8 @@ impl Renderer {
                 // サンプルごとに飛ばし直すので 1 つずつ、向きの学習は表を作り直す所で区切る
                 let mut m = if ph_pipes.is_some() { 1 } else { n - k };
                 if gd_pipe.is_some() && i < GUIDE_TRAIN {
-                    m = m.min((i + 1).next_power_of_two() - i);
+                    // 下の learn は CHUNK ごとに決めるので、その境でも区切る（何サンプルずつ頼まれても、同じサンプルで学習する）
+                    m = m.min((i + 1).next_power_of_two() - i).min(CHUNK - i % CHUNK);
                 }
                 u.tl[3] = m;
                 k += m;
