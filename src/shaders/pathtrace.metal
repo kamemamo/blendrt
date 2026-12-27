@@ -141,7 +141,8 @@ struct Uniforms {
     float4 vol_wp;       // ワールドのボリュームの HG でない位相関数（段階 82。GMaterial.vol_p と同じ形）
     uint4  day;          // 一日を一度に描く（段階 92）: x 時刻の数（0 = 使わない）
     float4 kiri;         // 水滴の霧（段階 99）: x 消散係数（1/m）, y この高さまで濃さ 1, z この高さで消える（m）, w 位相関数の g
-    float4 mura;         // 霧のむら（段階 100）: x 強さ m（濃さは平均の 1 − m 〜 1 + m 倍。0 = なし）, y 1 ÷ 横の大きさ（1/m）, z 1 ÷ 縦の大きさ
+    float4 mura;         // 霧のむら（段階 100）: x 強さ m（濃さは平均の 1 − m 〜 1 + m 倍。0 = なし）, y 1 ÷ 横の大きさ（1/m）, z 1 ÷ 縦の大きさ,
+                         // w 前へ散る山を切った後の霧の濃さの割合（段階 102。むらがなくても入る）
     float4 mura_o[3];    // むらの 3 つの細かさ: xyz ノイズの座標のずれ（風で流れた分を含む）, w 座標の倍率
 };
 
@@ -5274,10 +5275,12 @@ inline float ff_sample_cos(float3 k, float u) {
 
 // 水滴の霧（段階 99）の表（kiri.rs）: 曲がる角 θ = π·(j / KIRI_NT)² の点に置いた、ミー散乱の位相関数
 constant uint KE_M = 8u;   // kuuki_emit の候補の数（段階 101）
+constant uint SEG_NL = 64u;      // 灯がこれより多いときは、続きの道の区間に沿って数えない（段階 102）
 constant float KIRI_RR = 0.1f;   // 影の光線を省き始める透過率（段階 101）
 constant uint KIRI_ISO = 12u;   // 空気の中でこの回数散ったら、濃さを減らして、どの向きへも同じに散るとみなす
 constant uint KIRI_NL = 16u, KIRI_NT = 1024u;
 constant uint KIRI_GRAY = KIRI_NL * (KIRI_NT + 1u), KIRI_CDF = KIRI_GRAY + KIRI_NT, KIRI_CDT = KIRI_CDF + KIRI_NT + 1u;
+constant uint KIRI_CUT = KIRI_CDT + KIRI_NT + 1u - KIRI_GRAY;   // 前へ散る山を切った表（段階 102）は、GRAY・CDF・CDT からこれだけ先
 inline float kiri_u(float c) { return sqrt(acos(clamp(c, -1.0f, 1.0f)) * (1.0f / PI)) * float(KIRI_NT); }
 // 波長で平均した位相関数（升の中で一定。向きを選ぶ pdf と同じ値）
 inline float kiri_gray(device const float* tab, float c) { return tab[KIRI_GRAY + min(uint(kiri_u(c)), KIRI_NT - 1u)]; }
@@ -5332,7 +5335,7 @@ struct Phase {
     float  g;
     float  xw;
     float4 xp;   // xyz 係数, w < 0 なら Fournier-Forand、そうでなければ Draine
-    device const float* tab;   // 水滴の霧の表（xw = 2 のとき）
+    device const float* tab;   // 水滴の霧の表（xw = 2 のとき。山を切った表なら、KIRI_CUT だけずらした場所）
 };
 inline Phase phase_hg(float g) {
     Phase p;
@@ -6182,7 +6185,8 @@ inline float kiri_res(constant Uniforms& U, float kf, float3 o, float3 d, float 
     return w;
 }
 // 跡から、区間の始まりから t までの 本当の透過率 ÷ 近似の透過率 を読む
-inline float kiri_rt(constant Uniforms& U, float kf, float3 o, float3 d, float t, uint seed, thread const KiriRun* run) {
+inline float kiri_rt(constant Uniforms& U, float kf, float3 o, float3 d, float t, uint seed, thread const KiriRun* run, float t0 = 0.0f) {
+    if (!run) return kiri_res(U, kf, o, d, t0, t, seed);
     float w = 1.0f;
     for (uint i = 0u; i < run->en && run->et[i] < t; i++) w = run->ew[i];
     if (t > run->eend && w > 0.0f) w *= kiri_res(U, kf, o, d, run->eend, t, seed, run);
@@ -6240,10 +6244,25 @@ inline float kuuki_at(constant Uniforms& U, float3 p, float kf, thread float3& s
     if (p.z >= U.kuuki.w) { sr = 0.0f; sa = 0.0f; }
     return kf * kiri_d(U, p.z) * (n >= 0.0f ? n : kiri_n(U, p));
 }
+// 霧の濃さ vs.kf は 3 通りある（段階 102）。
+// - もとの濃さ: カメラから最初に散るまで。灯のまわりのにじみ・光の輪・白虹は、ここで正確に描く
+// - 前へ散る山を切った濃さ: 2 回めからの散乱と、影の光線。水滴で散る光の 4 割ほどは、真正面の 1〜2° の細い山（回折）に入って、向きが
+//   ほとんど変わらないので、散らなかったとみなす。山の大きな値がまれに当たって白い点になるのを防ぎ、散る回数も減る
+// - 相似の関係で (1 − g) 倍にした濃さ: KIRI_ISO 回散った後。どの向きへも同じに散る
+inline float kiri_kcut(constant Uniforms& U) { return U.kiri.x * U.mura.w; }
+inline float kiri_kiso(constant Uniforms& U) { return min(U.kiri.x * (1.0f - U.kiri.w), kiri_kcut(U)); }
+// 濃さに合った表（一様に散るときは空）
+inline device const float* kiri_of(constant Scene& S, constant Uniforms& U, float kf) {
+    if (kf > 0.999f * U.kiri.x) return S.kiri_tab;
+    return kf > 0.999f * kiri_kcut(U) ? S.kiri_tab + KIRI_CUT : nullptr;
+}
 // 散乱の位相関数 × 散乱係数。霧の分（sf）は、水滴の表の色のついた値を使う
-inline float3 kuuki_ph(constant Scene& S, constant Uniforms& U, float3 sr, float3 sa, float sf, float3 lam, float c) {
+inline float3 kuuki_ph(constant Scene& S, constant Uniforms& U, float3 sr, float3 sa, float sf, float3 lam, float c, float kf = INFINITY) {
     float3 v = kuuki_phase(U, sr, sa, c);
-    if (FC_KIRI && sf > 0.0f) v += sf * kiri_col(S.kiri_tab, lam, c);
+    if (FC_KIRI && sf > 0.0f) {
+        device const float* tab = kiri_of(S, U, kf);
+        v += sf * (kf > 0.999f * U.kiri.x ? kiri_col(tab, lam, c) : float3(tab ? kiri_gray(tab, c) : 0.25f / PI));
+    }
     return v;
 }
 
@@ -6255,7 +6274,8 @@ inline Phase kuuki_pick(constant Scene& S, constant Uniforms& U, float3 sr, floa
     if (FC_KIRI && sf > 0.0f) {
         float qf = sf / (sr.y + sa.y + sf);
         if (u < qf) {
-            if (kf > 0.999f * U.kiri.x) p.xw = 2.0f;   // 濃さを減らした後（KIRI_ISO）は、向きは一様
+            p.tab = kiri_of(S, U, kf);
+            if (p.tab) p.xw = 2.0f;   // 空なら、向きは一様
             w *= sf / qf;
             return p;
         }
@@ -6350,11 +6370,11 @@ inline bool kiri_walk(constant Uniforms& U, float3 ku, float kf, float3 o, float
 }
 // 灯の光が霧に散る点を、視線の上で選ぶ（段階 99）。灯のすぐまわりの光の輪は、前へ鋭く散る水滴の光なので、半分は見込む角度で一様に
 // （equiangular）、半分は曲がる角 θ を位相関数に比べて選び、混ぜた pdf で割る。tl・dp・ea・ez は kuuki_eq の値
-inline float kiri_eq_t(constant Scene& S, float ta, float tb, float tl, float dp, float ea, float ez, float2 u, thread float& pt) {
+inline float kiri_eq_t(device const float* tab, float ta, float tb, float tl, float dp, float ea, float ez, float2 u, thread float& pt) {
     float a = 0.5f * PI + ea, b = min(a + ez, PI);
-    float Fa = kiri_cdt(S.kiri_tab, a), F = kiri_cdt(S.kiri_tab, b) - Fa;
+    float Fa = tab ? kiri_cdt(tab, a) : 0.0f, F = tab ? kiri_cdt(tab, b) - Fa : 0.0f;
     bool two = F > 1e-5f;
-    float th = two && u.y < 0.5f ? kiri_cdt_inv(S.kiri_tab, Fa + u.x * F) : a + u.x * ez;
+    float th = two && u.y < 0.5f ? kiri_cdt_inv(tab, Fa + u.x * F) : a + u.x * ez;
     th = clamp(th, max(a, 1e-6f), max(b, 1e-6f));
     float t = clamp(tl - dp * cos(th) / max(sin(th), 1e-9f), ta, tb);
     float j = dp / (dp * dp + sqr(t - tl));
@@ -6363,7 +6383,7 @@ inline float kiri_eq_t(constant Scene& S, float ta, float tb, float tl, float dp
     if (two) {
         // θ で積んだ累積の、升の中の傾き
         uint k = min(uint(sqrt(max(tt, 0.0f) * (1.0f / PI)) * float(KIRI_NT)), KIRI_NT - 1u);
-        float dn = (S.kiri_tab[KIRI_CDT + k + 1u] - S.kiri_tab[KIRI_CDT + k]) / (kiri_th(float(k + 1u)) - kiri_th(float(k)));
+        float dn = (tab[KIRI_CDT + k + 1u] - tab[KIRI_CDT + k]) / (kiri_th(float(k + 1u)) - kiri_th(float(k)));
         un = 0.5f * un + 0.5f * dn / F;
     }
     pt = un * j;
@@ -7144,16 +7164,17 @@ inline float3 shadow(constant Scene& s, constant Uniforms& U, Accel accel,
                      RayOrg o, float3 d, float tmax, thread const VolStack& vs, uint2 sm = uint2(0xffffffffu),
                      uint2 tgt = uint2(0xffffffffu)) {
     if (FC_KIRI && vs.kf > 0.0f && max3(vs.ku) > 0.0f) {
+        float kf = min(vs.kf, kiri_kcut(U));   // 影の光線は、前へ散る山を切った濃さ（段階 102）
         // 霧（段階 101）: 透過率を先に求め、ほとんど届かない光線は確率で省く（残した分は重みを増すので偏らない）
         // むらのあるときは、平均の濃さの透過率（式で求まる）が小さければ、むらを見る前にも省く
         float g = 1.0f;
         int3 dq = int3(floor(d * 32.0f));
         if (FC_MURA) {
             float2 sp = kuuki_span(U, o.p, d, 0.0f, tmax);
-            g = clamp(kuuki_seg(U, vs.ku, vs.kf, o.p, d, sp.x, sp.y).y * (1.0f / KIRI_RR), 0.1f, 1.0f);
+            g = clamp(kuuki_seg(U, vs.ku, kf, o.p, d, sp.x, sp.y).y * (1.0f / KIRI_RR), 0.1f, 1.0f);
             if (g < 1.0f && u2f_incl(hash_uint4(vs.seed + 4u, as_type<uint>(dq.x), as_type<uint>(dq.y), as_type<uint>(dq.z))) >= g) return 0.0f;
         }
-        float3 T = kuuki_tr(U, vs.ku, vs.kf, o.p, d, tmax, vs.seed) / g;
+        float3 T = kuuki_tr(U, vs.ku, kf, o.p, d, tmax, vs.seed) / g;
         float q = max3(T) * (1.0f / KIRI_RR);
         if (!(q > 0.0f)) return 0.0f;
         if (q < 1.0f) {
@@ -9038,24 +9059,30 @@ __attribute__((noinline)) float3 halo_sky(constant Scene& S, constant Uniforms& 
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(q), w, INFINITY, vs);
     return f * E * vis * kuuki_tr(U, vs.ku, vs.kf, ro, rd, t, vs.seed + 1u) * (tm * span);
 }
+// 灯のおよその半径
+inline float lamp_r(GLight L) { return int(L.pos.w) == 3 ? 0.25f * (length(L.u.xyz) + length(L.v.xyz)) : L.dir.w; }
 
 // 空気（段階 77）: カメラの光線の区間 ta〜tb で、灯の光が空気に散らされて視線に入る分（1 回散乱）。光源と発光面を半々に選び、
 // 光線の上の距離は、選んだ光の点からの距離² の逆数に比べて選ぶ（equiangular。灯のまわりの光のにじみがよく収まる）。
 // サンは区間の中で一様に選ぶ。光源は、光線にいちばん近い所での明るさ × 位相関数 × 見込む角度 に比べて、1 巡のリザーバーで選ぶ
-inline float kuuki_eq(float3 y, float3 ro, float3 rd, float ta, float tb, thread float& tl, thread float& dp, thread float& ea, thread float& ez) {
+inline float kuuki_eq(float3 y, float3 ro, float3 rd, float ta, float tb, thread float& tl, thread float& dp, thread float& ea, thread float& ez, float r = 0.0f) {
     tl = dot(y - ro, rd);
-    dp = max(length(y - (ro + rd * tl)), 1e-3f);
+    // r は灯の大きさ（段階 102）: 灯の中を通るか、かすめる光線で、中心の近くばかり選ばないようにする
+    dp = max(length(float2(length(y - (ro + rd * tl)), r)), 1e-3f);
     ea = atan((ta - tl) / dp);
     ez = max(atan((tb - tl) / dp) - ea, 1e-9f);
     return ez / dp;
 }
 
+// 続きの道の区間（段階 102）でも使う: kf はこの区間の霧の濃さ（影の光線は vs の濃さ）、local は太陽を除く、gid は選んだ灯のライトグループ
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                              float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl,
-                                             thread const KiriRun* run) {
+                                             thread const KiriRun* run, float kf, bool local, thread uint& gid) {
+    gid = 0u;
+    device const float* tab = FC_KIRI ? kiri_of(S, U, kf) : nullptr;
     // 霧（段階 99）の中では、光がほとんど届かない遠くまで点を選ばないように、光学的厚さ 16 で区間を切る
-    if (FC_KIRI && kuuki_seg(U, vs.ku, vs.kf, ro, rd, ta, tb, run).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, vs.kf, ro, rd, ta, tb, 16.0f, run);
+    if (FC_KIRI && kuuki_seg(U, vs.ku, kf, ro, rd, ta, tb, run).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, kf, ro, rd, ta, tb, 16.0f, run);
     uint nl = U.dims.w;
     float sum = 0.0f, wp = 0.0f;
     uint pick = 0xffffffffu;
@@ -9063,7 +9090,7 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
     for (uint i = 0; i < nl; i++) {
         GLight Lt = S.lights[i];
         int ty = int(Lt.pos.w);
-        if (ty < 0 || ty > 3) continue;
+        if (ty < 0 || ty > 3 || (local && ty == 1)) continue;
         // 一日を一度に描くとき（段階 96）の時刻ごとの太陽は、kuuki_sky で数える
         if (day_on(U) && Lt.ext.y - 1u < U.day.x) continue;
         float lum = dot(Lt.strength.xyz, float3(0.2126f, 0.7152f, 0.0722f));
@@ -9072,10 +9099,10 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
             float om = Lt.spot.w;
             float c = dot(-Lt.dir.xyz, rd);
             w = lum * (om > 0.0f ? 2.0f * PI * om : 1.0f) * (sr.y * 0.0596831f * (1.0f + c * c) + sa.y * hg_phase(c, U.kuuki2.x)) * (tb - ta);
-            if (FC_KIRI) w += lum * (om > 0.0f ? 2.0f * PI * om : 1.0f) * kiri_gray(S.kiri_tab, c) * (1.0f - kuuki_seg(U, 0.0f, vs.kf, ro, rd, ta, tb).y);
+            if (FC_KIRI) w += lum * (om > 0.0f ? 2.0f * PI * om : 1.0f) * kiri_gray(S.kiri_tab, c) * (1.0f - kuuki_seg(U, 0.0f, kf, ro, rd, ta, tb).y);
         } else {
             float tl, dp, ea, ez;
-            float ang = kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez);
+            float ang = kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez, lamp_r(Lt));
             float3 pc = ro + rd * clamp(tl, ta, tb);
             float3 dl = Lt.pos.xyz - pc;
             float c = dot(normalize(dl), rd);
@@ -9084,8 +9111,8 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
             w = I * (sr.y * 0.0596831f * (1.0f + c * c) + sa.y * hg_phase(c, U.kuuki2.x)) * ang;
             if (FC_KIRI) {
                 // 霧の分は、曲がる角の範囲で積んだ位相関数で数える。灯までの霧で弱まる分も掛けておく
-                w += I * vs.kf * kiri_d(U, pc.z) * max(kiri_cdt(S.kiri_tab, 0.5f * PI + ea + ez) - kiri_cdt(S.kiri_tab, 0.5f * PI + ea), 1e-4f) / dp;
-                w *= max(exp(-vs.kf * 0.5f * (kiri_d(U, ro.z) + kiri_d(U, Lt.pos.z)) * length(Lt.pos.xyz - ro)), 1e-4f);
+                w += I * kf * kiri_d(U, pc.z) * max(tab ? kiri_cdt(tab, 0.5f * PI + ea + ez) - kiri_cdt(tab, 0.5f * PI + ea) : 0.25f / PI * ez, 1e-4f) / dp;
+                w *= max(exp(-kf * 0.5f * (kiri_d(U, ro.z) + kiri_d(U, Lt.pos.z)) * length(Lt.pos.xyz - ro)), 1e-4f);
             }
         }
         w = isfinite(w) ? max(w, 1e-30f) : 1e-30f;
@@ -9109,14 +9136,14 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
         if (FC_KIRI) {
             // 霧の濃さと透過率に比べて選ぶ
             float3 wt;
-            kiri_free(U, vs.ku, vs.kf, ro, rd, float2(ta, tb), float3(0.0f, 1.0f, 0.0f), true, float2(0.5f, u.x), t, wt, run);
-            pt = kuuki_seg(U, vs.ku, vs.kf, ro, rd, ta, t, run).y / max(wt.y, 1e-30f);
+            kiri_free(U, vs.ku, kf, ro, rd, float2(ta, tb), float3(0.0f, 1.0f, 0.0f), true, float2(0.5f, u.x), t, wt, run);
+            pt = kuuki_seg(U, vs.ku, kf, ro, rd, ta, t, run).y / max(wt.y, 1e-30f);
         }
     } else {
         float tl, dp, ea, ez;
-        kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez);
+        kuuki_eq(Lt.pos.xyz, ro, rd, ta, tb, tl, dp, ea, ez, lamp_r(Lt));
         if (FC_KIRI) {
-            t = kiri_eq_t(S, ta, tb, tl, dp, ea, ez, u, pt);
+            t = kiri_eq_t(tab, ta, tb, tl, dp, ea, ez, u, pt);
         } else {
             t = clamp(tl + dp * tan(ea + u.x * ez), ta, tb);
             pt = dp / (ez * (dp * dp + sqr(t - tl)));
@@ -9125,21 +9152,24 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
     float3 p = ro + rd * t;
     LightSample ls;
     if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
-    float sf = kuuki_at(U, p, vs.kf, sr, sa);
-    float3 ph = kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(ls.wi, rd));
+    float sf = kuuki_at(U, p, kf, sr, sa);
+    float3 ph = kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(ls.wi, rd), kf);
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
     float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
     vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
-    if (FC_MURA) vis *= kiri_rt(U, vs.kf, ro, rd, t, vs.seed + 2u, run);
-    return ph * li * vis * kuuki_seg(U, vs.ku, vs.kf, ro, rd, ta, t, run) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * (wp / sum) * pt);
+    if (FC_MURA) vis *= kiri_rt(U, kf, ro, rd, t, vs.seed + 2u, run, ta);
+    gid = Lt.ext.y;
+    return ph * li * vis * kuuki_seg(U, vs.ku, kf, ro, rd, ta, t, run) / ((ls.pdf > 0.0f ? ls.pdf : 1.0f) * (wp / sum) * pt);
 }
 
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                             float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl,
-                                            thread const KiriRun* run) {
-    if (FC_KIRI && kuuki_seg(U, vs.ku, vs.kf, ro, rd, ta, tb, run).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, vs.kf, ro, rd, ta, tb, 16.0f, run);
+                                            thread const KiriRun* run, float kf, thread uint& gid) {
+    gid = 0u;
+    device const float* tab = FC_KIRI ? kiri_of(S, U, kf) : nullptr;
+    if (FC_KIRI && kuuki_seg(U, vs.ku, kf, ro, rd, ta, tb, run).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, kf, ro, rd, ta, tb, 16.0f, run);
     // 発光面の候補を明るさに比べて KE_M 個選び、視線の近くにあって届きやすいものを、重みに比べて 1 つに絞る（段階 101）。
     // 灯の並ぶ夜道のように、灯がたくさんあるとき、遠くの灯ばかり選んでノイズが増えるのを防ぐ
     // 重みは目安でよいが、届く光より小さすぎると、めったに選ばれない灯に大きな重みが付いて、実際のサンプル数では暗く出る。
@@ -9158,9 +9188,9 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
         float w = (zlo < U.kuuki.w ? sr.y * 0.0596831f * (1.0f + co * co) + sa.y * (hg_phase(co, U.kuuki2.x) + 0.01f) : 0.0f) * ang;
         float tau = vs.ku.y * dl;
         if (FC_KIRI) {
-            w += vs.kf * kiri_d(U, zlo) * (kiri_cdt(S.kiri_tab, 0.5f * PI + eai + ezi) - kiri_cdt(S.kiri_tab, 0.5f * PI + eai) + 0.02f * ezi) / dpi;
+            w += kf * kiri_d(U, zlo) * (tab ? kiri_cdt(tab, 0.5f * PI + eai + ezi) - kiri_cdt(tab, 0.5f * PI + eai) + 0.02f * ezi : 0.25f / PI * ezi) / dpi;
             float2 l = kuuki_lens(U, ro, (ci.y - ro) / max(dl, 1e-6f), 0.0f, dl);
-            tau = vs.ku.y * l.x + vs.kf * l.y;
+            tau = vs.ku.y * l.x + kf * l.y;
         }
         w *= exp(-tau) + 1e-3f;
         w = isfinite(w) ? max(w, 1e-30f) : 1e-30f;
@@ -9172,7 +9202,7 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
     ut.y = sp.next().x;
     float t = clamp(tl + dp * tan(ea + ut.y * ez), ta, tb);
     float pt = dp / (ez * (dp * dp + sqr(t - tl)));
-    if (FC_KIRI) t = kiri_eq_t(S, ta, tb, tl, dp, ea, ez, float2(ut.y, sp.next().x), pt);
+    if (FC_KIRI) t = kiri_eq_t(tab, ta, tb, tl, dp, ea, ez, float2(ut.y, sp.next().x), pt);
     float3 p = ro + rd * t;
     float3 dl = c.y - p;
     float dist = length(dl);
@@ -9196,9 +9226,10 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
     if (!(pa > 0.0f)) return 0.0f;
     float g = abs(dot(c.n, wi)) / (dist * dist);
     vis *= kouchu_tr(U, ro, rd, 0.0f, t);   // 結晶で弱まる光（段階 79）: カメラまで
-    float sf = kuuki_at(U, p, vs.kf, sr, sa);
-    if (FC_MURA) vis *= kiri_rt(U, vs.kf, ro, rd, t, vs.seed + 2u, run);
-    return kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(wi, rd)) * le * vis * g * kuuki_seg(U, vs.ku, vs.kf, ro, rd, ta, t, run) * (wsum / (wsel * float(KE_M))) / (pa * pt);
+    float sf = kuuki_at(U, p, kf, sr, sa);
+    if (FC_MURA) vis *= kiri_rt(U, kf, ro, rd, t, vs.seed + 2u, run, ta);
+    gid = S.objects[eo].link.z;
+    return kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(wi, rd), kf) * le * vis * g * kuuki_seg(U, vs.ku, kf, ro, rd, ta, t, run) * (wsum / (wsel * float(KE_M))) / (pa * pt);
 }
 
 // 空気（段階 97）: 光線の区間 ta〜tb で、空と、空の中の太陽の光が空気に散らされて視線に入る分（1 回散乱）。どこも同じように
@@ -9284,7 +9315,7 @@ __attribute__((noinline)) float3 kuuki_sky(constant Scene& S, constant Uniforms&
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Uniforms& U, Accel accel, float3 p, float3 rd,
                                thread Sampler& sp, PathInfo pi, Phase g, thread const VolStack& vs, LgOut lg, bool wl_on, Wl wl,
-                               bool env_path = false) {
+                               bool env_path = false, bool no_local = false) {
     float3 c = 0.0f;
     uint nlights = U.dims.w;
     bool lt_l = FC_LT && (U.lt.y & 1u) != 0u;
@@ -9297,6 +9328,8 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
     }
     for (uint k = 0; k < count; k++) {
         GLight Lt = S.lights[first + k];
+        // no_local（段階 102）: 近くにある灯と発光面は、区間に沿って数えてある（kuuki_light・kuuki_emit）
+        if (no_local && (int(Lt.pos.w) == 0 || int(Lt.pos.w) == 2 || int(Lt.pos.w) == 3)) continue;
         LightSample ls;
         float2 ulg = sp.next();
         if (!sample_light(S, Lt, p, float3(0.0f), ulg, ls)) continue;
@@ -9345,6 +9378,7 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
             }
         }
     }
+    if (no_local) return c;
     if (FC_LT && U.lt.x > 0u) {
         // ライトツリー（向きを問わない点として選ぶ）
         float2 us = sp.next();
@@ -10495,6 +10529,7 @@ inline void render_impl(
                         uint kseed = vs.seed;
                         vs = kp_vs;
                         vs.seed = hash_u(kseed + 0x9e3779b9u);
+                        if (FC_KIRI) vs.kf = kiri_kcut(U);
                         lambda = kp_lam;
                         path_len = kp_len;
                         bounce = max(kp_n.x, 1u); nd = kp_n.y; ng = kp_n.z; nt = kp_n.w; ntr = kp_ntr;
@@ -11061,11 +11096,12 @@ inline void render_impl(
                     kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
                     bool use_e = ke && (!kl || sp.next().x < 0.5f);
                     float sel = (kl && ke) ? 0.5f : 1.0f;
-                    float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr)
-                                      : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr);
+                    uint gid;
+                    float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, gid)
+                                      : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, false, gid);
                     float3 kc = clamp_wl(thr * ka / sel, limit, wl_on, wl);
                     L += kc;
-                    if (day_on(U)) lgo.add(U.day.x + 1u, wl_o(wl_on, wl, kc));   // 灯と発光面の光は、時刻によらない
+                    lgo.add(day_on(U) ? U.day.x + 1u : gid, wl_o(wl_on, wl, kc));   // 灯と発光面の光は、時刻によらない
                 }
             }
             // 空と、空の中の太陽の光（段階 97）。最初の粗い面までの道なら、鏡・水面・窓ガラスの先の区間でも足す
@@ -11113,6 +11149,27 @@ inline void render_impl(
                 float t;
                 bool hit_air;
                 float kn = 1.0f;   // 散った点のむらの倍率
+                // 近くにある灯と発光面の光（段階 102）: 散った 1 点から灯へつなぐと、灯のすぐそばで散ったときに距離の 2 乗で割って
+                // まれにとても明るい点になる。カメラからの区間と同じく、区間に沿って灯の近くを狙って選んだ点で数える
+                bool seg_l = U.dims.w <= SEG_NL;
+                if (seg_l) {
+                    bool kl = U.dims.w > (day_on(U) ? U.day.w : 0u), ke = FC_EMIT && U.misc.z > 0u;
+                    float q = min((1.0f - kuuki_seg(U, vs.ku, vs.kf, ro, rd, kua.x, kua.y).y) / 0.1f, 1.0f);   // 薄い区間は確率で
+                    if ((kl || ke) && q > 0.0f && (q >= 1.0f || sp.next().x < q)) {
+                        float3 sr, sa;
+                        kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                        bool use_e = ke && (!kl || sp.next().x < 0.5f);
+                        float sel = ((kl && ke) ? 0.5f : 1.0f) * q, kf = vs.kf;
+                        if (FC_KIRI && kb + 1u == KIRI_ISO) vs.kf = kiri_kiso(U);   // 下の切り替えと同じ（影の光線だけ）
+                        uint gid;
+                        float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, gid)
+                                          : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, true, gid);
+                        vs.kf = kf;
+                        float3 kc = clamp_wl(thr * ka / sel, limit, wl_on, wl);
+                        L += kc;
+                        lgo.add(day_on(U) ? U.day.x + 1u : gid, wl_o(wl_on, wl, kc));
+                    }
+                }
                 if (FC_KIRI) {
                     hit_air = kiri_walk(U, vs.ku, vs.kf, ro, rd, kua, thr, sp, t, w, kn);
                 } else {
@@ -11131,12 +11188,12 @@ inline void render_impl(
                     // 何度も散った後は、向きがほとんどばらばらになっている。水滴の霧は、前へ散る分を散らないとみなした (1 − g) 倍の濃さの、
                     // どの向きへも同じに散る霧に置き換える（相似の関係。濃い霧で散る回数が 6 分の 1 ほどになり、ノイズも減る）。
                     // この点の直接光と、続きの道の透過率が食い違わないように、直接光の前に切り替える
-                    if (FC_KIRI && kb + 1u == KIRI_ISO) vs.kf *= 1.0f - U.kiri.w;
+                    if (FC_KIRI && kb + 1u == KIRI_ISO) vs.kf = kiri_kiso(U);
                     PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
                     LgOut lgm = lgo;
                     lgm.scale = thr;
                     lgm.limit = limit;
-                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, p, rd, sp, fpi, ph, vs, lgm, wl_on, wl, true);
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, p, rd, sp, fpi, ph, vs, lgm, wl_on, wl, true, seg_l);
                     L += clamp_wl(thr * ins, limit, wl_on, wl);
                     // 空気の中の散乱は、反射の上限には数えない（濃いかすみの中では何十回も散る）。4 回めからは、吸われる割合で打ち切る
                     kb++;
@@ -11882,7 +11939,7 @@ inline void render_impl(
         if (transmit && (vfl & 1u) != 0u) vol_cross(vs, obj_of(S, h.inst, h.tri), h.mat, dot(rd, h.ng) < 0.0f);
         after_scatter = false;
         if (FC_KIRI) {
-            vs.kf = U.kiri.x;   // 面で反射したら、減らした霧の濃さを元に戻す
+            vs.kf = aov_done ? kiri_kcut(U) : U.kiri.x;   // 面で反射したら、減らした霧の濃さを戻す（カメラからの鏡などの先は、もとの濃さ）
             kb = 0u;
         }
         kq_skip = false;

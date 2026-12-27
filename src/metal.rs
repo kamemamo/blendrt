@@ -2012,11 +2012,12 @@ impl Renderer {
         (u.mura, u.mura_o) = ([0.0; 4], [[0.0; 4]; 3]);
         if let Some(k) = sc.world.kuuki.filter(|k| k.kiri[0] > 0.0) {
             let [vis, top, soft, size, spread] = k.kiri;
-            let (tab, g) = crate::kiri::table(size, spread);
+            let (tab, g, keep) = crate::kiri::table(size, spread);
             u.kiri = [3.912 / vis, top - soft, top, g];
             if k.mura > 0.0 {
                 (u.mura, u.mura_o) = mura_uniforms(&k);
             }
+            u.mura[3] = keep;
             if self.kiri_buf.as_ref().is_none_or(|b| b.1 != [size, spread]) {
                 self.kiri_buf = Some((new_buffer(device, &tab)?, [size, spread]));
             }

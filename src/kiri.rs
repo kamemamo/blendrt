@@ -6,7 +6,8 @@
 //!
 //! 表は、前（曲がる角 0）を細かくするため、曲がる角 θ = π·(j / NT)² の点に置く。並びは
 //!   色ごとの位相関数 NL 波長 × (NT + 1) | 波長で平均した位相関数（升の中で一定）NT |
-//!   それを立体角で積んだ累積 NT + 1 | 角度 θ で積んだ累積 NT + 1（灯のまわりの、視線の上の点を選ぶのに使う）
+//!   それを立体角で積んだ累積 NT + 1 | 角度 θ で積んだ累積 NT + 1（灯のまわりの、視線の上の点を選ぶのに使う）|
+//!   前へ散る山を切った、波長で平均した位相関数と 2 つの累積（段階 102。上の 3 つと同じ並び）
 
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -98,8 +99,8 @@ fn intensity(c: &[[f64; 4]], mu: f64) -> f64 {
     s.iter().map(|v| v * v).sum()
 }
 
-/// 表と、波長で平均した位相関数の g。size は水滴の有効直径（µm）、spread は大きさのばらつき（有効分散。0.02〜0.3）
-fn build(size: f64, spread: f64) -> (Vec<f32>, f32) {
+/// 表と、波長で平均した位相関数の g と、前へ散る山を切った後に残る割合。size は水滴の有効直径（µm）、spread は大きさのばらつき（有効分散。0.02〜0.3）
+fn build(size: f64, spread: f64) -> (Vec<f32>, f32, f32) {
     let re = 0.5 * size;
     let v = spread.clamp(0.01, 0.4);
     // 大きさの分布（Hansen のガンマ分布）: n(r) ∝ r^((1 − 3v)/v)·exp(−r/(re·v))。中央の値で割って、桁あふれを防ぐ
@@ -182,25 +183,35 @@ fn build(size: f64, spread: f64) -> (Vec<f32>, f32) {
     let mut out: Vec<f32> = col.iter().map(|&x| x as f32).collect();
     out.extend(gray.iter().map(|&x| x as f32));
     out.extend(cum(prob.clone()));
-    out.extend(cum((0..NT).map(|j| gray[j] * (theta(j + 1) - theta(j))).collect()));
-    (out, g as f32)
+    let cdt = |g: &[f64]| cum((0..NT).map(|j| g[j] * (theta(j + 1) - theta(j))).collect());
+    out.extend(cdt(&gray));
+    // 前へ散る山を切った表（段階 102）。山は回折の光で、幅は水滴の大きさに反比例する（15 µm で 4° まで）
+    let jc = (((60.0 / size).clamp(1.0, 15.0) / 180.0).sqrt() * NT as f64) as usize;
+    let om = |j: usize| 4.0 * PI * ((0.5 * theta(j + 1)).sin().powi(2) - (0.5 * theta(j)).sin().powi(2));
+    let cut: Vec<f64> = (0..NT).map(|j| if j < jc { gray[j].min(gray[jc]) } else { gray[j] }).collect();
+    let keep: f64 = (0..NT).map(|j| cut[j] * om(j)).sum();
+    let cut: Vec<f64> = cut.iter().map(|x| x / keep).collect();
+    out.extend(cut.iter().map(|&x| x as f32));
+    out.extend(cum((0..NT).map(|j| cut[j] * om(j)).collect()));
+    out.extend(cdt(&cut));
+    (out, g as f32, keep as f32)
 }
 
-/// 表（同じ大きさなら使い回す）と g
-pub fn table(size: f32, spread: f32) -> (std::sync::Arc<Vec<f32>>, f32) {
-    type Made = Option<([u32; 2], std::sync::Arc<Vec<f32>>, f32)>;
+/// 表（同じ大きさなら使い回す）と g と、山を切った後に残る割合
+pub fn table(size: f32, spread: f32) -> (std::sync::Arc<Vec<f32>>, f32, f32) {
+    type Made = Option<([u32; 2], std::sync::Arc<Vec<f32>>, f32, f32)>;
     static MADE: Mutex<Made> = Mutex::new(None);
     let key = [size.to_bits(), spread.to_bits()];
     let mut m = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((k, t, g)) = m.as_ref()
+    if let Some((k, t, g, q)) = m.as_ref()
         && *k == key
     {
-        return (t.clone(), *g);
+        return (t.clone(), *g, *q);
     }
-    let (t, g) = build(size as f64, spread as f64);
+    let (t, g, q) = build(size as f64, spread as f64);
     let t = std::sync::Arc::new(t);
-    *m = Some((key, t.clone(), g));
-    (t, g)
+    *m = Some((key, t.clone(), g, q));
+    (t, g, q)
 }
 
 #[cfg(test)]
@@ -236,13 +247,22 @@ mod tests {
     /// 表: 累積は増えていき、白虹（直径 20 µm の水滴で、太陽と反対の点から 35〜42°）が山になる
     #[test]
     fn fogbow() {
-        let (t, g) = build(20.0, 0.05);
+        let (t, g, keep) = build(20.0, 0.05);
         assert!(g > 0.8 && g < 0.9, "g {g}");
         let gray = &t[NL * (NT + 1)..][..NT];
         let at = |deg: f64| gray[((deg / 180.0).sqrt() * NT as f64) as usize];
         assert!(at(141.0) > 1.5 * at(120.0) && at(141.0) > 1.2 * at(155.0), "{} {} {}", at(120.0), at(141.0), at(155.0));
-        for c in t[NL * (NT + 1) + NT..].chunks(NT + 1) {
-            assert!(c.windows(2).all(|w| w[1] >= w[0]) && c[0] == 0.0 && c[NT] == 1.0);
+        // 前へ散る山を切った表（段階 102）も、同じ並びで続く
+        let set = 3 * NT + 2;
+        assert_eq!(t.len(), NL * (NT + 1) + 2 * set);
+        for s in t[NL * (NT + 1)..].chunks(set) {
+            for c in s[NT..].chunks(NT + 1) {
+                assert!(c.windows(2).all(|w| w[1] >= w[0]) && c[0] == 0.0 && c[NT] == 1.0);
+            }
         }
+        // 山は散る光の 3〜5 割。切った後は、真正面がゆるやかになり、山の外は残った割合で割っただけになる
+        assert!(keep > 0.5 && keep < 0.7, "keep {keep}");
+        let cut = &t[NL * (NT + 1) + set..][..NT];
+        assert!(cut[0] < 0.05 * gray[0] && (cut[NT / 2] * keep / gray[NT / 2] - 1.0).abs() < 1e-4);
     }
 }
