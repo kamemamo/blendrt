@@ -21,6 +21,7 @@ mode = argv[1] if len(argv) > 1 else "check"
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.view_settings.view_transform = "Standard"
+sc.cycles.max_bounces = 0  # 数値積分は 1 回散乱なので、何度も散る光（段階 98）を止める
 
 
 def blendrt(idb, **kw):

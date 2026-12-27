@@ -5909,7 +5909,8 @@ constant uint VOL_NEE_PTS = 8u;
 // 空気の澄み具合（段階 77）: カメラのまわり（半径 kuuki2.z の球）の、高さ kuuki.w より下を満たす一様な空気。
 // 空気の分子（レイリー散乱。波長の −4.08 乗）と、浮かぶ細かい粒（エアロゾル。散乱は波長のオングストローム指数乗、位相関数は
 // ヘニエイ・グリーンスタイン、吸収は波長の −1 乗）が、光を弱め、灯の光を散らして視線に入れる。係数は metal.rs の kuuki_uniforms が
-// 気温・湿度・乾いた空気の見通しから決める。薄い媒質なので、散乱は 1 回だけ数える（カメラの光線の上で、灯と発光面から）
+// 気温・湿度・乾いた空気の見通しから決める。最初の粗い面までの区間では、1 回散った光をいつも見積もって足す（kuuki_light・kuuki_emit・kuuki_sky）。
+// 2 回以上散る光（段階 98）は、その区間で散った先をもう 1 本の道としてたどり（KuukiPend）、散るたびに直接光を取って数える
 // ---------------------------------------------------------------------------
 inline float3 kuuki_lam(bool wl_on, float3 wl_lam_v) { return wl_on ? wl_lam_v : float3(612.0f, 549.0f, 465.0f); }
 // 波長 lam（nm）での散乱係数（分子 sr・粒 sa）と、消散係数（戻り値）
@@ -5982,6 +5983,49 @@ inline float kouchu_tr(constant Uniforms& U, float3 o, float3 d, float t0, float
 // 散乱の位相関数 × 散乱係数（c は、光の進む向きと、散乱した後の向きの cos）
 inline float3 kuuki_phase(constant Uniforms& U, float3 sr, float3 sa, float c) {
     return sr * (0.0596831f * (1.0f + c * c)) + sa * hg_phase(c, U.kuuki2.x);
+}
+
+// 空気の中の 1 回の散乱（段階 98）: 分子か粒かを散乱係数の割合で選び、その位相関数を返す。w に散乱係数 ÷ 選ぶ確率を掛ける
+inline Phase kuuki_pick(constant Uniforms& U, float3 sr, float3 sa, float u, thread float3& w) {
+    float q = sr.y / max(sr.y + sa.y, 1e-20f);
+    Phase p;
+    p.g = 0.0f; p.xw = 0.0f; p.xp = 0.0f;
+    if (u < q) {
+        p.xw = 1.0f;
+        p.xp = float4(0.0f, 1.0f, 0.0f, 0.0f);   // レイリー（Draine の g = 0・α = 1）
+        w *= sr / q;
+    } else {
+        p.g = U.kuuki2.x;
+        w *= sa / max(1.0f - q, 1e-20f);
+    }
+    return p;
+}
+// 空気の中を距離 len 進む間に散る距離を選ぶ（段階 98）。色ごとに消散係数が違うので、重み thr に比べて選んだ色の指数分布で選び、
+// 3 色を混ぜた pdf で割る。force なら必ず散らす。散ったら 1 を返し、w = 透過率 ÷ pdf（散乱係数は kuuki_pick で掛ける）。
+// 散らなければ 0 を返し、w = 端までの透過率 ÷ 散らない確率
+inline bool kuuki_free(float3 ku, float3 thr, float len, bool force, float2 u, thread float& s, thread float3& w) {
+    float3 a = abs(thr);
+    float3 pa = a / max(a.x + a.y + a.z, 1e-30f);
+    uint ch = u.x < pa.x ? 0u : u.x < pa.x + pa.y ? 1u : 2u;
+    float k = max(ku[ch], 1e-12f);
+    float3 kl = ku * len;
+    // 1 − exp(−kl)。薄い区間で桁落ちしないようにする
+    float3 M = select(1.0f - exp(-kl), kl * (1.0f - 0.5f * kl), kl < 1e-3f);
+    if (force) {
+        s = k * len < 1e-3f ? u.y * len : min(-log(1.0f - u.y * M[ch]) / k, len);
+        float3 T = exp(-ku * s);
+        w = T / max(dot(pa, ku * T / max(M, 1e-20f)), 1e-30f);
+        return true;
+    }
+    s = -log(max(1.0f - u.y, 1e-12f)) / k;
+    if (s < len) {
+        float3 T = exp(-ku * s);
+        w = T / max(dot(pa, ku * T), 1e-30f);
+        return true;
+    }
+    float3 T = exp(-kl);
+    w = T / max(dot(pa, T), 1e-30f);
+    return false;
 }
 
 struct VolStack {
@@ -9958,6 +10002,16 @@ inline void render_impl(
     uint2 self;    // 光線が出発した三角形（カメラ・媒質の中からは NO_TRI）
     float lit_t;     // この光線で、ここまでの光源はもう数えた（back も入れた距離）
     float back;      // 直前に反射した点から ro までの距離（途中で透明な面を抜けた分。光源の pdf は反射した点から測る）
+    // 空気で 2 回以上散る光（段階 98）: カメラの道の途中で散る点を 1 つ選んでおき、カメラの道が終わってから、その続きをたどる
+    bool kp_on;
+    float kp_sum;        // 候補の重みの和（1 つに絞る重み付きの抽選）
+    float3 kp_p, kp_rd, kp_thr;
+    float kp_lam, kp_len, kp_pdf;
+    VolStack kp_vs;
+    uint4 kp_n;          // 反射の回数（bounce, nd, ng, nt）
+    uint kp_ntr;
+    uint kb;             // 空気の中で散った回数
+    float kv;            // カメラの道で、最初の粗い面までの空気の透過率（デノイズの手がかりを、空気で隠れる分だけ薄める）
     uint gn;
     float gd_I;      // カメラから見えた面の升目の、光の平均（打ち切りの目安。0 = まだ分からない）
 
@@ -9985,6 +10039,40 @@ inline void render_impl(
                     }
                 }
 
+                // 空気で 2 回以上散る光（段階 98）: 選んでおいた点で散らして、もう 1 本の道をたどる。薄い空気では、重みに比べた確率でだけ
+                // たどる（偏らない）。1 回めの散乱の直接光はもう数えてあるので、次に当たった光源・空は数えない（after_scatter）
+                if (FC_KUUKI && kp_on) {
+                    kp_on = false;
+                    float q = min(kp_sum / 0.2f, 1.0f);
+                    float2 uk = sp.next();
+                    if (q > 0.0f && uk.x < q && all(isfinite(L))) {
+                        float3 sr, sa;
+                        kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                        thr = kp_thr * (kp_sum / q);
+                        Phase ph = kuuki_pick(U, sr, sa, uk.y, thr);
+                        ro = kp_p;
+                        rd = phase_sample(ph, kp_rd, sp.next());
+                        vs = kp_vs;
+                        lambda = kp_lam;
+                        path_len = kp_len;
+                        bounce = max(kp_n.x, 1u); nd = kp_n.y; ng = kp_n.z; nt = kp_n.w; ntr = kp_ntr;
+                        prev_pdf = phase_eval(ph, dot(kp_rd, rd));
+                        min_pdf = min(kp_pdf, prev_pdf);
+                        prev_n = 0.0f; prev_p = ro; prev_nee = true; prev_tl = false; prev_recv = 64u;
+                        pflags = 4u | 32u;
+                        after_scatter = true;
+                        term_after = term_next = vol_term = kq_skip = last_transp = ph_drop = false;
+                        ph_cs = 0u;
+                        vb = 0u;
+                        kb = 1u;
+                        lit_t = back = tmin = 0.0f;
+                        self = NO_TRI;
+                        gn = 0u;
+                        guard = 0u;
+                        continue;
+                    }
+                }
+
                 float rod = 0.0f;   // 桿体の明るさ（段階 37）
                 if (FC_ROD && U.eye.x > 0.0f && all(isfinite(L))) rod = wl_on ? dot(L, wl_rod(wl)) : dot(L, ROD_RGB);
                 if (wl_on) L = wl.dn * L;   // 3 つの波長の値 → RGB
@@ -10006,6 +10094,11 @@ inline void render_impl(
                         acc_data[2u * npx + pix] = d_pos;
                         acc_data[3u * npx + pix] = d_ids;
                     }
+                }
+                if (FC_KUUKI && kv < 1.0f) {
+                    // かすみで見えない物の輪郭がデノイズで浮き出ないように、空気の色（白）と向きなしに近づける（段階 98）
+                    aov_albedo = mix(float3(1.0f), aov_albedo, kv);
+                    aov_normal *= kv;
                 }
                 if (U.env.w != 1u) acc_albedo[pix] += float4(aov_albedo, 1.0f);
                 if (U.env.w == 1u) {
@@ -10153,6 +10246,10 @@ inline void render_impl(
             lambda = lam_cam;
             after_scatter = false;
             kq_skip = false;
+            kp_on = false;
+            kp_sum = 0.0f;
+            kb = 0u;
+            kv = 1.0f;
             vb = 0;
             vol_term = false;
             if (blocked) thr = 0.0f;
@@ -10399,6 +10496,7 @@ inline void render_impl(
                 prev_pdf = pmix > 0.0f ? pmix : phase_eval(ph, dot(rd, wi));
                 min_pdf = min(min_pdf, prev_pdf);   // Cycles と同じく位相関数の pdf も数える（Filter Glossy・Bevel）
                 prev_n = 0.0f;
+                prev_tl = false;   // 障子越しの光は、媒質の中の点では選んでいない（段階 98）
                 prev_recv = 64u;
                 pflags = 4u | 32u;
                 after_scatter = true;
@@ -10454,6 +10552,7 @@ inline void render_impl(
                     prev_pdf = hg_phase(dot(rd, wi), U.fog.z);
                     min_pdf = min(min_pdf, prev_pdf);
                     prev_n = 0.0f;
+                    prev_tl = false;   // 障子越しの光は、媒質の中の点では選んでいない（段階 98）
                     prev_recv = 64u;
                     pflags = 4u | 32u;
                     after_scatter = true;
@@ -10490,12 +10589,13 @@ inline void render_impl(
             }
         }
 
-        // 空気（段階 77）: カメラの光線の区間で、灯の光が空気に散らされて視線に入る分を足す（光柱より先に。光柱の板で返して
+        // 空気（段階 77）: 最初の粗い面までの区間で、灯の光が空気に散らされて視線に入る分を足す（光柱より先に。光柱の板で返して
         // 道を続けると、この区間の残りは数えないため）。空気で弱まる分は、光柱の後でこの区間の分を掛ける
         float2 kua = float2(0.0f);
         if (FC_KUUKI && max3(vs.ku) > 0.0f && !blocked) {
             kua = kuuki_span(U, ro, rd, seg0, best);
-            if (kua.y > kua.x && bounce == 0u && !term_after && direct_w > 0.0f) {
+            bool kfirst = kua.y > kua.x && !aov_done && !term_after && direct_w > 0.0f;
+            if (kfirst) {
                 bool kl = U.dims.w > (day_on(U) ? U.day.w : 0u), ke = FC_EMIT && U.misc.z > 0u;
                 if (kl || ke) {
                     float3 sr, sa;
@@ -10510,10 +10610,80 @@ inline void render_impl(
                 }
             }
             // 空と、空の中の太陽の光（段階 97）。最初の粗い面までの道なら、鏡・水面・窓ガラスの先の区間でも足す
-            if (kua.y > kua.x && !aov_done && !term_after && direct_w > 0.0f && (U.misc.y != 0u || max3(U.world.xyz) > 0.0f)) {
+            if (kfirst && (U.misc.y != 0u || max3(U.world.xyz) > 0.0f)) {
                 float3 sr, sa;
                 kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
                 L += kuuki_sky<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, lgo, thr, limit, wl_on, wl);
+            }
+            if (kfirst) kv *= exp(-vs.ku.y * (kua.y - kua.x));
+            if (kfirst && U.bounces.x > 0u) {
+                // 2 回以上散る光（段階 98）: 散る点の候補を 1 つ選び、この道の前の区間の候補と、重みに比べて 1 つに絞る
+                float2 uk = sp.next();
+                float s;
+                float3 w;
+                kuuki_free(vs.ku, thr, kua.y - kua.x, true, uk, s, w);
+                float t = kua.x + s;
+                w *= thr * kouchu_tr(U, ro, rd, 0.0f, t);
+                float3 sr, sa;
+                kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                float m = dot(abs(w) * (sr + sa), 1.0f / 3.0f);
+                kp_sum += m;
+                if (m > 0.0f && sp.next().x * kp_sum < m) {
+                    kp_on = true;
+                    kp_p = ro + rd * t;
+                    kp_rd = rd;
+                    kp_thr = w / m;
+                    kp_lam = lambda;
+                    kp_len = path_len + t;
+                    kp_pdf = min_pdf;
+                    kp_vs = vs;
+                    kp_n = uint4(bounce, nd, ng, nt);
+                    kp_ntr = ntr;
+                }
+            } else if (kua.y > kua.x && !kfirst && !term_after) {
+                // 粗い面で反射した後や、空気で散った後の区間（段階 98）: 透過率の確率で散らし、散った点で直接光を取って、道を続ける
+                float s;
+                float3 w;
+                bool hit_air = kuuki_free(vs.ku, thr, kua.y - kua.x, false, sp.next(), s, w);
+                thr *= w;
+                if (hit_air) {
+                    float t = kua.x + s;
+                    float3 p = ro + rd * t;
+                    if (FC_KOUCHU && U.kouchu5.w > 0.0f) thr *= kouchu_tr(U, ro, rd, seg0, t);
+                    float3 sr, sa;
+                    kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+                    Phase ph = kuuki_pick(U, sr, sa, sp.next().x, thr);
+                    if (max3(thr) <= 0.0f || !all(isfinite(thr))) { term = 6; PATH_END; }
+                    PathInfo fpi = pi_fog(pflags, bounce, nd, ng, ntr, nt);
+                    LgOut lgm = lgo;
+                    lgm.scale = thr;
+                    lgm.limit = limit;
+                    float3 ins = medium_inscatter<Accel, Isect, Inst>(S, U, accel, p, rd, sp, fpi, ph, vs, lgm, wl_on, wl);
+                    L += clamp_wl(thr * ins, limit, wl_on, wl);
+                    // 空気の中の散乱は、反射の上限には数えない（濃いかすみの中では何十回も散る）。4 回めからは、吸われる割合で打ち切る
+                    kb++;
+                    if (kb >= 4u) {
+                        float q = min((sr.y + sa.y) / vs.ku.y, 0.99f);
+                        if (kb >= 200u || sp.next().x >= q) { term = 6; PATH_END; }
+                        thr /= q;
+                    }
+                    float3 wi = phase_sample(ph, rd, sp.next());
+                    path_len += t;
+                    bounce = max(bounce, 1u);
+                    prev_pdf = phase_eval(ph, dot(rd, wi));
+                    min_pdf = min(min_pdf, prev_pdf);
+                    prev_n = 0.0f;
+                    prev_tl = false;   // 障子越しの光は、媒質の中の点では選んでいない（段階 98）
+                    prev_recv = 64u;
+                    pflags = 4u | 32u;
+                    after_scatter = true;
+                    ro = p;
+                    back = 0.0f;
+                    self = NO_TRI;
+                    rd = wi;
+                    continue;
+                }
+                kua = float2(0.0f);   // 透過率は、もう掛けた
             }
         }
 

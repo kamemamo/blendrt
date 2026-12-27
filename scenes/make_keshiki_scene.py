@@ -10,6 +10,7 @@ w=bpy.data.worlds.new("W"); s.world=w; w.use_nodes=True; nt=w.node_tree; bg=nt.n
 g=w.bl_system_properties_get(do_create=True); g["blendrt"]=dict(use_kuuki=vis>0,kuuki_temp=15.0,kuuki_humidity=hum,kuuki_vis=max(vis,0.1),kuuki_top=100.0 if ichi else 1500.0,kuuki_radius=.1 if ichi else 40.0)
 cd=bpy.data.cameras.new("C"); co=bpy.data.objects.new("C",cd); s.collection.objects.link(co); s.camera=co; cd.clip_end=1e6
 if ichi:
+    c.max_bounces=0   # 数値積分は 1 回散乱なので、何度も散る光（段階 98）を止める
     bg.inputs[0].default_value=(1,1,1,1); co.location=(0,0,2); co.rotation_euler=(math.radians(110),0,0); cd.lens=30
     bpy.ops.mesh.primitive_plane_add(size=.01,location=(0,-30,2))   # 三角形のない場面は描けないので、見えない所に 1 枚
 else:

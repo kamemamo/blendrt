@@ -1452,7 +1452,8 @@ impl Renderer {
             f |= FC_KOUCHU;
         }
         if u.kuuki[0] > 0.0 {
-            f |= FC_KUUKI;
+            // 何度も散る光（段階 98）は、分子の散乱の向きをレイリーの位相関数で選ぶ
+            f |= FC_KUUKI | FC_PHASE;
         }
         if u.vol_wp[3] != 0.0 {
             f |= FC_PHASE;
