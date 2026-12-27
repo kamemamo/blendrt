@@ -1347,11 +1347,17 @@ pub struct Kuuki {
     /// 水滴の霧（段階 99）: 見通し（m。0 = 霧なし）, 上の高さ（ワールドの z、m）, 上の端のぼけ（m。この高さの幅で薄くなって消える）,
     /// 水滴の有効直径（µm）, 大きさのばらつき（有効分散）
     pub kiri: [f32; 5],
+    /// 霧のむら（段階 100）: 強さ（0〜1。0 = なし）, 大きさ（m）, 風の速さ（m/s）, 風の吹いて行く向き（ラジアン。0 = +X、90° = +Y）, 時刻（秒）
+    pub mura: f32,
+    pub mura_size: f32,
+    pub wind: f32,
+    pub wind_dir: f32,
+    pub time: f32,
 }
 
 impl Default for Kuuki {
     fn default() -> Self {
-        Kuuki { temp: 10.0, humidity: 0.6, vis_dry: 50_000.0, top: 1000.0, radius: 20_000.0, kiri: [0.0, 100.0, 30.0, 15.0, 0.1] }
+        Kuuki { temp: 10.0, humidity: 0.6, vis_dry: 50_000.0, top: 1000.0, radius: 20_000.0, kiri: [0.0, 100.0, 30.0, 15.0, 0.1], mura: 0.0, mura_size: 60.0, wind: 1.0, wind_dir: 0.0, time: 0.0 }
     }
 }
 
@@ -1845,11 +1851,14 @@ impl Scene {
         self.prepare_flames();
     }
 
-    /// 時刻（秒）を変える（CLI の --time）。雨の波紋と炎のゆらぎだけが動く
+    /// 時刻（秒）を変える（CLI の --time）。雨の波紋・炎のゆらぎ・霧のむらだけが動く
     pub fn set_time(&mut self, time: f32) {
         self.settings.light_fx.time = time;
         if let Some(r) = &mut self.world.rain {
             r.time = time;
+        }
+        if let Some(k) = &mut self.world.kuuki {
+            k.time = time;
         }
     }
 
@@ -4830,9 +4839,9 @@ fn read_kouchu(w: &View) -> Option<Kouchu> {
 }
 
 /// 空気の澄み具合（段階 77）: ワールドのアドオンの設定 use_kuuki と kuuki_*
-fn read_kuuki(w: &View) -> Option<Kuuki> {
+fn read_kuuki(w: &View, time: f32) -> Option<Kuuki> {
     let g = idprop_group(w, "blendrt")?;
-    let mut k = Kuuki::default();
+    let mut k = Kuuki { time, ..Default::default() };
     let mut on = false;
     let (mut kiri_on, mut kiri_vis) = (false, 200.0f32);
     for p in idprop_children(&g) {
@@ -4853,6 +4862,10 @@ fn read_kuuki(w: &View) -> Option<Kuuki> {
             Some("kiri_soft") => k.kiri[2] = f.max(0.0),
             Some("kiri_size") => k.kiri[3] = f.clamp(2.0, 60.0),
             Some("kiri_spread") => k.kiri[4] = f.clamp(0.02, 0.3),
+            Some("kiri_mura") => k.mura = f.clamp(0.0, 1.0),
+            Some("kiri_mura_size") => k.mura_size = f.clamp(0.5, 5000.0),
+            Some("kiri_wind") => k.wind = f.max(0.0),
+            Some("kiri_wind_dir") => k.wind_dir = f,
             _ => {}
         }
     }
@@ -5647,7 +5660,7 @@ fn read_world<'a>(ld: &mut Loader<'a>, w: &View<'a>) -> World {
     let mut world = World {
         rain: read_rain(w, ld.frame / ld.fps),
         kouchu: read_kouchu(w),
-        kuuki: read_kuuki(w),
+        kuuki: read_kuuki(w, ld.frame / ld.fps),
         color: [w.f32_or("horr", 0.05), w.f32_or("horg", 0.05), w.f32_or("horb", 0.05)],
         strength: 1.0,
         env_tex: -1,

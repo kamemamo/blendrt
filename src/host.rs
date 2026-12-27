@@ -541,8 +541,12 @@ impl HostScene {
             lights: self.lights.clone(),
             camera: self.camera.clone().unwrap_or_else(Camera::default_view),
             has_camera: self.camera.is_some(),
-            // 雨の波紋の時刻（マテリアルの .blend にはフレームがないので、アドオンが渡した秒を使う）
-            world: World { rain: lib.world.rain.map(|r| crate::ame::Rain { time: self.settings.light_fx.time, ..r }), ..lib.world.clone() },
+            // 雨の波紋と霧のむらの時刻（マテリアルの .blend にはフレームがないので、アドオンが渡した秒を使う）
+            world: World {
+                rain: lib.world.rain.map(|r| crate::ame::Rain { time: self.settings.light_fx.time, ..r }),
+                kuuki: lib.world.kuuki.map(|k| crate::scene::Kuuki { time: self.settings.light_fx.time, ..k }),
+                ..lib.world.clone()
+            },
             settings: Settings {
                 light_fx: st.light_fx,
                 width: st.width,

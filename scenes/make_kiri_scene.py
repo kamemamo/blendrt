@@ -1,4 +1,5 @@
 # 水滴の霧（段階 99）の試しの絵と検証用シーン。使い方: Blender -b --factory-startup --python scenes/make_kiri_scene.py -- 種類 出力.blend
+# むら（段階 100）: 出力の後に「強さ 大きさ(m) 風の速さ(m/s) 風の向き(°) フレーム」を付ける。例: tani 出力.blend 1 300 3 0 1
 # 種類: tani（谷にたまる朝の霧）/ yoru（灯の並ぶ霧の夜道）/ niji（日を背にした白虹）
 import bpy,sys,math,random
 from mathutils import Vector
@@ -44,4 +45,7 @@ else:
     for i in range(260):
         x=random.uniform(-500,500); y=random.uniform(280,420); h=random.uniform(18,34); bpy.ops.mesh.primitive_cone_add(vertices=9,radius1=h*.22,radius2=0,depth=h,location=(x,y,h/2)); bpy.context.object.data.materials.append(M)
     co.location=(0,0,3); co.rotation_euler=(math.radians(96),0,0); cd.lens=16
+A=[float(v) for v in sys.argv[sys.argv.index("--")+3:]]
+if A:
+    k.update(kiri_mura=A[0],kiri_mura_size=A[1],kiri_wind=A[2],kiri_wind_dir=math.radians(A[3])); s.frame_end=100000; s.frame_set(int(A[4]))
 g=w.bl_system_properties_get(do_create=True); g["blendrt"]=k; bpy.ops.wm.save_as_mainfile(filepath=out)

@@ -148,6 +148,10 @@ struct Uniforms {
     day: [u32; 4],
     /// 水滴の霧（段階 99）: x 消散係数（1/m。0 = なし）, y この高さまで濃さ 1, z この高さで消える（ワールドの z、m）, w 位相関数の g
     kiri: [f32; 4],
+    /// 霧のむら（段階 100）: x 強さ（0 = なし）, y・z 1 ÷ 横と縦の大きさ（1/m）
+    mura: [f32; 4],
+    /// むらの 3 つの細かさ: xyz ノイズの座標のずれ, w 座標の倍率
+    mura_o: [[f32; 4]; 3],
 }
 
 impl Default for Uniforms {
@@ -527,8 +531,10 @@ const FC_KUUKI: u64 = 1 << 40; // 空気の澄み具合（段階 77）
 const FC_PHASE: u64 = 1 << 41; // HG でない位相関数（段階 82）
 const FC_DAY: u64 = 1 << 42; // 一日を一度に描く（段階 92）
 const FC_KIRI: u64 = 1 << 43; // 水滴の霧（段階 99）
-const FC_COUNT: usize = 43;
+const FC_MURA: u64 = 1 << 44; // 霧のむら（段階 100）
+const FC_COUNT: usize = 45;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
+const _: () = assert!(FC_MURA == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -1156,6 +1162,22 @@ fn kira_table(u: &mut Uniforms, lights: &[[f32; 10]]) {
     u.kouchu3[3] = (0.5 / lam.max(1e-6)).cbrt().clamp(0.03, 2.0);
 }
 
+/// 霧のむら（段階 100）: 3 つの細かさのノイズの、座標のずれと倍率。むらは風で流れる。流れの乱れで、大きさの違う渦は少し違う速さと向きに
+/// 動くとみなし（風の速さの 2 割ほど）、形も少しずつ変わるようにする。縦の大きさは横の 0.4 倍（霧は平たく層になる）
+fn mura_uniforms(k: &crate::scene::Kuuki) -> ([f32; 4], [[f32; 4]; 3]) {
+    let (l, lz) = (k.mura_size as f64, k.mura_size as f64 * 0.4);
+    let (s, c) = (k.wind_dir as f64).sin_cos();
+    let d = k.wind as f64 * k.time as f64;
+    // 細かさごとの: 倍率, 乱れ（風に沿う・風を横切る・上）, 模様をずらす値
+    let oct = [(1.0, [0.0, 0.0, 0.0], [11.3, 7.9, 3.1]), (2.07, [0.12, 0.2, 0.05], [41.7, 23.3, 17.9]), (4.31, [-0.1, -0.16, 0.08], [83.1, 61.7, 37.3])];
+    let o = oct.map(|(f, e, o)| {
+        let (a, b) = (d * (1.0 + e[0]), d * e[1]);
+        let v = [a * c - b * s, a * s + b * c, d * e[2]];
+        [(o[0] - v[0] / l * f) as f32, (o[1] - v[1] / l * f) as f32, (o[2] - v[2] / lz * f) as f32, f as f32]
+    });
+    ([k.mura, (1.0 / l) as f32, (1.0 / lz) as f32, 0.0], o)
+}
+
 /// 空気の澄み具合（段階 77）: 気温・湿度・乾いた空気の見通しから、550 nm での係数を決める（波長による変わり方はシェーダーの kuuki_sig）。
 /// - 分子（レイリー散乱）: 海面・15 ℃ で 520 nm に 13.2×10⁻⁶ /m（見通し 296 km）。波長の −4.08 乗。密度は気温（K）に反比例
 /// - 粒（エアロゾル）: 湿度 40% 以下の乾いた空気の見通し V から、消散係数 3.912 / V（コシュミーダーの式。目のコントラストの閾 2%）の
@@ -1462,6 +1484,9 @@ impl Renderer {
             f |= FC_KUUKI | FC_PHASE;
             if u.kiri[0] > 0.0 {
                 f |= FC_KIRI;
+                if u.mura[0] > 0.0 {
+                    f |= FC_MURA;
+                }
             }
         }
         if u.vol_wp[3] != 0.0 {
@@ -1984,10 +2009,14 @@ impl Renderer {
         (u.kuuki, u.kuuki2) = sc.world.kuuki.map(kuuki_uniforms).unwrap_or(([0.0; 4], [0.0; 4]));
         // 水滴の霧（段階 99）。消散係数は空気の粒と同じくコシュミーダーの式。水滴は波長よりずっと大きいので、波長によらない
         u.kiri = [0.0; 4];
+        (u.mura, u.mura_o) = ([0.0; 4], [[0.0; 4]; 3]);
         if let Some(k) = sc.world.kuuki.filter(|k| k.kiri[0] > 0.0) {
             let [vis, top, soft, size, spread] = k.kiri;
             let (tab, g) = crate::kiri::table(size, spread);
             u.kiri = [3.912 / vis, top - soft, top, g];
+            if k.mura > 0.0 {
+                (u.mura, u.mura_o) = mura_uniforms(&k);
+            }
             if self.kiri_buf.as_ref().is_none_or(|b| b.1 != [size, spread]) {
                 self.kiri_buf = Some((new_buffer(device, &tab)?, [size, spread]));
             }

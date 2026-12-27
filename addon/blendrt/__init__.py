@@ -1624,6 +1624,18 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
     kiri_spread: FloatProperty(
         name="大きさのばらつき", description="水滴の大きさのばらつき（有効分散）。小さいほど、光の輪や白虹の縞と色がはっきりする",
         default=0.1, min=0.02, max=0.3)
+    # 霧のむらと流れ（段階 100）
+    kiri_mura: FloatProperty(
+        name="むら", description="霧の濃淡の強さ。0 なら一様。1 なら、切れ間から平均の 2 倍の濃さまで変わる。平均の濃さは変わらない",
+        default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    kiri_mura_size: FloatProperty(
+        name="むらの大きさ", description="濃い所と薄い所の間のおよその距離。縦はこの 0.4 倍。野の霧で 10〜50 m、谷の霧や雲海で 100〜500 m",
+        default=60.0, min=0.5, soft_max=500.0, max=5000.0, unit="LENGTH")
+    kiri_wind: FloatProperty(
+        name="風の速さ", description="むらが流れる速さ（m/s）。フレームに合わせて動き、形も少しずつ変わる。霧の出る朝は 0.5〜3 m/s ほど",
+        default=1.0, min=0.0, soft_max=10.0)
+    kiri_wind_dir: FloatProperty(
+        name="風の向き", description="風が吹いて行く向き。0° で +X、90° で +Y", default=0.0, subtype="ANGLE")
     kouchu_kira: FloatProperty(
         name="きらめき", description="カメラの近くで、向きのばらばらな結晶が灯の光を返して光る点（細氷のきらめき。段階 76）の結晶の量"
         "（面積の和。1/km）。0 なら描かない。層の中だけに浮かぶ", default=0.0, min=0.0, soft_max=30.0, max=1000.0)
@@ -3783,6 +3795,14 @@ class WORLD_PT_blendrt_kuuki(BlendrtPanel, bpy.types.Panel):
         col.prop(b, "kiri_soft")
         col.prop(b, "kiri_size")
         col.prop(b, "kiri_spread")
+        col = layout.column(align=True)
+        col.active = b.use_kiri
+        col.prop(b, "kiri_mura")
+        sub = col.column(align=True)
+        sub.active = b.kiri_mura > 0.0
+        sub.prop(b, "kiri_mura_size")
+        sub.prop(b, "kiri_wind")
+        sub.prop(b, "kiri_wind_dir")
 
 
 class WORLD_PT_blendrt_kouchu(BlendrtPanel, bpy.types.Panel):
