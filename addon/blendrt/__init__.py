@@ -2051,6 +2051,7 @@ def viewport_view(context, scene):
 
 # 最後に視点やシーンが変わってから、この秒数は「操作中」として解像度を下げる
 NAV_HOLD = 0.25
+VP_CHUNK = 0.5  # プレビューで続けて描く時間の目安（秒）。操作はこの切れ目で反映する
 
 # マテリアルとして読み直す必要があるデータの種類
 MATERIAL_TYPES = (bpy.types.Material, bpy.types.World, bpy.types.Image, bpy.types.NodeTree, bpy.types.Texture)
@@ -2146,6 +2147,7 @@ class ViewportSession:
             if done >= target and self.final_denoise == look:
                 return  # 何も変わっていない。出している画像のまま
             step = 1 if done == 0 else 16
+            per_sample = None  # 1 サンプルにかかった時間（秒）
             first = True
             # 操作をやめて解像度を上げたときは、低い解像度で描き進めた画像を出したままにし、
             # 面積あたりのサンプル数がその 1/4 に届いてから差し替える（1 サンプルをデノイズした絵は
@@ -2159,7 +2161,20 @@ class ViewportSession:
                 if gen != self.gen and not first:
                     return
                 if done < target:
-                    done = r.render(min(step, target - done))
+                    # 次に絵を出すまでの step サンプルを、1 回が VP_CHUNK 秒ほどに収まるように分けて描く。
+                    # 重い場面でまとめて描くと、操作しても、描き終わるまで（霧の夜道で 8 秒）次の描き直しが始まらない
+                    goal = min(done + step, target)
+                    while done < goal:
+                        n = goal - done
+                        if per_sample is not None:
+                            n = max(1, min(n, int(VP_CHUNK / max(per_sample, 1e-6))))
+                        else:
+                            n = 1  # 最初は 1 サンプルで、かかる時間を見る
+                        t0, before = time.monotonic(), done
+                        done = r.render(n)
+                        per_sample = (time.monotonic() - t0) / max(done - before, 1)
+                        if gen != self.gen:
+                            break
                     step = min(step * 2, 16)
                     if gen != self.gen and not first:
                         return  # 描いている間に次の描き直しが来た。デノイズする前にやめる
