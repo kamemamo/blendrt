@@ -6257,6 +6257,10 @@ inline device const float* kiri_of(constant Scene& S, constant Uniforms& U, floa
     return kf > 0.999f * kiri_kcut(U) ? S.kiri_tab + KIRI_CUT : nullptr;
 }
 // 散乱の位相関数 × 散乱係数。霧の分（sf）は、水滴の表の色のついた値を使う
+// 曲がる角の cos が c の散乱のうち、前へ散る山（段階 102 で切る分）でないものの割合
+inline float kiri_share(constant Scene& S, constant Uniforms& U, float c) {
+    return min(U.mura.w * kiri_gray(S.kiri_tab + KIRI_CUT, c) / max(kiri_gray(S.kiri_tab, c), 1e-30f), 1.0f);
+}
 inline float3 kuuki_ph(constant Scene& S, constant Uniforms& U, float3 sr, float3 sa, float sf, float3 lam, float c, float kf = INFINITY) {
     float3 v = kuuki_phase(U, sr, sa, c);
     if (FC_KIRI && sf > 0.0f) {
@@ -10542,8 +10546,14 @@ inline void render_impl(
                 env_hit = false;
                         term_after = term_next = vol_term = kq_skip = last_transp = ph_drop = false;
                         ph_cs = ph_on && U.ph_n.w != 0u && kp_n.x == 0u ? 3u : 0u;
+                        // 前へ散る山で散ったなら、もう一度空気で散るまでは、鏡・ガラスからの光をカメラの道で数える（ph_to_camera と同じ割合）。
+                        // 乱数は別に作る（光子を使わない絵と、ノイズの模様を変えないため）
+                        if (FC_KIRI && ph_cs == 3u && ph.xw == 2.0f && float(hash_u(vs.seed ^ 0x5bd1e995u) >> 8u) * 0x1p-24f >= kiri_share(S, U, dot(kp_rd, rd))) ph_cs = 4u;
                         vb = 0u;
                         kb = 1u;
+                        // 続きの道は、最初の粗い面を過ぎたものとして扱う。前の道が真っ黒な面などで先に終わると、印が立っていないまま続きを
+                        // 始めて、2 回めからの散乱を 1 回めとして数えていた（段階 107 で直した）
+                        aov_done = true;
                         lit_t = back = tmin = 0.0f;
                         self = NO_TRI;
                         gn = 0u;
@@ -11220,6 +11230,7 @@ inline void render_impl(
                     after_scatter = true;
                     env_hit = true;
                     ph_drop = false;   // 空気で散った点の光は、光子では数えていない（段階 106）
+                    if (ph_cs == 4u) ph_cs = 3u;
                     ro = p;
                     back = 0.0f;
                     self = NO_TRI;
@@ -11589,11 +11600,11 @@ inline void render_impl(
             if (lm.reg1.w == 1u || ph_film) {
                 ph_drop = (ph_cs == 1u || ph_cs == 3u) && (U.ph_n.z & 2u) == 0u;
             } else {
-                if ((ph_cs == 0u || ph_cs == 3u) && (U.ph_n.z & 1u) == 0u) {
+                if ((ph_cs == 0u || ph_cs >= 3u) && (U.ph_n.z & 1u) == 0u) {
                     if (day_on(U)) L += ph_gather_day(S, U, ph_map, ph_heads, lgo, h.p, bc, sf, wo, thr);
                     else L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
                 }
-                ph_cs = ph_cs == 0u || ph_cs == 3u ? 1u : 2u;
+                ph_cs = ph_cs == 0u || ph_cs >= 3u ? 1u : 2u;
                 ph_drop = false;
             }
         }
@@ -12112,7 +12123,7 @@ inline bool ph_sample_disk(constant Uniforms& U, device const float4* tg, float3
 // 水滴の霧の、前へ散る山（段階 102）は、そのまま数えると、たまたまカメラの方へ進んだ光子が白い点になる。そこで、カメラまでの間に山で
 // 散る光は、弱まったとみなさずに、散る回数と角度を選んで、写る場所をその分だけずらす（ph_nijimi。灯のまわりのにじみと同じもの）。
 // 光の筋の色と形が出る、鏡・ガラスを出てから 1 回めの散乱（first）だけ、もとの濃さと色のついた位相関数を使う
-inline float2 ph_nijimi(constant Scene& S, constant Uniforms& U, float3 p, float3 wc, float dist, thread Sampler& sp) {
+inline float2 ph_nijimi(constant Scene& S, constant Uniforms& U, float3 p, float3 wc, float dist, thread Sampler& sp, thread bool& hit) {
     float kd = U.kiri.x - kiri_kcut(U);
     float2 k = kuuki_span(U, p, wc, 0.0f, dist), a = 0.0f;
     if (!(kd > 0.0f) || !(k.y > k.x)) return a;
@@ -12128,6 +12139,7 @@ inline float2 ph_nijimi(constant Scene& S, constant Uniforms& U, float3 p, float
             float c = kiri_sample_cos(S.kiri_tab, v.x);
             if (v.y * kiri_gray(S.kiri_tab, c) < U.mura.w * kiri_gray(S.kiri_tab + KIRI_CUT, c)) continue;
             float ph = 2.0f * PI * u.y;
+            hit = true;
             a += acos(clamp(c, -1.0f, 1.0f)) * f * float2(cos(ph), sin(ph));
             break;
         }
@@ -12154,7 +12166,7 @@ inline int ph_pixel(float x, float width, float u, thread float& w) {
 }
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) void ph_to_camera(constant Scene& S, constant Uniforms& U, Accel accel, device atomic_float* acc, float3 o, float3 d,
-                                            float ta, float tb, float3 w, bool first, thread Sampler& sp, thread const VolStack& vs) {
+                                            float ta, float tb, float3 w, bool first, bool aired, thread Sampler& sp, thread const VolStack& vs) {
     float2 ul = sp.next(), ut = sp.next(), uf = sp.next(), ur = sp.next();
     float3 F = U.cam_fwd.xyz;
     float3 Rn = U.cam_right.xyz / dot(U.cam_right.xyz, U.cam_right.xyz), Un = U.cam_up.xyz / dot(U.cam_up.xyz, U.cam_up.xyz);
@@ -12233,7 +12245,11 @@ __attribute__((noinline)) void ph_to_camera(constant Scene& S, constant Uniforms
     wc /= dist;
     float3 wv = -wc;   // カメラから見える向き
     if (FC_KIRI && vs.kf > 0.999f * kiri_kcut(U)) {
-        float2 a = ph_nijimi(S, U, p, wc, dist, sp);
+        // カメラまでの間に山で散ったなら、カメラから見て 1 回めの散乱はそちらで、この点は 2 回めになる。カメラの道は 2 回めからの山を
+        // 「散らなかった」とみなすので、ここでも山を除く（除かないと、山で散る光を二重に数える）
+        bool hit = false;
+        float2 a = ph_nijimi(S, U, p, wc, dist, sp, hit);
+        first = first && !hit;
         float3 t1, t2;
         make_frame(wv, t1, t2);
         wv = normalize(wv + t1 * a.x + t2 * a.y);
@@ -12263,7 +12279,14 @@ __attribute__((noinline)) void ph_to_camera(constant Scene& S, constant Uniforms
     float sf = kuuki_at(U, p, kc, sr, sa);
     // 1 画素の立体角 = (画素の幅 × 高さ ÷ 距離 1 の平面での値) × cos³
     float apx = 4.0f * length(U.cam_right.xyz) * length(U.cam_up.xyz) / (full.x * full.y);
-    float3 v = w * T * kuuki_ph(S, U, sr, sa, sf, lam, dot(d, wc), kc) * (wf / (pt * dist * dist * apx * c * c * c));
+    float3 fph = kuuki_ph(S, U, sr, sa, sf, lam, dot(d, wc), kc);
+    // 鏡・ガラスを出た光がほぼまっすぐカメラへ来るとき、山の値はとても大きく、まれに白い点になる。空気で一度も散っていない光子の
+    // この分だけは、カメラの道で数える（ph_cs = 4）
+    if (FC_KIRI && first && !aired) {
+        float3 b = kuuki_ph(S, U, sr, sa, 0.0f, lam, dot(d, wc), kc);
+        fph = b + (fph - b) * kiri_share(S, U, dot(d, wc));
+    }
+    float3 v = w * T * fph * (wf / (pt * dist * dist * apx * c * c * c));
     float q = min(max3(T) * 20.0f, 1.0f);   // ほとんど届かない光は、確率で省く
     if (!(q > 0.0f) || !(max3(v) > 0.0f) || (q < 1.0f && ur.x >= q)) return;
     v *= shadow_geo<Accel, Isect, Inst>(S, U, accel, org_free(p), wc, dist * 0.9999f, vs, uint2(0xffffffffu), uint2(0xffffffffu)) / q;
@@ -12410,17 +12433,17 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
     VolStack vs;
     vs.n = 0u; vs.thit = U.misc.x; vs.ku = 0.0f; vs.kf = 0.0f;
     uint kb = 0u;
+    bool aired = false;   // 鏡・ガラスを通った後に、空気で散ったことがある
     if (FC_KUUKI) {
         vs.seed = hash_combine(sp.pixel_seed, sp.index);
         if (U.kuuki.x > 0.0f) {
             float3 sr, sa;
             vs.ku = kuuki_sig(U, kuuki_lam(false, 0.0f), sr, sa);
             if (FC_KIRI) vs.kf = kiri_kcut(U);
-            // 太陽と空の光子は、場面のすぐ外から出しているので、そこへ来るまでに弱まった分
-            if (sk.x == 1.0f || S.lights[uint(sk.y)].pos.w == 1.0f)
-                beta *= kuuki_tr(U, vs.ku, vs.kf, o, -d, INFINITY, vs.seed + 8u) * kouchu_tr(U, o, -d, 0.0f, INFINITY);
         }
     }
+    // 光源から最初の鏡・ガラスまでの長さ。太陽と空の光子は場面のすぐ外から出しているが、光はもっと遠くから来る
+    float len = sk.x == 1.0f || S.lights[uint(sk.y)].pos.w == 1.0f ? INFINITY : 0.0f;
     for (uint guard = 0; guard < 128u; guard++) {
         ray r(o, d, 0.0f, INFINITY);
         auto res = trace_from<Inst>(S, isect, accel, r, self);
@@ -12432,10 +12455,8 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
             float2 kua = kuuki_span(U, o, d, 0.0f, t_end);
             float tk = t_end;
             bool hit_air = false;
-            if (kua.y > kua.x && !spec) {
-                beta *= kuuki_tr(U, vs.ku, vs.kf, o, d, t_end, vs.seed);
-            } else if (kua.y > kua.x) {
-                if (U.ph_n.w != 0u && U.ph_i.z != 0u) ph_to_camera<Accel, Isect, Inst>(S, U, accel, acc, o, d, kua.x, kua.y, flux * beta, kb == 0u, sp, vs);
+            if (kua.y > kua.x && spec) {   // 最初の鏡・ガラスまでに弱まる分は、着いてから掛ける
+                if (U.ph_n.w != 0u && U.ph_i.z != 0u && (U.ph_n.z & 8u) == 0u) ph_to_camera<Accel, Isect, Inst>(S, U, accel, acc, o, d, kua.x, kua.y, flux * beta, kb == 0u, aired, sp, vs);
                 float3 w = 1.0f;
                 float t = 0.0f, kn = 1.0f;
                 if (FC_KIRI) {
@@ -12447,6 +12468,7 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
                 }
                 beta *= w;
                 if (hit_air) {
+                    aired = true;
                     if (U.ph_i.z == 0u) return;   // 半径を決める下見では、散らずに着いた光だけを見る
                     beta *= kouchu_tr(U, o, d, 0.0f, t);
                     o += d * t;
@@ -12470,10 +12492,11 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
                 }
             }
             if (miss) return;
-            beta *= kouchu_tr(U, o, d, 0.0f, tk);
+            if (spec) beta *= kouchu_tr(U, o, d, 0.0f, tk);
             if (!(max3(beta) > 0.0f)) return;
         }
         if (miss) return;
+        len += res.distance;
         uint2 hid = hit_id<Inst>(S, res);
         Hit h = make_hit<Inst>(S, hid.x, hid.y, res.triangle_barycentric_coord);
         PathInfo pi;
@@ -12532,6 +12555,20 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         // 反射の上限: カメラから見た同じ経路（拡散面 → 鏡・ガラス k 回 → 光源）は、Cycles と同じく上限 N の
         // N + 1 回めの散乱の後の光線まで光源を拾うので、全体は拡散面の 1 回と合わせて k ≤ N、
         // 光沢・透過はそれぞれ上限 + 1 回まで（カメラから拡散面までの反射の数は数えない）
+        if (!spec) {
+            // 半径のある点・スポットの灯（段階 107 で直した）: 光子は進む向きに垂直な円盤から出しているが、カメラの道は、灯を
+            // 「受ける点の方を向いた円盤」（Soft Falloff）か球として当たりを調べる。円盤のほうが見込む角が少し小さいので、
+            // 着いた点から同じ関数で調べて、灯に当たらない光子を捨てる。空気で弱まる長さも、当たった所から測る
+            if (sk.x != 1.0f) {
+                GLight L = S.lights[uint(sk.y)];
+                if ((L.pos.w == 0.0f || L.pos.w == 2.0f) && L.dir.w > 0.0f) {
+                    float3 le;
+                    float pl;
+                    if (!hit_light(L, h.p, -d, INFINITY, float3(0.0f), len, le, pl)) return;
+                }
+            }
+            if (FC_KUUKI) beta *= kuuki_tr(U, vs.ku, vs.kf, h.p, -d, len, vs.seed + 8u) * kouchu_tr(U, h.p, -d, 0.0f, len);
+        }
         if (++nb > U.bounces.x) return;
         if (sf.bsdf_w != 1.0f) {
             if (!(sf.bsdf_w > 0.0f)) return;
