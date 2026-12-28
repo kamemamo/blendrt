@@ -112,7 +112,7 @@ struct Uniforms {
     float4 lens_pupil[64]; // フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
     float4 ph;           // コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
     uint4  ph_i;         // x 1 パスの光子の数（0 = 使わない）, y ハッシュの表の大きさ − 1, z 1 = 表に入れる, w 光子の表の容量
-    uint4  ph_n;         // x 的の数, y 光子を出す光源の数
+    uint4  ph_n;         // x 的の数, y 光子を出す光源の数, z 確かめる用（BLENDRT_PH_DEBUG）, w 1 = 空気で散った光子をカメラへつなぐ（段階 106）
     float4 ph_b;         // シーンを囲む球: xyz 中心, w 半径
     float4 gh;           // レンズのゴースト（段階 23）: x 明るさの倍率, y コーティング, z 光線を出す平面の z, w その円盤の半径
     uint4  gh_i;         // x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
@@ -10541,7 +10541,7 @@ inline void render_impl(
                         after_scatter = true;
                 env_hit = false;
                         term_after = term_next = vol_term = kq_skip = last_transp = ph_drop = false;
-                        ph_cs = 0u;
+                        ph_cs = ph_on && U.ph_n.w != 0u && kp_n.x == 0u ? 3u : 0u;
                         vb = 0u;
                         kb = 1u;
                         lit_t = back = tmin = 0.0f;
@@ -10743,7 +10743,8 @@ inline void render_impl(
             data_done = false;
             d_normal = 0.0f; d_uv = 0.0f; d_pos = 0.0f; d_ids = 0.0f;
             if (data_on) d_pos.w = 1e10f;   // 背景の深度
-            // コースティクスの光子: ph_cs 0 = 最初の拡散面の前, 1 = そこで集めた後（鏡・ガラスだけを通っている間）, 2 = それより後。
+            // コースティクスの光子: ph_cs 0 = 最初の拡散面の前, 1 = そこで集めた後（鏡・ガラスと空気だけを通っている間）, 2 = それより後,
+            // 3 = 最初の拡散面の前で、カメラからじかに空気に散った後（段階 106。この先の鏡・ガラスからの光は、光子をカメラへつないで数える）。
             // ph_drop: 直前の面が集めた後の鏡・ガラス（そこからの光源・環境の光は光子で数えたので足さない）
             ph_cs = 0u;
             ph_drop = false;
@@ -11218,6 +11219,7 @@ inline void render_impl(
                     pflags = 4u | 32u;
                     after_scatter = true;
                     env_hit = true;
+                    ph_drop = false;   // 空気で散った点の光は、光子では数えていない（段階 106）
                     ro = p;
                     back = 0.0f;
                     self = NO_TRI;
@@ -11585,13 +11587,13 @@ inline void render_impl(
                 if (ph_film) smooth_only = true;
             }
             if (lm.reg1.w == 1u || ph_film) {
-                ph_drop = ph_cs == 1u && (U.ph_n.z & 2u) == 0u;
+                ph_drop = (ph_cs == 1u || ph_cs == 3u) && (U.ph_n.z & 2u) == 0u;
             } else {
-                if (ph_cs == 0u && (U.ph_n.z & 1u) == 0u) {
+                if ((ph_cs == 0u || ph_cs == 3u) && (U.ph_n.z & 1u) == 0u) {
                     if (day_on(U)) L += ph_gather_day(S, U, ph_map, ph_heads, lgo, h.p, bc, sf, wo, thr);
                     else L += thr * ph_gather(U, ph_map, ph_heads, h.p, bc, sf, wo);
                 }
-                ph_cs = ph_cs == 0u ? 1u : 2u;
+                ph_cs = ph_cs == 0u || ph_cs == 3u ? 1u : 2u;
                 ph_drop = false;
             }
         }
@@ -11910,7 +11912,7 @@ inline void render_impl(
         }
         if (dead) { term = 1; PATH_END; }
         // 光子では数えなかった水面の反射（段階 91）: この先の光は、ふつうに足す
-        if (ph_film && ph_cs == 1u && !ph_film_ok(h.ng, wi, wo)) { ph_cs = 2u; ph_drop = false; }
+        if (ph_film && (ph_cs == 1u || ph_cs == 3u) && !ph_film_ok(h.ng, wi, wo)) { ph_cs = ph_cs == 1u ? 2u : 0u; ph_drop = false; }
         bool transmit = dot(wi, bc.ng) < 0.0f;
         {
             bool diffuse_lobe = lobe == L_DIFFUSE || lobe == L_SHEEN;   // シーンは Cycles でも拡散のラベル
@@ -12104,9 +12106,177 @@ inline bool ph_sample_disk(constant Uniforms& U, device const float4* tg, float3
     return true;
 }
 
+// 空気と霧の中の光子（段階 106）: 鏡・ガラスを通った光子の道の区間 o + t·d（ta〜tb）で、空気に散った光をカメラへじかにつなぎ、写る画素に
+// 足す。光子を集める半径がいらないので、ぼけない。w は区間の始まりでの光の量（W）。点は、画面に写る範囲の中から、カメラから見込む
+// 角度で一様（equiangular）と、透過率に比べて の半々で選ぶ。
+// 水滴の霧の、前へ散る山（段階 102）は、そのまま数えると、たまたまカメラの方へ進んだ光子が白い点になる。そこで、カメラまでの間に山で
+// 散る光は、弱まったとみなさずに、散る回数と角度を選んで、写る場所をその分だけずらす（ph_nijimi。灯のまわりのにじみと同じもの）。
+// 光の筋の色と形が出る、鏡・ガラスを出てから 1 回めの散乱（first）だけ、もとの濃さと色のついた位相関数を使う
+inline float2 ph_nijimi(constant Scene& S, constant Uniforms& U, float3 p, float3 wc, float dist, thread Sampler& sp) {
+    float kd = U.kiri.x - kiri_kcut(U);
+    float2 k = kuuki_span(U, p, wc, 0.0f, dist), a = 0.0f;
+    if (!(kd > 0.0f) || !(k.y > k.x)) return a;
+    float tot = kd * kuuki_lens(U, p, wc, k.x, k.y).y, tau = 0.0f;
+    for (uint i = 0u; i < 64u; i++) {
+        float2 u = sp.next();
+        tau -= log(max(1.0f - u.x, 1e-12f));
+        if (tau >= tot) break;
+        float f = kuuki_inv(U, 0.0f, kd, p, wc, k.x, k.y, tau) / dist;   // 散った点から、山で散る所までの割合
+        for (uint j = 0u; j < 32u; j++) {
+            // もとの位相関数で角度を選び、山の分だけ残す
+            float2 v = sp.next();
+            float c = kiri_sample_cos(S.kiri_tab, v.x);
+            if (v.y * kiri_gray(S.kiri_tab, c) < U.mura.w * kiri_gray(S.kiri_tab + KIRI_CUT, c)) continue;
+            float ph = 2.0f * PI * u.y;
+            a += acos(clamp(c, -1.0f, 1.0f)) * f * float2(cos(ph), sin(ph));
+            break;
+        }
+    }
+    return a;
+}
+inline float bh_filter(float x) {
+    x *= 2.0f * PI;
+    return (0.35875f + 0.48829f * cos(x) + 0.14128f * cos(2.0f * x) + 0.01168f * cos(3.0f * x)) * (1.0f / 0.35875f);
+}
+// 画素の中心からのずれで決まるフィルタの重みに比べて、画素を 1 つ選ぶ。w に重みの和を掛ける
+inline int ph_pixel(float x, float width, float u, thread float& w) {
+    int a = int(ceil(x - 0.5f - 0.5f * width)), b = int(floor(x - 0.5f + 0.5f * width));
+    float sum = 0.0f;
+    int k = a;
+    for (int i = a; i <= b; i++) {
+        float f = max(bh_filter((x - 0.5f - float(i)) / width), 0.0f) / width;
+        if (!(f > 0.0f)) continue;
+        sum += f;
+        if (u * sum < f) { k = i; u = clamp(u * sum / f, 0.0f, 0.99999994f); } else { u = clamp((u - f / sum) / (1.0f - f / sum), 0.0f, 0.99999994f); }
+    }
+    w *= sum;
+    return k;
+}
+template <typename Accel, typename Isect, bool Inst>
+__attribute__((noinline)) void ph_to_camera(constant Scene& S, constant Uniforms& U, Accel accel, device atomic_float* acc, float3 o, float3 d,
+                                            float ta, float tb, float3 w, bool first, thread Sampler& sp, thread const VolStack& vs) {
+    float2 ul = sp.next(), ut = sp.next(), uf = sp.next(), ur = sp.next();
+    float3 F = U.cam_fwd.xyz;
+    float3 Rn = U.cam_right.xyz / dot(U.cam_right.xyz, U.cam_right.xyz), Un = U.cam_up.xyz / dot(U.cam_up.xyz, U.cam_up.xyz);
+    // カメラの点（薄いレンズなら、絞りの中の 1 点）。描くときと同じ選び方
+    float3 lo = 0.0f;
+    float2 ap = 0.0f;
+    bool dof = U.cam_shift.w > 0.0f;
+    if (dof) {
+        ap = (U.lens.x >= 3.0f || U.lens.z != 1.0f) ? sample_aperture(U, ul) : sample_disk(ul);
+        lo = normalize(U.cam_right.xyz) * (ap.x * U.cam_shift.w) + normalize(U.cam_up.xyz) * (ap.y * U.cam_shift.w);
+    }
+    float3 C = U.cam_pos.xyz + lo;
+    float2 full = float2(U.win.zw);
+    float kf = FC_KIRI ? vs.kf : 0.0f;
+    // 何度も散った光子がカメラのすぐそばを通ると、距離の 2 乗で割って、まれにとても明るい点になる。近くの球（半径 r0。散るまでの
+    // 距離の 2%）の中で散る光だけは、球を通った光子の道の長さから光の強さを求め、どの画素にも同じに足す。足す所は、先頭の
+    // 3 つの画素の 4 つめの値（Renderer::read が全体に配る）
+    float r0 = 0.0f;
+    if (!first) {
+        float3 sr, sa;
+        float3 ext = kuuki_sig(U, kuuki_lam(false, 0.0f), sr, sa);
+        float sf = kuuki_at(U, C, kf, sr, sa);
+        r0 = min(0.02f / max((!FC_KIRI || C.z < U.kuuki.w ? ext.y : 0.0f) + sf, 1e-9f), 0.25f);
+        float3 oc = o - C;
+        float b = dot(oc, d), h = r0 * r0 - dot(oc - b * d, oc - b * d);
+        if (h > 0.0f) {
+            float e0 = max(ta, -b - sqrt(h)), e1 = min(tb, -b + sqrt(h));
+            if (e1 > e0) {
+                float3 v = w * (sr + sa + sf) * kuuki_seg(U, vs.ku, kf, o, d, ta, e0) * kouchu_tr(U, o, d, 0.0f, e0) * ((e1 - e0) * 3.0f / (16.0f * PI * PI * r0 * r0));
+                if (FC_MURA) v *= kiri_res(U, kf, o, d, ta, e0, vs.seed + 6u);
+                if (all(isfinite(v))) for (uint i = 0u; i < 3u; i++) atomic_fetch_add_explicit(&acc[4u * i + 3u], v[i], memory_order_relaxed);
+            }
+        }
+    }
+    if (!dof) {
+        // 描く窓に写る範囲だけに切る（窓の 4 辺の面。フィルタの幅だけ広げる）
+        float2 m = 0.5f * U.clampv.z + 1.0f + (FC_KIRI ? 0.05f * full.x / length(U.cam_right.xyz) : 0.0f);   // 霧では、にじみの分も
+        float2 p0 = (float2(U.win.xy) - m) / full * 2.0f - 1.0f, p1 = (float2(U.win.xy + U.dims.xy) + m) / full * 2.0f - 1.0f;
+        float3 q = o - C;
+        float3 a = float3(dot(q, Rn), -dot(q, Un), dot(q, F)), b = float3(dot(d, Rn), -dot(d, Un), dot(d, F));
+        p0 += float2(U.cam_shift.x, -U.cam_shift.y);
+        p1 += float2(U.cam_shift.x, -U.cam_shift.y);
+        float4 A = float4(a.xy - p0 * a.z, p1 * a.z - a.xy), B = float4(b.xy - p0 * b.z, p1 * b.z - b.xy);
+        for (uint i = 0u; i < 4u; i++) {
+            if (abs(B[i]) < 1e-12f) { if (A[i] < 0.0f) return; continue; }
+            float t = -A[i] / B[i];
+            if (B[i] > 0.0f) ta = max(ta, t); else tb = min(tb, t);
+        }
+        if (!(tb > ta)) return;
+    }
+    if (FC_KIRI && kuuki_seg(U, vs.ku, kf, o, d, ta, tb).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, kf, o, d, ta, tb, 16.0f);
+    float tl, dp, ea, ez, t;
+    kuuki_eq(C, o, d, ta, tb, tl, dp, ea, ez);
+    if (ut.x < 0.5f) {
+        t = clamp(tl + dp * tan(ea + ut.y * ez), ta, tb);
+    } else {
+        float3 wt;
+        float s;
+        if (FC_KIRI) {
+            kiri_free(U, vs.ku, kf, o, d, float2(ta, tb), float3(0.0f, 1.0f, 0.0f), true, float2(0.5f, ut.y), t, wt);
+        } else {
+            kuuki_free(vs.ku, float3(0.0f, 1.0f, 0.0f), tb - ta, true, float2(0.5f, ut.y), s, wt);
+            t = ta + s;
+        }
+    }
+    float3 p = o + d * t;
+    float2 l = FC_KIRI ? kuuki_lens(U, o, d, ta, tb) : float2(tb - ta, 0.0f);
+    float tau = vs.ku.y * l.x + kf * l.y;
+    float M = tau < 1e-3f ? tau * (1.0f - 0.5f * tau) : 1.0f - exp(-tau);
+    float st = (!FC_KIRI || p.z < U.kuuki.w ? vs.ku.y : 0.0f) + (FC_KIRI ? kf * kiri_d(U, p.z) : 0.0f);
+    float pt = 0.5f * dp / (ez * (dp * dp + sqr(t - tl))) + 0.5f * st * kuuki_seg(U, vs.ku, kf, o, d, ta, t).y / max(M, 1e-30f);
+    // カメラから見た向きと、写る画素
+    float3 wc = C - p;
+    float dist = length(wc);
+    if (!(dist > max(r0, 1e-6f)) || !(pt > 0.0f)) return;
+    wc /= dist;
+    float3 wv = -wc;   // カメラから見える向き
+    if (FC_KIRI && vs.kf > 0.999f * kiri_kcut(U)) {
+        float2 a = ph_nijimi(S, U, p, wc, dist, sp);
+        float3 t1, t2;
+        make_frame(wv, t1, t2);
+        wv = normalize(wv + t1 * a.x + t2 * a.y);
+    }
+    float c = dot(wv, F);
+    if (!(c > 1e-4f)) return;
+    float3 fp = dof ? (lo + wv * (U.cam_focus.x / c)) / U.cam_focus.x : wv / c;
+    float2 pf = (float2(dot(fp, Rn) - U.cam_shift.x, U.cam_shift.y - dot(fp, Un)) + 1.0f) * 0.5f * full;
+    float wf = 1.0f;
+    int2 ip = int2(ph_pixel(pf.x, U.clampv.z, uf.x, wf), ph_pixel(pf.y, U.clampv.z, uf.y, wf)) - int2(U.win.xy);
+    if (!(wf > 0.0f) || any(ip < 0) || any(ip >= int2(U.dims.xy))) return;
+    if (dof && U.lens.w > 0.0f) {
+        float hw = length(U.cam_right.xyz), hh = length(U.cam_up.xyz);
+        float2 ndc = float2(pf.x / full.x * 2.0f - 1.0f, 1.0f - pf.y / full.y * 2.0f) * float2(hw, hh) / max(hw, hh);
+        if (length(ap - ndc * U.lens.w) > 1.0f) return;
+    }
+    // 鏡・ガラスは影の光線と同じく光を止める（ガラス越しに見える分は、カメラの道で数える）
+    float kc = FC_KIRI ? (first ? U.kiri.x : vs.kf) : 0.0f;
+    float3 T = kuuki_tr(U, vs.ku, kf, p, wc, dist, vs.seed + 7u) * kouchu_tr(U, p, wc, 0.0f, dist) * kouchu_tr(U, o, d, 0.0f, t);
+    float2 k = kuuki_span(U, o, d, 0.0f, t);
+    if (k.y > k.x) {
+        T *= kuuki_seg(U, vs.ku, kf, o, d, k.x, k.y);
+        if (FC_MURA) T *= kiri_res(U, kf, o, d, k.x, k.y, vs.seed + 6u);
+    }
+    float3 sr, sa, lam = kuuki_lam(false, 0.0f);
+    kuuki_sig(U, lam, sr, sa);
+    float sf = kuuki_at(U, p, kc, sr, sa);
+    // 1 画素の立体角 = (画素の幅 × 高さ ÷ 距離 1 の平面での値) × cos³
+    float apx = 4.0f * length(U.cam_right.xyz) * length(U.cam_up.xyz) / (full.x * full.y);
+    float3 v = w * T * kuuki_ph(S, U, sr, sa, sf, lam, dot(d, wc), kc) * (wf / (pt * dist * dist * apx * c * c * c));
+    float q = min(max3(T) * 20.0f, 1.0f);   // ほとんど届かない光は、確率で省く
+    if (!(q > 0.0f) || !(max3(v) > 0.0f) || (q < 1.0f && ur.x >= q)) return;
+    v *= shadow_geo<Accel, Isect, Inst>(S, U, accel, org_free(p), wc, dist * 0.9999f, vs, uint2(0xffffffffu), uint2(0xffffffffu)) / q;
+    if (!all(isfinite(v)) || !(max3(v) > 0.0f)) return;
+    uint j = (uint(ip.y) * U.dims.x + uint(ip.x)) * 4u;
+    atomic_fetch_add_explicit(&acc[j], v.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&acc[j + 1u], v.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&acc[j + 2u], v.z, memory_order_relaxed);
+}
+
 template <typename Accel, typename Isect, bool Inst>
 inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Scene& S, device Photon* map,
-                        device atomic_uint* heads, device const float4* tg, device const float4* src) {
+                        device atomic_uint* heads, device const float4* tg, device const float4* src, device atomic_float* acc) {
     if (id >= U.ph_i.x) return;
     Sampler sp;
     sp.pixel_seed = hash_u(id * 0x9e3779b1u + 0x2545f491u);
@@ -12235,10 +12405,75 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
     uint nb = 0, ntr = 0, ngp = 0, ntp = 0;
     uint pflags = 0u;
     uint2 self = NO_TRI;
+    // 空気と霧（段階 106）: 鏡・ガラスに着くまでは弱まるだけ（空気で散ってから鏡・ガラスを通る光は、カメラの道が数える）。
+    // 鏡・ガラスを通った後は、散った光をカメラへつなぎながら、透過率のとおりの確率で散って進む
+    VolStack vs;
+    vs.n = 0u; vs.thit = U.misc.x; vs.ku = 0.0f; vs.kf = 0.0f;
+    uint kb = 0u;
+    if (FC_KUUKI) {
+        vs.seed = hash_combine(sp.pixel_seed, sp.index);
+        if (U.kuuki.x > 0.0f) {
+            float3 sr, sa;
+            vs.ku = kuuki_sig(U, kuuki_lam(false, 0.0f), sr, sa);
+            if (FC_KIRI) vs.kf = kiri_kcut(U);
+            // 太陽と空の光子は、場面のすぐ外から出しているので、そこへ来るまでに弱まった分
+            if (sk.x == 1.0f || S.lights[uint(sk.y)].pos.w == 1.0f)
+                beta *= kuuki_tr(U, vs.ku, vs.kf, o, -d, INFINITY, vs.seed + 8u) * kouchu_tr(U, o, -d, 0.0f, INFINITY);
+        }
+    }
     for (uint guard = 0; guard < 128u; guard++) {
         ray r(o, d, 0.0f, INFINITY);
         auto res = trace_from<Inst>(S, isect, accel, r, self);
-        if (res.type == intersection_type::none) return;
+        bool miss = res.type == intersection_type::none;
+        if (miss && !(FC_KUUKI && spec)) return;
+        float t_end = miss ? INFINITY : res.distance;
+        if (FC_KUUKI && max3(vs.ku) > 0.0f) {
+            vs.seed = hash_u(vs.seed + 0x9e3779b9u);
+            float2 kua = kuuki_span(U, o, d, 0.0f, t_end);
+            float tk = t_end;
+            bool hit_air = false;
+            if (kua.y > kua.x && !spec) {
+                beta *= kuuki_tr(U, vs.ku, vs.kf, o, d, t_end, vs.seed);
+            } else if (kua.y > kua.x) {
+                if (U.ph_n.w != 0u && U.ph_i.z != 0u) ph_to_camera<Accel, Isect, Inst>(S, U, accel, acc, o, d, kua.x, kua.y, flux * beta, kb == 0u, sp, vs);
+                float3 w = 1.0f;
+                float t = 0.0f, kn = 1.0f;
+                if (FC_KIRI) {
+                    hit_air = kiri_walk(U, vs.ku, vs.kf, o, d, kua, beta, sp, t, w, kn);
+                } else {
+                    float s;
+                    hit_air = kuuki_free(vs.ku, beta, kua.y - kua.x, false, sp.next(), s, w);
+                    t = kua.x + s;
+                }
+                beta *= w;
+                if (hit_air) {
+                    if (U.ph_i.z == 0u) return;   // 半径を決める下見では、散らずに着いた光だけを見る
+                    beta *= kouchu_tr(U, o, d, 0.0f, t);
+                    o += d * t;
+                    float3 sr, sa;
+                    kuuki_sig(U, kuuki_lam(false, 0.0f), sr, sa);
+                    float sf = kuuki_at(U, o, vs.kf, sr, sa, kn);
+                    Phase ph = kuuki_pick(S, U, sr, sa, sf, vs.kf, sp.next().x, beta);
+                    if (!all(isfinite(beta)) || !(max3(beta) > 0.0f)) return;
+                    if (FC_KIRI && ++kb == KIRI_ISO) vs.kf = kiri_kiso(U);
+                    else if (!FC_KIRI) kb++;
+                    if (kb >= 4u) {
+                        float q = min((sr.y + sa.y + sf) / ((o.z < U.kuuki.w || !FC_KIRI ? vs.ku.y : 0.0f) + sf), 0.99f);
+                        if (kb >= 4000u || sp.next().x >= q) return;
+                        guard--;
+                        beta /= q;
+                    }
+                    d = phase_sample(ph, d, sp.next());
+                    self = NO_TRI;
+                    pflags = 4u | 32u;
+                    continue;
+                }
+            }
+            if (miss) return;
+            beta *= kouchu_tr(U, o, d, 0.0f, tk);
+            if (!(max3(beta) > 0.0f)) return;
+        }
+        if (miss) return;
         uint2 hid = hit_id<Inst>(S, res);
         Hit h = make_hit<Inst>(S, hid.x, hid.y, res.triangle_barycentric_coord);
         PathInfo pi;
@@ -12336,6 +12571,8 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
         spec = true;
         bool transmit = dot(wi, bc.ng) < 0.0f;
         if (transmit ? ++ntp > U.bounces.w + 1u : ++ngp > U.bounces.z + 1u) return;
+        if (FC_KIRI) vs.kf = kiri_kcut(U);   // カメラの道と同じく、面で濃さを戻す
+        kb = 0u;
         pflags = transmit ? (64u | 16u) : (8u | 32u | 16u);
         o = h.p + (transmit ? -h.eps : h.eps) * bc.ng;
         self = uint2(h.inst, h.tri);
@@ -12346,20 +12583,23 @@ inline void photon_impl(uint id, constant Uniforms& U, Accel accel, constant Sce
 kernel void photon_prim(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
                         primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
                         device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
-                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
-    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, map, heads, tg, src);
+                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]],
+                        device atomic_float* acc [[buffer(13)]]) {
+    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, map, heads, tg, src, acc);
 }
 kernel void photon_inst(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
                         instance_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
                         device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
-                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
-    photon_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, map, heads, tg, src);
+                        device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]],
+                        device atomic_float* acc [[buffer(13)]]) {
+    photon_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, map, heads, tg, src, acc);
 }
 kernel void photon_merged(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
                           primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
                           device Photon* map [[buffer(9)]], device atomic_uint* heads [[buffer(10)]],
-                          device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]]) {
-    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, map, heads, tg, src);
+                          device const float4* tg [[buffer(11)]], device const float4* src [[buffer(12)]],
+                        device atomic_float* acc [[buffer(13)]]) {
+    photon_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, map, heads, tg, src, acc);
 }
 
 // ---------------------------------------------------------------------------

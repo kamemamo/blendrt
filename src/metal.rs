@@ -2066,7 +2066,10 @@ impl Renderer {
             }
             // BLENDRT_PH_DEBUG: bit0 集めない, bit1 光源の光を落とさない（確かめる用）
             let dbg = std::env::var("BLENDRT_PH_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, 0];
+            // 空気と霧で散った光子を、カメラへじかにつなぐ（段階 106）。レンズの設計・平行投影・一日を一度に描くときは、
+            // これまでどおりカメラの道で数える。bit2 は、つながずにカメラの道で数える（確かめる用）
+            let air = u.kuuki[0] > 0.0 && u.lens_info[0] == 0.0 && u.cam_shift[2] < 0.5 && u.day[0] == 0 && dbg & 4 == 0 && self.width * self.height >= 3;
+            u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, air as u32];
             u.ph_b = p.bound;
         }
 
@@ -2163,7 +2166,8 @@ impl Renderer {
             }),
             None => None,
         };
-        self.ghost = if gh_src.is_empty() { None } else { Some(GhostState { sources: new_buffer(&self.device, &gh_src)?, acc: None }) };
+        // 空気で散った光子も、ゴーストと同じ入れ物に足す（どちらかしか使わない）
+        self.ghost = if gh_src.is_empty() && u.ph_n[3] == 0 { None } else { Some(GhostState { sources: new_buffer(&self.device, &gh_src)?, acc: None }) };
         self.meshes = gpu;
         self.tex = Some(tex);
         let groups_changed = u.pass[2] != self.uniforms.pass[2];
@@ -2896,6 +2900,7 @@ impl Renderer {
             let (m, h) = map.unwrap_or((&self.ph_dummy, &self.ph_dummy));
             enc.setBuffer_offset_atIndex(Some(m), 0, 9);
             enc.setBuffer_offset_atIndex(Some(h), 0, 10);
+            enc.setBuffer_offset_atIndex(Some(&self.ph_dummy), 0, 13);
             match &self.photon {
                 Some(p) => {
                     enc.setBuffer_offset_atIndex(Some(&p.targets), 0, 11);
@@ -3142,7 +3147,7 @@ impl Renderer {
         let ph_map = self.photon.as_ref().and_then(|p| p.map.clone());
         self.tl_prepare()?;
         // レンズのゴースト（段階 23）: サンプルごとに光源から光線を飛ばしてフィルムに足す
-        let gh_pipe = if self.ghost.is_some() { Some(self.ghost_pipeline()?) } else { None };
+        let gh_pipe = if self.ghost.is_some() && self.uniforms.gh_i[0] > 0 { Some(self.ghost_pipeline()?) } else { None };
         let npx = self.width * self.height;
         let gh_bufs = match self.ghost.as_mut() {
             Some(g) => {
@@ -3386,14 +3391,16 @@ impl Renderer {
         if let Some(g) = self.ghost.as_ref().and_then(|g| g.acc.as_ref()) {
             let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
             let gh = unsafe { std::slice::from_raw_parts(g.contents().as_ptr() as *const [f32; 4], npx) };
+            // カメラのすぐそばの空気で散った光子の光（段階 106）は、先頭の 3 つの画素の 4 つめの値にあり、どの画素にも同じに足す
+            let near: [f32; 3] = std::array::from_fn(|k| if self.uniforms.ph_n[3] != 0 { gh[k][3] } else { 0.0 });
             for ((c, v), n) in color.iter_mut().zip(gh).zip(cnt) {
                 let inv = 1.0 / n[3].max(1.0);
                 for k in 0..3 {
-                    c[k] += v[k] * inv;
+                    c[k] += (v[k] + near[k]) * inv;
                 }
             }
             for (r, (v, n)) in rod.iter_mut().zip(gh.iter().zip(cnt)) {
-                *r += (0..3).map(|k| v[k] * crate::effects::ROD_RGB[k]).sum::<f32>() / n[3].max(1.0);
+                *r += (0..3).map(|k| (v[k] + near[k]) * crate::effects::ROD_RGB[k]).sum::<f32>() / n[3].max(1.0);
             }
         }
         let keep = {
