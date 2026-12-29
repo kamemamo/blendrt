@@ -39,6 +39,8 @@ pub struct Surface {
     pub fixed: bool,
     /// ピントを合わせるときに、次の面までの間隔が動く割合（段階 117）。どの面も 0 なら、フィルム（レンズ全体）を動かして合わせる
     pub focus: f64,
+    /// ピントを合わせるときに使う光の範囲（絞りの行だけ。絞りの有効径に対する割合で、0 なら絞りいっぱい。段階 119）
+    pub core: f64,
 }
 
 /// 非球面の形（段階 112）: 高さ = 円錐曲面（円錐定数 k）+ Σ a[j] ρ^(2j+4)、ρ = 光軸からの距離 / 有効径の半径
@@ -199,8 +201,8 @@ const PRESETS: [(u32, &str, &str); 15] = [
     (
         8,
         "単玉ソフト 75mm F4",
-        "# 貼り合わせ 1 組（ベス単と同じ形）。F9 で収差がおさまるように設計し、F4 まで開けて球面収差をわざと残す
-0 14.0018 0 18.8
+        "# 貼り合わせ 1 組（ベス単と同じ形）。F9 で収差がおさまるように設計し、F4 まで開けて球面収差をわざと残す。ピントは、絞った光（有効径の 60%）で芯に合わせる
+0 14.0018 0 18.8 core=0.6
 -95.2772 2.5012 F2 27
 38.3634 6.0011 N-SK16 27
 -32.3556 0 1 27
@@ -440,7 +442,7 @@ pub fn preset(id: u32) -> Option<LensDesign> {
 /// pbrt の .dat と同じ形の表を読む: 1 行に「曲率半径 間隔 屈折率 有効径 [アッベ数]」（mm、空白区切り、# から後は注釈）。
 /// 曲率半径 0・屈折率 0 の行が絞り。屈折率の代わりに GLASS の名前も書ける（アッベ数は要らない）。
 /// 行の後ろに書ける欄（段階 117）: mirror=1（鏡。屈折率は鏡の後の媒質、鏡の後の間隔は光が戻るなら負）、hole=直径（中央の遮り）、
-/// absorb=濃さ（後ろの媒質が光を吸う。1/mm）、fixed=1（開け閉めできない絞り）、
+/// absorb=濃さ（後ろの媒質が光を吸う。1/mm）、fixed=1（開け閉めできない絞り）、core=割合（絞りの行。有効径のこの割合に絞った光でピントを合わせる）、
 /// focus=割合（ピントを合わせるときに、この間隔をその割合で広げる）
 pub fn parse(text: &str) -> Result<LensDesign> {
     let mut surf = Vec::new();
@@ -449,7 +451,7 @@ pub fn parse(text: &str) -> Result<LensDesign> {
         let mut disp = [0.0; 2];
         let mut asph: Option<Vec<(String, String)>> = None;
         let mut slide = false;
-        let (mut mirror, mut hole, mut absorb, mut fixed, mut focus) = (false, "0", "0", false, "0");
+        let (mut mirror, mut hole, mut absorb, mut fixed, mut focus, mut core) = (false, "0", "0", false, "0", "0");
         let v: Vec<f64> = line
             .split_whitespace()
             .filter(|t| match t.split_once('=') {
@@ -457,12 +459,13 @@ pub fn parse(text: &str) -> Result<LensDesign> {
                     slide = v != "0";
                     false
                 }
-                Some((k, v)) if ["mirror", "hole", "absorb", "fixed", "focus"].contains(&k.to_ascii_lowercase().as_str()) => {
+                Some((k, v)) if ["mirror", "hole", "absorb", "fixed", "focus", "core"].contains(&k.to_ascii_lowercase().as_str()) => {
                     match k.to_ascii_lowercase().as_str() {
                         "mirror" => mirror = v != "0",
                         "hole" => hole = v,
                         "absorb" => absorb = v,
                         "focus" => focus = v,
+                        "core" => core = v,
                         _ => fixed = v != "0",
                     }
                     false
@@ -525,8 +528,13 @@ pub fn parse(text: &str) -> Result<LensDesign> {
             bail!("{} 行目: fixed は絞りの行だけに使えます", ln + 1);
         }
         let focus = focus.parse::<f64>().with_context(|| format!("{} 行目: 「{focus}」を数として読めません", ln + 1))?;
+        let core = core.parse::<f64>().with_context(|| format!("{} 行目: 「{core}」を数として読めません", ln + 1))?;
+        if !(0.0..=1.0).contains(&core) || core > 0.0 && n != 0.0 {
+            bail!("{} 行目: core は絞りの行に、0〜1 で書いてください", ln + 1);
+        }
         surf.push(Surface {
             focus,
+            core,
             mirror,
             hole: hole * 0.5e-3,
             absorb: absorb * 1e3,
@@ -1020,8 +1028,22 @@ impl Lens {
         }
     }
 
-    /// 物体の z（シーン側）の点の像の z: 近軸と、絞りいっぱいの光線の二乗平均が最小になる z
+    /// ピントを合わせるときに使う光の範囲（今の絞りに対する割合。1 なら絞りいっぱい）
+    fn core_ratio(&self) -> f64 {
+        match self.stop.map(|i| &self.surf[i]) {
+            Some(x) if x.core > 0.0 && self.stop_r > 0.0 => (x.core * x.ap / self.stop_r).min(1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// 物体の z（シーン側）の点の像の z: 近軸と、絞りいっぱい（core があれば、その範囲）の光線の二乗平均が最小になる z
     fn image_of(&self, z_obj: f64) -> Option<(f64, f64)> {
+        let q = self.core_ratio();
+        if q < 1.0 - 1e-9 {
+            let mut l = self.clone();
+            l.stop_r *= q;
+            return l.image_of(z_obj);
+        }
         let h = 1e-6 * self.surf[0].ap.max(1e-3);
         let dz = -z_obj;
         let (o, d) = self.trace_fwd([0.0, 0.0, z_obj], norm([0.0, h, dz]), 587.6, false)?;
@@ -1077,6 +1099,7 @@ impl Lens {
     /// レンズ座標の点 q から出て入射瞳（半径 r）を通る光線の束が、最も細く集まる点（光線までの距離の二乗和が最小の点）
     fn focus_point(&self, q: V3, z_ep: f64, r: f64, check: bool) -> Option<V3> {
         let (mut m, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+        let r = r * self.core_ratio();
         let n = 24;
         for iy in 0..n {
             for ix in 0..n {
@@ -1932,7 +1955,7 @@ pub fn ghost_reference(
             let [z, r, ap, ior] = g.surf[i].map(|v| v as f64);
             let next = if i + 1 < m { g.surf[i + 1][0] as f64 } else { z };
             let [hole, absorb] = g.extra[i].map(|v| v as f64);
-            Surface { radius: r, thick: next - z, n: ior.abs(), disp: [0.0; 2], ap, asph: g.asph[i], slide: false, mirror: ior < 0.0, hole, absorb, fixed: false, focus: 0.0 }
+            Surface { radius: r, thick: next - z, n: ior.abs(), disp: [0.0; 2], ap, asph: g.asph[i], slide: false, mirror: ior < 0.0, hole, absorb, fixed: false, focus: 0.0, core: 0.0 }
         })
         .collect();
     let mut lens = Lens::new(surf);

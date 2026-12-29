@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export, ha, hanabi, hotaru, yuki
+from . import export, ha, hanabi, hotaru, pinto, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -1698,13 +1698,21 @@ class BlendrtWorldSettings(bpy.types.PropertyGroup):
         name="結晶で弱める", description="光柱・きらめき・空気の光と、層の向こうの物・灯・空の光を、結晶の影の面積 × 数で弱める（段階 79）。"
         "結晶が濃いほど遠くがかすむ", default=True)
 
+def _lens_update(self, context):
+    """レンズを選んだら、カメラの焦点距離と F 値を、そのレンズの焦点距離と開放にする（後から変えてよい）"""
+    spec, cam = pinto.LENS_SPECS.get(self.lens_type), self.id_data
+    if spec is not None and isinstance(cam, bpy.types.Camera):
+        cam.lens, cam.dof.aperture_fstop = spec[:2]
+
+
 class BlendrtCameraSettings(bpy.types.PropertyGroup):
     """カメラデータの blendrt の設定（段階 21: レンズの設計データで描く）"""
 
     # 番号は .blend に残る値（CLI の scene.rs の read_lens と同じ）
     lens_type: EnumProperty(
         name="レンズ",
-        description="実在のレンズの設計データ（面の並び）を光線でたどって描く。収差・周辺減光・玉ボケの形が出る（Cycles にはない）",
+        description="実在のレンズの設計データ（面の並び）を光線でたどって描く。収差・周辺減光・玉ボケの形が出る（Cycles にはない）。"
+        "選ぶと、カメラの焦点距離と F 値も、そのレンズの焦点距離と開放に変わる（後から変えてよい）",
         items=(
             ("NONE", "なし（薄いレンズ）", "Cycles と同じ理想的なレンズ", 0),
             ("DGAUSS50", "ダブルガウス 50mm F2", "標準レンズの代表的な形（US 2,673,491）。色収差あり", 1),
@@ -1717,14 +1725,14 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
             ("PLANAR50", "プラナー型 50mm F0.7", "ロウソクの灯だけで撮るための、いちばん明るいレンズ。ピントの合う幅がごく薄い。画面の対角 27 mm まで写る（センサーの幅は 22 mm ほどに）", 9),
             ("ASPH50", "非球面 50mm F1.2", "非球面を 2 面使った標準レンズ。開放から鋭く、ボケの中に型の削り跡の輪（玉ねぎボケ）が出る", 10),
             ("ANAMORPHIC50", "アナモルフィック 50mm F2（2 倍）", "横だけを縮めて写す、映画用のレンズ。ボケが縦長の楕円になり、ゴーストを入れると灯から横に光の筋が走る。横長の画面（2.39:1 など）に向く", 11),
-            ("MIRROR500", "反射望遠 500mm F6.7", "鏡で光を折り返す望遠レンズ（US 4,666,259）。ボケが輪（ドーナツ）になる。絞りは変えられない。カメラの焦点距離は 500 mm に", 12),
-            ("STF135", "STF 135mm F2.8", "黒い液体の入った玉で縁ほど暗くして、ボケの縁を溶かすレンズ（特開 2012-128151）。絞ると効き目が減る。カメラの焦点距離は 135 mm に", 13),
-            ("WIDE35", "広角 35mm F1.4", "明るい広角レンズ（US 3,576,360）。カメラの焦点距離は 35 mm に", 14),
-            ("SONNAR50", "ゾナー型 50mm F2", "3 組 6 枚の、昔の標準レンズ（独特許 570,983）。中央は鋭く、四隅は甘くて暗い。カメラの焦点距離は 50 mm に", 15),
-            ("MACRO100", "マクロ 100mm F2.8（等倍）", "前の組だけを動かして、等倍まで近寄れるレンズ（US 4,653,876）。ピントの距離 0.18 m ほどで、実物と同じ大きさに写る。カメラの焦点距離は 100 mm に", 16),
+            ("MIRROR500", "反射望遠 500mm F6.7", "鏡で光を折り返す望遠レンズ（US 4,666,259）。ボケが輪（ドーナツ）になる。絞りは変えられない", 12),
+            ("STF135", "STF 135mm F2.8", "黒い液体の入った玉で縁ほど暗くして、ボケの縁を溶かすレンズ（特開 2012-128151）。絞ると効き目が減る", 13),
+            ("WIDE35", "広角 35mm F1.4", "明るい広角レンズ（US 3,576,360）", 14),
+            ("SONNAR50", "ゾナー型 50mm F2", "3 組 6 枚の、昔の標準レンズ（独特許 570,983）。中央は鋭く、四隅は甘くて暗い", 15),
+            ("MACRO100", "マクロ 100mm F2.8（等倍）", "前の組だけを動かして、等倍まで近寄れるレンズ（US 4,653,876）。ピントの距離 0.18 m ほどで、実物と同じ大きさに写る", 16),
             ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率かガラスの名前・有効径 [・アッベ数]、mm）", 5),
         ),
-        default="NONE",
+        default="NONE", update=_lens_update,
     )
     lens_file: StringProperty(name="ファイル", subtype="FILE_PATH", description="レンズの設計データのファイル")
     # ---- アオリと露光中のピント送り（段階 109。名前は scene.rs の read_focus_fx と同じ） ----
@@ -4153,6 +4161,14 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
             if st.lens_type in {"ASPH50", "FILE"}:
                 col.prop(st, "lens_onion")
             col.prop(st, "lens_dispersion")
+            near = pinto.lens_nearest(cam)
+            if near and cam.dof.use_dof:
+                ob = context.object if context.object and context.object.data == cam else context.scene.camera
+                dist = pinto.focus_distance(cam, ob if ob and ob.data == cam else None)
+                if dist < near * 0.995:
+                    col.label(text=f"ピント {dist:.3g} m は、このレンズには近すぎます（{near:.3g} m から）", icon="ERROR")
+                else:
+                    col.label(text=f"ピントは {near:.3g} m から先に合う", icon="INFO")
             if st.lens_type == "MIRROR500":
                 col.label(text="絞りは変えられません（いつも F6.7）", icon="INFO")
             if st.lens_type == "ANAMORPHIC50" and (st.use_focus_tilt or st.use_focus_pull):
@@ -4167,7 +4183,7 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
             if cam.type != "PERSP":
                 col.label(text="透視投影のカメラだけで使えます", icon="ERROR")
             else:
-                col.label(text="焦点距離・F 値・ピント・絞りの形はカメラの設定を使う", icon="INFO")
+                col.label(text="焦点距離・F 値・ピント・絞りの形は、カメラの設定で変えられる", icon="INFO")
 
 
 def draw_flame(layout, context, st):
@@ -4284,6 +4300,7 @@ def remove_compat():
 # ---------------------------------------------------------------------------
 
 classes = (
+    pinto.VIEW3D_OT_blendrt_focus,
     BlendrtPreferences,
     BlendrtSceneSettings,
     BlendrtMaterialSettings,
@@ -4357,6 +4374,11 @@ classes = (
 )
 
 
+def _focus_button(self, context):
+    if context.engine == ENGINE_ID:
+        pinto.draw_button(self, context)
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
@@ -4365,6 +4387,7 @@ def register():
     bpy.types.Material.blendrt = PointerProperty(type=BlendrtMaterialSettings)
     bpy.types.Light.blendrt = PointerProperty(type=BlendrtLightSettings)
     bpy.types.World.blendrt = PointerProperty(type=BlendrtWorldSettings)
+    bpy.types.DATA_PT_camera_dof.append(_focus_button)
     bpy.types.VIEW3D_MT_object.append(_yuki_menu)
     bpy.types.VIEW3D_MT_mesh_add.append(_ki_menu)
     add_compat()
@@ -4384,6 +4407,7 @@ def unregister():
         s.close()
     bpy.types.VIEW3D_MT_mesh_add.remove(_ki_menu)
     bpy.types.VIEW3D_MT_object.remove(_yuki_menu)
+    bpy.types.DATA_PT_camera_dof.remove(_focus_button)
     remove_compat()
     del bpy.types.Scene.blendrt
     del bpy.types.Camera.blendrt

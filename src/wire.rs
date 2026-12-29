@@ -179,7 +179,7 @@ wire!(crate::scene::Light {
     akari, link
 });
 wire!(crate::lens::Asph { k, a, turn, cyl });
-wire!(crate::lens::Surface { radius, thick, n, disp, ap, asph, slide, mirror, hole, absorb, fixed, focus });
+wire!(crate::lens::Surface { radius, thick, n, disp, ap, asph, slide, mirror, hole, absorb, fixed, focus, core });
 wire!(crate::lens::LensDesign { name, surf });
 wire!(crate::lens::Ghost { rays, coating, gain, sensor });
 wire!(crate::lens::LensSpec { design, dispersion, focal_mm, ghost, onion });
