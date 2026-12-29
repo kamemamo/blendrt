@@ -499,6 +499,9 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
             g.focus_shift * 1e3,
             if g.info2[1] > 0.0 { "、色収差あり" } else { "" }
         );
+        if g.tstop > g.fstop * 1.01 {
+            println!("  本当に通る光の量: T{:.1}（絵の明るさは、この分を補ってそろえる）", g.tstop);
+        }
         if g.tilt_deg > 0.0 {
             println!("アオリ: レンズの傾き {:.1} 度", g.tilt_deg);
         }

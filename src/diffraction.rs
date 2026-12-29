@@ -43,7 +43,7 @@ impl Aperture {
         let pixel_mm = 2.0 * hw * cam.focal_mm / width.max(1) as f32;
         Some(Aperture {
             fstop: cam.fstop,
-            blades: if cam.blades >= 3 { cam.blades } else { 0 },
+            blades: if cam.blades >= 3 && !cam.lens_gpu.as_ref().is_some_and(|g| g.round) { cam.blades } else { 0 },
             rotation: cam.blade_rotation,
             // アナモルフィック（段階 114）では、横の瞳が圧縮の倍率だけ狭いので、光芒は横に伸びる
             inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3) / cam.lens_gpu.as_ref().map_or(1.0, |g| g.squeeze),

@@ -108,7 +108,7 @@ struct Uniforms {
     float4 lens_film;    // レンズ（段階 21）: x フィルムの半幅（m）, y 半高, z 射出瞳の表の半径の上限, w フィルムの z
     float4 lens_info;    // x 面の数（0 = レンズなし）, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化
     float4 lens_info2;   // x 入射瞳の z（カメラの位置）, y 1 = 波長を選ぶ（色収差）
-    float4 lens_surf[24];  // 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
+    float4 lens_surf[24];  // 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0、鏡は屈折率が負
     float4 lens_iv[6];     // 面ごとの分散の係数 (b × 16, c × 1024) を半精度 2 つで（4 面ずつ）
     float4 lens_asph[72];  // 面ごとに 3 つの非球面の形（段階 112）: (円錐定数, a4, a6, a8), (a10〜a16), (削り跡の傾き, 2π/輪の間隔, 1 = 横だけに曲がった円柱面（段階 114）, 1 = 非球面か円柱面)。
                            // a は有効径の縁での高さ（m）
@@ -5927,7 +5927,7 @@ constant bool LENS_ONE = false;   // 確かめる用: 1 サンプルに 1 波長
 
 // 面 i のフィルム側の媒質の屈折率（lam > 0 なら波長ごと）
 inline float lens_ior(constant Uniforms& U, int i, float lam) {
-    float n = U.lens_surf[i].w;
+    float n = abs(U.lens_surf[i].w);   // 負は鏡（段階 117）
     if (n <= 1.0f) return 1.0f;
     float iv = U.lens_iv[i >> 2][i & 3];
     if (iv == 0.0f || !(lam > 0.0f)) return n;
@@ -6015,13 +6015,56 @@ inline float2 lens_to_tab(constant Uniforms& U, float2 cs, float2 q) {
 }
 inline bool lens_is_asph(constant Uniforms& U, int i) { return U.lens_asph[3 * i + 2].w > 0.0f; }
 
+// 面 i の中央の遮りの半径と、後ろの媒質の濃さ（1/m）（段階 117）。非球面にはない
+inline float2 lens_extra(constant Uniforms& U, int i) { return lens_is_asph(U, i) ? float2(0.0f) : U.lens_asph[3 * i].xy; }
+
+// 鏡 i で反射させ、折り返した先の空間を裏返して、光がいつも同じ向きに進むようにする（段階 117。lens.rs の mirror_at と同じ）
+inline bool lens_mirror(constant Uniforms& U, int i, thread float3& o, thread float3& d) {
+    float4 sf = U.lens_surf[i];
+    // フィルムの側から来る光線には、鏡も裏返って見える
+    float R = d.z < 0.0f ? -sf.y : sf.y;
+    float3 p, nrm;
+    if (R == 0.0f) {
+        float t = (sf.x - o.z) / d.z;
+        if (!(t > 0.0f)) return false;
+        p = o + t * d;
+        nrm = float3(0.0f, 0.0f, -sign(d.z));
+    } else {
+        float3 c = float3(0.0f, 0.0f, sf.x + R);
+        float3 oc = o - c;
+        float b = dot(oc, d);
+        float cc = dot(oc, oc) - R * R;
+        float disc = b * b - cc;
+        if (disc < 0.0f) return false;
+        float q = -b - copysign(sqrt(disc), b);
+        float ta = q, tb = q != 0.0f ? cc / q : 0.0f;
+        float t = (d.z > 0.0f) == (R > 0.0f) ? min(ta, tb) : max(ta, tb);
+        if (!(t > 0.0f)) return false;
+        p = o + t * d;
+        nrm = normalize(p - c);
+    }
+    float r2 = dot(p.xy, p.xy), h = U.lens_asph[3 * i].x;
+    if (r2 > sf.z * sf.z || r2 < h * h) return false;
+    float3 e = d - 2.0f * dot(nrm, d) * nrm;
+    if (!(e.z * d.z < 0.0f)) return false;
+    o = float3(p.xy, 2.0f * sf.x - p.z);
+    d = normalize(float3(e.xy, -e.z));
+    return true;
+}
+
 // フィルムの点 o から向き d（フィルム側からシーン側へ, d.z < 0）の光線を、後ろの面から順にたどる。
 // 有効径・絞りの外に出るか全反射したら false
-inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d, float lam) {
+inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d, float lam, thread float& T) {
     int n = int(U.lens_info.x);
+    T = 1.0f;
     for (int i = n - 1; i >= 0; i--) {
         float4 sf = U.lens_surf[i];
+        if (sf.w < 0.0f) {
+            if (!lens_mirror(U, i, o, d)) return false;
+            continue;
+        }
         float R = sf.y, ap = sf.z;
+        float2 ex = lens_extra(U, i);
         float3 p, nrm;
         if (lens_is_asph(U, i)) {
             if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
@@ -6031,7 +6074,7 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
             p = o + t * d;
             if (sf.w == 0.0f) {
                 // 絞り: 曲げずに、形の中だけを通す
-                if (!lens_in_stop(U, p.xy / U.lens_info.y)) return false;
+                if (!lens_in_stop(U, p.xy / U.lens_info.y) || length(p.xy) < ex.x) return false;
                 o = p;
                 continue;
             }
@@ -6054,6 +6097,8 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
             nrm = normalize(p - c);
             if (dot(nrm, d) > 0.0f) nrm = -nrm;
         }
+        if (ex.x > 0.0f && length(p.xy) < ex.x) return false;
+        if (ex.y > 0.0f) T *= exp(-ex.y * distance(p, o));
         float eta = lens_ior(U, i, lam) / (i > 0 ? lens_ior(U, i - 1, lam) : 1.0f);
         float cosi = -dot(d, nrm);
         float sin2t = eta * eta * max(0.0f, 1.0f - cosi * cosi);
@@ -6065,19 +6110,27 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
 }
 
 // lens_trace の逆向き: シーン側の光線（向き d.z > 0）を、最初の面からフィルム側へたどる（段階 108）
-inline bool lens_fwd(constant Uniforms& U, thread float3& o, thread float3& d, float lam) {
+inline bool lens_fwd(constant Uniforms& U, thread float3& o, thread float3& d, float lam, thread float& T) {
     int n = int(U.lens_info.x);
+    T = 1.0f;
+    float k = 0.0f;   // いま通っている媒質の濃さ
     float n1 = 1.0f;
     for (int i = 0; i < n; i++) {
         float4 sf = U.lens_surf[i];
+        if (sf.w < 0.0f) {
+            if (!lens_mirror(U, i, o, d)) return false;
+            continue;
+        }
         float R = sf.y, ap = sf.z;
+        float2 ex = lens_extra(U, i);
         float3 p, nrm;
         if (lens_is_asph(U, i)) {
             if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
         } else if (R == 0.0f) {
             p = o + (sf.x - o.z) / d.z * d;
             if (sf.w == 0.0f) {
-                if (!lens_in_stop(U, p.xy / U.lens_info.y)) return false;
+                if (!lens_in_stop(U, p.xy / U.lens_info.y) || length(p.xy) < ex.x) return false;
+                k = 0.0f;
                 o = p;
                 continue;
             }
@@ -6095,7 +6148,9 @@ inline bool lens_fwd(constant Uniforms& U, thread float3& o, thread float3& d, f
             nrm = normalize(p - c);
             if (dot(nrm, d) > 0.0f) nrm = -nrm;
         }
-        if (dot(p.xy, p.xy) > ap * ap) return false;
+        if (dot(p.xy, p.xy) > ap * ap || (ex.x > 0.0f && length(p.xy) < ex.x)) return false;
+        if (k > 0.0f) T *= exp(-k * distance(p, o));
+        k = ex.y;
         float n2 = lens_ior(U, i, lam);
         float eta = n1 / n2;
         float cosi = -dot(d, nrm);
@@ -6148,10 +6203,12 @@ inline float filter_pdf(device const float* tab, float2 x) {
 
 // レンズの色収差の色の粒を減らす（段階 108）。波長 lam の光線は、フィルムの点とレンズの上の点を選んで作るが、シーンの側の同じ光線を
 // 別の波長で作ることもできた（フィルムの上では少しずれた点に着く）。シーンの側の光線 (o, d) を波長 lam でフィルムへ戻し、画素 pc を
-// 中心にしたフィルターの濃さ f と、フィルムの点の重み w（cos⁴θ × 射出瞳の範囲 / 距離²）を返す。届かなければ f = 0
-inline float2 lens_reweight(constant Uniforms& U, device const float* ftab, float3 o, float3 d, float lam, float2 pc, float2 res, float tm) {
+// 中心にしたフィルターの濃さ f と、フィルムの点の重み w（cos⁴θ × 射出瞳の範囲 / 距離²）を返す。届かなければ f = 0。
+// z はレンズの中で吸われずに残る割合（段階 117）
+inline float3 lens_reweight(constant Uniforms& U, device const float* ftab, float3 o, float3 d, float lam, float2 pc, float2 res, float tm) {
     o -= d * 0.01f;   // 最初の面の手前から
-    if (!lens_fwd(U, o, d, lam)) return 0.0f;
+    float T;
+    if (!lens_fwd(U, o, d, lam, T)) return 0.0f;
     float2 pf = o.xy + d.xy * ((U.lens_film.w - o.z) / d.z);
     float3 fq = float3(pf, U.lens_film.w);
     bool posed = lens_posed(U);
@@ -6168,7 +6225,7 @@ inline float2 lens_reweight(constant Uniforms& U, device const float* ftab, floa
     float dz = fq.z - U.lens_info.z;
     float c2 = d.z * d.z;
     if (posed) c2 = sqrt(abs(dot(d, lens_rot(U.lens_pose[0].xy, float3(0.0f, 0.0f, 1.0f)))) * c2 * abs(d.z));
-    return float2(f, c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w);
+    return float3(f, c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w, T);
 }
 
 // ---------------------------------------------------------------------------
@@ -10861,25 +10918,26 @@ inline void render_impl(
                     // 傾いたフィルムでは cos⁴θ が cosθ_f cos³θ になる
                     if (posed) c2 = sqrt(abs(dot(d, lens_rot(U.lens_pose[0].xy, float3(0.0f, 0.0f, 1.0f)))) * c2 * abs(d.z));
                     float w = c2 * c2 * (bx.z - bx.x) * (bx.w - bx.y) / (dz * dz) * U.lens_info.w;
-                    if (!lens_trace(U, o, d, lam_cam)) {
+                    float T;   // レンズの中で吸われずに残る割合（段階 117）
+                    if (!lens_trace(U, o, d, lam_cam, T)) {
                         blocked = true;
                         ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
                     } else {
                         float3 R = normalize(U.cam_right.xyz), Up = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
                         // 重み: スペクトルで描くときは 1 本目の波長だけを残す（残りの 2 本の分を 3 倍で埋める。PBRT と同じ）
-                        lens_w = w * (lam_cam > 0.0f ? (wl_on ? float3(3.0f, 0.0f, 0.0f) : spectral_weight(lam_cam)) : float3(1.0f));
+                        lens_w = w * T * (lam_cam > 0.0f ? (wl_on ? float3(3.0f, 0.0f, 0.0f) : spectral_weight(lam_cam)) : float3(1.0f));
                         if (lam_cam > 0.0f && !LENS_ONE) {
                             // 同じ光線を作れたほかの波長も合わせて数える（平均は変わらず、色の粒が減る）:
                             // 重み = Σ 色(λ_k) f_k / Σ (f_k / w_k)。RGB は等しい間隔の 8 本、スペクトルはこのパスの 3 本
                             float f0 = filter_pdf(S.filter_tab, off / U.clampv.z);
-                            float3 num = wl_on ? float3(3.0f * f0, 0.0f, 0.0f) : spectral_weight(lam_cam) * f0;
+                            float3 num = (wl_on ? float3(3.0f * f0, 0.0f, 0.0f) : spectral_weight(lam_cam) * f0) * T;
                             float den = f0 / w;
                             for (uint k = 1u; k < (wl_on ? 3u : 8u); k++) {
                                 float lk = wl_on ? wl.lam[k] : 380.0f + fmod(lam_cam - 380.0f + 42.5f * float(k), 340.0f);
-                                float2 g = lens_reweight(U, S.filter_tab, o, -d, lk, float2(fpx) + 0.5f, float2(W, H), tm);
+                                float3 g = lens_reweight(U, S.filter_tab, o, -d, lk, float2(fpx) + 0.5f, float2(W, H), tm);
                                 if (!(g.x > 0.0f)) continue;
-                                if (wl_on) num[k] = 3.0f * g.x;
-                                else num += spectral_weight(lk) * g.x;
+                                if (wl_on) num[k] = 3.0f * g.x * g.z;
+                                else num += spectral_weight(lk) * (g.x * g.z);
                                 den += g.x / g.y;
                             }
                             if (den > 0.0f && w > 0.0f) {
@@ -13085,7 +13143,11 @@ inline float lens_surf_fresnel(constant Uniforms& U, float n1, float n2, float c
 // 有効径・絞りの外、当たらない、屈折のはずが全反射なら false。絞りは曲げずに形の中だけを通す（反射はしない）
 inline bool lens_step(constant Uniforms& U, int i, thread float3& o, thread float3& d, float lam, bool refl, thread float& w) {
     float4 sf = U.lens_surf[i];
+    if (sf.w < 0.0f) return !refl && lens_mirror(U, i, o, d);
     float R = sf.y, ap = sf.z;
+    float2 ex = lens_extra(U, i);
+    // 来た側の媒質が光を吸う（段階 117）
+    float k = d.z < 0.0f ? ex.y : i > 0 ? lens_extra(U, i - 1).y : 0.0f;
     float3 p, nrm;
     if (lens_is_asph(U, i)) {
         if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
@@ -13095,7 +13157,7 @@ inline bool lens_step(constant Uniforms& U, int i, thread float3& o, thread floa
         if (!(t > 0.0f)) return false;
         p = o + t * d;
         if (sf.w == 0.0f) {
-            if (refl || !lens_in_stop(U, p.xy / U.lens_info.y)) return false;
+            if (refl || !lens_in_stop(U, p.xy / U.lens_info.y) || length(p.xy) < ex.x) return false;
             o = p;
             return true;
         }
@@ -13119,6 +13181,8 @@ inline bool lens_step(constant Uniforms& U, int i, thread float3& o, thread floa
         nrm = normalize(p - c);
         if (dot(nrm, d) > 0.0f) nrm = -nrm;
     }
+    if (ex.x > 0.0f && length(p.xy) < ex.x) return false;
+    if (k > 0.0f) w *= exp(-k * distance(p, o));
     float na = lens_n(U, i - 1, lam), nb = lens_n(U, i, lam);
     float n1 = d.z > 0.0f ? na : nb, n2 = d.z > 0.0f ? nb : na;
     float cosi = -dot(d, nrm);
@@ -13253,9 +13317,9 @@ inline void ghost_impl(uint id, constant Uniforms& U, Accel accel, constant Scen
     // a = n はセンサー（フィルムの平面）での反射（段階 24）
     int amax = U.gh2.x > 0.0f ? n : n - 1;
     for (int a = 1; a <= amax; a++) {
-        if (a < n && U.lens_surf[a].w == 0.0f) continue;
+        if (a < n && U.lens_surf[a].w <= 0.0f) continue;   // 絞りと鏡
         for (int b = 0; b < a; b++) {
-            if (U.lens_surf[b].w == 0.0f) continue;
+            if (U.lens_surf[b].w <= 0.0f) continue;
             if (U.gh_i.w != 0u && U.gh_i.w != uint(a * 64 + b + 1)) continue;   // 確かめる用: 1 組だけ描く
             float3 o = pl, d = d0;
             float w = 1.0f;
@@ -13459,7 +13523,8 @@ inline void lamp_impl(uint id, constant Uniforms& U, Accel accel, constant Scene
             wt[i] = 0.0f;
             float lam = !disp ? 0.0f : wl_on ? wl.lam[i] : 380.0f + 85.0f * (float(i) + uw.x);
             float3 o = os - dl * 0.01f, d = dl;
-            if (!lens_fwd(U, o, d, lam) || !(d.z > 0.0f)) continue;
+            float T;
+            if (!lens_fwd(U, o, d, lam, T) || !(d.z > 0.0f)) continue;
             float3 fq;
             float2 pf = lens_posed(U) ? lens_film_hit(U, o, d, tm, fq) : o.xy + d.xy * ((U.lens_film.w - o.z) / d.z);
             float2 s = -pf / U.lens_film.xy - U.cam_shift.xy;
@@ -13467,7 +13532,7 @@ inline void lamp_impl(uint id, constant Uniforms& U, Accel accel, constant Scene
             float wf = 1.0f;
             ip[i] = int2(ph_pixel(px.x, U.clampv.z, uf.x, wf), ph_pixel(px.y, U.clampv.z, uf.y, wf)) - int2(U.win.xy);
             if (!(wf > 0.0f) || any(ip[i] < 0) || any(ip[i] >= int2(U.dims.xy))) continue;
-            wt[i] = wf * (!disp ? float3(1.0f) : wl_on ? float3(i == 0u, i == 1u, i == 2u) : spectral_weight(lam) * 0.25f);
+            wt[i] = wf * T * (!disp ? float3(1.0f) : wl_on ? float3(i == 0u, i == 1u, i == 2u) : spectral_weight(lam) * 0.25f);
             any_ok = true;
         }
     } else {

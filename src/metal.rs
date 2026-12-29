@@ -1264,6 +1264,9 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         u.lens_info2 = g.info2;
         u.lens_pose = g.pose;
         u.lens_cell = g.cell;
+        if g.round {
+            (u.lens[0], u.lens[1], u.lens[2]) = (0.0, 0.0, 1.0);
+        }
         u.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
         u.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
         for (i, (s, iv)) in g.surf.iter().zip(&g.disp).enumerate() {
@@ -1274,7 +1277,11 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         u.lens_asph = [[[0.0; 4]; 3]; crate::lens::LENS_MAX];
         let onion = cam.lens.as_ref().map_or(1.0, |l| l.onion.max(0.0) as f64);
         for (i, a) in g.asph.iter().enumerate() {
-            let Some(a) = a else { continue };
+            let Some(a) = a else {
+                // 非球面でない面: 中央の遮りの半径と、後ろの媒質の濃さ（段階 117）
+                u.lens_asph[i][0] = [g.extra[i][0], g.extra[i][1], 0.0, 0.0];
+                continue;
+            };
             let v = a.a;
             let kr = if a.turn[0] > 0.0 { 2.0 * std::f64::consts::PI / a.turn[0] } else { 0.0 };
             // 深さ（山から谷まで）の半分 × 2π / 間隔 = 傾きの振幅

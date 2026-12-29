@@ -343,7 +343,7 @@ impl PyScene {
         })
     }
 
-    /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ。
+    /// カメラのレンズ（段階 21）: kind 0 なし, 5 = text、ほかは組み込み（lens.rs の PRESETS の番号）。text は（pbrt の .dat と同じ形）。set_camera の後に呼ぶ。
     /// ghost_rays はゴースト（段階 23）の 1 サンプルごとの光線の数（0 = 描かない）、ghost_coating 0 なし / 1 単層 / 2 3 層、
     /// ghost_sensor はセンサーの反射率（段階 24）、onion は玉ねぎボケの強さ（段階 112）
     #[allow(clippy::too_many_arguments)]

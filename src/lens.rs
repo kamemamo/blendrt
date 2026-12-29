@@ -29,6 +29,16 @@ pub struct Surface {
     pub asph: Option<Asph>,
     /// 次の面までの間隔を動かして、横と縦のピントをそろえる（段階 114）
     pub slide: bool,
+    /// 鏡（段階 117）。光は折り返して同じ側へ戻るが、折り返した先の空間を裏返して、いつも +z へ進むように並べる（unfold）。n は鏡の後の媒質
+    pub mirror: bool,
+    /// 中央の、光を通さない（鏡なら映さない）円の半径（m。段階 117）。0 = なし
+    pub hole: f64,
+    /// 後ろの媒質が光を吸う濃さ（1/m。段階 117）。長さ d を通ると exp(−absorb d) になる
+    pub absorb: f64,
+    /// 開け閉めできない絞り（段階 117）
+    pub fixed: bool,
+    /// ピントを合わせるときに、次の面までの間隔が動く割合（段階 117）。どの面も 0 なら、フィルム（レンズ全体）を動かして合わせる
+    pub focus: f64,
 }
 
 /// 非球面の形（段階 112）: 高さ = 円錐曲面（円錐定数 k）+ Σ a[j] ρ^(2j+4)、ρ = 光軸からの距離 / 有効径の半径
@@ -91,7 +101,7 @@ pub const PUPIL_N: usize = 64;
 /// 載っている特許の設計を pbrt の作者が mm に直したもの）。
 /// ダブルガウスのアッベ数は元の特許（US 2,673,491、Tronnier）の値。ほかの 3 本はアッベ数が分からないので分散なし
 /// 6〜8 本目（段階 108）は、特許の写しではなく tools/lens_design.py で設計した形（ガラスは Schott の実在のもの）
-const PRESETS: [(u32, &str, &str); 10] = [
+const PRESETS: [(u32, &str, &str); 15] = [
     (
         1,
         "ダブルガウス 50mm F2",
@@ -259,6 +269,124 @@ const PRESETS: [(u32, &str, &str); 10] = [
 -39.73 0 1 20
 ",
     ),
+    (
+        12,
+        "反射望遠 500mm F6.7",
+        "# US patent 4,666,259（日本光学、1984 年出願。期限切れ）の実施例 2。有効径と中央の遮りは、光の通る所を調べて決めた
+# 曲率半径と間隔は特許の表のまま（鏡の後は、光が戻るので間隔が負になる）
+405.4 9.5 1.5168 77 64.1
+# ピントは、前の玉と副鏡を一緒に前へ出して合わせる（focus=1 の 3 つの間隔が、同じだけ広がる）
+-405.4 2.95 1 77
+# 副鏡の裏: ここで中央が遮られて、輪のボケになる。絞りは開け閉めできない
+0 44.2 0 73.47 hole=36 fixed=1 focus=1
+# 主鏡（裏面鏡）
+-103.6 11 1.5168 77 64.1
+-165.4 -11 1.5168 77 64.1 mirror=1 hole=31
+-103.6 -41.2 1 77 focus=1
+# 副鏡（裏面鏡）
+-59.5 -3 1.5168 33.4 64.1
+-93.99 3 1.5168 33.4 64.1 mirror=1
+-59.5 24.6 1 33.4 focus=1
+45.92 1.8 1.7552 25 27.5
+20.5 9.2 1 23
+-41.819 0.95 1.77279 24 49.4
+32.2 4.65 1.7847 26 26.1
+# 主鏡の中央の、銀のない所を通り抜ける
+-103.6 11 1.5168 27 64.1
+-165.4 0.3 1 30
+42.2 5.6 1.5168 31 64.1
+83.265 0 1 31
+",
+    ),
+    (
+        13,
+        "STF 135mm F2.8",
+        "# 特開 2012-128151（キヤノン。取り下げ）の実施例 1。有効径は、光の通る所を調べて決めた
+65.559 11.5 1.4875 58 70.3
+-2649.673 0.15 1 57
+45.1 4.81 1.8373 52 36.6
+27.2 22.1 1.6477 44 56.7
+120.278 1.7 1 36
+-7574.62 5 1.5528 35 45.6
+26.193 6.87 1 27.5
+0 1.5 0 24.98
+# 黒い液体と透明な液体。境目が丸いので、黒い液体は縁ほど厚く、ボケの縁が溶ける
+0 1.3 1.4309 27 52.0 absorb=0.40
+20.5 9.3 1.4070 27.6 57.0
+0 1 1 29
+0 13 1.4220 29.6 49.5
+-20.5 4.6 1.4097 31 50.7
+0 2.78 1 34
+211.282 9.95 1.6375 35 42.7
+-36.143 2.01 1 36
+-39.375 5 1.6391 36 33.7
+-160.498 0 1 37
+",
+    ),
+    (
+        14,
+        "広角 35mm F1.4",
+        "# US patent 3,576,360（日本光学・清水義之、1967 年出願。期限切れ）の実施例 1（焦点距離 100 の表のまま）
+# 有効径と、7 番目の面の後ろの絞りの位置は、光の通る所を調べて決めた
+129.722 5.833 1.56883 132 56.0
+71.111 12.222 1 100
+138.889 5.833 1.54814 104 45.9
+73.333 24.444 1 100
+107.778 23.611 1.80411 96 46.4
+-116.667 44.444 1.50137 94 56.5
+432.031 8 1 84
+0 14.222 0 71.4
+-74.194 12.222 1.80411 78 46.4
+-52.778 2.778 1.78470 82 26.1
+515.056 4.722 1 88
+-314.667 11.111 1.77250 92 49.5
+-87.5 0.139 1 94
+-2777.778 10.556 1.77250 94 49.5
+-151.25 0.139 1 100
+291.669 9.444 1.71300 100 53.9
+-304.097 0 1 100
+",
+    ),
+    (
+        15,
+        "ゾナー型 50mm F2",
+        "# 独特許 570,983（Zeiss Ikon・Bertele、1931 年。期限切れ）の実施例 1（焦点距離 100 の表のまま）
+# 6 枚を 3 組に貼り合わせて、空気に触れる面を 6 つに減らした標準レンズ。有効径と絞りの位置は、光の通る所を調べて決めた
+57 8 1.6185 54 60.5
+146.3 0.4 1 53
+36.2 10 1.6711 50 47.3
+110 6 1.4645 47 65.7
+-300 6.8 1.6890 43 31.2
+23.7 7.5 1 31.6
+0 7.5 0 29.04
+200 2 1.5647 34 55.8
+30.7 12 1.6711 37 47.3
+-152.14 0 1 37
+",
+    ),
+    (
+        16,
+        "マクロ 100mm F2.8",
+        "# US patent 4,653,876（旭光学、1984 年出願。期限切れ）の実施例 1。有効径と絞りの位置は、光の通る所を調べて決めた
+# 前の組（1〜9 番目の面）だけを前へ出してピントを合わせ、後ろの組は動かない。間隔が 7.85 から 64.46 まで広がると等倍になる
+0 5 1.8061 42 40.9
+-131.03 0.1 1 42
+32.996 6.74 1.691 38 54.8
+102.824 6.66 1 36
+-99.32 2 1.69895 31 30.1
+30.282 6.6 1 28
+0 6.6 0 26.41
+189.195 3 1.5927 31 35.3
+37.149 7.8 1.67003 33 47.3
+-46.681 7.85 1 33 focus=1
+2379.272 5 1.6393 35 44.9
+-50.723 6.02 1 35
+-39.034 2.3 1.79952 31 42.2
+60.801 5.93 1 32
+48.573 5.13 1.5927 37 35.3
+382.221 0 1 37
+",
+    ),
 ];
 
 /// 名前で書けるガラス（Schott のカタログの Sellmeier の係数。λ は µm）
@@ -310,7 +438,10 @@ pub fn preset(id: u32) -> Option<LensDesign> {
 }
 
 /// pbrt の .dat と同じ形の表を読む: 1 行に「曲率半径 間隔 屈折率 有効径 [アッベ数]」（mm、空白区切り、# から後は注釈）。
-/// 曲率半径 0・屈折率 0 の行が絞り。屈折率の代わりに GLASS の名前も書ける（アッベ数は要らない）
+/// 曲率半径 0・屈折率 0 の行が絞り。屈折率の代わりに GLASS の名前も書ける（アッベ数は要らない）。
+/// 行の後ろに書ける欄（段階 117）: mirror=1（鏡。屈折率は鏡の後の媒質、鏡の後の間隔は光が戻るなら負）、hole=直径（中央の遮り）、
+/// absorb=濃さ（後ろの媒質が光を吸う。1/mm）、fixed=1（開け閉めできない絞り）、
+/// focus=割合（ピントを合わせるときに、この間隔をその割合で広げる）
 pub fn parse(text: &str) -> Result<LensDesign> {
     let mut surf = Vec::new();
     for (ln, line) in text.lines().enumerate() {
@@ -318,11 +449,22 @@ pub fn parse(text: &str) -> Result<LensDesign> {
         let mut disp = [0.0; 2];
         let mut asph: Option<Vec<(String, String)>> = None;
         let mut slide = false;
+        let (mut mirror, mut hole, mut absorb, mut fixed, mut focus) = (false, "0", "0", false, "0");
         let v: Vec<f64> = line
             .split_whitespace()
             .filter(|t| match t.split_once('=') {
                 Some((k, v)) if k.eq_ignore_ascii_case("slide") => {
                     slide = v != "0";
+                    false
+                }
+                Some((k, v)) if ["mirror", "hole", "absorb", "fixed", "focus"].contains(&k.to_ascii_lowercase().as_str()) => {
+                    match k.to_ascii_lowercase().as_str() {
+                        "mirror" => mirror = v != "0",
+                        "hole" => hole = v,
+                        "absorb" => absorb = v,
+                        "focus" => focus = v,
+                        _ => fixed = v != "0",
+                    }
                     false
                 }
                 Some((k, v)) => {
@@ -368,7 +510,27 @@ pub fn parse(text: &str) -> Result<LensDesign> {
             Some(kv) => Some(parse_asph(&kv, v[3] * 0.5).with_context(|| format!("{} 行目", ln + 1))?),
             None => None,
         };
+        let num = |t: &str| t.parse::<f64>().ok().filter(|v| *v >= 0.0).with_context(|| format!("{} 行目: 「{t}」は 0 以上の数ではありません", ln + 1));
+        let (hole, absorb) = (num(hole)?, num(absorb)?);
+        if asph.is_some() && (mirror || hole > 0.0 || absorb > 0.0) {
+            bail!("{} 行目: 非球面と円柱面には、mirror・hole・absorb を使えません", ln + 1);
+        }
+        if absorb > 0.0 && (mirror || n == 0.0) || n == 0.0 && mirror {
+            bail!("{} 行目: mirror・absorb・絞りは、同じ行に書けません", ln + 1);
+        }
+        if hole >= v[3] {
+            bail!("{} 行目: hole（中央の遮り）が有効径より大きいです", ln + 1);
+        }
+        if fixed && n != 0.0 {
+            bail!("{} 行目: fixed は絞りの行だけに使えます", ln + 1);
+        }
+        let focus = focus.parse::<f64>().with_context(|| format!("{} 行目: 「{focus}」を数として読めません", ln + 1))?;
         surf.push(Surface {
+            focus,
+            mirror,
+            hole: hole * 0.5e-3,
+            absorb: absorb * 1e3,
+            fixed,
             asph,
             slide,
             radius: v[0] * 1e-3,
@@ -393,7 +555,37 @@ pub fn parse(text: &str) -> Result<LensDesign> {
     if surf.last().is_some_and(|s| s.n > 1.0) {
         bail!("最後の面の後ろ（フィルム側）がガラスになっています");
     }
+    unfold(&mut surf)?;
     Ok(LensDesign { name: String::new(), surf })
+}
+
+/// 鏡で折り返した先を裏返して、光がいつも +z へ進む並びにする（段階 117）。鏡を通るたびに z の向きが逆になるので、
+/// 奇数回折り返した所の曲率半径と間隔の符号を変える。こうすると、射出瞳や灯の側の表も、鏡のないレンズと同じに作れる
+fn unfold(surf: &mut [Surface]) -> Result<()> {
+    if !surf.iter().any(|s| s.mirror) {
+        return Ok(());
+    }
+    if surf.windows(2).any(|w| w[1].mirror && w[0].absorb > 0.0) {
+        bail!("鏡のすぐ前の媒質には、absorb を使えません");
+    }
+    let mut sign = 1.0;
+    for (i, s) in surf.iter_mut().enumerate() {
+        s.radius *= sign;
+        if sign < 0.0 && s.asph.is_some() {
+            bail!("鏡で折り返している間には、非球面と円柱面を置けません");
+        }
+        if s.mirror {
+            sign = -sign;
+        }
+        s.thick *= sign;
+        if s.thick < 0.0 {
+            bail!("{} 番目の面: 間隔の向きが、光の進む向きと逆です（鏡で折り返すたびに符号が変わります）", i + 1);
+        }
+    }
+    if sign < 0.0 {
+        bail!("鏡が奇数枚で、光がシーンの側へ戻ってしまいます");
+    }
+    Ok(())
 }
 
 /// 非球面の欄: cyl=x（横だけに曲がった円柱面。段階 114）、k=円錐定数、a4=〜a16=（mm の単位の係数。ふつうの非球面の式と同じ）、turn=輪の間隔 mm,深さ nm
@@ -507,6 +699,11 @@ impl Lens {
     fn refract_at(&self, i: usize, o: V3, d: V3, lam: f64, check: bool) -> Option<(V3, V3)> {
         let s = &self.surf[i];
         let zi = self.z[i];
+        if s.mirror {
+            return self.mirror_at(i, o, d, check);
+        }
+        // 中央の遮り（段階 117）
+        let blocked = |p: &V3| check && s.hole > 0.0 && p[0] * p[0] + p[1] * p[1] < s.hole * s.hole;
         if s.asph.is_some() {
             let (p, nrm) = self.hit_asph(i, o, d)?;
             if check && p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
@@ -525,6 +722,9 @@ impl Lens {
                 return None;
             }
             let p = add(o, scale(d, t));
+            if blocked(&p) {
+                return None;
+            }
             if check {
                 if s.is_stop() {
                     if self.stop_r <= 0.0 || !self.shape.inside(p[0] / self.stop_r, p[1] / self.stop_r) {
@@ -557,7 +757,7 @@ impl Lens {
             return None;
         }
         let p = add(o, scale(d, t));
-        if check && p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
+        if blocked(&p) || check && p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
             return None;
         }
         let mut nrm = norm(add(p, scale(c, -1.0)));
@@ -566,6 +766,36 @@ impl Lens {
         }
         let (n1, n2) = if d[2] < 0.0 { (self.n_after(i, lam), self.n_before(i, lam)) } else { (self.n_before(i, lam), self.n_after(i, lam)) };
         refract(d, nrm, n1 / n2).map(|d2| (p, d2))
+    }
+
+    /// 鏡 i で反射させ、折り返した先の空間を裏返す（段階 117。pathtrace.metal の lens_mirror と同じ）。
+    /// フィルムの側から来る光線には、鏡も裏返って見えるので、曲率半径の符号が逆になる
+    fn mirror_at(&self, i: usize, o: V3, d: V3, check: bool) -> Option<(V3, V3)> {
+        let (s, zi) = (&self.surf[i], self.z[i]);
+        let r = if d[2] < 0.0 { -s.radius } else { s.radius };
+        let (p, nrm) = if r == 0.0 {
+            let t = (zi - o[2]) / d[2];
+            (add(o, scale(d, (t > 0.0).then_some(t)?)), [0.0, 0.0, -d[2].signum()])
+        } else {
+            let c = [0.0, 0.0, zi + r];
+            let oc = add(o, scale(c, -1.0));
+            let b = dot(oc, d);
+            let disc = b * b - (dot(oc, oc) - r * r);
+            if disc < 0.0 {
+                return None;
+            }
+            let t = if (d[2] > 0.0) == (r > 0.0) { -b - disc.sqrt() } else { -b + disc.sqrt() };
+            let p = add(o, scale(d, (t > 0.0).then_some(t)?));
+            let n = norm(add(p, scale(c, -1.0)));
+            (p, if dot(n, d) > 0.0 { scale(n, -1.0) } else { n })
+        };
+        let r2 = p[0] * p[0] + p[1] * p[1];
+        if check && (r2 > s.ap * s.ap || r2 < s.hole * s.hole) {
+            return None;
+        }
+        let e = add(d, scale(nrm, -2.0 * dot(nrm, d)));
+        // 折り返さなかった（すれすれの）光線は捨てる
+        (e[2] * d[2] < 0.0).then(|| ([p[0], p[1], 2.0 * zi - p[2]], [e[0], e[1], -e[2]]))
     }
 
     /// 非球面の面 i との交点と、光線に向き合う法線（頂点の平面から始めるニュートン法。pathtrace.metal の lens_hit_asph と同じ）
@@ -607,6 +837,18 @@ impl Lens {
             (o, d) = self.refract_at(i, o, d, lam, check)?;
         }
         Some((o, d))
+    }
+
+    /// trace_back と同じにたどり、途中の媒質を通り抜けた光の割合を返す（段階 117）
+    fn transmit_back(&self, mut o: V3, mut d: V3, lam: f64) -> Option<(V3, f64)> {
+        let mut a = 0.0;
+        for i in (0..self.surf.len()).rev() {
+            let (p, e) = self.refract_at(i, o, d, lam, true)?;
+            // 鏡では p が裏返っているが、鏡の後の媒質は吸わない（parse で確かめる）
+            a += self.surf[i].absorb * dot(add(p, scale(o, -1.0)), add(p, scale(o, -1.0))).sqrt();
+            (o, d) = (p, e);
+        }
+        Some((d, (-a).exp()))
     }
 
     /// シーン側からフィルム側へ、すべての面をたどる
@@ -692,6 +934,48 @@ impl Lens {
             (t_a, g_a, t_b) = (t_b, g_b, t);
         }
         gap(self, t_b).is_some_and(|g| g.abs() < 2e-6)
+    }
+
+    /// focus の付いた間隔を動かして、入射瞳から dist の距離の点の像を、無限遠に合わせたときのフィルムの位置に結ばせる（段階 117）。
+    /// 狭くなる間隔は、もとの 4 割までしか縮めない（面がぶつからないように）。広がる向きは焦点距離の 2 倍まで。合わせられなければ false
+    fn slide_focus(&mut self, dist: f64) -> bool {
+        let t0: Vec<f64> = self.surf.iter().map(|s| s.thick).collect();
+        let set = |l: &mut Lens, x: f64| {
+            for (s, t) in l.surf.iter_mut().zip(&t0) {
+                s.thick = t + x * s.focus;
+            }
+            for i in 1..l.surf.len() {
+                l.z[i] = l.z[i - 1] + l.surf[i - 1].thick;
+            }
+        };
+        // 最後の面からフィルムまで
+        let back = |l: &Lens, d: f64| l.image_of(l.entrance_pupil().0 - d).map(|v| v.1 - l.z[l.rear()]);
+        let Some(want) = back(self, 1e5) else { return false };
+        let far = 2.0 * self.paraxial_focal().map_or(0.1, |v| v.0);
+        let (mut lo, mut hi) = (-far, far);
+        for s in self.surf.iter().filter(|s| s.focus != 0.0) {
+            let q = 0.4 * s.thick / s.focus.abs();
+            if s.focus > 0.0 { lo = lo.max(-q) } else { hi = hi.min(q) }
+        }
+        let (mut a, mut b) = (0.0, 1e-3 * hi.min(-lo));
+        let Some(mut ga) = back(self, dist).map(|v| v - want) else { return false };
+        for _ in 0..30 {
+            set(self, b);
+            let Some(gb) = back(self, dist).map(|v| v - want) else { break };
+            if gb.abs() < 1e-8 {
+                return true;
+            }
+            if gb == ga {
+                break;
+            }
+            let c = (b - gb * (b - a) / (gb - ga)).clamp(lo, hi);
+            if c == b {
+                return false; // 端に着いた
+            }
+            (a, ga, b) = (b, gb, c);
+        }
+        set(self, a);
+        back(self, dist).is_some_and(|v| (v - want).abs() < 1e-6)
     }
 
     /// 物体の z の点から入射瞳の中へ向けた光が、横と縦それぞれで最も小さく集まる z。
@@ -852,7 +1136,8 @@ fn solve_pose(lens: &Lens, p: &LensParams, fx: FocusFx, efl: f64, fstop: f64, z_
         let axis = [-u[1], u[0]];
         // 傾きの tan が t の面の上の 2 点の像が、フィルム（z が同じ）に乗るレンズの角度
         let solve = |t: f64| -> Option<f64> {
-            let h = 0.12f64.min(0.5 / t);
+            // 写る範囲の中の点で合わせる（反射望遠のような狭い画角では、0.12 は外になる。段階 117）
+            let h = 0.12f64.min(0.5 / t).min(0.5 * p.film_half[0].max(p.film_half[1]) as f64 / efl);
             let g = |th: f64| -> Option<f64> {
                 let aa = axis.map(|v| v * th.sin());
                 let pt = |s: f64| {
@@ -1032,7 +1317,7 @@ pub fn fresnel_coated(n0: f64, n2: f64, c0: f64, lam: f64, coat: u32) -> f64 {
 /// GPU に送る値（Uniforms の lens_*）
 #[derive(Clone, Debug)]
 pub struct LensGpu {
-    /// 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)（絞りは 半径 0・屈折率 0）
+    /// 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)（絞りは 半径 0・屈折率 0、鏡は屈折率が負）
     pub surf: Vec<[f32; 4]>,
     /// 面ごとの分散の係数 (b, c)（分散を使わないなら 0）
     pub disp: Vec<[f32; 2]>,
@@ -1054,6 +1339,12 @@ pub struct LensGpu {
     pub cell: [f32; 4],
     /// 横の圧縮の倍率（丸いレンズでは 1）
     pub squeeze: f32,
+    /// 面ごとの (中央の遮りの半径（m）, 後ろの媒質の濃さ（1/m）)（段階 117）
+    pub extra: Vec<[f32; 2]>,
+    /// 絞りが動かないので、羽根の形は使わない（段階 117）
+    pub round: bool,
+    /// 本当に通る光の量で表した F 値（段階 117。中央の遮りと、黒い媒質の分だけ F 値より大きい）
+    pub tstop: f32,
     /// アオリとピント送り（Uniforms の lens_pose）と、レンズの傾き（度）
     pub pose: [[f32; 4]; 2],
     pub tilt_deg: f32,
@@ -1133,11 +1424,13 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         .iter()
         .map(|x| {
             let asph = x.asph.map(|a| Asph { a: a.a.map(|v| v * s), turn: a.turn.map(|v| v * s), ..a });
-            Surface { radius: x.radius * s, thick: x.thick * s, ap: x.ap * s, asph, ..x.clone() }
+            Surface { radius: x.radius * s, thick: x.thick * s, ap: x.ap * s, hole: x.hole * s, absorb: x.absorb / s, asph, ..x.clone() }
         })
         .collect();
     let mut lens = Lens::new(surf);
-    lens.shape = p.shape;
+    let fixed = lens.stop.is_some_and(|i| lens.surf[i].fixed);
+    let p_shape = if fixed { StopShape::ROUND } else { p.shape };
+    lens.shape = p_shape;
     let dispersion = p.spec.dispersion && lens.surf.iter().any(|x| x.disp != [0.0; 2]);
     if !p.spec.dispersion {
         for x in &mut lens.surf {
@@ -1154,7 +1447,12 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         let want = p.fstop.unwrap_or(64.0).max(0.1) as f64;
         let r = efl / (2.0 * want * m_ep);
         let open = efl / (2.0 * max_r * m_ep);
-        if r > max_r * 1.001 {
+        if fixed {
+            // 反射望遠: 絞りを開け閉めできない
+            if p.fstop.is_none() || (open / want - 1.0).abs() > 0.03 {
+                warnings.push(format!("レンズ「{}」は絞りを変えられないので、いつも F{open:.1} で描きます", design.name));
+            }
+        } else if r > max_r * 1.001 {
             warnings.push(format!("レンズ「{}」は F{:.2} より明るくできないので、F{:.2} で描きます", design.name, open, open));
             lens.stop_r = max_r;
         } else {
@@ -1181,6 +1479,14 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         z_ep = lens.entrance_pupil().0;
     }
 
+    // 組を動かしてピントを合わせるレンズ（段階 117）
+    if lens.surf.iter().any(|x| x.focus != 0.0) {
+        if !lens.slide_focus(p.focus.max(1e-3) as f64) {
+            warnings.push(format!("レンズ「{}」は、組を動かしても {:.3} m に合わないので、残りはフィルムを動かして合わせます", design.name, p.focus));
+        }
+        z_ep = lens.entrance_pupil().0;
+    }
+
     // 3. ピント: 入射瞳から focus の距離の点が、絞りいっぱいの光で最も小さく集まるフィルムの位置
     let z_obj = z_ep - p.focus.max(1e-3) as f64;
     let z_last = *lens.z.last().unwrap();
@@ -1201,7 +1507,11 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
     let mut zr = vec![[f64::INFINITY, f64::NEG_INFINITY]; PUPIL_N];
     if let Some(po) = &pose {
         let mut pts = Vec::new();
-        for f in &po.film {
+        // ピント送りの途中のフィルムも入れる（始めと終わりだけでは、大きく傾けて大きく送るときに、途中でだけ通る所がもれる。段階 117）
+        let nt = if po.film[0] == po.film[1] { 0 } else { 8 };
+        for it in 0..=nt {
+            let t = it as f64 / nt.max(1) as f64;
+            let f = add(scale(po.film[0], 1.0 - t), scale(po.film[1], t));
             for iy in 0..=48 {
                 for ix in 0..=48 {
                     let c = [ext[0] * (ix as f64 / 24.0 - 1.0) + f[0], ext[1] * (iy as f64 / 24.0 - 1.0) + f[1], f[2]];
@@ -1222,7 +1532,7 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
     // 範囲を調べるときは絞りを丸くする（羽根の形は、フィルムの点の向きに回した範囲とは一緒に回らないため）
     let mut wide = lens.clone();
     wide.shape = StopShape::ROUND;
-    wide.stop_r = lens.stop_r * p.shape.inv_ratio.max(1.0) as f64;
+    wide.stop_r = lens.stop_r * p_shape.inv_ratio.max(1.0) as f64;
     // 範囲 [x0, y0, x1, y1] を n×n の格子で調べ、光が抜けた点の範囲を返す（バケツの中の 8 つ（粗いときは 3 つ）のフィルムの点の合わせ）
     let nf = if p.draft { 3 } else { 8 };
     // フィルムの点は、丸いレンズでは半径 r0〜r1 の +x 軸の上。横と縦で違うレンズでは、升 [x0, y0, x1, y1] の中の格子
@@ -1315,7 +1625,11 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
 
     // 灯の側から光線を出すときの的（段階 113）: フィルムから瞳の範囲を通してシーンへ出した光線をすべて調べ、近い灯から遠い灯までの、
     // どの距離の点から来た光にも足りる範囲にする
-    let near = 6.0 * efl;
+    // マクロ（段階 117）では、ピントの距離の少し手前からの灯も受け持つ
+    let mut near = 6.0 * efl;
+    if lens.surf.iter().any(|x| x.focus != 0.0) {
+        near = near.min(0.8 * p.focus.max(1e-3) as f64);
+    }
     let (front, front_s, cell) = if ana { ana_front(&wide, &pupil, ext, z_film, z_ep, near, p.draft) } else {
     let front_hits: Vec<(f64, f64, f64)> = {
         let (nr, ng) = if p.draft { (48, 20) } else { (128, 40) };
@@ -1385,7 +1699,7 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
     }
     let area0 = (b0[2] - b0[0]) as f64 * (b0[3] - b0[1]) as f64;
     let n = 512;
-    let sum: f64 = (0..n)
+    let gather = |lens: &Lens| -> f64 { (0..n)
         .into_par_iter()
         .map(|iy| {
             let mut acc = 0.0;
@@ -1393,13 +1707,24 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
                 let x = b0[0] as f64 + (b0[2] - b0[0]) as f64 * (ix as f64 + 0.5) / n as f64;
                 let y = b0[1] as f64 + (b0[3] - b0[1]) as f64 * (iy as f64 + 0.5) / n as f64;
                 let d = norm([x, y, -dz]);
-                if lens.trace_back([0.0, 0.0, z_film], d, rear, 587.6, true).is_some() {
-                    acc += d[2].powi(4);
+                if let Some((_, t)) = lens.transmit_back([0.0, 0.0, z_film], d, 587.6) {
+                    acc += d[2].powi(4) * t;
                 }
             }
             acc
         })
-        .sum();
+        .sum() };
+    let sum = gather(&lens);
+    // 遮りも吸収もないときとの比から、本当の明るさ（T 値）を求める
+    let tstop = if lens.surf.iter().any(|x| x.hole > 0.0 || x.absorb > 0.0) {
+        let mut clear = lens.clone();
+        for x in &mut clear.surf {
+            (x.hole, x.absorb) = (0.0, 0.0);
+        }
+        fstop_eff * (gather(&clear) / sum).sqrt()
+    } else {
+        fstop_eff
+    };
     let c0 = sum / (n * n) as f64 * area0 / (dz * dz);
     if c0.is_nan() || c0 <= 0.0 {
         bail!("レンズ「{}」はフィルムの中心に光が届きません", design.name);
@@ -1409,7 +1734,7 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         .surf
         .iter()
         .zip(&lens.z)
-        .map(|(x, &z)| [z as f32, x.radius as f32, x.ap as f32, x.n as f32])
+        .map(|(x, &z)| [z as f32, x.radius as f32, x.ap as f32, if x.mirror { -x.n.max(1.0) } else { x.n } as f32])
         .collect();
     let disp = lens.surf.iter().map(|x| if dispersion { x.disp.map(|v| v as f32) } else { [0.0; 2] }).collect();
     Ok(LensGpu {
@@ -1423,6 +1748,9 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         front,
         cell,
         squeeze: sq as f32,
+        extra: lens.surf.iter().map(|x| [x.hole as f32, x.absorb as f32]).collect(),
+        round: fixed,
+        tstop: tstop as f32,
         pose: pose.as_ref().map_or([[0.0; 4]; 2], |q| {
             let [f0, f1] = q.film;
             [[q.a[0], q.a[1], f0[0], f0[1]], [f1[2] + z_ep, f1[0], f1[1], 1.0]].map(|v| v.map(|x| x as f32))
@@ -1509,6 +1837,12 @@ impl Lens {
     fn ghost_step(&self, i: usize, o: V3, d: V3, lam: f64, refl: bool, coat: u32) -> Option<(V3, V3, f64)> {
         let s = &self.surf[i];
         let zi = self.z[i];
+        if s.mirror {
+            return if refl { None } else { self.mirror_at(i, o, d, true).map(|(p, d)| (p, d, 1.0)) };
+        }
+        // 来た側の媒質が光を吸う分と、中央の遮り（段階 117）
+        let k = if d[2] < 0.0 { s.absorb } else { i.checked_sub(1).map_or(0.0, |j| self.surf[j].absorb) };
+        let fade = |p: &V3| if k > 0.0 { (-k * dot(add(*p, scale(o, -1.0)), add(*p, scale(o, -1.0))).sqrt()).exp() } else { 1.0 };
         let (p, nrm) = if s.asph.is_some() {
             let h = self.hit_asph(i, o, d)?;
             if h.0[0] * h.0[0] + h.0[1] * h.0[1] > s.ap * s.ap {
@@ -1528,7 +1862,7 @@ impl Lens {
                 if refl || !self.shape.inside(p[0] / self.stop_r, p[1] / self.stop_r) {
                     return None;
                 }
-                return Some((p, d, 1.0));
+                return (p[0].hypot(p[1]) >= s.hole).then_some((p, d, fade(&p)));
             }
             if p[0] * p[0] + p[1] * p[1] > s.ap * s.ap {
                 return None;
@@ -1559,13 +1893,17 @@ impl Lens {
             }
             (p, nrm)
         };
+        if s.hole > 0.0 && p[0].hypot(p[1]) < s.hole {
+            return None;
+        }
+        let t = fade(&p);
         let (n1, n2) = if d[2] > 0.0 { (self.n_before(i, lam), self.n_after(i, lam)) } else { (self.n_after(i, lam), self.n_before(i, lam)) };
         let cosi = -dot(d, nrm);
         let r = fresnel_coated(n1, n2, cosi, lam, if (n1 == 1.0) != (n2 == 1.0) { coat } else { 0 });
         if refl {
-            return Some((p, add(d, scale(nrm, 2.0 * cosi)), r));
+            return Some((p, add(d, scale(nrm, 2.0 * cosi)), r * t));
         }
-        refract(d, nrm, n1 / n2).map(|d2| (p, d2, 1.0 - r))
+        refract(d, nrm, n1 / n2).map(|d2| (p, d2, (1.0 - r) * t))
     }
 }
 
@@ -1593,7 +1931,8 @@ pub fn ghost_reference(
         .map(|i| {
             let [z, r, ap, ior] = g.surf[i].map(|v| v as f64);
             let next = if i + 1 < m { g.surf[i + 1][0] as f64 } else { z };
-            Surface { radius: r, thick: next - z, n: ior, disp: [0.0; 2], ap, asph: g.asph[i], slide: false }
+            let [hole, absorb] = g.extra[i].map(|v| v as f64);
+            Surface { radius: r, thick: next - z, n: ior.abs(), disp: [0.0; 2], ap, asph: g.asph[i], slide: false, mirror: ior < 0.0, hole, absorb, fixed: false, focus: 0.0 }
         })
         .collect();
     let mut lens = Lens::new(surf);
@@ -1633,7 +1972,7 @@ pub fn ghost_reference(
     let amax = if sensor > 0.0 { m } else { m - 1 };
     let pairs: Vec<(usize, usize)> = (1..=amax)
         .flat_map(|a| (0..a).map(move |b| (a, b)))
-        .filter(|&(a, b)| (a == m || !lens.surf[a].is_stop()) && !lens.surf[b].is_stop())
+        .filter(|&(a, b)| (a == m || !lens.surf[a].is_stop() && !lens.surf[a].mirror) && !lens.surf[b].is_stop() && !lens.surf[b].mirror)
         .collect();
     let (fw, fh) = (g.film[0] as f64, g.film[1] as f64);
     film_pts
@@ -1722,7 +2061,7 @@ mod tests {
             let d = preset(id).unwrap();
             let l = Lens::new(d.surf.clone());
             let (efl, _) = l.paraxial_focal().unwrap();
-            assert!(efl > 0.005 && efl < 0.3, "{} {efl}", d.name);
+            assert!(efl > 0.005 && efl < 0.51, "{} {efl}", d.name);
         }
     }
 
@@ -1782,6 +2121,95 @@ mod tests {
             let (o, d) = l.trace_fwd([0.0, efl / (2.0 * fno), -0.1], [0.0, 0.0, 1.0], 587.5618, false).unwrap();
             let got = (o[2] - o[1] * d[2] / d[1] - zf) * 1e3;
             assert!((got - sa).abs() < 0.15, "{id} {got}");
+        }
+    }
+
+    #[test]
+    fn mirror_and_stf() {
+        // 段階 117: 焦点距離と、最後の面から焦点までの距離が特許の値になる
+        for (id, f, bf) in [(12, 500.006, 57.457), (13, 135.0, 47.4)] {
+            let l = Lens::new(preset(id).unwrap().surf);
+            let (efl, zf) = l.paraxial_focal().unwrap();
+            assert!((efl * 1e3 - f).abs() < 0.06 && ((zf - l.z[l.rear()]) * 1e3 - bf).abs() < 0.02, "{id} {} {}", efl * 1e3, zf);
+        }
+        // 逆にたどると元の光線に戻る（鏡の裏返しが、両方の向きでそろっている）
+        let l = Lens::new(preset(12).unwrap().surf);
+        for (h, a) in [([0.02, 0.01], [0.0, 0.0]), ([-0.012, 0.026], [0.02, -0.01]), ([0.03, -0.015], [-0.01, 0.03])] {
+            let d = norm([a[0], a[1], 1.0]);
+            let (o, e) = l.trace_fwd([h[0], h[1], -0.01], d, 587.6, true).unwrap();
+            assert!(e[2] > 0.0);
+            let (p, q) = l.trace_back(add(o, scale(e, 0.05)), scale(e, -1.0), l.rear(), 587.6, true).unwrap();
+            let t = (-0.01 - p[2]) / q[2];
+            for i in 0..2 {
+                assert!((p[i] + t * q[i] - h[i]).abs() < 1e-9 && (q[i] + d[i]).abs() < 1e-9);
+            }
+        }
+        // 中央は副鏡に遮られ、縁は通る
+        assert!(l.trace_fwd([0.0, 0.015, -0.01], [0.0, 0.0, 1.0], 587.6, true).is_none());
+        assert!(l.trace_fwd([0.0, 0.035, -0.01], [0.0, 0.0, 1.0], 587.6, true).is_some());
+        // 用意した値: 輪の分と、黒い液体の分だけ暗い。絞りは変えられない
+        let run = |id: u32, fstop: f32| {
+            let design = preset(id).unwrap();
+            let efl = Lens::new(design.surf.clone()).paraxial_focal().unwrap().0 as f32;
+            let half = [0.018, 0.012];
+            let spec = LensSpec { design, dispersion: false, focal_mm: efl * 1e3, ghost: Ghost::default(), onion: 1.0 };
+            let shape = StopShape { blades: if id == 12 { 6 } else { 0 }, rotation: 0.0, inv_ratio: 1.0 };
+            prepare_uncached(&LensParams { spec, fstop: Some(fstop), focus: 10.0, fx: FocusFx::default(), shape, film_half: half, film_extent: half, draft: false }).unwrap()
+        };
+        let m = run(12, 16.0);
+        assert!((m.fstop - 6.7).abs() < 0.02 && m.round && m.warnings.len() == 1, "{} {:?}", m.fstop, m.warnings);
+        assert!((m.tstop - 6.7 / (1.0f32 - (36.0f32 / 73.47).powi(2)).sqrt()).abs() < 0.1, "T{}", m.tstop);
+        // ピントを合わせても、像の大きさは大きく変わらない（フィルムを動かすだけなら、6.5 m で 1.5 倍になる）
+        let mut n = l.clone();
+        assert!(n.slide_focus(6.5));
+        let (z_ep, _) = n.entrance_pupil();
+        let z = z_ep - 6.5;
+        let (_, film) = n.image_of(z).unwrap();
+        let (o, d) = n.trace_back([0.0, 0.005, film], norm([0.0, -0.005, n.z[n.rear()] - film]), n.rear(), 587.6, false).unwrap();
+        let y = (o[1] + d[1] / d[2] * (z - o[2])).abs() / 6.5;
+        eprintln!("6.5 m の実効の焦点距離 {:.1} mm、動かした量 {:.2} mm", 5.0 / y, (n.surf[2].thick - l.surf[2].thick) * 1e3);
+        assert!((5.0 / y - 500.0).abs() < 60.0, "{}", 5.0 / y);
+        let s = run(13, 2.83);
+        assert!((s.fstop - 2.8).abs() < 0.04 && (s.tstop - 5.1).abs() < 0.15 && !s.round, "F{} T{}", s.fstop, s.tstop);
+        // 絞ると、液体の薄い所だけを通るので、T 値との開きが減る（中心でも 6 割しか通らない）
+        let c = run(13, 8.0);
+        assert!(c.tstop / c.fstop < 1.38, "F{} T{}", c.fstop, c.tstop);
+        // 書き間違い
+        for t in ["100 1 1.5 20 mirror=1\n0 1 1 20", "0 1 0 20 absorb=1\n50 0 1 20", "50 1 1.5 20 hole=20\n-50 0 1 20", "50 1 1.5 20 fixed=1\n-50 0 1 20"] {
+            assert!(parse(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn patent_lenses_and_macro() {
+        // 段階 117: 焦点距離と、最後の面から焦点までの距離が特許の値になる（ゾナー型は、特許に後ろの距離が無い）
+        for (id, bf) in [(14, 106.44), (15, 48.33), (16, 37.9)] {
+            let l = Lens::new(preset(id).unwrap().surf);
+            let (efl, zf) = l.paraxial_focal().unwrap();
+            assert!((efl * 1e3 - 100.0).abs() < 0.05 && ((zf - l.z[l.rear()]) * 1e3 - bf).abs() < 0.02, "{id} {} {}", efl * 1e3, zf);
+        }
+        // 開放の明るさ
+        for (id, want) in [(14, 1.4), (15, 2.0), (16, 2.8)] {
+            let l = Lens::new(preset(id).unwrap().surf);
+            let f = l.paraxial_focal().unwrap().0 / (2.0 * l.stop_r * l.entrance_pupil().1);
+            assert!((f - want).abs() < 0.02 * want, "{id} F{f}");
+        }
+        // マクロ: 前の面から 147.35 mm の物に合わせると、特許の等倍の間隔（64.46 mm）になり、同じ大きさに写る
+        let base = Lens::new(preset(16).unwrap().surf);
+        let k = base.surf.iter().position(|s| s.focus != 0.0).unwrap();
+        for dist in [0.17, 0.179, 0.2, 0.3, 0.5, 1.0, 5.0, 100.0] {
+            let mut l = base.clone();
+            assert!(l.slide_focus(dist), "{dist}");
+            let (z_ep, _) = l.entrance_pupil();
+            let z = z_ep - dist;
+            let film = l.image_of(z).unwrap().1;
+            let (o, d) = l.trace_fwd([0.0, 0.001, z], norm([0.0, -0.001, dist]), 587.6, false).unwrap();
+            let m = (o[1] + d[1] / d[2] * (film - o[2])).abs() / 0.001;
+            eprintln!("マクロ {dist} m: 間隔 {:.2} mm、前の面から物まで {:.1} mm、倍率 {m:.3}", l.surf[k].thick * 1e3, -z * 1e3);
+            assert!(((film - l.z[l.rear()]) * 1e3 - 37.9).abs() < 0.1);
+            if (l.surf[k].thick * 1e3 - 64.46).abs() < 3.0 {
+                assert!((m - 1.0).abs() < 0.06, "{m}");
+            }
         }
     }
 
@@ -1973,16 +2401,18 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) as f64 / (1u64 << 31) as f64
         };
-        for id in [1, 2, 3, 4, 6, 7, 8, 9, 10] {
+        for id in [1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16] {
             let design = preset(id).unwrap();
             let (base, name) = (Lens::new(design.surf.clone()), design.name.clone());
             let efl = base.paraxial_focal().unwrap().0;
-            let half = [0.36 * efl as f32, 0.24 * efl as f32];
+            // 望遠とマクロの 3 本（段階 117）は、36×24 mm のフィルムが写る画角で確かめる
+            let k = if [12, 13, 16].contains(&id) { 0.05 / efl as f32 } else { 1.0 };
+            let half = [0.36 * k * efl as f32, 0.24 * k * efl as f32];
             for (draft, fstop) in [(false, 1.0), (true, 1.0), (false, 5.6)] {
                 let p = LensParams {
                     spec: LensSpec { design: design.clone(), dispersion: false, focal_mm: efl as f32 * 1e3, ghost: Ghost::default(), onion: 1.0 },
                     fstop: Some(fstop),
-                    focus: 30.0 * efl as f32,
+                    focus: if id == 16 { 0.2 } else { 30.0 * efl as f32 },
                     fx: FocusFx { tilt: [0.0; 2], pull: None },
                     shape: StopShape::ROUND,
                     film_half: half,
@@ -1992,6 +2422,9 @@ mod tests {
                 let g = prepare_uncached(&p).unwrap();
                 let mut lens = base.clone();
                 lens.stop_r = g.info[1] as f64;
+                if lens.surf.iter().any(|x| x.focus != 0.0) {
+                    assert!(lens.slide_focus(p.focus as f64));
+                }
                 let [z_ep, _, smax, near] = g.info2.map(|v| v as f64);
                 let ap = lens.surf[0].ap;
                 let (mut hit, mut out, mut out_p) = (0, 0, 0);

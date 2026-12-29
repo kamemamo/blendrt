@@ -1717,6 +1717,11 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
             ("PLANAR50", "プラナー型 50mm F0.7", "ロウソクの灯だけで撮るための、いちばん明るいレンズ。ピントの合う幅がごく薄い。画面の対角 27 mm まで写る（センサーの幅は 22 mm ほどに）", 9),
             ("ASPH50", "非球面 50mm F1.2", "非球面を 2 面使った標準レンズ。開放から鋭く、ボケの中に型の削り跡の輪（玉ねぎボケ）が出る", 10),
             ("ANAMORPHIC50", "アナモルフィック 50mm F2（2 倍）", "横だけを縮めて写す、映画用のレンズ。ボケが縦長の楕円になり、ゴーストを入れると灯から横に光の筋が走る。横長の画面（2.39:1 など）に向く", 11),
+            ("MIRROR500", "反射望遠 500mm F6.7", "鏡で光を折り返す望遠レンズ（US 4,666,259）。ボケが輪（ドーナツ）になる。絞りは変えられない。カメラの焦点距離は 500 mm に", 12),
+            ("STF135", "STF 135mm F2.8", "黒い液体の入った玉で縁ほど暗くして、ボケの縁を溶かすレンズ（特開 2012-128151）。絞ると効き目が減る。カメラの焦点距離は 135 mm に", 13),
+            ("WIDE35", "広角 35mm F1.4", "明るい広角レンズ（US 3,576,360）。カメラの焦点距離は 35 mm に", 14),
+            ("SONNAR50", "ゾナー型 50mm F2", "3 組 6 枚の、昔の標準レンズ（独特許 570,983）。中央は鋭く、四隅は甘くて暗い。カメラの焦点距離は 50 mm に", 15),
+            ("MACRO100", "マクロ 100mm F2.8（等倍）", "前の組だけを動かして、等倍まで近寄れるレンズ（US 4,653,876）。ピントの距離 0.18 m ほどで、実物と同じ大きさに写る。カメラの焦点距離は 100 mm に", 16),
             ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率かガラスの名前・有効径 [・アッベ数]、mm）", 5),
         ),
         default="NONE",
@@ -4148,6 +4153,8 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
             if st.lens_type in {"ASPH50", "FILE"}:
                 col.prop(st, "lens_onion")
             col.prop(st, "lens_dispersion")
+            if st.lens_type == "MIRROR500":
+                col.label(text="絞りは変えられません（いつも F6.7）", icon="INFO")
             if st.lens_type == "ANAMORPHIC50" and (st.use_focus_tilt or st.use_focus_pull):
                 col.label(text="アオリとピント送りは、このレンズでは使えません", icon="ERROR")
             col.prop(st, "lens_ghosts")
