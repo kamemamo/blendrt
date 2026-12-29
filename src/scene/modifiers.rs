@@ -42,7 +42,7 @@ pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, pm: &mut PolyMesh, wanted: 
         }
         let ok = match ty {
             MOD_ARRAY => array(ld, ob, &md, pm, &name),
-            MOD_MIRROR => mirror(ob, &md, pm),
+            MOD_MIRROR => mirror(ld, ob, &md, pm),
             MOD_EDGESPLIT => edge_split(&md, pm),
             MOD_WELD => weld(&md, pm),
             MOD_TRIANGULATE => true, // 描くときに三角形に分けるので、そのまま（分け方の違いだけ）
@@ -106,8 +106,8 @@ fn array<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut PolyMes
     }
     if offset_type & MOD_ARR_OFF_OBJ != 0 {
         if let Some(oo) = md.deref("offset_ob") {
-            let obinv = invert_affine(&object_world(ob, 0));
-            offset = mat_mul(&offset, &mat_mul(&obinv, &object_world(&oo, 0)));
+            let obinv = invert_affine(&ld.world(ob));
+            offset = mat_mul(&offset, &mat_mul(&obinv, &ld.world(&oo)));
         }
     }
     let tr = [offset[3][0], offset[3][1], offset[3][2]];
@@ -213,17 +213,17 @@ const MOD_MIR_BISECT_AXIS_X: i32 = 1 << 8;
 const MOD_MIR_BISECT_FLIP_AXIS_X: i32 = 1 << 11;
 const MOD_MIR_MIRROR_UDIM: i32 = 1 << 14;
 
-fn mirror<'a>(ob: &View<'a>, md: &View<'a>, pm: &mut PolyMesh) -> bool {
+fn mirror<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut PolyMesh) -> bool {
     let flag = md.i32_or("flag", MOD_MIR_AXIS_X) & 0xffff;
     for axis in 0..3 {
         if flag & (MOD_MIR_AXIS_X << axis) != 0 {
-            mirror_axis(ob, md, pm, axis, flag);
+            mirror_axis(ld, ob, md, pm, axis, flag);
         }
     }
     true
 }
 
-fn mirror_axis<'a>(ob: &View<'a>, md: &View<'a>, pm: &mut PolyMesh, axis: usize, flag: i32) {
+fn mirror_axis<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut PolyMesh, axis: usize, flag: i32) {
     let mut mtx = identity();
     mtx[axis][axis] = -1.0;
     let do_bisect = flag & (MOD_MIR_BISECT_AXIS_X << axis) != 0;
@@ -231,14 +231,14 @@ fn mirror_axis<'a>(ob: &View<'a>, md: &View<'a>, pm: &mut PolyMesh, axis: usize,
     let (mut plane_co, mut plane_no) = ([0.0f32; 3], [0.0f32; 3]);
     if let Some(mo) = md.deref("mirror_ob") {
         // 自分の座標 → ミラー用オブジェクトの座標 → 反転 → 戻す
-        let tmp = mat_mul(&invert_affine(&object_world(&mo, 0)), &object_world(ob, 0));
+        let tmp = mat_mul(&invert_affine(&ld.world(&mo)), &ld.world(ob));
         let itmp = invert_affine(&tmp);
         mtx = mat_mul(&itmp, &mat_mul(&mtx, &tmp));
         if do_bisect {
             plane_co = [itmp[3][0], itmp[3][1], itmp[3][2]];
             plane_no = [itmp[axis][0], itmp[axis][1], itmp[axis][2]];
             // 自分の拡大縮小が軸ごとに違うときの補正（#87592）
-            let obw = object_world(ob, 0);
+            let obw = ld.world(ob);
             let mut s = [0.0f32; 3];
             for k in 0..3 {
                 s[k] = obw[k][0] * obw[k][0] + obw[k][1] * obw[k][1] + obw[k][2] * obw[k][2];

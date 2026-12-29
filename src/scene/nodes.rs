@@ -826,7 +826,7 @@ impl<'a, 'l> Cx<'a, 'l> {
                 // 別のオブジェクトを基準にした Object 座標
                 if kind == 3 {
                     if let Some(ob) = n.deref("id").filter(|o| o.type_name() == "Object") {
-                        let m = invert_affine(&object_world(&ob, 0));
+                        let m = invert_affine(&self.ld.world(&ob));
                         let rows: Vec<[f32; 4]> = (0..3).map(|r| [m[0][r], m[1][r], m[2][r], m[3][r]]).collect();
                         let k = self.b.table(&rows);
                         let v = self.variant as u32;

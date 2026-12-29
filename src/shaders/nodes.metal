@@ -54,6 +54,7 @@ struct ShadeCtx {
     uint   xf;          // 1 = 三角形の頂点をインスタンスの行列でワールドへ移す
     float2 bary;        // 重心座標（2 番目・3 番目のコーナーの重み）
     float2 dbx, dby;    // バンプ用にずらしたときの重心座標の変化
+    TM_FIELD
 };
 
 // ---------------------------------------------------------------------------
@@ -1095,27 +1096,27 @@ inline float3 nd_pos(thread const ShadeCtx& C, uint variant) {
 inline float2 nd_uv(thread const ShadeCtx& C, uint variant) {
     return variant == 1u ? C.uv + C.duvdx : variant == 2u ? C.uv + C.duvdy : C.uv;
 }
-inline float3 obj_point(device const GObject& O, float3 p) {
+inline float3 obj_point(OBJ_AS GObject& O, float3 p) {
     float4 q = float4(p, 1.0f);
     return float3(dot(O.i0, q), dot(O.i1, q), dot(O.i2, q));
 }
 // ワールドの法線をオブジェクト空間へ（M^T n を正規化）
-inline float3 obj_normal(device const GObject& O, float3 n) {
+inline float3 obj_normal(OBJ_AS GObject& O, float3 n) {
     return safe_norm(O.m0.xyz * n.x + O.m1.xyz * n.y + O.m2.xyz * n.z);
 }
 
 // オブジェクト空間とワールドの変換（kernel/geom/object.h）
-inline float3 obj_dir(device const GObject& O, float3 v) {          // オブジェクト → ワールド（向き）
+inline float3 obj_dir(OBJ_AS GObject& O, float3 v) {          // オブジェクト → ワールド（向き）
     return float3(dot(O.m0.xyz, v), dot(O.m1.xyz, v), dot(O.m2.xyz, v));
 }
-inline float3 obj_inv_dir(device const GObject& O, float3 v) {      // ワールド → オブジェクト（向き）
+inline float3 obj_inv_dir(OBJ_AS GObject& O, float3 v) {      // ワールド → オブジェクト（向き）
     return float3(dot(O.i0.xyz, v), dot(O.i1.xyz, v), dot(O.i2.xyz, v));
 }
-inline float3 obj_pos(device const GObject& O, float3 p) {          // オブジェクト → ワールド（位置）
+inline float3 obj_pos(OBJ_AS GObject& O, float3 p) {          // オブジェクト → ワールド（位置）
     float4 q = float4(p, 1.0f);
     return float3(dot(O.m0, q), dot(O.m1, q), dot(O.m2, q));
 }
-inline float3 obj_normal_to_world(device const GObject& O, float3 n) {
+inline float3 obj_normal_to_world(OBJ_AS GObject& O, float3 n) {
     return safe_norm(O.i0.xyz * n.x + O.i1.xyz * n.y + O.i2.xyz * n.z);
 }
 
@@ -1128,10 +1129,10 @@ inline float3 cam_dir_inv(constant Uniforms& U, float3 v) {
 }
 
 // Vector Transform（type 0 向き, 1 点, 2 法線。空間 0 ワールド, 1 オブジェクト, 2 カメラ）
-inline float3 vt_to_obj(device const GObject& O, float3 x, uint type) {
+inline float3 vt_to_obj(OBJ_AS GObject& O, float3 x, uint type) {
     return type == 2u ? obj_normal(O, x) : type == 0u ? obj_inv_dir(O, x) : obj_point(O, x);
 }
-inline float3 vt_from_obj(device const GObject& O, float3 x, uint type) {
+inline float3 vt_from_obj(OBJ_AS GObject& O, float3 x, uint type) {
     return type == 2u ? obj_normal_to_world(O, x) : type == 0u ? obj_dir(O, x) : obj_pos(O, x);
 }
 inline float3 vt_to_cam(constant Uniforms& U, float3 x, uint type) {
@@ -1140,7 +1141,7 @@ inline float3 vt_to_cam(constant Uniforms& U, float3 x, uint type) {
 inline float3 vt_from_cam(constant Uniforms& U, float3 x, uint type) {
     return type == 2u ? normalize(cam_dir_inv(U, x)) : type == 0u ? cam_dir_inv(U, x) : cam_dir_inv(U, x) + U.cam_pos.xyz;
 }
-inline float3 vector_transform(constant Uniforms& U, device const GObject& O, float3 v, uint type, uint from, uint to) {
+inline float3 vector_transform(constant Uniforms& U, OBJ_AS GObject& O, float3 v, uint type, uint from, uint to) {
     if (from == 0u) {
         if (to == 2u) v = vt_to_cam(U, v, type);
         else if (to == 1u) v = vt_to_obj(O, v, type);
@@ -1158,9 +1159,9 @@ inline float3 vector_transform(constant Uniforms& U, device const GObject& O, fl
 inline void tri_corners(constant Scene& S, thread const ShadeCtx& C, thread float3* co) {
     device const GMesh& M = S.meshes[C.mesh];
     for (uint k = 0; k < 3u; k++) {
-        float3 p = float3(M.pos[3u * C.tri + k]);
+        float3 p = VPOS(M, 3u * C.tri + k, C.tm);
         if (C.xf != 0u) {
-            device const GInstance& I = S.insts[C.inst];
+            INST_REF(I, S, C.inst, C.tm);
             float4 q = float4(p, 1.0f);
             p = float3(dot(I.m0, q), dot(I.m1, q), dot(I.m2, q));
         }
@@ -1175,7 +1176,7 @@ inline float3 tri_point(constant Scene& S, thread const ShadeCtx& C, device cons
     for (uint k = 0; k < 3u; k++) {
         float3 p = float3(P[3u * C.tri + k]);
         if (C.xf != 0u) {
-            device const GInstance& I = S.insts[C.inst];
+            INST_REF(I, S, C.inst, C.tm);
             float4 q = float4(p, 1.0f);
             p = float3(dot(I.m0, q), dot(I.m1, q), dot(I.m2, q));
         }
@@ -1210,7 +1211,7 @@ template <typename TR>
 inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C, uint4 prog, thread float4* R, thread TR& tr) {
     device const uint* code = S.prog_code + prog.x * 16u;
     device const float4* K = S.prog_consts + prog.z;
-    device const GObject& O = S.objects[C.obj];
+    OBJ_REF(O, S, C.obj, C.tri != 0xffffffffu ? C.inst : 0xffffffffu, C.tm);
     // 段階 70: 拡散で 1 回でも跳ね返った後の点では、バンプを省く（細かな凹凸の向きは、ぼけた光ではほとんど見えない）。
     // バンプのためだけの命令（語 0 の最上位ビット）を飛ばし、Bump は入力の法線を返す。U.misc.w の bit1 で毎回計算する
     bool nobump = C.depth.y > 0u && (U.misc.w & 2u) == 0u;
@@ -1643,7 +1644,7 @@ inline void run_prog(constant Scene& S, constant Uniforms& U, thread ShadeCtx& C
                             float2 b = C.bary;
                             float3 n = float3(on[3u * C.tri]) * (1.0f - b.x - b.y) + float3(on[3u * C.tri + 1u]) * b.x + float3(on[3u * C.tri + 2u]) * b.y;
                             if (C.xf != 0u) {
-                                device const GInstance& I = S.insts[C.inst];
+                                INST_REF(I, S, C.inst, C.tm);
                                 n = float3(dot(I.n0.xyz, n), dot(I.n1.xyz, n), dot(I.n2.xyz, n));
                             }
                             float ln = length(n);

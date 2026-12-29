@@ -14,6 +14,8 @@ import os
 import bpy
 import numpy as np
 
+from .motion import instance_id
+
 # to_mesh() で三角形にできる種類
 GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 # 描けない種類（警告を出す）
@@ -570,13 +572,14 @@ def instance_cache_key(inst, ob):
 
 
 def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=True, cache=None, lightgroups=False,
-                dicing_view=None, share=False):
+                dicing_view=None, share=False, motion=None):
     """depsgraph から blendrt_core.Scene を作る。
 
     share: 手伝う Mac に送れるようにする（F12 用）
     cache: SceneCache を渡すと、形状の配列と GPU の形状、マテリアルの書き出しを使い回す（ビューポート用）
     dicing_view: 適応的な細分化の細かさを決める視点 (視点→ワールド行列, 投影行列, ニアクリップ, 幅, 高さ)（ビューポート用。
     無ければシーンのカメラ）
+    motion: 露光の間の動き（motion.Motion。F12 用）
     """
     scene = depsgraph.scene
     preview = depsgraph.mode != "RENDER"
@@ -680,6 +683,9 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
                 mid = sc.add_mesh_adaptive(*arrays[1], key=uid, attrs=arrays[2] or None, texspace=arrays[3])
             else:
                 mid = sc.add_mesh(*arrays[0], key=uid, attrs=arrays[1] or None, tri_flat=arrays[2], texspace=arrays[3])
+                d = motion.deform.get(instance_id(inst)) if motion is not None and motion.deform else None
+                if d and len(d[0][0]) == len(arrays[0][0]) and len(d[0][1]) == len(arrays[0][3]):
+                    sc.set_mesh_motion(mid, d)
             if uid:
                 gpu_keys.add(uid)
                 uid_mids[uid] = mid
@@ -700,6 +706,10 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
             color=tuple(ob.color),
             terminator=(ob.shadow_terminator_geometry_offset, ob.shadow_terminator_shading_offset),
         )
+        if motion is not None and motion.matrices:
+            steps = motion.matrices.get(instance_id(inst))
+            if steps:
+                sc.set_instance_motion(steps)
         add_light_link(sc, ob, linked)
 
     for what, name in skipped.items():
@@ -710,6 +720,10 @@ def build_scene(core, depsgraph, tmpdir, width, height, samples, *, with_camera=
     if with_camera and not set_scene_camera(sc, depsgraph, width, height):
         raise RuntimeError("シーンにアクティブカメラがありません")
     set_settings(sc, scene, width, height, samples)
+    if motion is not None and motion.moves():
+        if motion.camera and with_camera:
+            sc.set_camera_motion(motion.camera)
+        sc.set_shutter_curve(motion.curve)
     if lightgroups and groups:
         # ライトグループのパス（F12 だけ）
         w = view_layer.world_override or scene.world

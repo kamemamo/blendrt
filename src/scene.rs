@@ -10,6 +10,7 @@ use crate::math::*;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+mod anim;
 mod boolean;
 mod curves;
 pub mod dice;
@@ -1233,6 +1234,8 @@ pub struct Camera {
     pub frame: [f32; 3],
     /// レンズの設計データで描く（段階 21。None なら Cycles と同じ薄いレンズ）
     pub lens: Option<crate::lens::LensSpec>,
+    /// 露光の間の動き（段階 122）: world の、時刻ごとの並び（motion::keys。空 = 動かない）
+    pub motion: Vec<M4>,
     /// 用意したレンズ（Scene::prepare_lens が解像度とあわせて作る）
     pub lens_gpu: Option<std::sync::Arc<crate::lens::LensGpu>>,
 }
@@ -1271,6 +1274,7 @@ impl Camera {
             aperture_ratio: 1.0,
             frame: [1.0, 0.0, 0.0],
             lens: None,
+            motion: Vec::new(),
             lens_gpu: None,
         }
     }
@@ -1502,6 +1506,8 @@ pub struct Geometry {
     pub disp_normals: Vec<[f32; 3]>,
     /// 自動のテクスチャ空間（中心・半径）。None なら頂点の範囲から求める（適応的な細分化では細分化する前の範囲）
     pub texspace: Option<(V3, V3)>,
+    /// 露光の間に変形する形状の、時刻ごとの頂点と法線（段階 122）
+    pub deform: Option<crate::motion::Deform>,
 }
 
 /// 形状の属性 1 つ。コーナーごとに [x, y, z, アルファ]（float は (f, f, f, 1)、float2 は (x, y, 0, 1)）。
@@ -1654,7 +1660,7 @@ impl Scene {
     /// インスタンスをワールド座標の 1 つの形状に展開する。BLAS を直接たどれるので
     /// インスタンス AS より 2 割ほど速く描ける。展開すると大きくなりすぎるとき
     /// （同じ形状の複製が多いとき）と、形状をレンダラーから使い回すときは展開しない。
-    /// 展開したら true
+    /// 展開したら true。露光の間に動く物（段階 122）は展開せず、後ろにインスタンスのまま残す
     pub fn flatten(&mut self) -> bool {
         const SMALL: usize = 4_000_000;
         if self.instances.len() <= 1 && self.instances.first().is_none_or(|i| i.matrix == identity()) {
@@ -1666,6 +1672,10 @@ impl Scene {
         let unique: usize = self.meshes.iter().filter_map(|m| m.geo.as_ref()).map(|g| g.tri_count()).sum();
         let placed = self.tri_count();
         if placed > SMALL && placed * 4 > unique * 5 {
+            return false;
+        }
+        let moving: Vec<bool> = self.instances.iter().map(|i| self.moves(i)).collect();
+        if moving.iter().all(|&m| m) {
             return false;
         }
 
@@ -1681,6 +1691,9 @@ impl Scene {
         let mut texspaces: HashMap<usize, (V3, V3)> = HashMap::new();
         for (k, inst) in self.instances.iter().enumerate() {
             let Some(src) = self.meshes[inst.mesh].geo.as_ref() else { continue };
+            if moving[k] {
+                continue;
+            }
             if let Some(n) = self.instance_names.get(k) {
                 names.push(n.clone());
             }
@@ -1755,11 +1768,23 @@ impl Scene {
             }
         }
         let nmat = self.materials.len().max(1) as u32;
+        let all = std::mem::take(&mut self.instances);
+        let all_names = std::mem::take(&mut self.instance_names);
+        let mut old: Vec<Option<SceneMesh>> = std::mem::take(&mut self.meshes).into_iter().map(Some).collect();
         self.meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
-        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
+        self.instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT, motion: Vec::new() }];
         self.objects = objects;
         self.object_names = if names.len() == self.objects.len() { names } else { Vec::new() };
         self.instance_names = vec!["（展開した形状）".to_string()];
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        for (k, mut inst) in all.into_iter().enumerate().filter(|(k, _)| moving[*k]) {
+            inst.mesh = *at.entry(inst.mesh).or_insert_with(|| {
+                self.meshes.push(old[inst.mesh].take().unwrap());
+                self.meshes.len() - 1
+            });
+            self.instances.push(inst);
+            self.instance_names.push(all_names.get(k).cloned().unwrap_or_else(|| format!("動く物 {k}")));
+        }
         true
     }
 
@@ -1869,6 +1894,8 @@ pub struct Settings {
     /// ライトグループの数（パスを作るもの。0 = なし）と、ワールドのライトグループ（0 = なし、1 から）
     pub lightgroups: u32,
     pub world_lightgroup: u32,
+    /// シャッターの開き方の表（段階 122。motion::shutter_table。空 = 露光の間ずっと同じだけ開いている）
+    pub shutter: Vec<f32>,
 }
 
 /// 1 つの形状（ローカル座標）。tri_material はマテリアルスロットの番号
@@ -1896,6 +1923,8 @@ pub struct SceneInstance {
     pub color: [f32; 4],
     /// Shadow Terminator の（Geometry Offset, Shading Offset）
     pub terminator: [f32; 2],
+    /// 露光の間の動き（段階 122）: matrix の、時刻ごとの並び（motion::keys。空 = 動かない）
+    pub motion: Vec<M4>,
 }
 
 pub struct Scene {
@@ -1923,10 +1952,44 @@ pub struct Scene {
 impl Scene {
     /// 描く前の用意（レンズ・コースティクスの光子）。カメラ・解像度・設定が決まった後に呼ぶ
     pub fn prepare(&mut self) {
+        self.prepare_motion();
         self.prepare_lens();
         self.prepare_caustics();
         self.prepare_spectral();
         self.prepare_flames();
+    }
+
+    /// 露光の間に動くもの（カメラ・物・変形する形状）があるか（段階 122）
+    pub fn has_motion(&self) -> bool {
+        !self.camera.motion.is_empty() || self.instances.iter().any(|i| self.moves(i))
+    }
+
+    /// 動く物か（置き方が動くか、形状が変形する）
+    pub fn moves(&self, i: &SceneInstance) -> bool {
+        !i.motion.is_empty() || self.meshes[i.mesh].geo.as_ref().is_some_and(|g| g.deform.is_some())
+    }
+
+    /// 場所で変わるボリュームの物は、上限の升目がワールドに置いてあるので、動かさずに描く（段階 122）
+    fn prepare_motion(&mut self) {
+        let vol: Vec<bool> = self.materials.iter().map(|m| m.volume.as_ref().is_some_and(|v| v.prog.is_some())).collect();
+        if !vol.contains(&true) {
+            return;
+        }
+        let mut hit = false;
+        for i in 0..self.instances.len() {
+            let ins = &self.instances[i];
+            if self.moves(ins) && ins.materials.iter().any(|&k| vol.get(k as usize).copied().unwrap_or(false)) {
+                let mesh = ins.mesh;
+                self.instances[i].motion.clear();
+                if let Some(g) = &mut self.meshes[mesh].geo {
+                    g.deform = None;
+                }
+                hit = true;
+            }
+        }
+        if hit {
+            self.warnings.push("モーションブラー: 場所で変わるボリュームの物は、動かさずに描きます".into());
+        }
     }
 
     /// 時刻（秒）を変える（CLI の --time）。雨の波紋・炎のゆらぎ・霧のむらだけが動く
@@ -2061,6 +2124,45 @@ struct Loader<'a> {
     fps: f32,
     /// 適応的な細分化の細かさを決めるカメラと設定（段階 26）
     dicing: Option<Dicing>,
+    /// モーションブラー（段階 122）で描くときの、露光の中央と、今読んでいる時刻（フレーム）。None なら保存されている位置のまま
+    shutter_mid: Option<f64>,
+    at: Option<f64>,
+    anims: HashMap<usize, std::rc::Rc<anim::ObjectAnim>>,
+}
+
+impl<'a> Loader<'a> {
+    /// オブジェクトの F カーブ
+    fn anim(&mut self, ob: &View<'a>) -> std::rc::Rc<anim::ObjectAnim> {
+        if let Some(a) = self.anims.get(&ob.off) {
+            return a.clone();
+        }
+        let (a, skip) = anim::ObjectAnim::read(ob);
+        if let Some(what) = skip {
+            self.warn(format!("モーションブラー: 「{}」の動きのうち、{what}は .blend からは読めません（F12 では効きます）", ob.id_name()));
+        }
+        let a = std::rc::Rc::new(a);
+        self.anims.insert(ob.off, a.clone());
+        a
+    }
+
+    /// 今の時刻のワールド行列。オブジェクトか親の Motion Blur が切ってあれば、露光の中央の行列
+    fn world(&mut self, ob: &View<'a>) -> M4 {
+        let at = if self.at.is_some() && !motion_on(ob) { self.shutter_mid } else { self.at };
+        object_world(self, ob, at, 0)
+    }
+}
+
+/// オブジェクトと親のすべてで、Cycles の Motion Blur が有効か
+fn motion_on(ob: &View) -> bool {
+    let mut o = Some(*ob);
+    for _ in 0..32 {
+        let Some(v) = o else { return true };
+        if cycles_props(&v).get("use_motion_blur") == Some(&0.0) {
+            return false;
+        }
+        o = v.deref("parent");
+    }
+    true
 }
 
 /// 適応的な細分化のモディファイアの設定（サブディビジョンモディファイアの値。列挙は DNA の数）
@@ -2162,6 +2264,9 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         frame: 1.0,
         fps: 24.0,
         dicing: None,
+        shutter_mid: None,
+        at: None,
+        anims: HashMap::new(),
     };
     if f.version < 405 {
         ld.warn(format!(
@@ -2243,7 +2348,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
             light_fx.caustic_roughness = rough as f32;
         }
     }
-    let settings = Settings {
+    let mut settings = Settings {
         light_fx,
         width,
         height,
@@ -2270,27 +2375,34 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         white_balance: vs.filter(|v| v.i32_or("flag", 0) & 4 != 0).map(|v| [v.f32_or("temperature", 6500.0), v.f32_or("tint", 10.0)]),
         lightgroups: 0,
         world_lightgroup: 0,
+        shutter: Vec::new(),
     };
 
-    // --- オブジェクトを集める ---
-    let mut instances: Vec<(View, M4)> = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(master) = sc.deref("master_collection") {
-        collect_collection(&mut ld, master, &identity(), &mut instances, &mut seen, 0, true);
-    } else {
-        // 古い形式: すべてのオブジェクト
-        for ob in f.ids("OB") {
-            let m = object_world(&ob, 0);
-            instances.push((ob, m));
-        }
+    // --- モーションブラー（段階 122） ---
+    // 露光の中央の行列で場面を作る（Cycles と同じ）。明かりとピントの合う距離も、中央のもの
+    let shutter = motion_shutter(&sc, &r);
+    if let Some((len, shift)) = shutter {
+        let mid = ld.frame as f64 + shift * len;
+        ld.shutter_mid = Some(mid);
+        ld.at = Some(mid);
+        settings.shutter = r.sub("mblur_shutter_curve").map(|c| motion_curve(&c)).unwrap_or_default();
     }
+
+    // --- オブジェクトを集める ---
+    let instances = collect_objects(&mut ld, &sc);
+    let cam_ob = sc.deref("camera");
+    let motion = match shutter {
+        Some((len, _)) => collect_motion(&mut ld, &sc, &instances, cam_ob.as_ref(), len),
+        None => ObjectMotion { of: vec![Vec::new(); instances.len()], camera: Vec::new() },
+    };
 
     // --- カメラ ---
     // カメラが無くても読む（ビューポート描画では視点を外から渡すため）。CLI 側で確かめる
-    let (camera, has_camera) = match sc.deref("camera") {
+    let (mut camera, has_camera) = match cam_ob {
         Some(cam_ob) => (read_camera(&mut ld, &cam_ob)?, true),
         None => (Camera::default_view(), false),
     };
+    camera.motion = motion.camera;
     ld.dicing = Some(Dicing {
         camera: dice::DiceCamera::new(&camera, width, height, prop_f("offscreen_dicing_scale", 4.0)),
         rate: prop_f("dicing_rate", 1.0),
@@ -2300,7 +2412,8 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     // --- メッシュ・ライト ---
     // 段階 59: 同じ形状を使い回すオブジェクト（リンク複製・コレクションインスタンス）は、使い回しで三角形が大きく増える
     // ときだけ、形状をローカル座標で 1 回だけ持ち、GPU のインスタンスで置く。それ以外はワールド座標の 1 つの形状に展開する
-    let share = plan_sharing(&mut ld, &instances);
+    // 動く物は、使い回さなくてもインスタンスで置く
+    let share = plan_sharing(&mut ld, &instances, &motion.of);
     let mut shared: Vec<Option<Geometry>> = (0..share.count).map(|_| None).collect();
     let mut placed: Vec<SceneInstance> = Vec::new();
     let mut placed_names: Vec<String> = Vec::new();
@@ -2318,10 +2431,13 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 if let Some(g) = share.of[i] {
                     if let Some(slots) = add_shared_instance(&mut ld, ob, &mut shared[g]) {
                         let (random, pass_index, color, terminator) = p;
-                        placed.push(SceneInstance { mesh: 1 + g, matrix: *m, materials: slots, random, pass_index, link: ObjLink::default(), color, terminator });
+                        placed.push(SceneInstance { mesh: 1 + g, matrix: *m, materials: slots, random, pass_index, link: ObjLink::default(), color, terminator, motion: motion.of[i].clone() });
                         placed_names.push(ob.id_name());
                     }
                     continue;
+                }
+                if !motion.of[i].is_empty() {
+                    ld.warn(format!("モーションブラー: 「{}」は、ディスプレイスメント・適応的な細分化・ブーリアンのどれかで形を作るので、動かさずに描きます（F12 では動きます）", ob.id_name()));
                 }
                 let oi = objects.len() as u32;
                 if let Some((tex_loc, tex_size, has_uv)) = add_mesh_object(&mut ld, ob, m, &mut geo, oi) {
@@ -2393,7 +2509,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let nmat = ld.materials.len().max(1) as u32;
     let mut meshes = vec![SceneMesh { key: 0, geo: Some(geo) }];
     meshes.extend(shared.into_iter().map(|g| SceneMesh { key: 0, geo: Some(g) }));
-    let mut scene_instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT }];
+    let mut scene_instances = vec![SceneInstance { mesh: 0, matrix: identity(), materials: (0..nmat).collect(), random: 0, pass_index: 0, link: ObjLink::default(), color: [1.0; 4], terminator: TERMINATOR_DEFAULT, motion: Vec::new() }];
     scene_instances.extend(placed);
     let instance_names: Vec<String> = std::iter::once("（展開した形状）".to_string()).chain(placed_names).collect();
     Ok(Scene {
@@ -2440,6 +2556,9 @@ pub fn load_material_lib(f: &BlendFile, world_name: Option<&str>) -> MaterialLib
         frame: 1.0,
         fps: 24.0,
         dicing: None,
+        shutter_mid: None,
+        at: None,
+        anims: HashMap::new(),
     };
     let mut by_name = HashMap::new();
     for ma in f.ids("MA") {
@@ -2538,6 +2657,91 @@ fn idprop_number(p: &View) -> Option<f64> {
     }
 }
 
+/// 描くオブジェクトを、今の時刻（Loader::at）の行列と一緒に集める
+fn collect_objects<'a>(ld: &mut Loader<'a>, sc: &View<'a>) -> Vec<(View<'a>, M4)> {
+    let mut out = Vec::new();
+    if let Some(master) = sc.deref("master_collection") {
+        collect_collection(ld, master, &identity(), &mut out, &mut HashSet::new(), 0, true);
+    } else {
+        // 古い形式: すべてのオブジェクト
+        for ob in ld.f.ids("OB") {
+            let m = ld.world(&ob);
+            out.push((ob, m));
+        }
+    }
+    out
+}
+
+/// モーションブラーの設定（Render の Motion Blur）: 露光の長さと、露光の中央が今のフレームからずれる割合。
+/// レンダー設定とビューレイヤーの両方で有効なとき
+fn motion_shutter(sc: &View, r: &View) -> Option<(f64, f64)> {
+    const R_MBLUR: i32 = 1 << 14;
+    const SCE_LAY_MOTION_BLUR: i32 = 1 << 9;
+    let layer = sc.listbase("view_layers").first().is_none_or(|v| v.i32_or("layflag", -1) & SCE_LAY_MOTION_BLUR != 0);
+    let len = r.f32_or("blurfac", 0.5) as f64;
+    if r.i32_or("mode", 0) & R_MBLUR == 0 || !layer || len <= 0.0 {
+        return None;
+    }
+    // 0 = 中央、1 = 始まり、2 = 終わり
+    let shift = match r.i32_or("motion_blur_position", 0) {
+        1 => 0.5,
+        2 => -0.5,
+        _ => 0.0,
+    };
+    Some((len, shift))
+}
+
+/// シャッターの開き方の曲線（アドオンの motion.py と同じ 65 か所で読む）
+fn motion_curve(c: &View) -> Vec<f32> {
+    const N: usize = 65;
+    let m = curves::Mapping::read(c);
+    let v: Vec<f32> = (0..N).map(|i| m.eval(0, i as f32 / (N - 1) as f32)).collect();
+    crate::motion::shutter_table(&v)
+}
+
+/// 露光の間の行列の並び（motion::keys。動かない物は空）
+struct ObjectMotion {
+    of: Vec<Vec<M4>>,
+    camera: Vec<M4>,
+}
+
+/// 露光の間の動きを集める。時刻の数はオブジェクトごと（Cycles の Steps。1 なら 3 か所）
+fn collect_motion<'a>(ld: &mut Loader<'a>, sc: &View<'a>, instances: &[(View<'a>, M4)], cam: Option<&View<'a>>, len: f64) -> ObjectMotion {
+    let steps = |ob: &View| cycles_props(ob).get("motion_steps").map_or(1, |v| (*v as i32).clamp(1, 7)) as u32;
+    let mid = ld.shutter_mid.unwrap_or(0.0);
+    let lv: Vec<u32> = instances.iter().map(|(ob, _)| steps(ob)).collect();
+    let cam_lv = cam.map_or(1, |c| steps(c));
+    let max = lv.iter().copied().max().unwrap_or(1).max(cam_lv);
+    let mut mats: Vec<Vec<M4>> = vec![Vec::new(); instances.len()];
+    let mut cams = Vec::new();
+    for k in 0..=1u32 << max {
+        // 時刻 k / 2^max を使うか（2^v に分ける物は、2^(max − v) おき）
+        let used = |v: u32| k % (1 << (max - v)) == 0;
+        if !used(cam_lv) && !lv.iter().any(|&v| used(v)) {
+            continue;
+        }
+        ld.at = Some(mid + (k as f64 / (1u32 << max) as f64 - 0.5) * len);
+        if used(cam_lv) {
+            if let Some(c) = cam {
+                // 視線の向きは正規化して使うので、拡大縮小は落とす
+                let mut m = ld.world(c);
+                for a in m.iter_mut().take(3) {
+                    let n = normalize([a[0], a[1], a[2]]);
+                    *a = [n[0], n[1], n[2], 0.0];
+                }
+                cams.push(m);
+            }
+        }
+        for (i, (_, m)) in collect_objects(ld, sc).iter().enumerate() {
+            if used(lv[i]) {
+                mats[i].push(*m);
+            }
+        }
+    }
+    ld.at = ld.shutter_mid;
+    ObjectMotion { of: mats.iter().map(|m| crate::motion::keys(m)).collect(), camera: crate::motion::keys(&cams) }
+}
+
 fn collect_collection<'a>(
     ld: &mut Loader<'a>,
     coll: View<'a>,
@@ -2561,7 +2765,7 @@ fn collect_collection<'a>(
         if ob.i32_or("restrictflag", 0) & OB_HIDE_RENDER != 0 {
             continue;
         }
-        let m = mat_mul(xf, &object_world(&ob, 0));
+        let m = mat_mul(xf, &ld.world(&ob));
         // コレクションインスタンス
         if ob.i32_or("transflag", 0) & OB_DUPLICOLLECTION != 0 {
             if let Some(ic) = ob.deref("instance_collection").or_else(|| ob.deref("dup_group")) {
@@ -2614,24 +2818,37 @@ fn link_members(c: &View) -> Vec<(String, bool)> {
     out
 }
 
-/// オブジェクトのワールド行列（親をたどる）
-fn object_world(ob: &View, depth: u32) -> M4 {
-    let loc = add(ob.f32s::<3>("loc").unwrap_or([0.0; 3]), ob.f32s::<3>("dloc").unwrap_or([0.0; 3]));
-    let size = ob.f32s::<3>("size").unwrap_or([1.0; 3]);
-    let dsc = ob.f32s::<3>("dscale").unwrap_or([1.0; 3]);
+/// オブジェクトのワールド行列（親をたどる）。at があれば、その時刻の F カーブの値を使う（段階 122）
+fn object_world<'a>(ld: &mut Loader<'a>, ob: &View<'a>, at: Option<f64>, depth: u32) -> M4 {
+    let an = at.map(|t| (ld.anim(ob), t)).filter(|(a, _)| !a.is_empty());
+    let get = |name: &str, d: [f32; 3]| -> V3 {
+        let mut v = ob.f32s::<3>(name).unwrap_or(d);
+        if let Some((a, t)) = &an {
+            a.apply(name, *t, &mut v);
+        }
+        v
+    };
+    let quat = |name: &str| -> [f32; 4] {
+        let mut v = ob.f32s::<4>(name).unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        if let Some((a, t)) = &an {
+            a.apply(name, *t, &mut v);
+        }
+        v
+    };
+    let loc = add(get("loc", [0.0; 3]), get("dloc", [0.0; 3]));
+    let (size, dsc) = (get("size", [1.0; 3]), get("dscale", [1.0; 3]));
     let s = [size[0] * dsc[0], size[1] * dsc[1], size[2] * dsc[2]];
     let mode = ob.i32_or("rotmode", 1);
-    let r = rotation(
-        mode,
-        ob.f32s::<3>("rot").unwrap_or([0.0; 3]),
-        ob.f32s::<4>("quat").unwrap_or([1.0, 0.0, 0.0, 0.0]),
-        ob.f32s::<3>("rotAxis").unwrap_or([0.0, 1.0, 0.0]),
-        ob.f32_or("rotAngle", 0.0),
-    );
+    let ax = ob.f32s::<3>("rotAxis").unwrap_or([0.0, 1.0, 0.0]);
+    let mut aa = [ob.f32_or("rotAngle", 0.0), ax[0], ax[1], ax[2]];
+    if let Some((a, t)) = &an {
+        a.apply("axis_angle", *t, &mut aa);
+    }
+    let r = rotation(mode, get("rot", [0.0; 3]), quat("quat"), [aa[1], aa[2], aa[3]], aa[0]);
     let dr = rotation(
         mode,
-        ob.f32s::<3>("drot").unwrap_or([0.0; 3]),
-        ob.f32s::<4>("dquat").unwrap_or([1.0, 0.0, 0.0, 0.0]),
+        get("drot", [0.0; 3]),
+        quat("dquat"),
         ob.f32s::<3>("drotAxis").unwrap_or([0.0, 1.0, 0.0]),
         ob.f32_or("drotAngle", 0.0),
     );
@@ -2639,7 +2856,7 @@ fn object_world(ob: &View, depth: u32) -> M4 {
     if depth < 32 {
         if let Some(parent) = ob.deref("parent") {
             let pinv = read_m4(ob, "parentinv").unwrap_or(identity());
-            let pw = object_world(&parent, depth + 1);
+            let pw = object_world(ld, &parent, at, depth + 1);
             return mat_mul(&pw, &mat_mul(&pinv, &local));
         }
     }
@@ -2657,9 +2874,9 @@ fn read_m4(v: &View, name: &str) -> Option<M4> {
     Some(m)
 }
 
-fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
+fn read_camera<'a>(ld: &mut Loader<'a>, ob: &View<'a>) -> Result<Camera> {
     let ca = ob.deref("data").context("カメラデータがありません")?;
-    let world = object_world(ob, 0);
+    let world = ld.world(ob);
     let ty = ca.i32_or("type", 0);
     if ty == 2 {
         ld.warn("パノラマカメラは未対応のため透視投影で描画します".into());
@@ -2679,7 +2896,7 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
             aperture_radius = lens * 1e-3 / (2.0 * fstop);
             focus_distance = dof.f32_or("focus_distance", 10.0);
             if let Some(fo) = dof.deref("focus_object") {
-                let fw = object_world(&fo, 0);
+                let fw = ld.world(&fo);
                 let cpos = [world[3][0], world[3][1], world[3][2]];
                 let fpos = [fw[3][0], fw[3][1], fw[3][2]];
                 let fwd = normalize(mul([world[2][0], world[2][1], world[2][2]], -1.0));
@@ -2710,6 +2927,7 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
         aperture_ratio,
         lens: if ty == 0 { read_lens(ld, &ca, lens) } else { None },
         frame: [1.0, 0.0, 0.0],
+        motion: Vec::new(),
         lens_gpu: None,
     })
 }
@@ -3331,7 +3549,7 @@ struct SharePlan {
 /// 使い回す形状を決める（段階 59）。使い回しで増える三角形が少ないとき（置いた三角形が 400 万以下か、
 /// 使い回しを除いた数の 1.25 倍以下。Scene::flatten と同じ）は、すべて展開する（BLAS を直接たどれて 2 割ほど速い）。
 /// マテリアルは今までと同じ順に読む（オブジェクトの順に object_slots を呼ぶ）
-fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> SharePlan {
+fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)], motion: &[Vec<M4>]) -> SharePlan {
     const SMALL: usize = 4_000_000;
     struct Group {
         tris: usize,
@@ -3376,8 +3594,26 @@ fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> ShareP
     }
     let unique = solo + groups.iter().filter(|g| g.uses > 0).map(|g| g.tris).sum::<usize>();
     let placed = solo + groups.iter().map(|g| g.uses * g.tris).sum::<usize>();
+    // 動く物の形状は、必ずインスタンスで置く（段階 122）
+    let mut moving = vec![false; groups.len()];
+    for (g, _) in of.iter().zip(motion).filter(|(_, m)| !m.is_empty()) {
+        if let Some(g) = g {
+            moving[*g] = true;
+        }
+    }
     if placed <= SMALL || placed * 4 <= unique * 5 {
-        return SharePlan { of: vec![None; instances.len()], count: 0 };
+        // 同じ形状でも、動かない物は展開する
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        let of = of
+            .iter()
+            .zip(motion)
+            .map(|(g, m)| {
+                let g = (*g).filter(|_| !m.is_empty())?;
+                let n = index.len();
+                Some(*index.entry(g).or_insert(n))
+            })
+            .collect();
+        return SharePlan { of, count: index.len() };
     }
     // 小さな形状は、持つ三角形が FLAT_BUDGET を超えない範囲で展開に戻す（増える分の少ないものから）。インスタンスは 1 つごとに
     // たどる手間がかかり、小さな形状をたくさん置くと遅い（紅葉の書院の 728・2936 三角形の落ち葉 9000 個で描画が 3 割遅くなり、
@@ -3385,7 +3621,7 @@ fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> ShareP
     const SMALL_MESH: usize = 5000;
     const FLAT_BUDGET: usize = 30_000_000;
     let mut held = solo + groups.iter().filter(|g| g.uses > 0).map(|g| g.tris).sum::<usize>();
-    let mut small: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].uses >= 2 && groups[g].tris < SMALL_MESH).collect();
+    let mut small: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].uses >= 2 && groups[g].tris < SMALL_MESH && !moving[g]).collect();
     small.sort_by_key(|&g| groups[g].tris * groups[g].uses);
     let mut flat = vec![false; groups.len()];
     for g in small {
@@ -3405,7 +3641,7 @@ fn plan_sharing<'a>(ld: &mut Loader<'a>, instances: &[(View<'a>, M4)]) -> ShareP
     let mut index: Vec<Option<usize>> = vec![None; groups.len()];
     let mut count = 0;
     for (g, gr) in groups.iter().enumerate() {
-        if gr.uses >= 2 && !flat[g] {
+        if (gr.uses >= 2 && !flat[g]) || moving[g] {
             index[g] = Some(count);
             count += 1;
         }

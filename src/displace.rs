@@ -211,6 +211,7 @@ pub fn apply(geo: &Geometry, plan: &Plan, offsets: &[V3], has_uv: impl Fn(usize)
         flat: geo.flat.clone(),
         disp_normals: geo.disp_normals.clone(),
         texspace: geo.texspace,
+        deform: None,
     };
     for c in 0..nc {
         if let Some(d) = off[cv[c] as usize] {

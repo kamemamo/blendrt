@@ -35,6 +35,8 @@ pub struct MeshData {
     pub adaptive: Option<AdaptiveData>,
     /// テクスチャ空間（中心・半径。Blender の評価後のメッシュのもの）。無ければ頂点の範囲
     pub texspace: Option<(V3, V3)>,
+    /// 露光の間に変形するとき（段階 122）: 時刻ごとの（頂点の位置, コーナーの法線）。時刻は露光の間を等しく分けたもの
+    pub motion: Vec<(Vec<V3>, Vec<V3>)>,
 }
 
 /// 適応的な細分化のメッシュ（多角形のまま）と、サブディビジョンモディファイアの設定
@@ -67,6 +69,8 @@ struct Instance {
     lightgroup: u32,
     /// Shadow Terminator の（Geometry Offset, Shading Offset）
     terminator: [f32; 2],
+    /// 露光の間の動き（段階 122。motion::keys）
+    motion: Vec<M4>,
 }
 
 /// 形状。data が None なら、レンダラーが持っている同じ key の形状を使う
@@ -103,9 +107,9 @@ struct MatSource {
     files: Files,
 }
 
-wire!(MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs, adaptive, texspace });
+wire!(MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs, adaptive, texspace, motion });
 wire!(AdaptiveData { face_off, face_slot, face_smooth, edges, edge_crease, vert_crease, spec });
-wire!(Instance { mesh, matrix, slots, random, pass_index, name, color, lightgroup, terminator });
+wire!(Instance { mesh, matrix, slots, random, pass_index, name, color, lightgroup, terminator, motion });
 wire!(HostMesh { key, data });
 wire!(MatSource { blend, world, files });
 // マテリアルは元から読み直す
@@ -162,6 +166,7 @@ impl HostScene {
                 white_balance: None,
                 lightgroups: 0,
                 world_lightgroup: 0,
+                shutter: Vec::new(),
             },
             lib: None,
             keep_textures: false,
@@ -300,8 +305,37 @@ impl HostScene {
         if mesh >= self.meshes.len() {
             bail!("メッシュ番号 {mesh} がありません");
         }
-        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup, color, terminator });
+        self.instances.push(Instance { mesh, matrix: m4_from_row_major(matrix_row_major), slots, random, pass_index, name, lightgroup, color, terminator, motion: Vec::new() });
         Ok(())
+    }
+
+    /// 最後に置いた物の、露光の間の動き（段階 122）。露光の間を等しく分けた時刻の、ワールド行列（行優先）の並び
+    pub fn set_instance_motion(&mut self, steps: &[[f32; 16]]) -> Result<()> {
+        let Some(i) = self.instances.last_mut() else { bail!("動かす物がありません") };
+        i.motion = crate::motion::keys(&steps.iter().map(m4_from_row_major).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// 形状 mesh の、露光の間の変形（段階 122）。時刻ごとの（頂点の位置, コーナーの法線）
+    pub fn set_mesh_motion(&mut self, mesh: usize, steps: Vec<(Vec<V3>, Vec<V3>)>) -> Result<()> {
+        let Some(m) = self.meshes.get_mut(mesh).and_then(|m| m.data.as_mut()) else { bail!("メッシュ番号 {mesh} がありません") };
+        if m.adaptive.is_some() || steps.len() < 2 || steps.iter().any(|s| s.0.len() != m.positions.len() || s.1.len() != m.corner_vert.len()) {
+            bail!("変形の頂点・コーナーの数が形状と違います");
+        }
+        m.motion = steps;
+        Ok(())
+    }
+
+    /// カメラの、露光の間の動き（段階 122）。視点→ワールド行列（行優先）の並び。set_camera の後に呼ぶ
+    pub fn set_camera_motion(&mut self, steps: &[[f32; 16]]) {
+        if let Some(c) = &mut self.camera {
+            c.motion = crate::motion::keys(&steps.iter().map(m4_from_row_major).collect::<Vec<_>>());
+        }
+    }
+
+    /// シャッターの開き方の曲線（段階 122。露光の始めから終わりまで、等しい間隔の値）
+    pub fn set_shutter_curve(&mut self, curve: &[f32]) {
+        self.settings.shutter = crate::motion::shutter_table(curve);
     }
 
     /// lightgroup はライトグループ（0 = なし、1 から）
@@ -548,7 +582,7 @@ impl HostScene {
                 }
                 let mut link = inst.name.as_deref().and_then(|n| link_table.get(n)).copied().unwrap_or_default();
                 link.lightgroup = inst.lightgroup;
-                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link, color: inst.color, terminator: inst.terminator }
+                SceneInstance { mesh: inst.mesh, matrix: inst.matrix, materials, random: inst.random, pass_index: inst.pass_index, link, color: inst.color, terminator: inst.terminator, motion: inst.motion.clone() }
             })
             .collect();
         for l in &mut self.lights {
@@ -603,6 +637,7 @@ impl HostScene {
                 white_balance: st.white_balance,
                 lightgroups: st.lightgroups,
                 world_lightgroup: st.world_lightgroup,
+                shutter: st.shutter.clone(),
             },
             warnings,
             object_count: self.instances.len(),
@@ -637,6 +672,22 @@ fn mesh_geometry(me: &MeshData) -> Geometry {
         }
         geo.tri_material.push(me.tri_slot[t]);
         geo.flat.push(me.tri_flat.get(t).copied().unwrap_or(false));
+    }
+    if me.motion.len() >= 2 {
+        let mut d = crate::motion::Deform::default();
+        for (pos, cn) in &me.motion {
+            let (mut p, mut n) = (Vec::with_capacity(ntri * 3), Vec::with_capacity(ntri * 3));
+            for (t, tc) in me.tri_corners.iter().enumerate() {
+                let q = tc.map(|c| pos[me.corner_vert[c as usize] as usize]);
+                let f = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+                let flat = me.tri_flat.get(t).copied().unwrap_or(false) && length(f) > 0.0;
+                p.extend(q);
+                n.extend(tc.map(|c| normalize(if flat { f } else { cn[c as usize] })));
+            }
+            d.positions.push(p);
+            d.normals.push(n);
+        }
+        geo.deform = Some(d);
     }
     geo.nverts = me.positions.len() as u32;
     compute_tangents(&mut geo, 0, me.uvs.is_some());

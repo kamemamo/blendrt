@@ -186,7 +186,7 @@ wire!(crate::lens::LensSpec { design, dispersion, focal_mm, ghost, onion });
 // 用意したレンズは、手伝う側が Scene::prepare で作る
 wire!(Camera {
     ortho, world, lens_mm, sensor_x, sensor_y, sensor_fit, shift, ortho_scale, clip_start, aperture_radius, fstop, focal_mm, focus_distance, focus_tilt, focus_pull, focus_hold, blades,
-    blade_rotation, aperture_ratio, lens
+    blade_rotation, aperture_ratio, lens, motion
 } skip { lens_gpu: None, frame: [1.0, 0.0, 0.0] });
 wire!(crate::film::Setup { id, ev, inter, kelvin, view, push, grain, lowcon, gate, seed });
 wire!(LightFx {
@@ -196,7 +196,7 @@ wire!(LightFx {
 wire!(Settings {
     light_fx, width, height, samples, max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces, transparent_bounces, min_light_bounces,
     min_transparent_bounces, volume_bounces, volume_step_rate, use_light_tree, clamp_direct, clamp_indirect, filter_width, filter_glossy,
-    view_transform, look, exposure, gamma, white_balance, lightgroups, world_lightgroup
+    view_transform, look, exposure, gamma, white_balance, lightgroups, world_lightgroup, shutter
 });
 #[cfg(target_os = "macos")]
 wire!(crate::metal::Film { transparent, data_passes, mist_start, mist_depth, mist_falloff, alpha_threshold });

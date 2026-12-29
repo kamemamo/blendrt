@@ -30,7 +30,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
-from . import export, ha, hanabi, hotaru, pinto, yuki
+from . import export, ha, hanabi, hotaru, motion, pinto, yuki
 
 ENGINE_ID = "BLENDRT"
 
@@ -1934,7 +1934,19 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 self.report({"WARNING"}, "Utsuroi: 一日を一度に描くときは、この Mac だけで描きます")
             if len(view_layer.lightgroups):
                 self.report({"WARNING"}, "Utsuroi: 一日を一度に描くときは、ライトグループのパスを作りません")
-        sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=not hours, share=share)
+        # モーションブラー（段階 122）: 露光の間の動きを集め、露光の中央のフレームで場面を集める
+        mo = None
+        if scene.render.use_motion_blur and view_layer.use_motion_blur and scene.render.motion_blur_shutter > 0.0:
+            mo = motion.Motion(self, depsgraph)
+        try:
+            if mo is not None:
+                mo.gather(depsgraph)
+            sc = export.build_scene(core, depsgraph, tmpdir, w, h, spp, lightgroups=not hours, share=share, motion=mo)
+        finally:
+            if mo is not None:
+                mo.restore()
+        scene, view_layer = depsgraph.scene, depsgraph.view_layer
+        b = scene.blendrt
         t1 = time.perf_counter()
         self.update_stats("Utsuroi", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
@@ -3727,6 +3739,28 @@ class RENDER_PT_blendrt_film(BlendrtPanel, bpy.types.Panel):
         layout.prop(context.scene.render, "film_transparent", text="透過")
 
 
+class RENDER_PT_blendrt_motion_blur(BlendrtPanel, bpy.types.Panel):
+    bl_label = "モーションブラー"
+    bl_context = "render"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.render, "use_motion_blur", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        r = context.scene.render
+        layout.active = r.use_motion_blur
+        col = layout.column()
+        col.prop(r, "motion_blur_position", text="フレームの位置")
+        col.prop(r, "motion_blur_shutter", text="シャッター（コマ）")
+        layout.label(text="シャッターの開き方")
+        layout.template_curve_mapping(r, "motion_blur_shutter_curve")
+        layout.label(text="F12 の絵だけ。物ごとの設定はオブジェクトのタブに", icon="INFO")
+
+
 class RENDER_PT_blendrt_light_fx(BlendrtPanel, bpy.types.Panel):
     bl_label = "Utsuroi の光"
     bl_context = "render"
@@ -4294,6 +4328,8 @@ EXTRA_PANELS = {
     "DATA_PT_camera_dof_aperture",
     # オブジェクトのライトグループ（Cycles のパネル。ライトリンク・シャドウリンクは標準のパネルで出る）
     "CYCLES_OBJECT_PT_lightgroup",
+    # オブジェクトのモーションブラー（段階 122。Cycles のパネル）
+    "CYCLES_OBJECT_PT_motion_blur",
 }
 
 
@@ -4339,6 +4375,7 @@ classes = (
     RENDER_PT_blendrt_share,
     RENDER_PT_blendrt_light_paths,
     RENDER_PT_blendrt_film,
+    RENDER_PT_blendrt_motion_blur,
     RENDER_PT_blendrt_light_fx,
     RENDER_PT_blendrt_fog,
     RENDER_PT_blendrt_bloom,

@@ -55,7 +55,7 @@ pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut Pol
         dest_slots.push(0); // スロットの無い面の既定のマテリアル
     }
 
-    let inv = invert_affine(&object_world(ob, 0));
+    let inv = invert_affine(&ld.world(ob));
     let mut bs: Vec<PolyMesh> = Vec::new();
     for opob in &operands {
         let Some(opme) = opob.deref("data") else { continue };
@@ -64,7 +64,7 @@ pub fn apply<'a>(ld: &mut Loader<'a>, ob: &View<'a>, md: &View<'a>, pm: &mut Pol
         }
         let Some(opm) = evaluated_mesh(ld, opob, wanted, depth + 1) else { continue };
         let mut b = (*opm).clone();
-        let mtx = mat_mul(&inv, &object_world(opob, 0));
+        let mtx = mat_mul(&inv, &ld.world(opob));
         b.transform(&mtx);
         let det = mtx[0][0] * (mtx[1][1] * mtx[2][2] - mtx[2][1] * mtx[1][2]) - mtx[1][0] * (mtx[0][1] * mtx[2][2] - mtx[2][1] * mtx[0][2])
             + mtx[2][0] * (mtx[0][1] * mtx[1][2] - mtx[1][1] * mtx[0][2]);

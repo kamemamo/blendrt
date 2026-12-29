@@ -25,6 +25,7 @@ pub mod math;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod mikktspace;
+pub mod motion;
 pub mod kama;
 pub mod karakami;
 pub mod night;

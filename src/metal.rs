@@ -379,12 +379,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 42],
+    ptrs: [u64; 43],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 42] }
+        SceneTable { ptrs: [0; 43] }
     }
 }
 
@@ -446,9 +446,12 @@ struct GMesh {
     attr: u64,
     ainfo: u64,
     nattr: u32,
-    pad: u32,
+    /// 露光の間に変形する形状の、時刻の数（段階 122。0 = 変形しない）
+    nkey: u32,
     /// 形を動かす前の位置（コーナーごと。段階 25）。動かしていなければ 0
     orig: u64,
+    /// 時刻ごとの位置（コーナーごと × nkey）と、その後ろに法線
+    mot: u64,
 }
 
 /// シェーダーの `GInstance`: 形状を置く行列とマテリアル
@@ -461,7 +464,7 @@ struct GInstance {
     n: [[f32; 4]; 3],
     /// x 形状の番号, y スロット表の先頭, z スロット数, w フラグ（bit0 鏡像）
     info: [u32; 4],
-    /// x 発光三角形の pdf 表の先頭（u32::MAX = 発光なし）, y オブジェクト（GObject）の番号
+    /// x 発光三角形の pdf 表の先頭（u32::MAX = 発光なし）, y オブジェクト（GObject）の番号, w 動く物の行列の場所（0 = 動かない）
     emit: [u32; 4],
 }
 
@@ -476,6 +479,26 @@ struct InstDesc {
     ift_offset: u32,
     accel_index: u32,
 }
+
+/// MTLAccelerationStructureMotionInstanceDescriptor と同じ並び（44 バイト。段階 122）
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MotionInstDesc {
+    options: u32,
+    mask: u32,
+    ift_offset: u32,
+    accel_index: u32,
+    user_id: u32,
+    /// 行列の並びの先頭と数（MotionXf。露光の始め 0 から終わり 1 までを等しく分ける）
+    first: u32,
+    count: u32,
+    /// 範囲の外の時刻（0 = 端で止まる）
+    border: [u32; 2],
+    time: [f32; 2],
+}
+
+/// 時刻ごとの行列（列ごとの 4x3）
+type MotionXf = [[f32; 3]; 4];
 
 type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -705,6 +728,8 @@ struct GpuMesh {
     texspace: (V3, V3),
     /// UV マップがある（UV パス用）
     has_uv: bool,
+    /// 露光の間に変形する形状の、時刻ごとの頂点と法線（段階 122）
+    mot: Option<Buf>,
     /// 形を動かす変位（段階 25）の中身の指紋（0 = 動かしていない）
     disp_sig: u64,
     /// 動かす前の形状（ビューポートで、マテリアルが変わったときに動かし直す用。最終レンダリングでは持たない）
@@ -757,6 +782,11 @@ struct Snapshot {
     uniforms: Vec<u8>,
 }
 
+/// 行列の 3 行
+fn xf_rows(m: &M4) -> [[f32; 4]; 3] {
+    std::array::from_fn(|r| [m[0][r], m[1][r], m[2][r], m[3][r]])
+}
+
 /// 今のシーンのインスタンス（シーンの順）と、それを GPU に並べるのに要るもの。
 /// 合わせた形状ができたときに、シーンを受け取り直さずに並べ直すために持っておく
 struct Frame {
@@ -777,6 +807,9 @@ struct Frame {
     mat_akari: Vec<u32>,
     /// 薪の火（段階 63）の塊
     maki: MakiData,
+    /// 物ごとの、露光の間の行列（段階 122。空 = 動かない）と、シェーダーの Scene::mkeys
+    motion: Vec<Vec<M4>>,
+    mkeys: Vec<[f32; 4]>,
     /// 単位行列のインスタンス 1 つ（BLAS を直接たどる）
     direct: bool,
     /// マテリアルが使う機能（FC_*）
@@ -839,7 +872,7 @@ fn merge_geometry(
         }
     });
     let queue = device.newCommandQueue().context("コマンドキューを作れません")?;
-    let blas = build_blas(device, &queue, &[(&buf, ntri)])?.pop().context("BLAS を作れません")?;
+    let blas = build_blas(device, &queue, &[(&buf, ntri, None)])?.pop().context("BLAS を作れません")?;
     let a = buf.gpuAddress();
     let table = GMesh { pos: a, nrm: 0, uv: 0, tan: 0, slot: 0, src: a + pos_bytes as u64, ntri: ntri as u32, flags: 2, ..Default::default() };
     Ok((buf, blas, table))
@@ -925,6 +958,8 @@ pub struct Film {
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// モーションブラーのカーネル（段階 122）。作るときの場面で決まる
+    mb: bool,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// [BLAS を直接たどる版, インスタンス AS 版, 合わせた形状の BLAS を直接たどる版]（使うときに作る）
     pipelines: [Option<Pipeline>; 14],
@@ -1383,8 +1418,16 @@ impl Renderer {
             Ok(_) => MTLMathMode::Fast,
             Err(_) => MTLMathMode::Relaxed,
         });
+        // 露光の間に動くもの（段階 122）があるときだけ、時刻を通すカーネルにする
+        // BLENDRT_MB=1: 動かない場面も、動く場面のカーネルで描く（確かめる用）
+        let mb = sc.has_motion() || std::env::var("BLENDRT_MB").is_ok_and(|v| v == "1");
+        if mb && !device.supportsPrimitiveMotionBlur() {
+            bail!("この GPU はモーションブラーに対応していません");
+        }
+        let src = SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL);
+        let src = if mb { format!("#define MB 1\n{src}") } else { src };
         let lib = device
-            .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL)), Some(&opts))
+            .newLibraryWithSource_options_error(&NSString::from_str(&src), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
         let filter_data = filter_wl_table(&[0.0; 7], 0);
@@ -1398,6 +1441,7 @@ impl Renderer {
             device,
             queue,
             library: lib,
+            mb,
             pipelines: [const { None }; 14],
             spec: Vec::new(),
             spec_jobs: Vec::new(),
@@ -1784,6 +1828,7 @@ impl Renderer {
             dummy: &self.ph_dummy,
             tab: &dtab,
             keep_base: !self.wait_spec,
+            mb: self.mb,
         };
         let mut srcs = Vec::with_capacity(sc.meshes.len());
         let mut uploads: Vec<NewMesh> = Vec::new();
@@ -1824,7 +1869,7 @@ impl Renderer {
         }
         let uploaded = !uploads.is_empty();
         let blas = {
-            let items: Vec<(&Buf, usize)> = uploads.iter().map(|u| (&u.buf, u.ntri)).collect();
+            let items: Vec<BlasItem> = uploads.iter().map(|u| (&u.buf, u.ntri, u.mot.as_ref().map(|b| (b, u.table.nkey as usize)))).collect();
             build_blas(device, &self.queue, &items)?
         };
         let mut fresh: Vec<Option<GpuMesh>> = uploads
@@ -1839,6 +1884,7 @@ impl Renderer {
                     table: u.table,
                     texspace: u.texspace,
                     has_uv: u.has_uv,
+                    mot: u.mot,
                     disp_sig: u.disp_sig,
                     base: u.base,
                 })
@@ -1869,6 +1915,16 @@ impl Renderer {
         let mut descs = Vec::with_capacity(sc.instances.len());
         let mut slots: Vec<u32> = Vec::new();
         let mut triangles = 0usize;
+        // 露光の間の動き（段階 122）。先頭はカメラの行列とシャッターの表の場所
+        let mut mkeys: Vec<[f32; 4]> = vec![[0.0; 4]];
+        let mut motion: Vec<Vec<M4>> = Vec::new();
+        if self.mb {
+            let (cam, sh) = (&sc.camera.motion, &sc.settings.shutter);
+            let n = if cam.len() >= 2 { cam.len() } else { 0 };
+            mkeys[0] = [1, n as u32, 1 + 3 * n as u32, sh.len() as u32].map(f32::from_bits);
+            mkeys.extend(cam.iter().take(n).flat_map(xf_rows));
+            mkeys.extend(sh.chunks(4).map(|c| std::array::from_fn(|i| c.get(i).copied().unwrap_or(0.0))));
+        }
         // オブジェクト: 展開した形状の元のオブジェクトの後に、インスタンスごとのものを置く
         let mut gobjs: Vec<GObject> = sc.objects.iter().map(|o| make_object(&o.matrix, o.tex_loc, o.tex_size, o.random, o.pass_index, o.has_uv, sc.settings.volume_step_rate, &o.link, o.color, o.terminator)).collect();
         // 段階 71: GObject の並びの名前（--hits の表）
@@ -1901,6 +1957,14 @@ impl Renderer {
             gi.info = [mi, slot_off, nslot, (det < 0.0) as u32];
             let (tl, ts) = gpu[mi as usize].texspace;
             gi.emit = [u32::MAX, gobjs.len() as u32, 0, 0];
+            // 露光の間の動き（段階 122）
+            let mv: &[M4] = if self.mb && inst.motion.len() >= 2 { &inst.motion } else { &[] };
+            if !mv.is_empty() {
+                gi.emit[3] = mkeys.len() as u32;
+                mkeys.push([f32::from_bits(mv.len() as u32), 0.0, 0.0, 0.0]);
+                mkeys.extend(mv.iter().flat_map(xf_rows));
+            }
+            motion.push(mv.to_vec());
             gobjs.push(make_object(m, tl, ts, inst.random, inst.pass_index, gpu[mi as usize].has_uv, sc.settings.volume_step_rate, &inst.link, inst.color, inst.terminator));
             gnames.push(sc.instance_names.get(k).cloned().unwrap_or_else(|| format!("インスタンス {k}")));
             ginsts.push(gi);
@@ -2121,7 +2185,12 @@ impl Renderer {
         let debug = std::env::var("BLENDRT_DEBUG").map(|v| v.parse().unwrap_or(1)).unwrap_or(0);
         u.env = [tex.env_info[0], tex.env_info[1], tex.env_info[2], debug];
         // コースティクスの光子（段階 22）: 的と光子を出す光源
-        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ginsts, &slots, &gmats, &glights[..nlights as usize], sc, tex, self.night.as_ref().map(|n| &*n.0), fx.caustic_photons) } else { None };
+        // 動く鏡・ガラス（段階 122）は、露光の間に通る所をすべて的にする
+        let mut ph_insts = ginsts.clone();
+        for (gi, mv) in ginsts.iter().zip(&motion).filter(|(_, mv)| !mv.is_empty()) {
+            ph_insts.extend((0..5).map(|k| GInstance { m: xf_rows(&crate::motion::at(mv, k as f32 / 4.0)), ..*gi }));
+        }
+        let ph_setup = if fx.caustic_photons > 0 { photon_setup(&gpu, &ph_insts, &slots, &gmats, &glights[..nlights as usize], sc, tex, self.night.as_ref().map(|n| &*n.0), fx.caustic_photons) } else { None };
         u.ph = [0.0, 0.0, 0.0, if fx.caustic_radius > 0.0 { fx.caustic_radius } else { 1.0 }];
         u.ph_i = [0; 4];
         u.ph_n = [0; 4];
@@ -2150,11 +2219,13 @@ impl Renderer {
         // --- 前回と同じなら何もしない ---
         let mut inst_keys: Vec<Vec<u8>> = ginsts
             .iter()
-            .map(|gi| {
+            .enumerate()
+            .map(|(i, gi)| {
                 let mut k = gpu[gi.info[0] as usize].key.to_le_bytes().to_vec();
                 // 形を動かし直した形状は、同じ識別子でも別物（合わせた形状を使い回さない）
                 k.extend_from_slice(&gpu[gi.info[0] as usize].disp_sig.to_le_bytes());
                 k.extend_from_slice(bytes_of(&gi.m));
+                k.extend_from_slice(bytes_of(&motion[i]));
                 k.extend_from_slice(bytes_of(&slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize]));
                 k.extend_from_slice(bytes_of(std::slice::from_ref(&gobjs[gi.emit[1] as usize])));
                 k
@@ -2210,7 +2281,7 @@ impl Renderer {
         }
 
         // --- たどる AS: 単位行列のインスタンス 1 つなら BLAS を直接、それ以外はインスタンス AS ---
-        let direct = sc.instances.len() == 1 && ginsts.len() == 1 && sc.instances[0].matrix == identity();
+        let direct = !self.mb && sc.instances.len() == 1 && ginsts.len() == 1 && sc.instances[0].matrix == identity();
         let tex = new_tex.clone().or_else(|| self.tex.clone()).unwrap();
         // 前回のシーンのインスタンス（変わらなかったものを、合わせた形状の候補にする）
         let prev_keys = self.frame.as_ref().map(|f| f.keys.clone());
@@ -2238,6 +2309,8 @@ impl Renderer {
             },
             mat_akari: sc.materials.iter().map(|m| if sc.settings.light_fx.spectral { m.akari } else { 0 }).collect(),
             maki,
+            motion,
+            mkeys,
             direct,
             mat_feats,
         });
@@ -2289,7 +2362,8 @@ impl Renderer {
         let stat = if f.direct { None } else { self.merged.as_ref().and_then(|m| match_members(&m.members, &f.keys)) };
         let mut accels: Vec<Accel> = gpu.iter().map(|g| g.blas.clone()).collect();
         let mut gmesh: Vec<GMesh> = gpu.iter().map(|g| g.table).collect();
-        let (mut ginsts, descs, n_loose) = match &stat {
+        // order: AS に置く並び → シーンのインスタンスの番号（usize::MAX = 合わせた形状）
+        let (mut ginsts, descs, n_loose, order) = match &stat {
             Some(stat) => {
                 let m = self.merged.as_ref().unwrap();
                 let mut is_stat = vec![false; n];
@@ -2320,9 +2394,10 @@ impl Renderer {
                 gi.extend(stat.iter().map(|&i| f.ginsts[i]));
                 accels.push(m.blas.clone());
                 gmesh.push(m.table);
-                (gi, ds, loose.len())
+                let order: Vec<usize> = std::iter::once(usize::MAX).chain(loose.iter().copied()).collect();
+                (gi, ds, loose.len(), order)
             }
-            None => (f.ginsts.clone(), f.descs.clone(), n),
+            None => (f.ginsts.clone(), f.descs.clone(), n, (0..n).collect()),
         };
 
         // --- 発光三角形（メッシュライト）。面積はワールド座標で測る ---
@@ -2541,7 +2616,8 @@ impl Renderer {
         } else if stat.is_some() && n_loose == 0 {
             (self.merged.as_ref().unwrap().blas.clone(), 2)
         } else {
-            (build_tlas(device, &self.queue, &accels, &descs)?, 1)
+            let mot: Vec<&[M4]> = order.iter().map(|&i| if i == usize::MAX { &[][..] } else { &f.motion[i][..] }).collect();
+            (build_tlas(device, &self.queue, &accels, &descs, self.mb.then_some(&mot[..]))?, 1)
         };
 
         // --- 場所で変わるボリュームの上限の升目（段階 81）: （オブジェクト, マテリアル）ごとのワールドの箱 ---
@@ -2606,6 +2682,8 @@ impl Renderer {
         table.ptrs[38] = self.ph_dummy.gpuAddress();
         table.ptrs[39] = self.ph_dummy.gpuAddress();
         table.ptrs[40] = self.ph_dummy.gpuAddress();
+        bufs.push(new_buffer(device, &f.mkeys)?);
+        table.ptrs[42] = bufs.last().unwrap().gpuAddress();
         table.ptrs[41] = self.kiri_buf.as_ref().map_or(&self.ph_dummy, |k| &k.0).gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
@@ -2683,7 +2761,8 @@ impl Renderer {
         let gpu = &self.meshes;
         let mesh_of = |i: usize| f.ginsts[i].info[0] as usize;
         // 識別子の無い形状（毎回送られてくる）は中身が同じか分からないので入れない
-        cands.retain(|&i| gpu[mesh_of(i)].key != 0);
+        // 露光の間に動く物（段階 122）も入れない
+        cands.retain(|&i| gpu[mesh_of(i)].key != 0 && gpu[mesh_of(i)].mot.is_none() && f.motion[i].is_empty());
         let placed: usize = cands.iter().map(|&i| gpu[mesh_of(i)].ntri).sum();
         let mut uses: HashMap<usize, usize> = HashMap::new();
         for &i in &cands {
@@ -3299,6 +3378,9 @@ impl Renderer {
         for m in &self.meshes {
             res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
             res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.blas)));
+            if let Some(b) = &m.mot {
+                res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
+            }
         }
         if let Some(m) = self.merged.as_ref().filter(|_| self.merged_in_use) {
             res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*m.buf)));
@@ -3844,8 +3926,9 @@ fn upload_mesh(device: &ProtocolObject<dyn MTLDevice>, g: &crate::scene::Geometr
         attr: if g.attrs.is_empty() { 0 } else { a + offs[parts.len() - 1 - g.attrs.len()] },
         ainfo: a + offs[parts.len() - 1],
         nattr: g.attrs.len() as u32,
-        pad: 0,
+        nkey: 0,
         orig: if orig.is_some() { a + offs[orig_part] } else { 0 },
+        mot: 0,
     };
     Ok((buf, table))
 }
@@ -3949,6 +4032,7 @@ struct NewMesh {
     table: GMesh,
     texspace: (V3, V3),
     has_uv: bool,
+    mot: Option<Buf>,
     disp_sig: u64,
     base: Option<std::sync::Arc<crate::scene::Geometry>>,
 }
@@ -3965,6 +4049,8 @@ struct DispKit<'a> {
     tab: &'a DispTable,
     /// 動かす前の形状を持っておく（ビューポート）
     keep_base: bool,
+    /// モーションブラーのカーネルで描く（段階 122）
+    mb: bool,
 }
 
 impl DispKit<'_> {
@@ -3987,12 +4073,26 @@ impl DispKit<'_> {
             Some(k) => Some(k),
             None => displaced,
         };
-        let (buf, table) = match &displaced {
+        let (buf, mut table) = match &displaced {
             Some(d) => upload_mesh(self.device, d, Some((&g.positions, &g.normals)))?,
             None => upload_mesh(self.device, g, None)?,
         };
+        // 露光の間の変形（段階 122）。形を動かす変位の面は、時刻ごとに動かし直さないので、止めて描く
+        let mot = match &g.deform {
+            Some(d) if self.mb && displaced.is_none() && d.positions.iter().chain(&d.normals).all(|v| v.len() == g.positions.len()) => {
+                let b = new_buffer(self.device, &d.positions.iter().chain(&d.normals).flatten().copied().collect::<Vec<_>>())?;
+                table.nkey = d.positions.len() as u32;
+                table.mot = b.gpuAddress();
+                Some(b)
+            }
+            Some(_) if self.mb => {
+                eprintln!("モーションブラー: 形を動かす変位の面は、変形させずに描きます");
+                None
+            }
+            _ => None,
+        };
         let base = (self.keep_base && displaced.is_some()).then(|| std::sync::Arc::new(g.clone()));
-        Ok(NewMesh { key, ntri: g.tri_count(), buf, table, texspace, has_uv: g.has_uv, disp_sig: sig, base })
+        Ok(NewMesh { key, ntri: g.tri_count(), buf, table, texspace, has_uv: g.has_uv, mot, disp_sig: sig, base })
     }
 
     /// 頂点ごとに変位を GPU で評価して、動かした形状を作る。動かす三角形が無ければ None
@@ -4074,6 +4174,37 @@ impl DispKit<'_> {
     }
 }
 
+/// 露光の間に変形する形状（段階 122）: 時刻ごとの頂点が続けて入ったバッファから
+fn motion_triangle_descriptor(buf: &Buf, ntri: usize, nkey: usize) -> Retained<MTLPrimitiveAccelerationStructureDescriptor> {
+    let geo = MTLAccelerationStructureMotionTriangleGeometryDescriptor::descriptor();
+    let keys: Vec<_> = (0..nkey)
+        .map(|k| {
+            let d = MTLMotionKeyframeData::data();
+            unsafe {
+                d.setBuffer(Some(buf));
+                d.setOffset(k * ntri * 36);
+            }
+            d
+        })
+        .collect();
+    geo.setVertexBuffers(&NSArray::from_retained_slice(&keys));
+    unsafe {
+        geo.setVertexStride(12);
+        geo.setTriangleCount(ntri);
+    }
+    geo.setOpaque(true);
+    let desc = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
+    let arr = NSArray::from_retained_slice(&[geo.into_super()]);
+    desc.setGeometryDescriptors(Some(&arr));
+    unsafe { desc.setMotionKeyframeCount(nkey) };
+    desc.setMotionStartTime(0.0);
+    desc.setMotionEndTime(1.0);
+    if ntri > (1 << 24) {
+        desc.setUsage(MTLAccelerationStructureUsage::ExtendedLimits);
+    }
+    desc
+}
+
 fn triangle_descriptor(buf: &Buf, ntri: usize) -> Retained<MTLPrimitiveAccelerationStructureDescriptor> {
     let geo = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
     geo.setVertexBuffer(Some(buf));
@@ -4089,11 +4220,14 @@ fn triangle_descriptor(buf: &Buf, ntri: usize) -> Retained<MTLPrimitiveAccelerat
     desc
 }
 
+/// 形状の頂点, 三角形の数, 露光の間に変形するときの（時刻ごとの頂点, 時刻の数）
+type BlasItem<'a> = (&'a Buf, usize, Option<(&'a Buf, usize)>);
+
 /// 形状ごとの BLAS をまとめて作る（スクラッチは 256 MB ずつ区切る）
 fn build_blas(
     device: &ProtocolObject<dyn MTLDevice>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
-    items: &[(&Buf, usize)],
+    items: &[BlasItem],
 ) -> Result<Vec<Accel>> {
     const BUDGET: usize = 256 << 20;
     let mut out = Vec::with_capacity(items.len());
@@ -4102,7 +4236,10 @@ fn build_blas(
         let mut batch = Vec::new();
         let mut scratch_total = 0usize;
         while i < items.len() {
-            let desc = triangle_descriptor(items[i].0, items[i].1);
+            let desc = match items[i].2 {
+                Some((b, n)) => motion_triangle_descriptor(b, items[i].1, n),
+                None => triangle_descriptor(items[i].0, items[i].1),
+            };
             let sizes = device.accelerationStructureSizesWithDescriptor(&desc);
             if !batch.is_empty() && scratch_total + sizes.buildScratchBufferSize > BUDGET {
                 break;
@@ -4137,8 +4274,25 @@ fn build_tlas(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     blas: &[Accel],
     descs: &[InstDesc],
+    motion: Option<&[&[M4]]>,
 ) -> Result<Accel> {
     let desc_buf = new_buffer(device, descs)?;
+    // 動く場面（段階 122）では、止まっている物も、行列を 1 つだけ持つ動く物として置く
+    let mut xfs: Vec<MotionXf> = Vec::new();
+    let mut mdescs: Vec<MotionInstDesc> = Vec::new();
+    if let Some(mot) = motion {
+        for (d, m) in descs.iter().zip(mot) {
+            let first = xfs.len() as u32;
+            if m.len() < 2 {
+                xfs.push(d.m);
+            } else {
+                xfs.extend(m.iter().map(|m| m.map(|c| [c[0], c[1], c[2]])));
+            }
+            let count = xfs.len() as u32 - first;
+            mdescs.push(MotionInstDesc { options: d.options, mask: d.mask, accel_index: d.accel_index, first, count, time: [0.0, 1.0], ..Default::default() });
+        }
+    }
+    let motion_bufs = if motion.is_some() { Some((new_buffer(device, &mdescs)?, new_buffer(device, &xfs)?)) } else { None };
     let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
     let arr = NSArray::from_retained_slice(blas);
     desc.setInstancedAccelerationStructures(Some(&arr));
@@ -4146,6 +4300,15 @@ fn build_tlas(
     desc.setInstanceDescriptorBuffer(Some(&desc_buf));
     unsafe { desc.setInstanceDescriptorStride(std::mem::size_of::<InstDesc>()) };
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::Default);
+    if let Some((d, x)) = &motion_bufs {
+        desc.setInstanceDescriptorBuffer(Some(d));
+        unsafe {
+            desc.setInstanceDescriptorStride(std::mem::size_of::<MotionInstDesc>());
+            desc.setMotionTransformBuffer(Some(x));
+            desc.setMotionTransformCount(xfs.len());
+        }
+        desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::Motion);
+    }
 
     let sizes = device.accelerationStructureSizesWithDescriptor(&desc);
     let accel = device
@@ -4495,6 +4658,9 @@ fn translucent_cells(ginsts: &mut [GInstance], gpu: &[GpuMesh], slots: &[u32], g
         gi.emit[2] = u32::MAX;
         if gi.info[3] & 2 != 0 || over {
             continue; // 合わせた形状（メンバーのほうで数える）
+        }
+        if gi.emit[3] != 0 || gpu[gi.info[0] as usize].mot.is_some() {
+            continue; // 露光の間に動く面（段階 122）は、セルの場所が決まらないので、ふつうの面として描く
         }
         let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
         if !ms.iter().any(|&k| mat_tl.get(k as usize).copied().unwrap_or(false)) {

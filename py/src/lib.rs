@@ -120,7 +120,7 @@ impl PyScene {
             Some(t) => to_vec::<i32>(py, t, "tri_flat")?.into_iter().map(|v| v != 0).collect(),
             None => Vec::new(),
         };
-        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av, adaptive: None, texspace };
+        let m = MeshData { positions, corner_vert, tri_corners, corner_normals, uvs, tri_slot, tri_flat, attrs: av, adaptive: None, texspace, motion: Vec::new() };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }
 
@@ -197,6 +197,7 @@ impl PyScene {
             attrs: av,
             adaptive: Some(adaptive),
             texspace,
+            motion: Vec::new(),
         };
         self.with(|h| h.add_mesh(m, key).map_err(err))
     }
@@ -216,6 +217,38 @@ impl PyScene {
     fn set_dicing(&self, rate: f32, max_subdivisions: i32, offscreen_scale: f32) -> PyResult<()> {
         self.with(|h| {
             h.set_dicing(rate, max_subdivisions, offscreen_scale);
+            Ok(())
+        })
+    }
+
+    /// 最後に add_instance で置いた物の、露光の間の動き（段階 122）: 露光の間を等しく分けた時刻のワールド行列（行優先の 16 個ずつ）
+    fn set_instance_motion(&self, steps: Vec<Vec<f32>>) -> PyResult<()> {
+        let s = steps.into_iter().map(|m| mat16(m, "steps")).collect::<PyResult<Vec<_>>>()?;
+        self.with(|h| h.set_instance_motion(&s).map_err(err))
+    }
+
+    /// カメラの、露光の間の動き（段階 122）: 視点→ワールド行列（行優先の 16 個ずつ）。set_camera の後に呼ぶ
+    fn set_camera_motion(&self, steps: Vec<Vec<f32>>) -> PyResult<()> {
+        let s = steps.into_iter().map(|m| mat16(m, "steps")).collect::<PyResult<Vec<_>>>()?;
+        self.with(|h| {
+            h.set_camera_motion(&s);
+            Ok(())
+        })
+    }
+
+    /// 形状の、露光の間の変形（段階 122）: 時刻ごとの（頂点の位置 float32 (頂点数×3), コーナーの法線 float32 (コーナー数×3)）
+    fn set_mesh_motion(&self, py: Python<'_>, mesh: usize, steps: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>) -> PyResult<()> {
+        let mut v = Vec::with_capacity(steps.len());
+        for (p, n) in steps {
+            v.push((chunks::<3, f32>(to_vec(py, &p, "positions")?, "positions")?, chunks::<3, f32>(to_vec(py, &n, "corner_normals")?, "corner_normals")?));
+        }
+        self.with(|h| h.set_mesh_motion(mesh, v).map_err(err))
+    }
+
+    /// シャッターの開き方の曲線（段階 122）: 露光の始めから終わりまで、等しい間隔の値
+    fn set_shutter_curve(&self, curve: Vec<f32>) -> PyResult<()> {
+        self.with(|h| {
+            h.set_shutter_curve(&curve);
             Ok(())
         })
     }
