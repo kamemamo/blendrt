@@ -1046,6 +1046,14 @@ fn kama_report(base: u32, v: [f32; 13], thick: f32) -> Vec<String> {
     blendrt::kama::report(&blendrt::kama::Kama { base, fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body, spot, spot_size, ..Default::default() }, thick)
 }
 
+/// 日時と場所から求めた、太陽と月の向き（シーンの座標）。PL フィルターの向きを空に合わせるボタンが使う（段階 123）
+#[pyfunction]
+fn sun_moon(date: [i32; 3], hour: f64, utc_offset: f64, latitude: f64, longitude: f64, north: f64) -> ([f64; 3], [f64; 3]) {
+    let inp = blendrt::night::NightInput { year: date[0], month: date[1], day: date[2], hour, utc_offset, latitude, longitude, north, ..Default::default() };
+    let i = blendrt::night::build(&inp, (0.0, 0.0), &|_| [1.0; blendrt::sky::SPEC_N]).info;
+    (i.sun_dir, i.dir)
+}
+
 /// 手伝う Mac で打つコマンド（段階 87。合言葉が入っている）
 #[pyfunction]
 fn worker_command() -> PyResult<String> {
@@ -1056,6 +1064,7 @@ fn worker_command() -> PyResult<String> {
 fn blendrt_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(kama_report, m)?)?;
     m.add_function(wrap_pyfunction!(worker_command, m)?)?;
+    m.add_function(wrap_pyfunction!(sun_moon, m)?)?;
     m.add_class::<PyScene>()?;
     m.add_class::<PyRenderer>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

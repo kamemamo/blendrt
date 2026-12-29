@@ -29,6 +29,7 @@ import gpu
 import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
+from mathutils import Vector
 
 from . import export, ha, hanabi, hotaru, motion, pinto, yuki
 
@@ -3870,6 +3871,94 @@ class RENDER_OT_blendrt_film_view(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def sky_source(world):
+    """空を照らしているもの（太陽か月）の向き。Sky Texture がなければ None（向きの決め方は sky.rs・night.rs と同じ）"""
+    nt = world.node_tree if world else None
+    n = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeTexSky"), None) if nt else None
+    if n is None:
+        return None
+    if n.sky_type in {"PREETHAM", "HOSEK_WILKIE"}:
+        return Vector(n.sun_direction).normalized()
+    b = world.blendrt
+    if (b.use_moon or b.use_twilight) and b.moon_auto:
+        sun, moon = (Vector(v) for v in core.sun_moon([b.year, b.month, b.day], b.hour, b.utc_offset, b.latitude, b.longitude, b.north))
+        # 月夜と薄明の両方なら、日没からしばらくは沈んだ太陽の光のほうが明るい
+        return sun if b.use_twilight and (not b.use_moon or sun.z > -0.15) else moon
+    e, a = n.sun_elevation, n.sun_rotation
+    return Vector((math.sin(a) * math.cos(e), math.cos(a) * math.cos(e), math.sin(e)))
+
+
+def darkest_pl(context):
+    """カメラに写る空がいちばん暗くなる PL フィルターの向き（ラジアン）と、空の明るさの目安（フィルターなしが 1）。空が写っていなければ None。
+    空の偏りは、1 回散乱の向き（太陽と視線を含む面に垂直）と強さで見積もる"""
+    scene = context.scene
+    cam, sun = scene.camera, sky_source(scene.world)
+    dg = context.evaluated_depsgraph_get()
+    m = cam.evaluated_get(dg).matrix_world.normalized()
+    f = cam.data.view_frame(scene=scene)   # 右上・右下・左下・左上
+    o, right, up = m.translation, m.col[0].xyz, m.col[1].xyz
+    ortho = cam.data.type == "ORTHO"
+    clear, above = [], []
+    nx, ny = 24, 16
+    for j in range(ny):
+        for i in range(nx):
+            p = f[2] + (f[1] - f[2]) * ((i + 0.5) / nx) + (f[3] - f[2]) * ((j + 0.5) / ny)
+            d = -m.col[2].xyz if ortho else (m.to_3x3() @ p).normalized()
+            if d.z > 0.0:
+                above.append(d)
+                if not scene.ray_cast(dg, m @ p if ortho else o, d)[0]:
+                    clear.append(d)
+    rays = []
+    for d in clear or above:   # 窓ガラスなどで全部ふさがっていれば、地平線より上をすべて空とみなす
+        s = d.cross(sun)
+        if s.length_squared > 1e-6:
+            c = d.dot(sun)
+            rays.append((d, s.normalized(), (1.0 - c * c) / (1.0 + c * c)))
+    if not rays:
+        return None
+
+    def light(deg):
+        a = math.radians(deg)
+        a = right * math.cos(a) - up * math.sin(a)   # フィルターが吸う向き
+        return sum(1.0 + k * (2.0 * a.cross(d).normalized().dot(s) ** 2 - 1.0) for d, s, k in rays) / len(rays)
+    best = min(range(-89, 91), key=light)
+    return math.radians(best), light(best)
+
+
+class RENDER_OT_blendrt_pl_sky(bpy.types.Operator):
+    bl_idname = "render.blendrt_pl_sky"
+    bl_label = "空がいちばん暗くなる向きにする"
+    bl_description = "太陽（月夜なら月）とカメラの向きから、カメラに写る青空がいちばん濃くなる角度を計算して、「向き」に入れる。" \
+        "太陽やカメラを動かしたら、もう一度押す"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if core is None or context.scene.camera is None or context.scene.camera.type != "CAMERA":
+            cls.poll_message_set("シーンのカメラがありません")
+            return False
+        w = context.scene.world
+        if not (w and w.node_tree and any(n.bl_idname == "ShaderNodeTexSky" for n in w.node_tree.nodes)):
+            cls.poll_message_set("ワールドに Sky Texture がありません（HDRI の空は偏りません）")
+            return False
+        return True
+
+    def execute(self, context):
+        r = darkest_pl(context)
+        if r is None:
+            self.report({"WARNING"}, "カメラに空が写っていません")
+            return {"CANCELLED"}
+        b = context.scene.blendrt
+        b.pl_angle = r[0]
+        if r[1] > 0.75:
+            self.report({"WARNING"}, f"向きを {math.degrees(r[0]):.0f}° にしました。太陽に近い向きか反対の向きなので、空はあまり変わりません")
+        elif b.use_day:
+            self.report({"WARNING"}, f"向きを {math.degrees(r[0]):.0f}° にしました。「一日を一度に描く」の時刻ごとの太陽には合わせていません")
+        else:
+            self.report({"INFO"}, f"向きを {math.degrees(r[0]):.0f}° にしました")
+        return {"FINISHED"}
+
+
 class RENDER_PT_blendrt_polar(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "偏光（PL フィルター）"
     toggle = "use_polar"
@@ -3879,6 +3968,7 @@ class RENDER_PT_blendrt_polar(BlendrtFxSubPanel, bpy.types.Panel):
         sub = col.column()
         sub.active = b.use_pl
         sub.prop(b, "pl_angle")
+        sub.operator("render.blendrt_pl_sky", icon="LIGHT_SUN")
 
 
 class RENDER_PT_blendrt_positive(BlendrtFxSubPanel, bpy.types.Panel):
@@ -4385,6 +4475,7 @@ classes = (
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_spectral,
     RENDER_OT_blendrt_film_view,
+    RENDER_OT_blendrt_pl_sky,
     RENDER_PT_blendrt_polar,
     RENDER_PT_blendrt_positive,
     RENDER_PT_blendrt_night_eye,
