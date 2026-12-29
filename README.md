@@ -10,7 +10,7 @@ Blender の `.blend` ファイルを **Blender を通さずに Rust で直接読
 光源の単位、BSDF、色管理（AgX）、デノイザー（OIDN）を Cycles に合わせてあり、
 同じ `.blend` から Cycles とほぼ同じ絵が出ます。
 
-**[マニュアル](https://kamemamo.github.io/blendrt/)**: アドオンの全 331 項目の設定を、値を変えて描いた絵と一緒にまとめています（段階 116）。
+**[マニュアル](https://kamemamo.github.io/blendrt/)**: アドオンの全 334 項目の設定を、値を変えて描いた絵と一緒にまとめています（段階 122）。
 
 ```
 cargo build --release
