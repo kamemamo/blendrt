@@ -1,5 +1,7 @@
 # Utsuroi（blendrt）— 日本の部屋の光を描く、Rust + Metal のパストレーサー
 
+**日本語** | [English](README.en.md)
+
 **Utsuroi**（うつろい）は、Blender の画面に出る名前です。コマンド・ファイル・保存される設定の名前は、今までの .blend を
 そのまま開けるように `blendrt` のままで、この文書でも中身の説明では blendrt と書きます。
 
