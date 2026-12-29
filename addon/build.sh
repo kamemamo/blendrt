@@ -14,6 +14,9 @@ if [ -n "$PY" ]; then
     export PYO3_PYTHON="$PY"
 fi
 
+# ピント合わせの共通の部分を、隣の Pinto から写す（なければ、今ある写しを使う）
+python3 addon/pinto_sync.py
+
 cargo build --release            # CLI
 # 配る .so には、ビルドした人のフォルダ名（エラー表示用に埋め込まれるソースの場所）を残さない。
 # リンカーが書き込む .so 自身の置き場所（install name）も、フォルダ名のないものにする。
