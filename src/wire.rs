@@ -191,7 +191,7 @@ wire!(Camera {
 wire!(crate::film::Setup { id, ev, inter, kelvin, view, push, grain, lowcon, gate, seed });
 wire!(LightFx {
     fog_density, fog_color, fog_anisotropy, fog_radius, cat_eye, dispersion, caustic_photons, caustic_radius, caustic_roughness, spectral, night_eye,
-    night_blue, night_blur, time, frame_len, guide, bump_all, vol_march, no_lamp_bokeh, film
+    night_blue, night_blur, time, frame_len, guide, bump_all, vol_march, no_lamp_bokeh, film, polar, pl, pl_angle
 });
 wire!(Settings {
     light_fx, width, height, samples, max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces, transparent_bounces, min_light_bounces,

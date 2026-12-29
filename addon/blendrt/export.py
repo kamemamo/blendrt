@@ -509,6 +509,9 @@ def light_fx_settings(scene):
         film_grain=b.film_grain,
         film_lowcon=b.film_lowcon,
         film_gate=film_gate(scene),
+        polar=b.use_polar,   # 偏光と PL フィルター（段階 121）
+        pl=b.use_pl,
+        pl_angle=b.pl_angle,
         vol_march=b.vol_march,   # 場所で変わるボリュームをレイマーチングで描く（段階 81）
     )
 

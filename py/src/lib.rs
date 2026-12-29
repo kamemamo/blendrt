@@ -373,12 +373,13 @@ impl PyScene {
     /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋と炎のゆらぎの時刻（秒）・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）・
     /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）・拡散の後でもバンプを計算するか（bump_all。段階 70）・
     /// 場所で変わるボリュームをレイマーチングで描くか（vol_march。段階 81）・
-    /// 小さな灯のボケを灯の側から描くか（lamp_bokeh。段階 113）・ポジフィルムの番号と露出の補正・層どうしの影響・色補正フィルター・表示の露出（film。段階 115）
+    /// 小さな灯のボケを灯の側から描くか（lamp_bokeh。段階 113）・ポジフィルムの番号と露出の補正・層どうしの影響・色補正フィルター・表示の露出（film。段階 115）・
+    /// 偏光を計算するか（polar）と、PL フィルターの有無・向き（rad。段階 121）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
                         night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0, bump_all=false,
                         vol_march=false, lamp_bokeh=true, film=0, film_ev=0.0, film_inter=1.0, film_kelvin=6500.0, film_view=0.0, film_push=0.0, film_grain=0.0, film_lowcon=0.0,
-                        film_gate=36.0))]
+                        film_gate=36.0, polar=false, pl=true, pl_angle=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -410,6 +411,9 @@ impl PyScene {
         film_grain: f32,
         film_lowcon: f32,
         film_gate: f32,
+        polar: bool,
+        pl: bool,
+        pl_angle: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -444,6 +448,9 @@ impl PyScene {
                     gate: film_gate,
                     seed: blendrt::film::seed(time),
                 },
+                polar,
+                pl,
+                pl_angle,
             };
             Ok(())
         })

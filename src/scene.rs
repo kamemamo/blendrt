@@ -1819,6 +1819,11 @@ pub struct LightFx {
     pub vol_march: bool,
     /// ポジフィルムで撮る（段階 115）
     pub film: crate::film::Setup,
+    /// 偏光（段階 121）: 反射・屈折で生まれる光の偏りも運ぶ
+    pub polar: bool,
+    /// PL フィルター（polar のときだけ）と、その向き（rad。0 = 縦の偏りを通す = 水面や床の映り込みを消す）
+    pub pl: bool,
+    pub pl_angle: f32,
 }
 
 /// 向きの学習で、学習した向きを選ぶ確率の既定
@@ -2179,7 +2184,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
     let prop_f = |k: &str, d: f32| cy.get(k).map(|v| *v as f32).unwrap_or(d);
     let vs = sc.sub("view_settings");
     // アドオンの設定（IDProperty "blendrt"）のうち、CLI が読むのはコースティクスの光子（段階 22）・スペクトル（段階 32）・夜の目（段階 37）・向きの学習（段階 43）・拡散の後のバンプ（段階 70）・ボリュームのレイマーチング（段階 81）だけ
-    let mut light_fx = LightFx { time: ld.frame / ld.fps, frame_len: 1.0 / ld.fps, guide: -GUIDE_DEFAULT, ..Default::default() };
+    let mut light_fx = LightFx { time: ld.frame / ld.fps, frame_len: 1.0 / ld.fps, guide: -GUIDE_DEFAULT, pl: true, ..Default::default() };
     if let Some(g) = idprop_group(&sc, "blendrt") {
         let mut on = false;
         let mut spectral = false;
@@ -2213,6 +2218,9 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("film_push"), Some(v)) => light_fx.film.push = v as f32,
                 (Some("film_grain"), Some(v)) => light_fx.film.grain = v as f32,
                 (Some("film_lowcon"), Some(v)) => light_fx.film.lowcon = v as f32,
+                (Some("use_polar"), Some(v)) => light_fx.polar = v != 0.0,
+                (Some("use_pl"), Some(v)) => light_fx.pl = v != 0.0,
+                (Some("pl_angle"), Some(v)) => light_fx.pl_angle = v as f32,
                 (Some("bump_all"), Some(v)) => bump_all = v != 0.0,
                 (Some("vol_march"), Some(v)) => vol_march = v != 0.0,
                 _ => {}

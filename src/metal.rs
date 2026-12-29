@@ -160,6 +160,8 @@ struct Uniforms {
     mura: [f32; 4],
     /// むらの 3 つの細かさ: xyz ノイズの座標のずれ, w 座標の倍率
     mura_o: [[f32; 4]; 3],
+    /// 偏光（段階 121）: x 1 = 偏りも運ぶ, y 1 = PL フィルターあり, zw フィルターが吸う向き（カメラの右と上の成分）
+    pol: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -541,7 +543,8 @@ const FC_DAY: u64 = 1 << 42; // 一日を一度に描く（段階 92）
 const FC_KIRI: u64 = 1 << 43; // 水滴の霧（段階 99）
 const FC_MURA: u64 = 1 << 44; // 霧のむら（段階 100）
 const FC_LB: u64 = 1 << 45; // 灯のボケ（段階 113）
-const FC_COUNT: usize = 46;
+const FC_POL: u64 = 1 << 46; // 偏光（段階 121）
+const FC_COUNT: usize = 47;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 /// Uniforms をつなぐ。setBytes は 4 KB までと決まっているので、小さなバッファにする（使い終わるまでコマンドバッファが持つ）
 fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms) {
@@ -551,7 +554,7 @@ fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms
     unsafe { enc.setBuffer_offset_atIndex(Some(&b), 0, 0) };
 }
 
-const _: () = assert!(FC_LB == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+const _: () = assert!(FC_POL == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -1541,6 +1544,9 @@ impl Renderer {
         if u.lb[0] > 0 {
             f |= FC_LB;
         }
+        if u.pol[0] > 0.0 {
+            f |= FC_POL;
+        }
         if u.gd[0] > 0.0 {
             f |= FC_GUIDE;
         }
@@ -2094,6 +2100,7 @@ impl Renderer {
         u.fog = [if fog_on { fx.fog_density } else { 0.0 }, fx.fog_radius, fx.fog_anisotropy.clamp(-0.95, 0.95), fx.dispersion.max(0.0)];
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
+        u.pol = [fx.polar as u32 as f32, (fx.polar && fx.pl) as u32 as f32, fx.pl_angle.cos(), -fx.pl_angle.sin()];
         // 向きの学習の割合が負なら「自動」（段階 52）: 光が小さな所から何度も跳ねて届く、障子（透ける面）か炎のある場面だけで使う
         let guide_on = fx.guide >= 0.0 || glights.iter().any(|l| l.pos[3] >= 4.0) || {
             let tl = translucent_mats(&gmats);

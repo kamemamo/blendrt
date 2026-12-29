@@ -43,6 +43,9 @@ struct Args {
     film_push: Option<f32>,
     film_grain: Option<f32>,
     film_lowcon: Option<f32>,
+    /// 偏光（段階 121）: Some(None) = フィルターなしで偏りだけ運ぶ、Some(Some(度)) = PL フィルターつき
+    polar: Option<Option<f32>>,
+    polar_off: bool,
     /// 一日を一度に描く（段階 92）: 始めと終わりの時刻と数
     day: Option<(f64, f64, usize)>,
     hour: Option<f64>,
@@ -69,7 +72,8 @@ impl Args {
                 &self.scene,
                 view,
                 (self.caustics, self.caustic_radius, self.guide, self.time, self.ghosts),
-                (self.spectral, self.rgb, self.vol_march, self.night_eye, self.film)
+                (self.spectral, self.rgb, self.vol_march, self.night_eye, self.film),
+                (self.polar, self.polar_off)
             )
         )
     }
@@ -92,6 +96,7 @@ impl Args {
         put("--ghosts", self.ghosts.map(|x| x.to_string()));
         put("--film", self.film.map(|x| x.to_string()));
         put("--night-eye", self.night_eye.map(|x| x.to_string()));
+        put("--pl", self.polar.flatten().map(|x| x.to_string()).or(self.polar_off.then(|| "off".into())));
         put(
             "--view",
             self.view.as_ref().map(|v| {
@@ -100,7 +105,7 @@ impl Args {
                 n.join(",")
             }),
         );
-        for (k, on) in [("--spectral", self.spectral), ("--rgb", self.rgb), ("--vol-march", self.vol_march)] {
+        for (k, on) in [("--spectral", self.spectral), ("--rgb", self.rgb), ("--vol-march", self.vol_march), ("--polar", self.polar == Some(None))] {
             if on {
                 v.push(k.into());
             }
@@ -177,6 +182,9 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --film-push <段>   増感（ネガだけ）: その段数だけ光を減らして撮り、現像を延ばす
       --film-grain <x>   フィルムの粒子の強さ（1 = データどおり、0 = なし）
       --film-lowcon <x>  ローコントラストフィルターの番号（1〜5。0 = なし）
+      --pl <度>          偏光も計算し、レンズの前に PL フィルターを付ける。0 = 水面や床の映り込みを消す向き、
+                         90 = 横から見た窓や壁の映り込みを消す向き。off で使わない（既定: .blend の設定）
+      --polar            フィルターなしで、偏光だけを計算する（続けて反射する光の明るさが正確になる）
       --night-eye <x>    夜の目をかける。x は強さ（0〜1。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
@@ -228,6 +236,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         film_push: None,
         film_grain: None,
         film_lowcon: None,
+        polar: None,
+        polar_off: false,
         day: None,
         hour: None,
         date: None,
@@ -279,6 +289,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--film-push" => a.film_push = Some(it.next().context("--film-push の後に段数")?.parse()?),
             "--film-grain" => a.film_grain = Some(it.next().context("--film-grain の後に強さ")?.parse()?),
             "--film-lowcon" => a.film_lowcon = Some(it.next().context("--film-lowcon の後に番号")?.parse()?),
+            "--polar" => (a.polar, a.polar_off) = (Some(None), false),
+            "--pl" => {
+                let v = it.next().context("--pl の後に角度（度）か off")?;
+                (a.polar, a.polar_off) = if v == "off" { (None, true) } else { (Some(Some(v.parse()?)), false) };
+            }
             "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
             "--day" => {
                 let mut v = [0f64; 3];
@@ -459,6 +474,13 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
             // 調子はフィルムが決めるので、AgX などを重ねない
             (sc.settings.view_transform, sc.settings.look) = ("Standard".into(), "None".into());
         }
+    }
+    if args.polar_off {
+        sc.settings.light_fx.polar = false;
+    }
+    if let Some(p) = args.polar {
+        let fx = &mut sc.settings.light_fx;
+        (fx.polar, fx.pl, fx.pl_angle) = (true, p.is_some(), p.unwrap_or(0.0).to_radians());
     }
     if let Some(x) = args.night_eye {
         let fx = &mut sc.settings.light_fx;

@@ -72,6 +72,7 @@ FEATURE(FC_DAY, 42)    // 一日を一度に描く（段階 92）
 FEATURE(FC_KIRI, 43)   // 水滴の霧（段階 99）
 FEATURE(FC_MURA, 44)   // 霧のむら（段階 100）
 FEATURE(FC_LB, 45)     // 灯のボケ: 小さな灯から、レンズを通してフィルムへ光を飛ばす（段階 113）
+FEATURE(FC_POL, 46)    // 偏光（段階 121）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -151,6 +152,7 @@ struct Uniforms {
     float4 mura;         // 霧のむら（段階 100）: x 強さ m（濃さは平均の 1 − m 〜 1 + m 倍。0 = なし）, y 1 ÷ 横の大きさ（1/m）, z 1 ÷ 縦の大きさ,
                          // w 前へ散る山を切った後の霧の濃さの割合（段階 102。むらがなくても入る）
     float4 mura_o[3];    // むらの 3 つの細かさ: xyz ノイズの座標のずれ（風で流れた分を含む）, w 座標の倍率
+    float4 pol;          // 偏光（段階 121）: x 1 = 偏りも運ぶ, y 1 = PL フィルターあり, zw フィルターが吸う向き（カメラの右と上の成分）
 };
 
 struct GMaterial {
@@ -1215,7 +1217,8 @@ inline float iridescence_airy(device const float* tab, int ch, float R12, float 
 }
 // 1 チャンネルの薄膜つきの反射率。conductive なら下地は導体（n, k。F82 >= 0 なら F82 モデル）
 inline float fresnel_iridescence(device const float* tab, int ch, bool conductive, float thickness, float film_ior,
-                                 float n, float k, float F82, float cos1, float lam) {
+                                 float n, float k, float F82, float cos1, float lam, thread float2* rsp = nullptr) {
+    if (rsp != nullptr) *rsp = float2(1.0f);
     if (thickness < 1.0f) film_ior = mix(1.0f, film_ior, smoothstep(0.0f, 1.0f, thickness));
     float cos2 = 0.0f;
     float2 ph12;
@@ -1238,6 +1241,7 @@ inline float fresnel_iridescence(device const float* tab, int ch, bool conductiv
     float Rs = iridescence_airy(tab, ch, R12.x, R23s, OPD, phs, lam);
     cplx php = cplx{p23p.re * -ph12.y, p23p.im * -ph12.y};
     float Rp = iridescence_airy(tab, ch, R12.y, R23p, OPD, php, lam);
+    if (rsp != nullptr) *rsp = float2(Rs, Rp);
     return saturate(0.5f * (Rs + Rp));
 }
 // 導体の薄膜つきフレネル（g >= 0 なら F82 モデル）
@@ -1265,6 +1269,55 @@ __attribute__((noinline)) float3 fresnel_film_dielectric(device const float* tab
 // ---------------------------------------------------------------------------
 // BSDF（ローカル座標: z = シェーディング法線。不透明ローブは wo 側に向けた法線）
 // ---------------------------------------------------------------------------
+// 偏光（段階 121）。道はカメラの側からたどるので、運ぶのは「この先から来る光の偏りを、どれだけ重く数えるか」（ストークスベクトルに
+// 掛ける重みの、強さの分を 1 とした残り 3 つ）。重みの強さの分は、いままでどおり thr が持つ。光源はどれも偏っていないとみなす
+struct Pol {
+    float3 q1, q2, q3;   // 0°/90° の直線, ±45° の直線, 円（それぞれ 3 つの成分）
+};
+inline Pol pol_zero() { return Pol{float3(0.0f), float3(0.0f), float3(0.0f)}; }
+// 道の向き d に垂直な、偏りを測る軸（光は d の逆に進む。y = −d × x）
+inline float3 pol_axis(float3 d) {
+    float3 t, b;
+    make_frame(d, t, b);
+    return t;
+}
+// 光の進む向き k に垂直な軸 x で測った値を、軸 s で測った値に直す
+inline void pol_rotate(thread float3& q1, thread float3& q2, float3 k, float3 x, float3 s) {
+    float c = dot(s, x), n = dot(s, cross(k, x));
+    float l = max(c * c + n * n, 1e-12f);
+    float c2 = (c * c - n * n) / l, s2 = 2.0f * c * n / l;
+    float3 a = q1 * c2 + q2 * s2;
+    q2 = q2 * c2 - q1 * s2;
+    q1 = a;
+}
+// 屈折率 n + ik（来る側に対する比）の面の反射のミュラー行列を、M00 で割ったもの:
+// [[1, b, 0, 0], [b, 1, 0, 0], [0, 0, c, d], [0, 0, −d, c]]。軸は s（入射面に垂直）。全反射（n < 1）の位相のずれも入る。
+// T は透過（k = 0 のとき）の b
+inline float3 pol_refl(float ci, float n, float k, thread float& T) {
+    float2 e2 = float2(n * n - k * k, 2.0f * n * k);
+    float2 z = e2 - float2(1.0f - ci * ci, 0.0f);
+    float m = length(z);
+    float2 w = float2(sqrt(max(0.5f * (m + z.x), 0.0f)), sqrt(max(0.5f * (m - z.x), 0.0f)));   // 虚部は正（中で弱まる波）
+    float2 a = e2 * ci;
+    // rs = (ci − w) / (ci + w)、rp = (e2 ci − w) / (e2 ci + w)
+    float2 sn = float2(ci - w.x, -w.y), sd = float2(ci + w.x, w.y), pn = a - w, pd = a + w;
+    float ds = max(dot(sd, sd), 1e-20f), dp = max(dot(pd, pd), 1e-20f);
+    float Rs = dot(sn, sn) / ds, Rp = dot(pn, pn) / dp;
+    // 1 − R は引き算で求めない（屈折率が 1 に近いときに桁が落ちる）: Ts = 4 ci Re w / |ci + w|²、Tp = 4 ci Re(e2 w*) / |e2 ci + w|²
+    float Ts = w.x / ds, Tp = dot(e2, w) / dp;
+    T = Ts + Tp > 0.0f ? (Ts - Tp) / (Ts + Tp) : 0.0f;
+    if (!(Rs + Rp > 1e-12f)) return float3(0.0f, -1.0f, 0.0f);
+    float2 rs = float2(dot(sn, sd), sn.y * sd.x - sn.x * sd.y) / ds;
+    float2 rp = float2(dot(pn, pd), pn.y * pd.x - pn.x * pd.y) / dp;
+    float2 x = float2(dot(rs, rp), rs.y * rp.x - rs.x * rp.y);   // rs · conj(rp)
+    return float3(Rs - Rp, 2.0f * x.x, 2.0f * x.y) / (Rs + Rp);
+}
+inline float pol_trans(float ci, float n) {
+    float T;
+    pol_refl(ci, n, 0.0f, T);
+    return T;
+}
+
 enum Lobe { L_DIFFUSE = 0, L_SPEC = 1, L_METAL = 2, L_GLASS = 3, L_COAT = 4, L_SSS = 5, L_SHEEN = 6 };
 #define NLOBE 7
 
@@ -1324,6 +1377,9 @@ struct BsdfCtx {
     float  dt_p;
     // 和紙（段階 33）: 拡散透過のうち、wo から入ってまっすぐ抜ける割合（0 = なし）と、その広がりの κ
     float  wd, wk;
+    // 偏光（段階 121）: 1 = 偏りも運ぶ。pol は wo の側の重み（軸は pol_axis(−wo)）
+    bool   pol_on;
+    Pol    pol;
 };
 
 // Cycles の shift_cos_in（Appleseed の影の境目の回避）: 光の向きの余弦 cos_in を周波数 f 倍にずらした値と元の比。
@@ -2053,6 +2109,7 @@ inline float3 nure_under(float3 R) {
 inline BsdfCtx bsdf_setup(Surf sf, float3 ns, float3 nsm, float3 ng_front, float3 wo, device const float* tab, float3 lam = 0.0f) {
     BsdfCtx c;
     c.tab = tab;
+    if (FC_POL) c.pol_on = false;
     c.term_f = 1.0f;
     float lum_dt = luminance(surf_dtrans(sf));
     c.dt_p = lum_dt > 0.0f ? lum_dt / (max(luminance(max(sf.base, 0.0f)), 0.0f) + lum_dt) : 0.0f;
@@ -2736,10 +2793,121 @@ inline bool igusa_sample(thread const BsdfCtx& c, Surf sf, float3 wo, float2 u, 
     return pdf > 0.0f && max3(f) > 0.0f;
 }
 
+// 偏光（段階 121）: 評価の途中で足していく、wi の側の重み（強さ込み）。軸は散乱面に垂直な s
+struct PolSum {
+    float3 s;
+    Pol q;               // wo の側（軸 s）
+    float3 o1, o2, o3;   // wi の側（軸 s）
+};
+inline PolSum pol_begin(thread const BsdfCtx& c, float3 wo, float3 wi) {
+    PolSum a;
+    a.s = cross(wo, wi);
+    float l = length(a.s);
+    float3 x = pol_axis(-wo);
+    a.s = l > 1e-6f ? a.s / l : x;
+    a.q = c.pol;
+    pol_rotate(a.q.q1, a.q.q2, wo, x, a.s);
+    a.o1 = 0.0f; a.o2 = 0.0f; a.o3 = 0.0f;
+    return a;
+}
+// ローブの値 f（偏りのない光での値）に、偏りの重みをかけて足す。m = (b, c, d) の成分ごとの値
+inline float3 pol_lobe(thread PolSum& a, float3 f, float3 b, float3 c, float3 d) {
+    a.o1 += f * (b + a.q.q1);
+    a.o2 += f * (a.q.q2 * c - a.q.q3 * d);
+    a.o3 += f * (a.q.q2 * d + a.q.q3 * c);
+    return f * (1.0f + b * a.q.q1);
+}
+// 反射の (b, c, d)。film が真なら薄膜つき（位相のずれは表さず、b から決める）
+inline float3 pol_film(float2 r) {
+    float s = r.x + r.y;
+    float b = s > 0.0f ? (r.x - r.y) / s : 0.0f;
+    return float3(b, -sqrt(max(1.0f - b * b, 0.0f)), 0.0f);
+}
+__attribute__((noinline)) float3 pol_film_dielectric(thread const BsdfCtx& c, float film_ior, float eta, float cosi, float3 f,
+                                                     thread PolSum& a) {
+    float3 m[3];
+    for (int i = 0; i < 3; i++) {
+        float2 r;
+        fresnel_iridescence(c.tab, i, false, c.film_t, film_ior, eta, 0.0f, -1.0f, cosi, c.lam[i], &r);
+        m[i] = pol_film(r);
+    }
+    return pol_lobe(a, f, float3(m[0].x, m[1].x, m[2].x), float3(m[0].y, m[1].y, m[2].y), 0.0f);
+}
+// 誘電体の反射
+inline float3 pol_dielectric(thread PolSum& a, float3 f, float eta, float cosi) {
+    float T;
+    float3 m = pol_refl(cosi, eta, 0.0f, T);
+    return pol_lobe(a, f, m.x, m.y, m.z);
+}
+// 金属の反射。F82 の金属は、薄膜のとき（fresnel_film_f82）と同じく F0 と F82 から n, k を推定する
+__attribute__((noinline)) float3 pol_metal(thread const BsdfCtx& c, Surf sf, float cosi, float3 f, thread PolSum& a) {
+    bool film = c.film_t > THINFILM_THICKNESS_CUTOFF;
+    if (c.metal_mode == 1u) return pol_lobe(a, f, 0.0f, -1.0f, 0.0f);   // 一定の色: 偏りを変えない鏡
+    float3 n = max(sf.base, 0.0f), k = max(sf.spec_tint, 0.0f);
+    float3 g = -1.0f;
+    if (c.metal_mode == 0u) {
+        float3 r = min(saturate(sf.base), 0.999f), sr = sqrt(r);
+        g = fresnel_f82(1.0f / 7.0f, saturate(sf.base), metal_f82_B(sf));
+        n = mix((1.0f + sr) / (1.0f - sr), (1.0f - r) / (1.0f + r), g);
+        k = sqrt(max((r * (n + 1.0f) * (n + 1.0f) - (n - 1.0f) * (n - 1.0f)) / (1.0f - r), 0.0f));
+    }
+    float3 m[3];
+    for (int i = 0; i < 3; i++) {
+        float T;
+        if (film) {
+            float2 r;
+            fresnel_iridescence(c.tab, i, true, c.film_t, c.film_ior, n[i], k[i], -1.0f, cosi, c.lam[i], &r);
+            m[i] = pol_film(r);
+        } else m[i] = pol_refl(cosi, n[i], k[i], T);
+    }
+    return pol_lobe(a, f, float3(m[0].x, m[1].x, m[2].x), float3(m[0].y, m[1].y, m[2].y), float3(m[0].z, m[1].z, m[2].z));
+}
+// 透明な層（屈折率 eta、法線 n）の下の拡散面から、向き wo へ抜ける光にかかる重み。中で偏りは消えるが、抜けるときに少し偏る
+inline float3 pol_exit(thread const BsdfCtx& c, float eta, float3 wo) {
+    float3 s = cross(wo, c.n);
+    float l = length(s);
+    if (eta == 1.0f || l < 1e-6f) return 1.0f;
+    float3 q1 = c.pol.q1, q2 = c.pol.q2;
+    pol_rotate(q1, q2, wo, pol_axis(-wo), s / l);
+    return 1.0f + pol_trans(saturate(dot(c.n, wo)), eta) * q1;
+}
+// 拡散の上にある透明な層の屈折率（いちばん上のもの）
+inline float pol_top(thread const BsdfCtx& c, Surf sf) {
+    if (FC_NURE && (sf.flags & SF_NURE) != 0u) return sf.film_t > 0.5f ? NURE_IOR : c.eta_spec;
+    if (is_yu(sf.flags)) return YU_N;
+    return sf.coat_w > 0.5f ? sf.coat_ior : c.eta_spec;
+}
+// 層の下の拡散: 出るときの重みを掛け、入るときの偏りを足す
+inline float3 pol_under(thread PolSum& a, thread const BsdfCtx& c, Surf sf, float3 wo, float3 wi, float3 f) {
+    float eta = pol_top(c, sf);
+    f *= pol_exit(c, eta, wo);
+    float3 s = cross(c.n, wi);
+    float l = length(s);
+    if (eta == 1.0f || l < 1e-6f) return f;
+    // 軸 s / l で偏った分を、散乱面の軸 a.s で測る
+    float3 q1 = f * pol_trans(saturate(dot(c.n, wi)), eta), q2 = 0.0f;
+    pol_rotate(q1, q2, -wi, s / l, a.s);
+    a.o1 += q1;
+    a.o2 += q2;
+    return f;
+}
+inline Pol pol_end(PolSum a, float3 f, float3 wi) {
+    float3 q1 = a.o1, q2 = a.o2;
+    pol_rotate(q1, q2, -wi, a.s, pol_axis(wi));
+    float3 r = 1.0f / max(f, 1e-20f);
+    return Pol{q1 * r, q2 * r, a.o3 * r};
+}
+
 // 評価: f（各ローブの法線との cos 項を含む。拡散・シーンは nd、ほかは n）と混合 pdf
 // slobe: BSDF サンプリングで選んだローブ（-1 = 光源サンプリングなどの評価）
-inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf, int slobe = -1) {
+inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi_w, thread float& pdf, int slobe = -1,
+                        thread Pol* po = nullptr) {
+    if (FC_POL && po != nullptr) *po = pol_zero();
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_eval(c, sf, wo_w, wi_w, pdf);
+    // 偏光（段階 121）: 光源の評価（po なし）で、重みに偏りがなければ、偏りのない計算と同じ
+    bool pol = FC_POL && c.pol_on && (po != nullptr || any(c.pol.q1 != 0.0f) || any(c.pol.q2 != 0.0f));
+    PolSum pa;
+    if (pol) pa = pol_begin(c, wo_w, wi_w);
     float3 f = 0.0f;
     pdf = 0.0f;
     bool nure = FC_NURE && (sf.flags & SF_NURE) != 0u;
@@ -2822,6 +2990,8 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         f *= c.mT * (1.0f - raden_R(c, dot(ita_in(c, wi_w, max(dot(c.n, wi_w), 0.0f), ti), c.mg.xyz)));
     }
 
+    if (pol && dot(c.n, wi_w) > 0.0f) f = pol_under(pa, c, sf, wo_w, wi_w, f);
+
     // 不透明ローブ
     float3 wo = to_local(wo_w, c.t, c.b, c.n);
     float3 wi = to_local(wi_w, c.t, c.b, c.n);
@@ -2839,20 +3009,33 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
                     float3 l3 = fe_lam(c), T;
                     F = c.w[L_SPEC] * fe_film(c.wd, l3, hov, T) * exp(-fe_g(c, l3, wo.z, wi.z));
                 } else F = c.spec_w * spec_fresnel(c, hov);
-                f += sh_n * F * base_term; pdf += c.p[L_SPEC] * spec_pdf;
+                if (pol) {
+                    float eta = is_yu(sf.flags) ? YU_N : c.eta_spec;
+                    f += c.film_t > THINFILM_THICKNESS_CUTOFF ? pol_film_dielectric(c, c.film_ior, eta, hov, sh_n * F * base_term, pa)
+                                                              : pol_dielectric(pa, sh_n * F * base_term, eta, hov);
+                } else
+                f += sh_n * F * base_term;
+                pdf += c.p[L_SPEC] * spec_pdf;
             }
-            if (use_m) { f += sh_n * c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
+            if (use_m && pol) { f += pol_metal(c, sf, hov, sh_n * c.metal_w * metal_fresnel(c, sf, hov) * base_term, pa); pdf += c.p[L_METAL] * spec_pdf; }
+            else if (use_m) { f += sh_n * c.metal_w * metal_fresnel(c, sf, hov) * base_term; pdf += c.p[L_METAL] * spec_pdf; }
         }
         if (c.p[L_COAT] > 0.0f && on_c) {
             float a = sf.coat_alpha;
             float D = ggx_D(h, a, a), G = ggx_G(wo, wi, a, a);
             float F = fresnel_dielectric(hov, sf.coat_ior);
+            if (pol) f += pol_dielectric(pa, sh_n * sf.coat_w * F * D * G / (4.0f * wo.z), sf.coat_ior, hov);
+            else
             f += sh_n * sf.coat_w * F * D * G / (4.0f * wo.z);
             pdf += c.p[L_COAT] * ggx_Dv(wo, h, a, a) / (4.0f * max(hov, 1e-6f));
         }
     }
     // コートの下の色付け
     f *= mix(float3(1.0f), sf.coat_tint, sf.coat_w);
+    if (pol) {
+        float3 k = mix(float3(1.0f), sf.coat_tint, sf.coat_w);
+        pa.o1 *= k; pa.o2 *= k; pa.o3 *= k;
+    }
     // シーン（LTC。法線は拡散と同じ nd）
     if (c.p[L_SHEEN] > 0.0f && on_d) {
         float3 st, sb;
@@ -2889,12 +3072,23 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
                 float pr = (Rc.x + Rc.y + Rc.z) / max(Rc.x + Rc.y + Rc.z + Tc.x + Tc.y + Tc.z, 1e-12f);
                 if (reflect) {
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) / abs(4.0f * ci * co);
+                    if (pol) {
+                        float3 fg = sh_g * c.glass_w * Rc * val * abs(dot(wi_w, c.n));
+                        float e = co > 0.0f ? c.eta : 1.0f / c.eta;
+                        f += c.film_t > THINFILM_THICKNESS_CUTOFF ? pol_film_dielectric(c, co > 0.0f ? c.film_ior : c.film_ior / c.eta, e, cos_hm, fg, pa)
+                                                                  : pol_dielectric(pa, fg, e, cos_hm);
+                    } else
                     f += sh_g * c.glass_w * Rc * val * abs(dot(wi_w, c.n));
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) / (4.0f * abs(dot(go, wm))) * pr;
                 } else {
                     float denom = sqr(dot(gi, wm) + dot(go, wm) / etap) * ci * co;
                     float val = ggx_D(wm, ax, ay) * ggx_G(go, gi, ax, ay) * abs(dot(gi, wm) * dot(go, wm) / denom);
                     // Cycles と同じく η² で割らない（入って出るパスでは打ち消し合うので平均は同じ。1 サンプルの値の分布が Cycles とそろい、クランプのかかり方も同じになる）
+                    if (pol) {
+                        // 屈折: 位相のずれはなく、s と p の透過率の差だけ（Refraction ノードは差もなし）
+                        float b = (sf.flags & SF_REFR_ONLY) != 0u ? 0.0f : pol_trans(cos_hm, co > 0.0f ? c.eta : 1.0f / c.eta);
+                        f += pol_lobe(pa, sh_g * c.glass_w * Tc * val * abs(dot(wi_w, c.n)), b, sqrt(max(1.0f - b * b, 0.0f)), 0.0f);
+                    } else
                     f += sh_g * c.glass_w * Tc * val * abs(dot(wi_w, c.n));
                     float dwm = abs(dot(gi, wm)) / sqr(dot(gi, wm) + dot(go, wm) / etap);
                     pdf += c.p[L_GLASS] * ggx_Dv(go, wm, ax, ay) * dwm * (1.0f - pr);
@@ -2905,7 +3099,9 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
     // 唐紙（段階 38）: 下の面に雲母の層の行きと帰りの透過を掛け、層の反射を足す
     if (FC_KARA && c.mt > 0.0f) {
         float3 ko = to_local(wo_w, c.t, c.b, c.n), ki = to_local(wi_w, c.t, c.b, c.n);
-        f *= c.mT * (1.0f - mica_E(c.tab, max(ki.z, 0.0f), c.mt, c.ms));
+        float3 mk = c.mT * (1.0f - mica_E(c.tab, max(ki.z, 0.0f), c.mt, c.ms));
+        f *= mk;
+        if (pol) { pa.o1 *= mk; pa.o2 *= mk; pa.o3 *= mk; }
         float pm;
         f += sh_n * mica_eval(c, ko, ki, pm);
         pdf = mix(pdf, pm, c.mp);
@@ -2934,12 +3130,14 @@ inline float3 bsdf_eval(thread const BsdfCtx& c, Surf sf, float3 wo_w, float3 wi
         f += sh_n * c.w[L_SPEC] * fe_ring(c, wo_w, wi_w, pf);
         pdf = mix(pdf, pf, c.mp);
     }
+    if (pol && po != nullptr) *po = pol_end(pa, f, wi_w);
     return f;
 }
 
 // サンプリング: 方向を返す。lobe に種類、pdf に混合 pdf、f に評価値
 inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u, float ul,
-                        thread float3& wi_w, thread float3& f, thread float& pdf, thread int& lobe) {
+                        thread float3& wi_w, thread float3& f, thread float& pdf, thread int& lobe, thread Pol* po = nullptr) {
+    if (FC_POL && po != nullptr) *po = pol_zero();
     if (FC_EXT && (sf.flags & SF_IGUSA) != 0u) return igusa_sample(c, sf, wo_w, u, ul, wi_w, f, pdf, lobe);
     // 唐紙（段階 38）: 雲母の層の反射を確率 mp で選ぶ。残りは乱数を伸ばして下の面のローブを選ぶ
     if (FC_KARA && c.mt > 0.0f) {
@@ -2949,7 +3147,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
             wi_w = normalize(to_world(ki, c.t, c.b, c.n));
             if (dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
-            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe, po);
             return pdf > 0.0f && max3(f) > 0.0f;
         }
         ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
@@ -2959,7 +3157,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         if (ul < c.mp) {
             if (!ita_sample(c, wo_w, u, ul / c.mp, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
-            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe, po);
             return pdf > 0.0f && max3(f) > 0.0f;
         }
         ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
@@ -2969,7 +3167,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         if (ul < c.mp) {
             if (!raden_sample(c, wo_w, u, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
-            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe, po);
             return pdf > 0.0f && max3(f) > 0.0f;
         }
         ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
@@ -2979,7 +3177,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
         if (ul < c.mp) {
             if (!fe_sample(c, wo_w, u, ul / c.mp, wi_w) || dot(wi_w, c.ng) <= 0.0f) return false;
             lobe = L_SPEC;
-            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+            f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe, po);
             return pdf > 0.0f && max3(f) > 0.0f;
         }
         ul = min((ul - c.mp) / (1.0f - c.mp), 0.99999994f);
@@ -3053,7 +3251,7 @@ inline bool bsdf_sample(thread const BsdfCtx& c, Surf sf, float3 wo_w, float2 u,
     // 幾何法線との整合（Cycles の各 BSDF の sample と同じ）: 屈折なら幾何の面の裏、反射なら表に出る向きだけ
     bool refract = (lobe == L_GLASS && dot(wi_w, c.n_out) * dot(wo_w, c.n_out) < 0.0f) || (lobe == L_DIFFUSE && dot(wi_w, c.nd) < 0.0f);
     if ((dot(wi_w, c.ng) < 0.0f) != refract) return false;
-    f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe);
+    f = bsdf_eval(c, sf, wo_w, wi_w, pdf, lobe, po);
     return pdf > 0.0f && max3(f) > 0.0f;
 }
 
@@ -10757,6 +10955,7 @@ inline void render_impl(
     uint kb;             // 空気の中で散った回数
     float kv;            // カメラの道で、最初の粗い面までの空気の透過率（デノイズの手がかりを、空気で隠れる分だけ薄める）
     uint gn;
+    Pol pol;         // 偏光（段階 121）: いまの向き rd の先から来る光の偏りにかける重み（軸は pol_axis(rd)）
     float gd_I;      // カメラから見えた面の升目の、光の平均（打ち切りの目安。0 = まだ分からない）
 
 #define PATH_END { guard = 1000u; continue; }
@@ -10797,6 +10996,7 @@ inline void render_impl(
                         Phase ph = kuuki_pick(S, U, sr, sa, sf, kp_vs.kf, uk.y, thr);
                         ro = kp_p;
                         rd = phase_sample(ph, kp_rd, sp.next());
+                        if (FC_POL) pol = pol_zero();
                         uint kseed = vs.seed;
                         vs = kp_vs;
                         vs.seed = hash_u(kseed + 0x9e3779b9u);
@@ -10983,6 +11183,17 @@ inline void render_impl(
             }
             tmin = U.cam_fwd.w / max(dot(rd, U.cam_fwd.xyz), 1e-3f);
 
+            if (FC_POL) {
+                pol = pol_zero();
+                if (U.pol.y > 0.0f) {
+                    // PL フィルター: 吸う向き（と光の向き）に垂直な偏りだけを通す。偏りのない光は半分になるが、露出で補ったものとして 1 のままにする
+                    float3 a = normalize(U.cam_right.xyz) * U.pol.z + normalize(U.cam_up.xyz) * U.pol.w;
+                    float3 t = cross(a, rd);
+                    float l = length(t);
+                    pol.q1 = 1.0f;
+                    if (l > 1e-6f) pol_rotate(pol.q1, pol.q2, -rd, t / l, pol_axis(rd));
+                }
+            }
             L = 0.0f;
             L_pt = 0.0f;
             vs.n = 0u;
@@ -11311,6 +11522,7 @@ inline void render_impl(
                 ro = p;
                 back = 0.0f;
                 self = NO_TRI;
+                if (FC_POL) pol = pol_zero();   // 媒質で散ると偏りは消えるとみなす
                 rd = wi;
                 continue;
             }
@@ -11366,6 +11578,7 @@ inline void render_impl(
                     ro = p;
                     back = 0.0f;
                     self = NO_TRI;
+                    if (FC_POL) pol = pol_zero();   // 媒質で散ると偏りは消えるとみなす
                     rd = wi;
                     continue;
                 }
@@ -11544,6 +11757,7 @@ inline void render_impl(
                     ro = p;
                     back = 0.0f;
                     self = NO_TRI;
+                    if (FC_POL) pol = pol_zero();   // 媒質で散ると偏りは消えるとみなす
                     rd = wi;
                     continue;
                 }
@@ -11611,6 +11825,7 @@ inline void render_impl(
                     ro = ro + rd * tk;
                     back = 0.0f;
                     self = NO_TRI;
+                    if (FC_POL) pol = pol_zero();   // 媒質で散ると偏りは消えるとみなす
                     rd = wi;
                     continue;
                 }
@@ -11893,6 +12108,8 @@ inline void render_impl(
         if (nd > 0u && uint(lm.sss2.w) == 3u) sf.sss_w = 0.0f;
         float3 wo = -rd;
         BsdfCtx bc = bsdf_setup(sf, h.ns, h.nsm, h.ng, wo, S.bsdf_tab, wl.lam);
+        Pol pol_n;
+        if (FC_POL) { bc.pol_on = U.pol.x > 0.0f; bc.pol = pol; }
 
         // Shadow Terminator（x Geometry Offset, y Shading Offset の倍率）
         float2 term = float2(S.objects[obj_of(S, h.inst, h.tri)].pass.w, S.objects[obj_of(S, h.inst, h.tri)].gsub.w);
@@ -12164,7 +12381,7 @@ inline void render_impl(
             if (FC_GUIDE && gg > 0.0f && ulb.y < gg) {
                 // 学習した分布から選ぶ。バウンスの数え方（拡散か光沢か）は、BSDF から選んだときと同じ割合になるように決める
                 wi = gd_sample(gd_cdf, gslot, ub);
-                f = bsdf_eval(bc, sf, wo, wi, pdf);
+                f = bsdf_eval(bc, sf, wo, wi, pdf, -1, &pol_n);
                 float cd = dot(wi, bc.nd);
                 float pl = (sf.flags & SF_IGUSA) != 0u ? bc.p[L_DIFFUSE] * pdf
                          : cd < 0.0f && bc.dt_p > 0.0f ? pdf   // 拡散透過の裏側（和紙のまっすぐ抜ける成分も拡散に数える）
@@ -12172,7 +12389,7 @@ inline void render_impl(
                 lobe = ulb.x * pdf <= pl ? L_DIFFUSE : bc.p[L_SHEEN] > 0.0f ? L_SHEEN : bc.p[L_GLASS] > 0.0f ? L_GLASS : L_SPEC;
                 bool refr = lobe == L_DIFFUSE ? cd < 0.0f : lobe == L_GLASS && dot(wi, bc.n_out) * dot(wo, bc.n_out) < 0.0f;
                 if (!(pdf > 0.0f) || max3(f) <= 0.0f || (dot(wi, bc.ng) < 0.0f) != refr) { dead = true; break; }
-            } else if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe)) { dead = true; break; }
+            } else if (!bsdf_sample(bc, sf, wo, ub, ulb.x, wi, f, pdf, lobe, &pol_n)) { dead = true; break; }
             pdf_b = pdf;
             if (lobe != L_SSS) {
                 float pm = gd_mix(gd_cdf, gslot, gg, wi, pdf);
@@ -12185,6 +12402,7 @@ inline void render_impl(
             // --- サブサーフェス（Cycles のランダムウォーク）---
             float3 alb = clamp(sf.base, 0.0f, 1.0f);
             thr *= bc.w[L_SSS] * alb / bc.p[L_SSS];
+            if (FC_POL && bc.pol_on) thr *= pol_exit(bc, pol_top(bc, sf), wo);   // 出口は、このあと偏りのない拡散面
             uint method = uint(lm.sss2.w);
             float s_ior = clamp(lm.sss2.y, 1.01f, 3.8f);
             float s_alpha = method == 2u ? 1.0f : lm.sss2.z;
@@ -12259,6 +12477,7 @@ inline void render_impl(
             grec[grec_i].pdf = pdf;
         }
         thr *= wgt;
+        if (FC_POL) pol = pol_n;
         if (!aov_done && !wl_on) aov_thr *= clamp(wgt, 0.0f, 1.0f);
         if (!all(isfinite(thr))) { term = 2; PATH_END; }
 

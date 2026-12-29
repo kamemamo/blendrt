@@ -281,6 +281,19 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         "マテリアルの Dispersion にも対応",
         default=0.0, min=0.0, soft_max=0.2, precision=3, step=0.1)
 
+    # ---- 偏光（段階 121） ----
+    use_polar: BoolProperty(
+        name="偏光", description="反射や屈折で生まれる光の偏りも計算する。PL フィルターで、水面・濡れた石・漆・ガラスの映り込みを消したり残したりできる",
+        default=False)
+    use_pl: BoolProperty(
+        name="PL フィルター", description="レンズの前に PL フィルターを付ける。暗くなる分は露出で補ったものとして、偏りのない光の明るさは変わらない。"
+        "切ると、偏りの計算だけをする",
+        default=True)
+    pl_angle: FloatProperty(
+        name="向き", description="フィルターを回した角度。0° で水面や床の映り込みが消え、90° で横から見た窓や壁の映り込みが消える。"
+        "ガラスや水では、面からの角度が 35° 前後のときにいちばんよく消える",
+        default=0.0, soft_min=-1.5707963, soft_max=1.5707963, step=100, subtype="ANGLE")
+
     # ---- スペクトル（段階 32） ----
     use_spectral: BoolProperty(
         name="スペクトルで描く", description="RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。色のついた光が色のついた面で"
@@ -3822,6 +3835,17 @@ class RENDER_OT_blendrt_film_view(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RENDER_PT_blendrt_polar(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "偏光（PL フィルター）"
+    toggle = "use_polar"
+
+    def draw_props(self, col, b):
+        col.prop(b, "use_pl")
+        sub = col.column()
+        sub.active = b.use_pl
+        sub.prop(b, "pl_angle")
+
+
 class RENDER_PT_blendrt_positive(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "フィルムで撮る"
 
@@ -4323,6 +4347,7 @@ classes = (
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_spectral,
     RENDER_OT_blendrt_film_view,
+    RENDER_PT_blendrt_polar,
     RENDER_PT_blendrt_positive,
     RENDER_PT_blendrt_night_eye,
     RENDER_PT_blendrt_caustics,
