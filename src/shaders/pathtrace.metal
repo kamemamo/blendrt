@@ -204,6 +204,7 @@ struct Uniforms {
                          // w 前へ散る山を切った後の霧の濃さの割合（段階 102。むらがなくても入る）
     float4 mura_o[3];    // むらの 3 つの細かさ: xyz ノイズの座標のずれ（風で流れた分を含む）, w 座標の倍率
     float4 pol;          // 偏光（段階 121）: x 1 = 偏りも運ぶ, y 1 = PL フィルターあり, zw フィルターが吸う向き（カメラの右と上の成分）
+    float4 skypol;       // 青空の偏り（段階 123）: x 1 = 使う, y 太陽（か月）の方位, z 1 = 沈んだ太陽の空の表もある, w その太陽の方位
 };
 
 struct GMaterial {
@@ -406,6 +407,7 @@ struct Scene {
     device const float*         kiri_tab;   // 水滴の霧（段階 99）の表（並びは kiri.rs）
     device const float4*        mkeys;      // 露光の間の動き（段階 122）: [0] = カメラの（場所, 数）・シャッターの表の（場所, 数）（uint のビット）、
                                             // 物ごとに [数（uint のビット）][時刻ごとの行列（3 行）…]
+    device const float*         sky_pol;    // 青空の偏り（段階 123）の表（並びは twilight/pol.rs）: 空 | 沈んだ太陽の空、か、時刻ごとの空
 };
 
 #ifdef MB
@@ -6174,6 +6176,70 @@ inline float3 wl_env(constant Scene& s, constant Uniforms& U, bool on, Wl w, flo
     if (on && FC_SKY && U.skyi.z != 0u) return wl_sky(s, U, w, d) * U.world.x;
     return wl_c(on, w, env_eval(s, U, d));
 }
+// 青空の偏り（段階 123）: 空の光にかかる倍率 − 1。pol は、向き d の先から来る光の偏りにかける重み。t は表の番号、az は太陽の方位。
+// 表は、太陽の左回りの側だけの、明るさとの比 Q・U（軸は水平）。右回りの側は鏡写しで、U の符号が逆になる
+#define SP_W 64u
+#define SP_H 129u
+#define SP_N 42u
+inline float3 sky_pol(constant Scene& s, uint t, float az, float3 d, Pol pol, bool on, Wl w) {
+    float ph = atan2(d.y, d.x), a = (ph - az) * (0.5f * INV_PI);
+    a -= round(a);
+    float e = 0.5f * PI - acos(clamp(d.z, -1.0f, 1.0f));
+    float2 p = float2(abs(a) * 2.0f * float(SP_W - 1u), (copysign(sqrt(abs(e) * (2.0f / PI)), e) * 0.5f + 0.5f) * float(SP_H - 1u));
+    uint2 i = min(uint2(p), uint2(SP_W - 2u, SP_H - 2u));
+    float2 f = p - float2(i);
+    device const float* c = s.sky_pol + (t * SP_H * SP_W + i.y * SP_W + i.x) * SP_N;
+    float4 m = float4((1.0f - f.x) * (1.0f - f.y), f.x * (1.0f - f.y), (1.0f - f.x) * f.y, f.x * f.y);
+    float3 q = 0.0f, u = 0.0f;
+    for (uint k = 0; k < 3u; k++) {
+        uint j = k, nu = 3u;
+        float r = 0.0f;
+        if (on) {
+            float l = clamp((w.lam[k] - 380.0f) * 0.05f, 0.0f, 17.0f);
+            uint b = min(uint(l), 16u);
+            j = 6u + b; nu = 18u; r = l - float(b);
+        }
+        for (uint n = 0; n < 4u; n++) {
+            device const float* v = c + ((n & 1u) + (n >> 1u) * SP_W) * SP_N + j;
+            q[k] += m[n] * (on ? mix(v[0], v[1], r) : v[0]);
+            u[k] += m[n] * (on ? mix(v[nu], v[nu + 1u], r) : v[nu]);
+        }
+    }
+    if (a < 0.0f) u = -u;
+    pol_rotate(q, u, -d, float3(-sin(ph), cos(ph), 0.0f), pol_axis(d));
+    return pol.q1 * q + pol.q2 * u;
+}
+inline bool sky_pol_on(constant Uniforms& U) { return FC_POL && FC_SKY && U.skypol.x > 0.0f; }
+// 空の光 le（wl_env の値）に、偏りの分を足す。太陽・月の円盤・星・大気光は偏っていない（円盤の中の空の分は、円盤に比べてごく暗いので省く）
+inline float3 env_pol(constant Scene& s, constant Uniforms& U, bool on, Wl w, float3 d, float3 le, Pol pol) {
+    if (!sky_pol_on(U)) return le;
+    if (U.skyi.x >= 3u && U.sky[2].x > 0.0f) {
+        float st = U.sky[1].z - 0.5f * PI, sp = U.sky[1].w - 0.5f * PI;
+        if (length(d - float3(sin(st) * cos(sp), sin(st) * sin(sp), cos(st))) < U.sky[2].x * 0.5f) return le;
+    }
+    float3 v = le;
+    if (night_on(U)) {
+        if (d.z > 0.0f) {
+            float3 g = U.night[4].xyz;
+            if (on && U.skyi.z != 0u) {
+                for (uint i = 0; i < 3u; i++) {
+                    float x = clamp((w.lam[i] - 380.0f) * 0.2f, 0.0f, 68.0f);
+                    uint j = min(uint(x), 67u);
+                    g[i] = mix(s.night[j], s.night[j + 1u], x - float(j)) * U.world.x;
+                }
+                v -= g * night_ratio(U, d) + w.up * U.night[6].xyz * U.world.x;
+            } else {
+                v -= wl_c(on, w, (g * night_ratio(U, d) + U.night[6].xyz) * U.world.xyz);
+            }
+        }
+        if (dusk_on(U)) {
+            float3 k = on && U.skyi.z != 0u ? dusk_wl(s, U, w, d) * U.world.x : wl_c(on, w, dusk_rgb(s, U, d) * U.world.xyz);
+            v -= k;
+            if (U.skypol.z > 0.0f) le += k * sky_pol(s, 1u, U.skypol.w, d, pol, on, w);
+        }
+    }
+    return max(le + max(v, 0.0f) * sky_pol(s, 0u, U.skypol.y, d, pol, on, w), 0.0f);
+}
 // 一日を一度に描くとき（段階 94）の、波長の表を引く所と、太陽の細かい形（吸収線）/ D65
 struct DayWl { uint3 k; float3 t, e; };
 inline DayWl day_wl(bool on, Wl w) {
@@ -6883,6 +6949,25 @@ inline float3 kuuki_ph(constant Scene& S, constant Uniforms& U, float3 sr, float
         v += sf * (kf > 0.999f * U.kiri.x ? kiri_col(tab, lam, c) : float3(tab ? kiri_gray(tab, c) : 0.25f / PI));
     }
     return v;
+}
+
+// 空気の分子の散乱の偏り（段階 123）: 向き wi から来て −rd へ散る光に、道の重み pol で足す分（kuuki_ph の値に足す）。po には、
+// 来る光の偏りにかける重みを返す。f は、位相関数の値（分子・粒・霧の和）。粒と霧で散った光は偏らないものとする
+#define AIR_DIP 0.9586934f   // 双極子として散る割合（twilight/pol.rs の DIP）
+inline float3 kuuki_pol(float3 sr, float3 rd, float3 wi, Pol pol, float3 f, thread Pol& po) {
+    float3 s = cross(rd, wi);
+    float l = length(s), c = dot(rd, wi);
+    float3 x = pol_axis(rd);
+    s = l > 1e-6f ? s / l : x;
+    pol_rotate(pol.q1, pol.q2, -rd, x, s);
+    float3 a = sr * (0.0596831f * AIR_DIP);
+    float b = 1.0f - c * c;
+    f = max(f + a * b * pol.q1, 0.0f);
+    float3 q1 = a * (b + (1.0f + c * c) * pol.q1), q2 = a * (2.0f * c) * pol.q2;
+    pol_rotate(q1, q2, -wi, s, pol_axis(wi));
+    float3 r = 1.0f / max(f, 1e-20f);
+    po = Pol{q1 * r, q2 * r, float3(0.0f)};   // 空の光に円の偏りはない
+    return f;
 }
 
 // 空気の中の 1 回の散乱（段階 98）: 分子か粒かを散乱係数の割合で選び、その位相関数を返す。w に散乱係数 ÷ 選ぶ確率を掛ける
@@ -8925,12 +9010,15 @@ struct LgOut {
 };
 
 // すべての時刻の空の光を、時刻ごとの組に足す（段階 92）。c は空の色に掛ける値、返すのは全時刻の和
-inline float3 day_add(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, float limit, bool wl_on, Wl wl) {
+inline float3 day_add(constant Scene& S, constant Uniforms& U, thread const LgOut& lg, float3 d, float3 c, float limit, bool wl_on, Wl wl,
+                      thread const Pol* pol = nullptr) {
     DayAt a = day_at(d);
     DayWl w = day_wl(wl_on, wl);
     float3 sum = 0.0f;
     for (uint k = 0; k < U.day.x; k++) {
-        float3 v = clamp_wl(c * day_env(S, U, wl_on, w, a, k), limit, wl_on, wl);
+        float3 v = c * day_env(S, U, wl_on, w, a, k);
+        if (pol != nullptr && sky_pol_on(U)) v *= max(1.0f + sky_pol(S, k, S.night[k] - 1.5f * PI, d, *pol, wl_on, wl), 0.0f);
+        v = clamp_wl(v, limit, wl_on, wl);
         lg.add(k + 1u, wl_o(wl_on, wl, v));
         sum += v;
     }
@@ -9704,7 +9792,7 @@ inline float kuuki_eq(float3 y, float3 ro, float3 rd, float ta, float tb, thread
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                              float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl,
-                                             thread const KiriRun* run, float kf, bool local, thread uint& gid) {
+                                             thread const KiriRun* run, float kf, bool local, thread uint& gid, Pol pol) {
     gid = 0u;
     device const float* tab = FC_KIRI ? kiri_of(S, U, kf) : nullptr;
     // 霧（段階 99）の中では、光がほとんど届かない遠くまで点を選ばないように、光学的厚さ 16 で区間を切る
@@ -9780,6 +9868,7 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
     if (!sample_light(S, Lt, p, float3(0.0f), sp.next(), ls)) return 0.0f;
     float sf = kuuki_at(U, p, kf, sr, sa);
     float3 ph = kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(ls.wi, rd), kf);
+    if (FC_POL) ph = kuuki_pol(sr, rd, ls.wi, pol, ph, pol);
     float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
     if (max3(vis) <= 0.0f) return 0.0f;
     float3 li = wl_light(wl_on, wl, ls.bb, ls.Li);
@@ -9792,7 +9881,7 @@ __attribute__((noinline)) float3 kuuki_light(constant Scene& S, constant Uniform
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                             float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, bool wl_on, Wl wl,
-                                            thread const KiriRun* run, float kf, thread uint& gid) {
+                                            thread const KiriRun* run, float kf, thread uint& gid, Pol pol) {
     gid = 0u;
     device const float* tab = FC_KIRI ? kiri_of(S, U, kf) : nullptr;
     if (FC_KIRI && kuuki_seg(U, vs.ku, kf, ro, rd, ta, tb, run).y < 1.1e-7f) tb = kuuki_inv(U, vs.ku.y, kf, ro, rd, ta, tb, 16.0f, run);
@@ -9856,7 +9945,9 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
     float sf = kuuki_at(U, p, kf, sr, sa);
     if (FC_MURA) vis *= kiri_rt(U, kf, ro, rd, t, vs.seed + 2u, run, ta);
     gid = S.objects[eo].link.z;
-    return kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(wi, rd), kf) * le * vis * g * kuuki_seg(U, vs.ku, kf, ro, rd, ta, t, run) * (wsum / (wsel * float(KE_M))) / (pa * pt);
+    float3 ph = kuuki_ph(S, U, sr, sa, sf, kuuki_lam(wl_on, wl.lam), dot(wi, rd), kf);
+    if (FC_POL) ph = kuuki_pol(sr, rd, wi, pol, ph, pol);
+    return ph * le * vis * g * kuuki_seg(U, vs.ku, kf, ro, rd, ta, t, run) * (wsum / (wsel * float(KE_M))) / (pa * pt);
 }
 
 // 空気（段階 97）: 光線の区間 ta〜tb で、空と、空の中の太陽の光が空気に散らされて視線に入る分（1 回散乱）。どこも同じように
@@ -9865,7 +9956,7 @@ __attribute__((noinline)) float3 kuuki_emit(constant Scene& S, constant Uniforms
 template <typename Accel, typename Isect, bool Inst>
 __attribute__((noinline)) float3 kuuki_sky(constant Scene& S, constant Uniforms& U, Accel accel, float3 ro, float3 rd, float ta, float tb,
                                            float3 sr, float3 sa, thread Sampler& sp, thread const VolStack& vs, LgOut lg, float3 w, float limit,
-                                           bool wl_on, Wl wl, thread const KiriRun* run) {
+                                           bool wl_on, Wl wl, thread const KiriRun* run, Pol pol) {
     float2 u = sp.next(), ue = sp.next(), up = sp.next();
     // ごく薄い区間（部屋の中など）では、桁落ちしないように一様に選ぶ
     float k = vs.ku.y, len = tb - ta, s = u.x * len, pt = 1.0f / len;
@@ -9909,11 +10000,16 @@ __attribute__((noinline)) float3 kuuki_sky(constant Scene& S, constant Uniforms&
         float mw = i == 0u ? power_heuristic(pe, pp) / pe : (nee ? power_heuristic(pp, pe) : 1.0f) / pp;
         float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), wi, INFINITY, vs);
         if (max3(vis) <= 0.0f) continue;
-        float3 v = w * kuuki_ph(S, U, sr, sa, sf, lam, c) * vis * mw;
+        float3 ph = kuuki_ph(S, U, sr, sa, sf, lam, c);
+        Pol po;
+        if (FC_POL) ph = kuuki_pol(sr, rd, wi, pol, ph, po);
+        float3 v = w * ph * vis * mw;
         if (day_on(U)) {
-            sum += day_add(S, U, lg, wi, v, limit, wl_on, wl);
+            sum += day_add(S, U, lg, wi, v, limit, wl_on, wl, FC_POL ? &po : nullptr);
         } else {
-            v = clamp_wl(v * wl_env(S, U, wl_on, wl, wi), limit, wl_on, wl);
+            float3 le = wl_env(S, U, wl_on, wl, wi);
+            if (FC_POL) le = env_pol(S, U, wl_on, wl, wi, le, po);
+            v = clamp_wl(v * le, limit, wl_on, wl);
             if (FC_LG) lg.add(U.pass.w, wl_o(wl_on, wl, v));
             sum += v;
         }
@@ -9927,7 +10023,10 @@ __attribute__((noinline)) float3 kuuki_sky(constant Scene& S, constant Uniforms&
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ls.wi, ls.dist * 0.9999f, vs, Lt.link.zw);
             if (max3(vis) <= 0.0f) continue;
             float3 li = wl_lamp(S, U, wl_on, wl, Lt.ext.y, ls.bb, ls.Li);
-            float3 v = clamp_wl(w * kuuki_ph(S, U, sr, sa, sf, lam, dot(ls.wi, rd)) * li * vis / (ls.pdf > 0.0f ? ls.pdf : 1.0f), limit, wl_on, wl);
+            float3 ph = kuuki_ph(S, U, sr, sa, sf, lam, dot(ls.wi, rd));
+            Pol po;
+            if (FC_POL) ph = kuuki_pol(sr, rd, ls.wi, pol, ph, po);
+            float3 v = clamp_wl(w * ph * li * vis / (ls.pdf > 0.0f ? ls.pdf : 1.0f), limit, wl_on, wl);
             lg.add(Lt.ext.y, wl_o(wl_on, wl, v));
             sum += v;
         }
@@ -11007,7 +11106,9 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
     float3 wi2 = float3(0.0f, 0.0f, 1.0f);
     if (env_light_on(U)) wi2 = env_sample(S, U, ue2, pe2);
     float pb2;
-    float3 fy = bsdf_eval(by, sy, -yw, wi2, pb2);
+    Pol py;
+    if (FC_POL) { by.pol_on = sky_pol_on(U); by.pol = pol_zero(); }
+    float3 fy = bsdf_eval(by, sy, -yw, wi2, pb2, -1, FC_POL ? &py : nullptr);
     pb2 = gd_mix(gd_cdf, gsl, ggy, wi2, pb2);
     if (!(sy.bsdf_w > 0.0f)) return 0.0f;
     RayOrg po = org_from(hy, by.ng), pi_ = org_from(hy, -by.ng);
@@ -11033,9 +11134,15 @@ inline float3 tl_far(constant Scene& S, constant Uniforms& U, Accel accel, GTlCe
                 float3 c = sy.bsdf_w * fy * vis2 * (power_heuristic(pe2, pb2) / pe2);
                 DayAt a = day_at(wi2);
                 DayWl w = day_wl(wl_on, wl);
-                for (uint k = 0; k < U.day.x; k++) dl[k] += c * day_env(S, U, wl_on, w, a, k);
+                for (uint k = 0; k < U.day.x; k++) {
+                    float3 v = c * day_env(S, U, wl_on, w, a, k);
+                    if (sky_pol_on(U)) v *= max(1.0f + sky_pol(S, k, S.night[k] - 1.5f * PI, wi2, py, wl_on, wl), 0.0f);
+                    dl[k] += v;
+                }
             } else {
-                ly += fy * wl_env(S, U, wl_on, wl, wi2) * vis2 * (power_heuristic(pe2, pb2) / pe2);
+                float3 le = wl_env(S, U, wl_on, wl, wi2);
+                if (FC_POL) le = env_pol(S, U, wl_on, wl, wi2, le, py);
+                ly += fy * le * vis2 * (power_heuristic(pe2, pb2) / pe2);
             }
         }
     }
@@ -11849,8 +11956,8 @@ inline void render_impl(
                     bool use_e = ke && (!kl || sp.next().x < 0.5f);
                     float sel = (kl && ke) ? 0.5f : 1.0f;
                     uint gid;
-                    float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, gid)
-                                      : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, false, gid);
+                    float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, gid, pol)
+                                      : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, kr, vs.kf, false, gid, pol);
                     float3 kc = clamp_wl(thr * ka / sel, limit, wl_on, wl);
                     L += kc;
                     lgo.add(day_on(U) ? U.day.x + 1u : gid, wl_o(wl_on, wl, kc));   // 灯と発光面の光は、時刻によらない
@@ -11860,7 +11967,7 @@ inline void render_impl(
             if (kfirst && (U.misc.y != 0u || max3(U.world.xyz) > 0.0f)) {
                 float3 sr, sa;
                 kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
-                L += kuuki_sky<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, lgo, thr, limit, wl_on, wl, kr);
+                L += kuuki_sky<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, lgo, thr, limit, wl_on, wl, kr, pol);
             }
             if (kfirst) kv *= kuuki_seg(U, vs.ku, vs.kf, ro, rd, kua.x, kua.y, kr).y;
             if (kfirst && U.bounces.x > 0u) {
@@ -11917,8 +12024,8 @@ inline void render_impl(
                         float sel = ((kl && ke) ? 0.5f : 1.0f) * q, kf = vs.kf;
                         if (FC_KIRI && kb + 1u == KIRI_ISO) vs.kf = kiri_kiso(U);   // 下の切り替えと同じ（影の光線だけ）
                         uint gid;
-                        float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, gid)
-                                          : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, true, gid);
+                        float3 ka = use_e ? kuuki_emit<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, gid, pol)
+                                          : kuuki_light<Accel, Isect, Inst>(S, U, accel, ro, rd, kua.x, kua.y, sr, sa, sp, vs, wl_on, wl, nullptr, kf, true, gid, pol);
                         vs.kf = kf;
                         float3 kc = clamp_wl(thr * ka / sel, limit, wl_on, wl);
                         L += kc;
@@ -12079,6 +12186,7 @@ inline void render_impl(
             // スペクトルでは、デノイズ用のアルベドにだけ RGB の色を使う
             float3 le = !wl_on || !aov_done ? env_eval(S, U, rd) : float3(0.0f);
             float3 lew = day_on(U) ? float3(0.0f) : wl_on ? wl_env(S, U, true, wl, rd) : le;
+            if (FC_POL && !day_on(U)) lew = env_pol(S, U, wl_on, wl, rd, lew, pol);
             if (FC_SKY && night_on(U) && (prev_pdf == 0.0f || (pflags & 16u) != 0u)) {
                 lew += wl_c(wl_on, wl, night_stars(S, U, rd) * U.world.xyz);
                 if (length(rd - U.night[5].xyz) < U.night[0].w) {
@@ -12090,7 +12198,7 @@ inline void render_impl(
             float w = ph_drop ? 0.0f : env_hit ? 1.0f : direct_w;
             if (prev_pdf > 0.0f && env_light_on(U)) w *= power_heuristic(prev_pdf, env_pdf(S, U, rd));
             float3 c = thr * lew * w;
-            if (day_on(U)) c = day_add(S, U, lgo, rd, thr * w, limit_hit, wl_on, wl);
+            if (day_on(U)) c = day_add(S, U, lgo, rd, thr * w, limit_hit, wl_on, wl, FC_POL ? &pol : nullptr);
             else if (lg_on) lgo.add(U.pass.w, wl_o(wl_on, wl, clamp_wl(c, limit_hit, wl_on, wl)));
             // サンの円盤
             for (uint i = 0; i < nlights; i++) {
@@ -12452,7 +12560,8 @@ inline void render_impl(
                     if (env_light_on(U) && !(gq < 1.0f && ugl >= gq)) wi = env_sample(S, U, ue, pe);
                     if (pe > 0.0f && !ph_drop) {
                         float pb;
-                        float3 f = bsdf_eval(bc, sf, wo, wi, pb);
+                        Pol pe_n;
+                        float3 f = bsdf_eval(bc, sf, wo, wi, pb, -1, FC_POL && U.skypol.x > 0.0f ? &pe_n : nullptr);
                         float fg = 0.0f;
                         if (FC_SKY && is_yuki(sf.flags) && sss_pass == 0u && U.bg_sun.w > 0.0f && env_sun_pdf(U, wi) > 0.0f) {
                             fg = yuki_glint(bc, sf, wo, wi);
@@ -12464,9 +12573,10 @@ inline void render_impl(
                             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, INFINITY, dot(wi, bc.ng) > 0.0f ? vs : vs_in);
                             if (max3(vis) > 0.0f) {
                                 float3 ce;
-                                if (day_on(U)) ce = day_add(S, U, lgo, wi, thr * f * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / (pe * gq), limit, wl_on, wl);
+                                if (day_on(U)) ce = day_add(S, U, lgo, wi, thr * f * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / (pe * gq), limit, wl_on, wl, FC_POL ? &pe_n : nullptr);
                                 else {
                                     float3 le = wl_env(S, U, wl_on, wl, wi);
+                                    if (FC_POL) le = env_pol(S, U, wl_on, wl, wi, le, pe_n);
                                     ce = clamp_wl(thr * f * le * vis * power_heuristic(pe, pb) * (sss_pass == 0u ? tl_wa : 1.0f) / pe, limit, wl_on, wl) / gq;
                                 }
                                 if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 0u, thr, ce, gq);

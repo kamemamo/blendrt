@@ -88,7 +88,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `--ghosts <n>` | Lens ghosts, when the camera uses a lens design |
 | `--diffraction <x>` | Aperture diffraction (starbursts). 1 = the physical amount |
 | `--film <name>` | Film look: `k64`, `e100d`, `v50`, `p100f`, `5254` or `none` |
-| `--pl <degrees>` | Compute polarization and put a polarizing filter on the lens. 0 removes reflections from water and floors |
+| `--pl <degrees>` | Compute polarization and put a polarizing filter on the lens. 0 removes reflections from water and floors. Other angles can darken a blue Sky Texture sky |
 | `--night-eye <x>` | How the eye sees in the dark (0 to 1) |
 | `--day <start> <end> <n>` | Render up to 16 times of day in one run |
 | `--share`, `--worker <host>` | Split one image across several Macs |
@@ -133,7 +133,7 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 | | 絞りの回折 | Aperture diffraction |
 | | レンズと分光 | Lens effects and dispersion |
 | | スペクトル | Spectral rendering |
-| | 偏光（PL フィルター） | Polarization and polarizing filter |
+| | 偏光（PL フィルター） | Polarization and polarizing filter (cuts reflections, darkens the blue sky) |
 | | フィルムで撮る | Film stocks |
 | | 夜の目 | Night vision of the eye |
 | | コースティクス（光子） | Caustics (photons) |

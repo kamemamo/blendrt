@@ -283,7 +283,8 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
 
     # ---- 偏光（段階 121） ----
     use_polar: BoolProperty(
-        name="偏光", description="反射や屈折で生まれる光の偏りも計算する。PL フィルターで、水面・濡れた石・漆・ガラスの映り込みを消したり残したりできる",
+        name="偏光", description="反射や屈折で生まれる光の偏りも計算する。PL フィルターで、水面・濡れた石・漆・ガラスの映り込みを消したり残したり、"
+        "Sky Texture の青空を濃くしたりできる",
         default=False)
     use_pl: BoolProperty(
         name="PL フィルター", description="レンズの前に PL フィルターを付ける。暗くなる分は露出で補ったものとして、偏りのない光の明るさは変わらない。"
@@ -291,7 +292,7 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         default=True)
     pl_angle: FloatProperty(
         name="向き", description="フィルターを回した角度。0° で水面や床の映り込みが消え、90° で横から見た窓や壁の映り込みが消える。"
-        "ガラスや水では、面からの角度が 35° 前後のときにいちばんよく消える",
+        "ガラスや水では、面からの角度が 35° 前後のときにいちばんよく消える。青空は太陽から 90° の向きがよく変わり、いちばん暗くなる角度は太陽の位置で違う",
         default=0.0, soft_min=-1.5707963, soft_max=1.5707963, step=100, subtype="ANGLE")
 
     # ---- スペクトル（段階 32） ----

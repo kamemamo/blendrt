@@ -162,6 +162,8 @@ struct Uniforms {
     mura_o: [[f32; 4]; 3],
     /// 偏光（段階 121）: x 1 = 偏りも運ぶ, y 1 = PL フィルターあり, zw フィルターが吸う向き（カメラの右と上の成分）
     pol: [f32; 4],
+    /// 青空の偏り（段階 123）: x 1 = 使う, y 太陽（か月）の方位, z 1 = 沈んだ太陽の空の表もある, w その太陽の方位
+    skypol: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -379,12 +381,12 @@ struct GLtEmitter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SceneTable {
-    ptrs: [u64; 43],
+    ptrs: [u64; 44],
 }
 
 impl Default for SceneTable {
     fn default() -> Self {
-        SceneTable { ptrs: [0; 43] }
+        SceneTable { ptrs: [0; 44] }
     }
 }
 
@@ -1065,6 +1067,8 @@ pub struct Renderer {
     halo_buf: Option<Buf>,
     /// 水滴の霧（段階 99）の表（kiri::table）と、それを作った水滴の大きさ・ばらつき
     kiri_buf: Option<(Buf, [f32; 2])>,
+    /// 青空の偏り（段階 123）の表と、作った設定
+    skypol_buf: Option<(Buf, Vec<crate::twilight::pol::PolSky>)>,
 }
 
 /// レンズのゴースト（段階 23）
@@ -1499,6 +1503,7 @@ impl Renderer {
             kira_lights: Vec::new(),
             halo_buf: None,
             kiri_buf: None,
+            skypol_buf: None,
             gh_env: 0.0,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
@@ -2165,6 +2170,29 @@ impl Renderer {
         u.fog_color = [fx.fog_color[0], fx.fog_color[1], fx.fog_color[2], 0.0];
         u.lens[3] = fx.cat_eye.clamp(0.0, 1.0);
         u.pol = [fx.polar as u32 as f32, (fx.polar && fx.pl) as u32 as f32, fx.pl_angle.cos(), -fx.pl_angle.sin()];
+        // 青空の偏り（段階 123）: 偏光を使うときだけ、空に合わせた表を作る（大気の設定が同じなら、解いた大気は使い回す）
+        u.skypol = [0.0; 4];
+        if fx.polar {
+            use crate::twilight::pol::PolSky;
+            let mut skies: Vec<PolSky> = Vec::new();
+            if let Some(d) = &sc.world.day {
+                skies.extend(d.skies.iter().map(PolSky::new));
+            } else if let Some(s) = &sc.world.sky {
+                skies.push(PolSky::new(s));
+                if let Some(k) = s.night.as_ref().and_then(|n| PolSky::dusk(s, n)) {
+                    (u.skypol[2], u.skypol[3]) = (1.0, k.az);
+                    skies.push(k);
+                }
+            }
+            if let Some(s) = skies.first() {
+                (u.skypol[0], u.skypol[1]) = (1.0, s.az);
+                if self.skypol_buf.as_ref().is_none_or(|b| b.1 != skies) {
+                    let t: Vec<f32> = skies.iter().flat_map(|s| s.table()).collect();
+                    self.skypol_buf = Some((new_buffer(device, &t)?, skies));
+                }
+                self.table.ptrs[43] = self.skypol_buf.as_ref().map_or(0, |b| b.0.gpuAddress());
+            }
+        }
         // 向きの学習の割合が負なら「自動」（段階 52）: 光が小さな所から何度も跳ねて届く、障子（透ける面）か炎のある場面だけで使う
         let guide_on = fx.guide >= 0.0 || glights.iter().any(|l| l.pos[3] >= 4.0) || {
             let tl = translucent_mats(&gmats);
@@ -2684,6 +2712,7 @@ impl Renderer {
         table.ptrs[40] = self.ph_dummy.gpuAddress();
         bufs.push(new_buffer(device, &f.mkeys)?);
         table.ptrs[42] = bufs.last().unwrap().gpuAddress();
+        table.ptrs[43] = self.skypol_buf.as_ref().map_or(&self.ph_dummy, |k| &k.0).gpuAddress();
         table.ptrs[41] = self.kiri_buf.as_ref().map_or(&self.ph_dummy, |k| &k.0).gpuAddress();
         let in_use = stat.is_some();
         self.accel = Some(accel);
@@ -3372,7 +3401,7 @@ impl Renderer {
     /// シェーダーがアドレスで読むバッファと、インスタンス AS から辿る BLAS を使うと宣言する
     fn use_scene_resources(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         let mut res: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::with_capacity(self.scene_bufs.len() + self.meshes.len() * 2);
-        for b in self.scene_bufs.iter().chain(self.kiri_buf.iter().map(|k| &k.0)) {
+        for b in self.scene_bufs.iter().chain(self.kiri_buf.iter().map(|k| &k.0)).chain(self.skypol_buf.iter().map(|k| &k.0)) {
             res.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**b)));
         }
         for m in &self.meshes {

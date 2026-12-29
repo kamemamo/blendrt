@@ -15,6 +15,9 @@
 //!
 //! 空気・塵・オゾンの係数は `ms` と同じ。成層圏の塵の層（火山の噴煙の名残り）だけを足した。光の曲がり（大気差）は入れない。
 
+/// 青空の偏り（段階 123）
+pub mod pol;
+
 use crate::sky::{LUT_H, LUT_W, SPEC_N as N, SkySpec, spec_lambda};
 use rayon::prelude::*;
 use std::f64::consts::PI;

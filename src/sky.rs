@@ -390,7 +390,7 @@ fn twilight(inp: &SkyInput, strat: f32, elev: f32, angular: f32) -> SkySpec {
 }
 
 /// 波長ごとの値（太陽の分光放射照度との比）→ XYZ。RGB の空の太陽の明るさは、ほかの Sky Texture とそろえる
-fn spec_xyz(l: &[f32; SPEC_N]) -> V3 {
+pub(crate) fn spec_xyz(l: &[f32; SPEC_N]) -> V3 {
     static W: std::sync::OnceLock<[V3; SPEC_N]> = std::sync::OnceLock::new();
     let w = W.get_or_init(|| {
         let sun = spectral_table("WL_SUN");
@@ -458,7 +458,7 @@ pub fn sun_guide(inp: &SkyInput) -> [f32; 4] {
     [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin(), inp.sun_size * 0.5]
 }
 
-fn simplify_sun(elevation: f32, rotation: f32) -> (f32, f32) {
+pub(crate) fn simplify_sun(elevation: f32, rotation: f32) -> (f32, f32) {
     let mut e = elevation % TAU;
     let mut r = rotation;
     if e.abs() >= PI {
