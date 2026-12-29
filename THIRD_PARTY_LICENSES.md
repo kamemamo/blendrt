@@ -58,6 +58,8 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 | `src/data/moon.png` | [CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)。**NASA's Scientific Visualization Studio** | 出どころを書くよう求めている。NASA の素材はふつう米国で著作権の対象にならず、NASA がすすめているように見せる使い方はできない（[NASA の案内](https://www.nasa.gov/nasa-brand-center/images-and-media/)）。表側だけを 512 × 512 の灰色に直して使用 |
 | `src/data/stars.bin` | Yale Bright Star Catalogue, 5th Revised Ed.（Hoffleit & Warren 1991）の位置・等級・色。9096 個 | **はっきりしない**（下の 3 章） |
 | `src/lens.rs` の組み込みレンズ 4 本 | [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes) の `lenses/*.dat` と同じ数値。元は特許の設計で、Warren J. Smith『Modern Lens Design』に載っているもの | **はっきりしない**（下の 3 章） |
+| `src/film_data.rs`（ポジフィルム 4 本の感度・色素・特性曲線と、上映用フィルム 5383 の色素・特性曲線） | [spectral_film_lut](https://github.com/JanLohse/spectral_film_lut)（コミット `dd6b3ff`）の `data/`。**Copyright (c) 2026 Jan Lohse**。メーカーのデータシートのグラフを数値にしたもの。`tools/film_tables.py` で波長と露光の間隔をそろえて使用 | MIT（5 章） |
+| `src/film_data.rs` の `EK5254_*`（5254 の感度・特性曲線） | R. L. Beeler, R. A. Morris, C. W. Simonds, "A New, Higher Speed Color Negative Film", *Journal of the SMPTE* 77 (1968), 988–990 の図 1・図 3 から読み取った値 | 測定値だけを使い、論文の図や文は入れていない |
 | `src/data/kiri.png` | 自作（`tools/karakami_pattern.py`） | Utsuroi と同じ |
 | `src/shaders/spectral.metal` | 自前の計算（`tools/spectral_basis.py`）。CIE の表と、太陽の分光の測定値（Thekaekara 1971）から | Utsuroi と同じ |
 | `src/shaders/pathtrace.metal` の `FE_NK`（赤鉄鉱の n・k） | M. R. Querry の測定値（1985 年）。[refractiveindex.info](https://refractiveindex.info/?shelf=main&book=Fe2O3&page=Querry-o) から 10 nm おきに取った | refractiveindex.info のデータベースは CC0。この項目だけの条件は確かめていない |
@@ -91,7 +93,7 @@ GPL の全文は [LICENSE](LICENSE) にあります（GPL-2.0-or-later のコー
 ### MIT License
 
 Fernando García Liñán・Blender Authors（空）、Inigo Quilez（ボロノイ）、Francois Beaune, The appleseedhq Organization（影の境目）、
-Missing Deadlines (Benjamin Wrensch)（AgX）。著作権表示は 1 章の表のとおり。
+Missing Deadlines (Benjamin Wrensch)（AgX）、Jan Lohse（ポジフィルムのデータ）。著作権表示は 1 章と 2 章の表のとおり。
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy

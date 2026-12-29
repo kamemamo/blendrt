@@ -466,6 +466,18 @@ def guide_setting(b):
     return -b.guide if b.guide_mode == "AUTO" else b.guide
 
 
+def film_gate(scene):
+    """絵の幅にあたるフィルムの幅（mm）。粒子の大きさを決める"""
+    cam = scene.camera and scene.camera.data
+    if not cam or getattr(cam, "type", "") not in {"PERSP", "ORTHO", "PANO"}:
+        return 36.0
+    r = scene.render
+    x, y = r.resolution_x, r.resolution_y
+    if cam.sensor_fit == "VERTICAL":
+        return cam.sensor_height * x / y
+    return cam.sensor_width if cam.sensor_fit == "HORIZONTAL" or x >= y else cam.sensor_width * x / y
+
+
 def light_fx_settings(scene):
     """描画の中でかける blendrt 独自の光の設定（Scene.set_light_fx の引数）"""
     b = scene.blendrt
@@ -488,6 +500,15 @@ def light_fx_settings(scene):
         time=(scene.frame_current + scene.frame_subframe) * scene.render.fps_base / scene.render.fps,   # 雨の波紋・炎のゆらぎ
         frame_len=scene.render.fps_base / scene.render.fps,
         bump_all=b.bump_all,   # 拡散の後でもバンプを計算する（段階 70）
+        film=("NONE", "K64", "E100D", "V50", "P100F", "EK5254").index(b.film),   # フィルム（段階 115・116）
+        film_ev=b.film_ev,
+        film_inter=b.film_inter,
+        film_kelvin=b.film_kelvin,
+        film_view=scene.view_settings.exposure if b.film != "NONE" else 0.0,   # 表示の露出は、撮る前に掛ける
+        film_push=b.film_push,
+        film_grain=b.film_grain,
+        film_lowcon=b.film_lowcon,
+        film_gate=film_gate(scene),
         vol_march=b.vol_march,   # 場所で変わるボリュームをレイマーチングで描く（段階 81）
     )
 

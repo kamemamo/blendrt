@@ -11,6 +11,8 @@ pub mod denoise;
 pub mod diffraction;
 pub mod displace;
 pub mod effects;
+pub mod film;
+mod film_data;
 pub mod hanabi;
 pub mod halo;
 pub mod kiri;

@@ -36,6 +36,13 @@ struct Args {
     vol_march: bool,
     /// 夜の目の強さ
     night_eye: Option<f32>,
+    film: Option<u32>,
+    film_ev: Option<f32>,
+    film_inter: Option<f32>,
+    film_kelvin: Option<f32>,
+    film_push: Option<f32>,
+    film_grain: Option<f32>,
+    film_lowcon: Option<f32>,
     /// 一日を一度に描く（段階 92）: 始めと終わりの時刻と数
     day: Option<(f64, f64, usize)>,
     hour: Option<f64>,
@@ -62,7 +69,7 @@ impl Args {
                 &self.scene,
                 view,
                 (self.caustics, self.caustic_radius, self.guide, self.time, self.ghosts),
-                (self.spectral, self.rgb, self.vol_march, self.night_eye)
+                (self.spectral, self.rgb, self.vol_march, self.night_eye, self.film)
             )
         )
     }
@@ -83,6 +90,7 @@ impl Args {
         put("--guide", self.guide.map(|x| x.to_string()));
         put("--time", self.time.map(|x| x.to_string()));
         put("--ghosts", self.ghosts.map(|x| x.to_string()));
+        put("--film", self.film.map(|x| x.to_string()));
         put("--night-eye", self.night_eye.map(|x| x.to_string()));
         put(
             "--view",
@@ -159,6 +167,16 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --date <年-月-日>  --day・--hour の日付（既定: .blend のワールドの日付）
       --place <緯度> <経度> <時差>  --day・--hour の場所（既定: .blend のワールドの場所。なければ京都）
       --north <度>       --day・--hour の北の向き（0 = +Y、上から見て時計回り。既定: .blend の設定）
+      --film <名前>      フィルムで撮る: k64（コダクローム 64 型）・e100d（エクタクローム 100D 型）・v50（ベルビア 50 型）・
+                         p100f（プロビア 100F 型）・5254（イーストマンカラー 5254 型のネガ。上映用のポジに焼き付ける）・
+                         none（既定: .blend の設定）。--spectral と一緒に使うと正確になる
+      --film-ev <x>      フィルムの露出の補正（EV）
+      --film-kelvin <K>  色補正フィルター: 無彩色に写る光の色温度（6500 = なし。電球 2800、ロウソク 2000 くらい。
+                         5254 は電球用なので、--film 5254 だけを書くと 3200）
+      --film-inter <x>   フィルムの層どうしの影響の倍率（1 = そのフィルムの既定、0 = なし）
+      --film-push <段>   増感（ネガだけ）: その段数だけ光を減らして撮り、現像を延ばす
+      --film-grain <x>   フィルムの粒子の強さ（1 = データどおり、0 = なし）
+      --film-lowcon <x>  ローコントラストフィルターの番号（1〜5。0 = なし）
       --night-eye <x>    夜の目をかける。x は強さ（0〜1。既定: .blend の設定）
       --view <33 個の数> カメラの代わりにこの視点で描く（アドオンのビューポート用）
                          視点→ワールド行列 16、投影行列 16（どちらも行優先）、ニアクリップ をカンマ区切りで
@@ -203,6 +221,13 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         rgb: false,
         vol_march: false,
         night_eye: None,
+        film: None,
+        film_ev: None,
+        film_inter: None,
+        film_kelvin: None,
+        film_push: None,
+        film_grain: None,
+        film_lowcon: None,
         day: None,
         hour: None,
         date: None,
@@ -244,6 +269,16 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--spectral" => a.spectral = true,
             "--rgb" => a.rgb = true,
             "--vol-march" => a.vol_march = true,
+            "--film" => {
+                let k = it.next().context("--film の後にフィルムの名前")?;
+                a.film = Some(blendrt::film::parse(&k).with_context(|| format!("知らないフィルムです: {k}（k64・e100d・v50・p100f・5254・none）"))?);
+            }
+            "--film-ev" => a.film_ev = Some(it.next().context("--film-ev の後に EV")?.parse()?),
+            "--film-kelvin" => a.film_kelvin = Some(it.next().context("--film-kelvin の後に色温度")?.parse()?),
+            "--film-inter" => a.film_inter = Some(it.next().context("--film-inter の後に倍率")?.parse()?),
+            "--film-push" => a.film_push = Some(it.next().context("--film-push の後に段数")?.parse()?),
+            "--film-grain" => a.film_grain = Some(it.next().context("--film-grain の後に強さ")?.parse()?),
+            "--film-lowcon" => a.film_lowcon = Some(it.next().context("--film-lowcon の後に番号")?.parse()?),
             "--night-eye" => a.night_eye = Some(it.next().context("--night-eye の後に強さ")?.parse()?),
             "--day" => {
                 let mut v = [0f64; 3];
@@ -402,6 +437,23 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
     }
     if args.spectral || args.rgb {
         sc.settings.light_fx.spectral = args.spectral;
+    }
+    {
+        let (gate, seed) = (sc.camera.film_gate(sc.settings.width, sc.settings.height), blendrt::film::seed(sc.settings.light_fx.time));
+        let f = &mut sc.settings.light_fx.film;
+        f.id = args.film.unwrap_or(f.id);
+        f.ev = args.film_ev.unwrap_or(f.ev);
+        f.inter = args.film_inter.unwrap_or(f.inter);
+        f.kelvin = args.film_kelvin.unwrap_or(if args.film.is_some() { f.made_for() } else { f.kelvin });
+        f.push = args.film_push.unwrap_or(f.push);
+        f.grain = args.film_grain.unwrap_or(f.grain);
+        f.lowcon = args.film_lowcon.unwrap_or(f.lowcon);
+        (f.gate, f.seed) = (gate, seed);
+        f.view = sc.settings.exposure;
+        if f.id > 0 {
+            // 調子はフィルムが決めるので、AgX などを重ねない
+            (sc.settings.view_transform, sc.settings.look) = ("Standard".into(), "None".into());
+        }
     }
     if let Some(x) = args.night_eye {
         let fx = &mut sc.settings.light_fx;
@@ -631,6 +683,15 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
     if let Some(e) = eye {
         println!("夜の目: 強さ {}、青み {}、ぼけ {}、{:.1} 画素/度（{:.2} 秒）", e.strength, e.blue, e.blur, e.px_per_deg, t3.elapsed().as_secs_f64());
     }
+    let film = r.film();
+    if film.id > 0 {
+        let t = Instant::now();
+        film.develop(w, &mut color);
+        let glass = if film.kelvin == film.made_for() { "フィルターなし".into() } else { format!("{:.0} K の光に合わせるフィルター", film.kelvin) };
+        let more = [(film.push, "増感"), (film.grain, "粒子"), (film.lowcon, "ローコントラスト")];
+        let more: String = more.iter().filter(|m| m.0 > 0.0).map(|(v, n)| format!("、{n} {v}")).collect();
+        println!("フィルム: {}、露出 {:+} EV、{glass}{more}（{:.2} 秒）", film.name(), film.ev, t.elapsed().as_secs_f64());
+    }
     if let Some(p) = &args.exr {
         post::save_exr(p, w, h, &color)?;
         println!("リニア画像: {}", p.display());
@@ -654,6 +715,7 @@ fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, ar
     let p = r.read_passes();
     for (hour, mut color) in day.hours.iter().zip(p.day_images()) {
         denoise::run_keep(&args.denoise, w, h, &mut color, &p.albedo, &p.denoise_normal, &[])?;
+        r.film().develop(w, &mut color);
         let name = |f: &std::path::Path| {
             let s = |x: Option<&std::ffi::OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();
             f.with_file_name(format!("{}_{}.{}", s(f.file_stem()), blendrt::day::clock(*hour), s(f.extension())))

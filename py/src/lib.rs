@@ -373,11 +373,12 @@ impl PyScene {
     /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋と炎のゆらぎの時刻（秒）・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）・
     /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）・拡散の後でもバンプを計算するか（bump_all。段階 70）・
     /// 場所で変わるボリュームをレイマーチングで描くか（vol_march。段階 81）・
-    /// 小さな灯のボケを灯の側から描くか（lamp_bokeh。段階 113）
+    /// 小さな灯のボケを灯の側から描くか（lamp_bokeh。段階 113）・ポジフィルムの番号と露出の補正・層どうしの影響・色補正フィルター・表示の露出（film。段階 115）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
                         night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0, bump_all=false,
-                        vol_march=false, lamp_bokeh=true))]
+                        vol_march=false, lamp_bokeh=true, film=0, film_ev=0.0, film_inter=1.0, film_kelvin=6500.0, film_view=0.0, film_push=0.0, film_grain=0.0, film_lowcon=0.0,
+                        film_gate=36.0))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -400,6 +401,15 @@ impl PyScene {
         bump_all: bool,
         vol_march: bool,
         lamp_bokeh: bool,
+        film: u32,
+        film_ev: f32,
+        film_inter: f32,
+        film_kelvin: f32,
+        film_view: f32,
+        film_push: f32,
+        film_grain: f32,
+        film_lowcon: f32,
+        film_gate: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -422,6 +432,18 @@ impl PyScene {
                 bump_all,
                 vol_march,
                 no_lamp_bokeh: !lamp_bokeh,
+                film: blendrt::film::Setup {
+                    id: film,
+                    ev: film_ev,
+                    inter: film_inter,
+                    kelvin: film_kelvin,
+                    view: film_view,
+                    push: film_push,
+                    grain: film_grain,
+                    lowcon: film_lowcon,
+                    gate: film_gate,
+                    seed: blendrt::film::seed(time),
+                },
             };
             Ok(())
         })
@@ -844,11 +866,11 @@ impl PyRenderer {
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let (p, days) = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, mut days, w, h, post, eye, show) = {
+                let (mut p, mut days, w, h, post, eye, show, film) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
                     let (p, days) = g.passes();
-                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day)
+                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day, g.r.film())
                 };
                 if let Some(show) = show {
                     for c in &mut days {
@@ -858,6 +880,7 @@ impl PyRenderer {
                             c.iter_mut().zip(alpha).for_each(|(c, a)| c[3] = a);
                         }
                         blendrt::effects::apply(w, h, c, &post);
+                        film.develop(w, c);
                     }
                     p.combined = days[show].clone();
                     return Ok((p, days));
@@ -874,6 +897,7 @@ impl PyRenderer {
                 blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, &keep_f, eye, |c| {
                     blendrt::effects::apply(w, h, c, &post)
                 })?;
+                film.develop(w, &mut p.combined);
                 Ok((p, days))
             })
             .map_err(err)?;
@@ -953,14 +977,16 @@ impl PyRenderer {
 
 impl PyRenderer {
     fn read_color(&self, mode: &str) -> anyhow::Result<Vec<[f32; 4]>> {
-        let (out, w, h, post, eye) = {
+        let (out, w, h, post, eye, film) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
             if g.day.is_some() {
                 // 途中の絵（F12）用。デノイズと効果はかけない
-                return Ok(g.passes().0.combined);
+                let mut c = g.passes().0.combined;
+                g.r.film().develop(w, &mut c);
+                return Ok(c);
             }
-            (g.r.read(), w, h, g.post_fx(), g.r.night_eye())
+            (g.r.read(), w, h, g.post_fx(), g.r.night_eye(), g.r.film())
         };
         let mut color = out.color;
         let mut keep_f = Vec::new();
@@ -968,6 +994,7 @@ impl PyRenderer {
             keep_f = denoise::run_keep(mode, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?.1;
         }
         blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
+        film.develop(w, &mut color);
         Ok(color)
     }
 }

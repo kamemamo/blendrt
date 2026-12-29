@@ -1292,6 +1292,16 @@ impl Camera {
         if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
     }
 
+    /// 絵の幅にあたるフィルムの幅（mm）。粒子の大きさを決める（addon の export.film_gate と同じ）
+    pub fn film_gate(&self, width: u32, height: u32) -> f32 {
+        let k = width as f32 / height.max(1) as f32;
+        match self.sensor_fit {
+            2 => self.sensor_y * k,
+            1 => self.sensor_x,
+            _ => self.sensor_x * k.min(1.0),
+        }
+    }
+
     /// カメラのレンズ（段階 21）を、解像度とピント・絞りにあわせて用意し、警告を返す。
     /// 用意できなければ警告して、Cycles と同じ薄いレンズで描く。draft: 粗く速く（LensParams::draft）
     pub fn prepare_lens(&mut self, width: u32, height: u32, draft: bool) -> Vec<String> {
@@ -1807,6 +1817,8 @@ pub struct LightFx {
     pub bump_all: bool,
     /// 場所で変わるボリュームを、段階 80 までのレイマーチング（速いが、細かい模様では明るく偏る）で描く（段階 81。既定では偏りのない方法）
     pub vol_march: bool,
+    /// ポジフィルムで撮る（段階 115）
+    pub film: crate::film::Setup,
 }
 
 /// 向きの学習で、学習した向きを選ぶ確率の既定
@@ -1937,6 +1949,12 @@ impl Scene {
     /// スペクトルで描けるか確かめる（段階 32）。ボリューム・霧・コースティクスの光子とは一緒に使えないので、警告して RGB で描く
     pub fn prepare_spectral(&mut self) {
         self.check_spectral();
+        let fx = &mut self.settings.light_fx;
+        if fx.film.id > 0 && fx.night_eye > 0.0 {
+            // 夜の目は人の目、フィルムはカメラの見え方なので、重ねない
+            fx.night_eye = 0.0;
+            self.warnings.push("フィルムで撮るときは、夜の目をかけません".into());
+        }
         // RGB で描くときは素材の分光反射率（段階 35）と発光の黒体の温度（段階 36）を外す（絵もパイプラインも、設定がないときと同じにする）
         if !self.settings.light_fx.spectral {
             for m in &mut self.materials {
@@ -2188,6 +2206,13 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("night_eye"), Some(v)) => eye[0] = v as f32,
                 (Some("night_blue"), Some(v)) => eye[1] = v as f32,
                 (Some("night_blur"), Some(v)) => eye[2] = v as f32,
+                (Some("film"), Some(v)) => light_fx.film.id = if v >= 1.0 && v as usize <= crate::film::STOCKS.len() { v as u32 } else { 0 },
+                (Some("film_ev"), Some(v)) => light_fx.film.ev = v as f32,
+                (Some("film_inter"), Some(v)) => light_fx.film.inter = v as f32,
+                (Some("film_kelvin"), Some(v)) => light_fx.film.kelvin = v as f32,
+                (Some("film_push"), Some(v)) => light_fx.film.push = v as f32,
+                (Some("film_grain"), Some(v)) => light_fx.film.grain = v as f32,
+                (Some("film_lowcon"), Some(v)) => light_fx.film.lowcon = v as f32,
                 (Some("bump_all"), Some(v)) => bump_all = v != 0.0,
                 (Some("vol_march"), Some(v)) => vol_march = v != 0.0,
                 _ => {}

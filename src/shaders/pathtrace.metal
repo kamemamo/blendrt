@@ -5455,7 +5455,8 @@ inline float wl_lam_tab(device const float* ft, uint n, float u, thread float& p
 inline Wl wl_make(float u, device const float* ft) {
     Wl s;
     float3 b[3], W[3];
-    uint n = uint(ft[0]);
+    bool film = ft[0] < 0.0f;   // ポジフィルム（段階 115）: 等色関数の代わりに、層の感度から作った重みを使う（表は累積の後ろ）
+    uint n = uint(abs(ft[0]));
     for (uint i = 0; i < 3u; i++) {
         float ui = fract(u + float(i) / 3.0f), p;
         float l = n > 1u ? wl_lam_tab(ft, n, ui, p) : wl_lam(ui);
@@ -5464,7 +5465,16 @@ inline Wl wl_make(float u, device const float* ft) {
         s.pdf[i] = p;
         b[i] = wl_basis(l);
         // (1/3) Σ 値(λ_i) w(λ_i) / (340 p(λ_i)) が (1/340) ∫ 値 w dλ の見積もり
-        W[i] = wl_w(l) / (3.0f * 340.0f * p);
+        float3 w;
+        if (film) {
+            float x = clamp((l - 380.0f) * 0.2f, 0.0f, 68.0f);
+            uint j = min(uint(x), 67u);
+            device const float* a = ft + 1u + n + 3u * j;
+            w = mix(float3(a[0], a[1], a[2]), float3(a[3], a[4], a[5]), x - float(j));
+        } else {
+            w = wl_w(l);
+        }
+        W[i] = w / (3.0f * 340.0f * p);
     }
     s.up = transpose(float3x3(b[0], b[1], b[2]));
     s.dn = float3x3(W[0], W[1], W[2]);

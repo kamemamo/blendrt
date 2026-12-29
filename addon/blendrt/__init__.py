@@ -186,6 +186,13 @@ DAY_HANDLERS = (("render_init", _day_begin), ("render_pre", _day_clear), ("rende
                 ("render_cancel", _day_end))
 
 
+def _film_update(self, context):
+    """フィルムを替えたら、「合わせる光」をそのフィルムのフィルターなしに合わせる（自分で決めた値は残す）"""
+    native = 3200.0 if self.film == "EK5254" else 6500.0
+    if self.film_kelvin in {3200.0, 6500.0} and self.film_kelvin != native:
+        self.film_kelvin = native
+
+
 class BlendrtSceneSettings(bpy.types.PropertyGroup):
     denoise: EnumProperty(
         name="デノイズ",
@@ -279,6 +286,39 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         name="スペクトルで描く", description="RGB でなく、パスごとに選んだ 3 つの波長で光を運ぶ。色のついた光が色のついた面で"
         "反射するときや、照り返しを何度も繰り返すときの色が物理的になる。色のノイズが少し増える",
         default=False)
+
+    # ---- フィルム（段階 115・116） ----
+    film: EnumProperty(
+        name="フィルム", description="フィルムで撮ったように描く。フィルムの 3 つの層の感度・特性曲線・色素の吸収から、"
+        "感光・現像・発色を計算する。調子はフィルムが決めるので、色管理のビュー変換は「標準」にする",
+        # 番号は .blend に残る値（src/film.rs の STOCKS の順）
+        items=[("NONE", "なし", "フィルムを使わない", 0),
+               ("K64", "コダクローム 64 型", "締まった黒と深い赤", 1),
+               ("E100D", "エクタクローム 100D 型", "すっきりした色と自然な調子", 2),
+               ("V50", "ベルビア 50 型", "鮮やかな赤と緑、硬い調子", 3),
+               ("P100F", "プロビア 100F 型", "癖の少ない標準の色", 4),
+               ("EK5254", "イーストマンカラー 5254 型", "1970 年ごろの映画のネガ（電球用）。上映用のポジフィルムに焼き付ける", 5)],
+        default="NONE", update=_film_update)
+    film_ev: FloatProperty(
+        name="露出の補正", description="撮るときの露出の補正（EV）。ポジは明るい所が飛びやすいので、少し下げると色が濃く写る",
+        default=0.0, soft_min=-3.0, soft_max=3.0, step=10, precision=2)
+    film_kelvin: FloatProperty(
+        name="合わせる光", description="色補正フィルター。この色温度（K）の光が無彩色に写る。6500 でフィルターなし。フィルムは昼の光に合わせてあるので、"
+        "電球（2800 くらい）やロウソク（2000 くらい）の光は、そのままでは赤く写る。5254 型は電球用なので、3200 でフィルターなし",
+        default=6500.0, min=1000.0, max=20000.0, soft_min=1800.0, soft_max=10000.0, step=10000, precision=0)
+    film_inter: FloatProperty(
+        name="層どうしの影響", description="隣の層の現像が進むほど現像が抑えられ、色が鮮やかになる効果の倍率。1 でそのフィルムの既定、0 でなし。"
+        "公開されたデータがないので、既定の強さは推定",
+        default=1.0, min=0.0, soft_max=2.0, max=4.0)
+    film_push: FloatProperty(
+        name="増感", description="ネガの増感現像（段）。その段数だけ光を減らして撮り、現像を延ばす。調子が硬くなり、粒子が粗くなる",
+        default=0.0, min=0.0, max=3.0, step=50, precision=1)
+    film_grain: FloatProperty(
+        name="粒子", description="フィルムの粒子の強さ。1 でフィルムのデータどおり、0 でなし。粒の大きさは、カメラのセンサーの幅をフィルムの幅として決まる",
+        default=0.0, min=0.0, soft_max=2.0, max=10.0, step=10, precision=2)
+    film_lowcon: FloatProperty(
+        name="ローコントラスト", description="ローコントラストフィルターの番号（1〜5）。光の一部を広く散らして影を持ち上げ、灯のまわりをにじませる。0 でなし",
+        default=0.0, min=0.0, max=5.0, step=50, precision=1)
 
     # ---- 夜の目（段階 37） ----
     use_night_eye: BoolProperty(
@@ -2226,7 +2266,7 @@ class ViewportSession:
                 self.final_denoise = None
             done = r.samples_done()
             # 描き終えた絵は、デノイズと描いた後の効果が同じなら出し直さない
-            look = (denoise, tuple(sorted(post.items())))
+            look = (denoise, tuple(sorted(post.items())), self.fx)   # fx: フィルムの露出などは、描き直さずに現像だけやり直す
             r.set_post(**post)
             if done >= target and self.final_denoise == look:
                 return  # 何も変わっていない。出している画像のまま
@@ -3756,6 +3796,42 @@ class RENDER_PT_blendrt_spectral(BlendrtFxSubPanel, bpy.types.Panel):
         col.label(text="ボリューム・霧・コースティクスの光子のある場面では RGB で描きます", icon="INFO")
 
 
+class RENDER_OT_blendrt_film_view(bpy.types.Operator):
+    bl_idname = "render.blendrt_film_view"
+    bl_label = "ビュー変換を「標準」にする"
+    bl_description = "フィルムの調子に AgX などの調子が重ならないように、色管理のビュー変換を Standard、ルックをなしにする"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        v = context.scene.view_settings
+        v.view_transform = "Standard"
+        v.look = "None"
+        return {"FINISHED"}
+
+
+class RENDER_PT_blendrt_positive(BlendrtFxSubPanel, bpy.types.Panel):
+    bl_label = "フィルムで撮る"
+
+    def draw_props(self, col, b):
+        col.prop(b, "film")
+        if b.film == "NONE":
+            return
+        col.prop(b, "film_ev")
+        col.prop(b, "film_kelvin")
+        if b.film == "EK5254":
+            col.prop(b, "film_push")
+        else:
+            col.prop(b, "film_inter")
+        col.prop(b, "film_grain")
+        col.prop(b, "film_lowcon")
+        v = bpy.context.scene.view_settings
+        if v.view_transform != "Standard" or v.look not in {"None", ""}:
+            col.label(text="ビュー変換の調子が重なります", icon="ERROR")
+            col.operator("render.blendrt_film_view")
+        if not b.use_spectral:
+            col.label(text="「スペクトル」も使うと、灯や素材の色が正確に写ります", icon="INFO")
+
+
 class RENDER_PT_blendrt_night_eye(BlendrtFxSubPanel, bpy.types.Panel):
     bl_label = "夜の目"
     toggle = "use_night_eye"
@@ -4222,6 +4298,8 @@ classes = (
     RENDER_PT_blendrt_diffraction,
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_spectral,
+    RENDER_OT_blendrt_film_view,
+    RENDER_PT_blendrt_positive,
     RENDER_PT_blendrt_night_eye,
     RENDER_PT_blendrt_caustics,
     VIEWLAYER_PT_blendrt_passes,

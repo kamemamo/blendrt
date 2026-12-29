@@ -188,9 +188,10 @@ wire!(Camera {
     ortho, world, lens_mm, sensor_x, sensor_y, sensor_fit, shift, ortho_scale, clip_start, aperture_radius, fstop, focal_mm, focus_distance, focus_tilt, focus_pull, focus_hold, blades,
     blade_rotation, aperture_ratio, lens
 } skip { lens_gpu: None, frame: [1.0, 0.0, 0.0] });
+wire!(crate::film::Setup { id, ev, inter, kelvin, view, push, grain, lowcon, gate, seed });
 wire!(LightFx {
     fog_density, fog_color, fog_anisotropy, fog_radius, cat_eye, dispersion, caustic_photons, caustic_radius, caustic_roughness, spectral, night_eye,
-    night_blue, night_blur, time, frame_len, guide, bump_all, vol_march, no_lamp_bokeh
+    night_blue, night_blur, time, frame_len, guide, bump_all, vol_march, no_lamp_bokeh, film
 });
 wire!(Settings {
     light_fx, width, height, samples, max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces, transparent_bounces, min_light_bounces,

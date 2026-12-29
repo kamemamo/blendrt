@@ -945,6 +945,8 @@ pub struct Renderer {
     filter: Buf,
     /// filter の中身（波長を選ぶ表が変わったかを見る）
     filter_data: Vec<f32>,
+    /// ポジフィルム（段階 115）の設定
+    film: crate::film::Setup,
     /// Cycles のマイクロファセットのアルベド表（bsdf_tables）
     bsdf_tab: Buf,
     /// bsdf_tab の後ろに唐紙の表（karakami::table）を足してある
@@ -1375,7 +1377,7 @@ impl Renderer {
             .newLibraryWithSource_options_error(&NSString::from_str(&SHADER.replace("// @NODES@", NODES).replace("// @SPECTRAL@", SPECTRAL)), Some(&opts))
             .map_err(|e| anyhow!("シェーダーのコンパイルに失敗:\n{}", e.localizedDescription()))?;
         // --- ピクセルフィルタ表（Blackman-Harris） ---
-        let filter_data = filter_wl_table(&[0.0; 7]);
+        let filter_data = filter_wl_table(&[0.0; 7], 0);
         let filter = new_buffer(&device, &filter_data)?;
         let bsdf_tab = new_buffer(&device, &crate::bsdf_tables::all())?;
         let ph_dummy = new_buffer(&device, &[0u32; 16])?;
@@ -1398,6 +1400,7 @@ impl Renderer {
             tex: None,
             filter,
             filter_data,
+            film: Default::default(),
             bsdf_tab,
             kara_tab: false,
             nure_tab: None,
@@ -2092,7 +2095,10 @@ impl Renderer {
         u.gd = [if guide_on { fx.guide.abs().min(0.95) } else { 0.0 }, GUIDE_CELL, GUIDE_ROULETTE, GUIDE_NEE];
         u.gd_i = [GUIDE_SLOTS as u32 - 1, 0, 0, 0];
         u.tl[1] = fx.spectral as u32;
+        self.film = fx.film;
         u.eye = [fx.night_eye.clamp(0.0, 1.0), fx.night_blue.clamp(0.0, 1.0), fx.night_blur.max(0.0), 0.0];
+        // スペクトルで描くときは、フィルムを替えると足し込む重みが変わる。同じ場面とみなさないように印を入れておく（シェーダーは読まない）
+        u.eye[3] = if fx.spectral { fx.film.id as f32 } else { 0.0 };
         star_sigma(&mut u);
         u.tl[2] = glights.iter().any(|l| l.pos[3] >= 4.0) as u32
             | (glights.iter().any(|l| l.ext[2] != 0 || (fx.spectral && l.pos[3] >= 5.0)) as u32) << 1
@@ -2364,7 +2370,7 @@ impl Renderer {
             }
         }
         // 波長を選ぶ表（段階 73）: 場面で光っている灯の種類から作り、フィルターの表の後ろに置く。変わったときだけ載せ直す
-        let ft = filter_wl_table(&akari_pow);
+        let ft = filter_wl_table(&akari_pow, if self.uniforms.tl[1] != 0 { self.film.id } else { 0 });
         if ft != self.filter_data {
             self.filter = new_buffer(device, &ft)?;
             self.filter_data = ft;
@@ -3465,6 +3471,11 @@ impl Renderer {
             eprintln!("向きの学習: 升目 {} / {GUIDE_SLOTS}", keys.iter().filter(|&&k| k != 0).count());
         }
         Ok(())
+    }
+
+    /// ポジフィルム（段階 115）の設定。デノイズと効果の後に `develop` をかける
+    pub fn film(&self) -> crate::film::Setup {
+        self.film
     }
 
     /// 夜の目（段階 37）の設定。使わなければ None
@@ -5254,7 +5265,9 @@ const KOUCHU_EXT_P: f32 = 0.66;
 
 /// フィルターの表（256 個）の後ろに、波長を選ぶ表（段階 73）を足す: [256] = 表の点の数（0 = 表なし。ふだんの選び方）、[257..] = 累積。
 /// pow は灯の種類ごとの光の量（0 より大きい種類を使う）。BLENDRT_WL_TAB=0 なら表を使わない（比べる用）
-fn filter_wl_table(pow: &[f64; 7]) -> Vec<f32> {
+///
+/// フィルム（段階 115）なら [256] を負の数（-(点の数)、表なしは -1）にし、累積の後ろに波長 → 色の重み（69 × 3）を足す
+fn filter_wl_table(pow: &[f64; 7], film: u32) -> Vec<f32> {
     let mut t = filter_table();
     let off = std::env::var("BLENDRT_WL_TAB").as_deref() == Ok("0");
     // 灯の種類ごとに同じ重み: 光の量で重みをつけると、遠くの強い街灯に寄って近くの弱い灯（踏切の灯など）のノイズが増える
@@ -5265,6 +5278,13 @@ fn filter_wl_table(pow: &[f64; 7]) -> Vec<f32> {
             t.extend(c);
         }
         None => t.push(0.0),
+    }
+    if let Some(w) = crate::film::weights(film) {
+        if t[256] == 0.0 {
+            t.push(0.0);    // 点の数 1 は「表なし」と同じ
+        }
+        t[256] = -t[256].max(1.0);
+        t.extend(w.iter().flatten());
     }
     t
 }

@@ -229,7 +229,7 @@ pub fn night_eye(w: usize, h: usize, color: &mut [[f32; 4]], rod: &[f32], e: &Ni
 }
 
 /// 広いガウス: 縦横を半分に縮めながら σ を小さくし、ぼかしてから戻す
-fn blur_wide(w: usize, h: usize, px: Vec<[f32; 3]>, sigma: f32) -> Vec<[f32; 3]> {
+pub(crate) fn blur_wide(w: usize, h: usize, px: Vec<[f32; 3]>, sigma: f32) -> Vec<[f32; 3]> {
     let mut im = Img { w, h, px };
     let mut var = sigma * sigma;
     let mut sizes = Vec::new();
@@ -287,7 +287,7 @@ impl Img {
         o.px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, d) in row.iter_mut().enumerate() {
                 let (cx, cy) = (2.0 * x as f32 + 1.0, 2.0 * y as f32 + 1.0);
-                let s = [self.sample(cx - 0.5, cy - 0.5), self.sample(cx + 1.5, cy - 0.5), self.sample(cx - 0.5, cy + 1.5), self.sample(cx + 1.5, cy + 1.5)];
+                let s = [self.sample(cx - 1.0, cy - 1.0), self.sample(cx + 1.0, cy - 1.0), self.sample(cx - 1.0, cy + 1.0), self.sample(cx + 1.0, cy + 1.0)];
                 *d = std::array::from_fn(|k| (s[0][k] + s[1][k] + s[2][k] + s[3][k]) * 0.25);
             }
         });
