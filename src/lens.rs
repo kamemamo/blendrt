@@ -21,8 +21,8 @@ pub struct Surface {
     pub thick: f64,
     /// この面の後ろ（フィルム側）の媒質の d 線の屈折率。1 は空気、0 は絞りの行
     pub n: f64,
-    /// 1 / アッベ数（0 = 分散なし）
-    pub inv_v: f64,
+    /// 分散の係数 (b, c)。n(λ) = n + b (x − x_d) + c (x² − x_d²)、x = 1/λ²（µm⁻²）。0 = 分散なし
+    pub disp: [f64; 2],
     /// 有効径の半径（m）
     pub ap: f64,
 }
@@ -48,8 +48,10 @@ pub const PUPIL_N: usize = 64;
 /// 組み込みのレンズ（pbrt-v4-scenes の lenses/*.dat と同じ数値。元は Warren J. Smith『Modern Lens Design』に
 /// 載っている特許の設計を pbrt の作者が mm に直したもの）。
 /// ダブルガウスのアッベ数は元の特許（US 2,673,491、Tronnier）の値。ほかの 3 本はアッベ数が分からないので分散なし
-const PRESETS: [(&str, &str); 4] = [
+/// 6〜8 本目（段階 108）は、特許の写しではなく tools/lens_design.py で設計した形（ガラスは Schott の実在のもの）
+const PRESETS: [(u32, &str, &str); 8] = [
     (
+        1,
         "ダブルガウス 50mm F2",
         "# D-GAUSS F/2 22deg HFOV, US patent 2,673,491 Tronnier, Modern Lens Design p.312, scaled to 50 mm
 # radius thick n aperture abbe
@@ -67,6 +69,7 @@ const PRESETS: [(&str, &str); 4] = [
 ",
     ),
     (
+        2,
         "広角 22mm",
         "# Wide-angle (38-degree) lens, Nakamura, Modern Lens Design p.360, scaled to 22 mm
 35.98738 1.21638 1.54 23.716
@@ -85,6 +88,7 @@ const PRESETS: [(&str, &str); 4] = [
 ",
     ),
     (
+        3,
         "魚眼 10mm",
         "# Muller 16mm/f4 155.9FOV fisheye lens, Modern Lens Design p.164, scaled to 10 mm
 30.2249 0.8335 1.62 30.34
@@ -102,6 +106,7 @@ const PRESETS: [(&str, &str); 4] = [
 ",
     ),
     (
+        4,
         "望遠 250mm",
         "# SIGLER Super achromate telephoto, EFL=254mm, F/5.6, Modern Lens Design p.175, scaled to 250 mm
 54.6275 12.52 1.529 47.5
@@ -113,25 +118,136 @@ const PRESETS: [(&str, &str); 4] = [
 -50.945 0 1 37
 ",
     ),
+    (
+        6,
+        "トリプレット 100mm F2.8",
+        "# 3 枚玉。瞳の縁の球面収差が +1.2 mm（過剰補正）なので、後ろの玉ボケの縁が光る
+42.4379 11.0016 N-SK16 37
+-2057.6489 7.4739 1 35
+-76.3233 3.005 F2 31
+35.2446 4.5581 1 29.6
+0 9.2721 0 28.8
+92.6891 10.0026 N-SK16 34
+-55.3172 0 1 36
+",
+    ),
+    (
+        7,
+        "ペッツバール型 85mm F2",
+        "# 貼り合わせ 2 組。中央だけが鋭く、像面が大きく曲がり、前後の玉の縁が斜めの光を削る
+64.7438 15.0001 N-BK7 43
+-60.6379 4.0001 F2 42
+-1159.8055 24.0001 1 41
+0 34.0002 0 32.3
+54.1222 13.0002 N-BK7 32
+-32.1774 2.5 F2 32
+-179.5215 0 1 32
+",
+    ),
+    (
+        8,
+        "単玉ソフト 75mm F4",
+        "# 貼り合わせ 1 組（ベス単と同じ形）。F9 で収差がおさまるように設計し、F4 まで開けて球面収差をわざと残す
+0 14.0018 0 18.8
+-95.2772 2.5012 F2 27
+38.3634 6.0011 N-SK16 27
+-32.3556 0 1 27
+",
+    ),
+    (
+        9,
+        "プラナー型 50mm F0.7",
+        "# 8 枚玉。F0.7・イメージサークル 27 mm・フィルムまで 5.3 mm の仕様だけを実物（1966 年の Planar 50mm f/0.7）に合わせ、
+# 形とガラスは tools/lens_planar.py で設計した（実物の設計値ではない）
+115.4614 6.7766 N-LASF31A 78.20
+1236.7054 0.3998 1 77.67
+33.9337 11.4186 N-LASF31A 64.35
+31.3061 2.4997 SF6 54.12
+23.5511 18.7957 1 45.69
+0 12.5954 0 45.55
+-28.9872 2.7748 SF6 44.98
+117.7135 17.1085 N-LAK14 57.33
+-42.4979 0.3997 1 60.08
+209.7887 13.9055 N-LAK14 65.74
+-64.4039 4.5833 1 66.27
+42.32 22.4861 N-LASF44 57.09
+74.5184 0.8475 1 43.84
+100.313 21.5718 N-LASF31A 43.76
+81.059 0 1 28.41
+",
+    ),
 ];
 
-/// 組み込みのレンズ（1 始まり。アドオンの選択肢と同じ番号）
+/// 名前で書けるガラス（Schott のカタログの Sellmeier の係数。λ は µm）
+const GLASS: [(&str, [f64; 3], [f64; 3]); 11] = [
+    ("N-BK7", [1.03961212, 0.231792344, 1.01046945], [0.00600069867, 0.0200179144, 103.560653]),
+    ("N-K5", [1.08511833, 0.199562005, 0.930511663], [0.00661099503, 0.024110866, 111.982777]),
+    ("N-SK16", [1.34317774, 0.241144399, 0.994317969], [0.00704687339, 0.0229005, 92.7508526]),
+    ("N-BAK4", [1.28834642, 0.132817724, 0.945395373], [0.00779980626, 0.0315631177, 105.965875]),
+    ("F2", [1.34533359, 0.209073176, 0.937357162], [0.00997743871, 0.0470450767, 111.886764]),
+    ("SF2", [1.40301821, 0.231767504, 0.939056586], [0.0105795466, 0.0493226978, 112.405955]),
+    ("N-LAK14", [1.50781212, 0.318866829, 1.14287213], [0.00746098727, 0.0242024834, 80.9565165]),
+    ("N-LASF44", [1.78897105, 0.38675867, 1.30506243], [0.00872506277, 0.0308085023, 92.7743824]),
+    ("N-LASF31A", [1.96485075, 0.475231259, 1.48360109], [0.00982060155, 0.0344713438, 110.739863]),
+    ("SF6", [1.72448482, 0.390104889, 1.04572858], [0.0134871947, 0.0569318095, 118.557185]),
+    ("SF57", [1.81651371, 0.428893641, 1.07186278], [0.0143704198, 0.0592801172, 121.419942]),
+];
+
+/// ガラスの名前と波長（nm）→ 屈折率（Sellmeier の式）
+fn glass_index(name: &str, lam_nm: f64) -> Option<f64> {
+    let (_, b, c) = GLASS.iter().find(|g| g.0.eq_ignore_ascii_case(name))?;
+    let l2 = (lam_nm * 1e-3).powi(2);
+    Some((1.0 + (0..3).map(|i| b[i] * l2 / (l2 - c[i])).sum::<f64>()).sqrt())
+}
+
+/// フラウンホーファー線の波長（nm）: d・F・C・g
+const LINES: [f64; 4] = [587.5618, 486.1327, 656.2725, 435.8343];
+
+/// n_F − n_C と n_g − n_F から分散の係数 (b, c) を決める
+fn disp_coef(nf_nc: f64, ng_nf: f64) -> [f64; 2] {
+    let x = LINES.map(|l| (l * 1e-3).powi(-2));
+    let (a1, b1) = (x[1] - x[2], x[1] * x[1] - x[2] * x[2]);
+    let (a2, b2) = (x[3] - x[1], x[3] * x[3] - x[1] * x[1]);
+    let det = a1 * b2 - a2 * b1;
+    [(nf_nc * b2 - ng_nf * b1) / det, (a1 * ng_nf - a2 * nf_nc) / det]
+}
+
+/// アッベ数だけが分かるガラス: 青の側の曲がり P_gF は、ふつうのガラスが並ぶ標準線（Schott の K7 と F2 を結ぶ線）の値とする
+fn disp_from_abbe(n: f64, abbe: f64) -> [f64; 2] {
+    let d = (n - 1.0) / abbe;
+    disp_coef(d, d * (0.6438 - 0.001682 * abbe))
+}
+
+/// 組み込みのレンズ（番号はアドオンの選択肢・.blend に残る値と同じ。5 はファイル）
 pub fn preset(id: u32) -> Option<LensDesign> {
-    let (name, text) = PRESETS.get((id as usize).checked_sub(1)?)?;
+    let (_, name, text) = PRESETS.iter().find(|p| p.0 == id)?;
     let mut d = parse(text).expect("組み込みのレンズ");
     d.name = name.to_string();
     Some(d)
 }
 
 /// pbrt の .dat と同じ形の表を読む: 1 行に「曲率半径 間隔 屈折率 有効径 [アッベ数]」（mm、空白区切り、# から後は注釈）。
-/// 曲率半径 0・屈折率 0 の行が絞り
+/// 曲率半径 0・屈折率 0 の行が絞り。屈折率の代わりに GLASS の名前も書ける（アッベ数は要らない）
 pub fn parse(text: &str) -> Result<LensDesign> {
     let mut surf = Vec::new();
     for (ln, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("");
+        let mut disp = [0.0; 2];
         let v: Vec<f64> = line
             .split_whitespace()
-            .map(|t| t.trim_matches('"').parse::<f64>())
+            .enumerate()
+            .map(|(i, t)| {
+                let t = t.trim_matches('"');
+                // 3 列目はガラスの名前でもよい
+                if i == 2
+                    && let Some(n) = glass_index(t, LINES[0])
+                {
+                    let [_, nf, nc, ng] = LINES.map(|l| glass_index(t, l).unwrap());
+                    disp = disp_coef(nf - nc, ng - nf);
+                    return Ok(n);
+                }
+                t.parse::<f64>()
+            })
             .collect::<std::result::Result<_, _>>()
             .with_context(|| format!("{} 行目: 数として読めません", ln + 1))?;
         if v.is_empty() {
@@ -148,11 +264,14 @@ pub fn parse(text: &str) -> Result<LensDesign> {
             bail!("{} 行目: 有効径が 0 以下です", ln + 1);
         }
         let abbe = v.get(4).copied().unwrap_or(0.0);
+        if n > 1.0 && abbe > 0.0 && disp == [0.0; 2] {
+            disp = disp_from_abbe(n, abbe);
+        }
         surf.push(Surface {
             radius: v[0] * 1e-3,
             thick: v[1] * 1e-3,
             n,
-            inv_v: if n > 1.0 && abbe > 0.0 { 1.0 / abbe } else { 0.0 },
+            disp,
             ap: v[3] * 0.5e-3,
         });
     }
@@ -171,15 +290,10 @@ pub fn parse(text: &str) -> Result<LensDesign> {
     Ok(LensDesign { name: String::new(), surf })
 }
 
-/// コーシーの式（pathtrace.metal の dispersive_ior と同じ）: d 線で n、分散 = 1/アッベ数
-fn ior_at(n: f64, inv_v: f64, lam_nm: f64) -> f64 {
-    if inv_v == 0.0 || n <= 1.0 {
-        return n.max(1.0);
-    }
-    let l = lam_nm * 1e-3;
-    let (lf, lc, ld) = (0.4861, 0.6563, 0.5876);
-    let b = (n - 1.0) * inv_v / (1.0 / (lf * lf) - 1.0 / (lc * lc));
-    n + b * (1.0 / (l * l) - 1.0 / (ld * ld))
+/// 波長 lam_nm での屈折率（pathtrace.metal の lens_ior と同じ）
+fn ior_at(n: f64, disp: [f64; 2], lam_nm: f64) -> f64 {
+    let (x, xd) = ((lam_nm * 1e-3).powi(-2), (LINES[0] * 1e-3).powi(-2));
+    n.max(1.0) + disp[0] * (x - xd) + disp[1] * (x * x - xd * xd)
 }
 
 type V3 = [f64; 3];
@@ -251,7 +365,7 @@ impl Lens {
     /// 面 i のフィルム側の媒質の屈折率
     fn n_after(&self, i: usize, lam: f64) -> f64 {
         let s = &self.surf[i];
-        if s.n <= 1.0 { 1.0 } else { ior_at(s.n, s.inv_v, lam) }
+        if s.n <= 1.0 { 1.0 } else { ior_at(s.n, s.disp, lam) }
     }
     /// 面 i のシーン側の媒質の屈折率
     fn n_before(&self, i: usize, lam: f64) -> f64 {
@@ -402,6 +516,148 @@ impl Lens {
     }
 }
 
+/// カメラ座標（原点は入射瞳、x 右・y 上・z フィルム側）→ レンズの軸に合わせた座標。a = 回す軸 × sin（逆向きは −a。シェーダーの lens_rot と同じ）
+fn rot(a: [f64; 2], v: V3) -> V3 {
+    let c = (1.0 - a[0] * a[0] - a[1] * a[1]).sqrt();
+    let k = (a[0] * v[0] + a[1] * v[1]) / (1.0 + c);
+    [v[0] * c + a[1] * v[2] + a[0] * k, v[1] * c - a[0] * v[2] + a[1] * k, v[2] * c + a[0] * v[1] - a[1] * v[0]]
+}
+
+/// レンズの傾きと、フィルムの中心の位置（カメラ座標。[0] はじめのピント、[1] 送った先）
+struct Pose {
+    a: [f64; 2],
+    film: [V3; 2],
+}
+
+/// レンズを傾けられる角度の上限（度）。実物のアオリレンズはふつう 8 度ほど
+const TILT_MAX: f64 = 12.0;
+
+impl Lens {
+    /// レンズ座標の点 q から出て入射瞳（半径 r）を通る光線の束が、最も細く集まる点（光線までの距離の二乗和が最小の点）
+    fn focus_point(&self, q: V3, z_ep: f64, r: f64, check: bool) -> Option<V3> {
+        let (mut m, mut b) = ([[0.0; 3]; 3], [0.0; 3]);
+        let n = 24;
+        for iy in 0..n {
+            for ix in 0..n {
+                let (x, y) = ((ix as f64 + 0.5) / n as f64 * 2.0 - 1.0, (iy as f64 + 0.5) / n as f64 * 2.0 - 1.0);
+                if x * x + y * y > 1.0 {
+                    continue;
+                }
+                let d = norm(add([x * r, y * r, z_ep], scale(q, -1.0)));
+                // 遠くの点は、レンズの近くまで進めてからたどる（桁落ちを避ける）
+                let o = add([x * r, y * r, z_ep], scale(d, -(z_ep + 0.05) / d[2]));
+                if let Some((o, d)) = self.trace_fwd(o, d, 587.6, check) {
+                    let k = dot(o, d);
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            m[i][j] += if i == j { 1.0 } else { 0.0 } - d[i] * d[j];
+                        }
+                        b[i] += o[i] - d[i] * k;
+                    }
+                }
+            }
+        }
+        let det = |m: &[[f64; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let d0 = det(&m);
+        let x = [0, 1, 2].map(|i| {
+            let mut t = m;
+            for j in 0..3 {
+                t[j][i] = b[j];
+            }
+            det(&t) / d0
+        });
+        x.iter().all(|v| v.is_finite()).then_some(x)
+    }
+}
+
+/// アオリ（段階 109）: フィルムは正面を向いたまま、入射瞳を中心にレンズを傾け、傾いた面の点がフィルムの上に像を結ぶ角度を探す
+/// （シャインプルーフの条件を、近軸の式でなく実際の光線で解く）。ピント送りは、同じ傾きのままフィルムを動かす
+fn solve_pose(lens: &Lens, p: &LensParams, efl: f64, fstop: f64, z_ep: f64, z_film: f64, warnings: &mut Vec<String>) -> Option<Pose> {
+    if p.fx == FocusFx::default() || fstop <= 0.0 {
+        return None;
+    }
+    let d = p.focus.max(1e-3) as f64;
+    let r = efl / (2.0 * fstop);
+    let z_last = *lens.z.last().unwrap();
+    // カメラ座標の点の像（カメラ座標）
+    let image = |a: [f64; 2], c: V3, full: bool| -> Option<V3> {
+        let q = add(rot(a, c), [0.0, 0.0, z_ep]);
+        let x = lens.focus_point(q, z_ep, if full { r } else { (0.5 * r).min(efl / 11.0) }, full)?;
+        (x[2] > z_last).then(|| rot(a.map(|v| -v), add(x, [0.0, 0.0, -z_ep])))
+    };
+    let tn = (p.fx.tilt[0] as f64).hypot(p.fx.tilt[1] as f64);
+    let mut a = [0.0; 2];
+    if tn > 0.0 {
+        let u = p.fx.tilt.map(|v| v as f64 / tn);
+        let axis = [-u[1], u[0]];
+        // 傾きの tan が t の面の上の 2 点の像が、フィルム（z が同じ）に乗るレンズの角度
+        let solve = |t: f64| -> Option<f64> {
+            let h = 0.12f64.min(0.5 / t);
+            let g = |th: f64| -> Option<f64> {
+                let aa = axis.map(|v| v * th.sin());
+                let pt = |s: f64| {
+                    let z = 1.0 / (1.0 / d - s * t / d);
+                    [u[0] * s * z, u[1] * s * z, -z]
+                };
+                Some(image(aa, pt(h), false)?[2] - image(aa, pt(-h), false)?[2])
+            };
+            let (mut t0, mut g0) = (0.0, g(0.0)?);
+            let mut t1 = 0.01;
+            for _ in 0..20 {
+                let g1 = g(t1)?;
+                if (g1 - g0).abs() < 1e-14 {
+                    break;
+                }
+                let t2 = (t1 - g1 * (t1 - t0) / (g1 - g0)).clamp(-0.5, 0.5);
+                (t0, g0, t1) = (t1, g1, t2);
+                if (t1 - t0).abs() < 1e-7 {
+                    return Some(t1);
+                }
+            }
+            None
+        };
+        let lim = TILT_MAX.to_radians();
+        let ok = |t: f64| solve(t).filter(|v| v.abs() <= lim);
+        let mut th = ok(tn);
+        if th.is_none() {
+            let (mut lo, mut hi) = (0.0, tn.atan());
+            for _ in 0..14 {
+                let m = 0.5 * (lo + hi);
+                match ok(m.tan()) {
+                    Some(v) => (lo, th) = (m, Some(v)),
+                    None => hi = m,
+                }
+            }
+            warnings.push(format!(
+                "レンズ「{}」は {TILT_MAX:.0} 度より大きく傾けられないので、ピント面の傾きは {:.0} 度にします（指定は {:.0} 度）",
+                p.spec.design.name,
+                lo.to_degrees(),
+                tn.atan().to_degrees()
+            ));
+        }
+        a = axis.map(|v| v * th.unwrap_or(0.0).sin());
+    }
+    let film = |dist: f64| -> Option<V3> {
+        if a == [0.0; 2] {
+            let z = lens.image_of(z_ep - dist)?.1;
+            return (z > z_last).then_some([0.0, 0.0, z - z_ep]);
+        }
+        image(a, [0.0, 0.0, -dist], true)
+    };
+    let f0 = film(d).unwrap_or([0.0, 0.0, z_film - z_ep]);
+    let f1 = match p.fx.pull {
+        Some(to) => film(to.max(1e-3) as f64).unwrap_or_else(|| {
+            warnings.push(format!("レンズ「{}」は {to:.3} m にピントを送れないので、送りません", p.spec.design.name));
+            f0
+        }),
+        None => f0,
+    };
+    Some(Pose { a, film: [f0, f1] })
+}
+
 fn refract(d: V3, n: V3, eta: f64) -> Option<V3> {
     let cosi = -dot(d, n);
     let sin2t = eta * eta * (1.0 - cosi * cosi).max(0.0);
@@ -519,8 +775,8 @@ pub fn fresnel_coated(n0: f64, n2: f64, c0: f64, lam: f64, coat: u32) -> f64 {
 pub struct LensGpu {
     /// 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)（絞りは 半径 0・屈折率 0）
     pub surf: Vec<[f32; 4]>,
-    /// 面ごとの 1/アッベ数（分散を使わないなら 0）
-    pub inv_v: Vec<f32>,
+    /// 面ごとの分散の係数 (b, c)（分散を使わないなら 0）
+    pub disp: Vec<[f32; 2]>,
     /// x フィルムの半幅, y 半高, z 瞳の表の半径の上限, w フィルムの z
     pub film: [f32; 4],
     /// x 面の数, y 絞りの半径, z 後ろの面の頂点の z, w 明るさの正規化（中心の画素が 1 になる倍率）
@@ -529,11 +785,23 @@ pub struct LensGpu {
     pub info2: [f32; 4],
     /// フィルムの中心からの距離ごとの、後ろの面の頂点の平面での射出瞳の範囲 (x0, y0, x1, y1)
     pub pupil: Vec<[f32; 4]>,
+    /// アオリとピント送り（Uniforms の lens_pose）と、レンズの傾き（度）
+    pub pose: [[f32; 4]; 2],
+    pub tilt_deg: f32,
     /// 決めた値（README・ログ用）: 実効 F 値、焦点距離（m）、近軸のピント位置と使ったピント位置の差（m）
     pub fstop: f32,
     pub efl: f32,
     pub focus_shift: f32,
     pub warnings: Vec<String>,
+}
+
+/// アオリとピント送り（段階 109）
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct FocusFx {
+    /// ピントの合う面の傾き（tan。右・上ほど遠くに合う）
+    pub tilt: [f32; 2],
+    /// 露光中に送る先の距離（m）
+    pub pull: Option<f32>,
 }
 
 /// prepare の入力（同じなら前の結果を使う）
@@ -544,29 +812,37 @@ pub struct LensParams {
     pub fstop: Option<f32>,
     /// ピントを合わせる距離（カメラの位置 = 入射瞳から、m）
     pub focus: f32,
+    pub fx: FocusFx,
     pub shape: StopShape,
     /// フィルムの半幅・半高（m）
     pub film_half: [f32; 2],
     /// シフトを入れたフィルムの広がり（m。射出瞳の表をここまで作る）
     pub film_extent: [f32; 2],
+    /// 射出瞳の範囲を粗く調べて速く用意する（ビューポートの操作中。範囲を広めに取るのでノイズは少し増えるが、偏らない。段階 110）
+    pub draft: bool,
 }
 
-static CACHE: Mutex<Option<(LensParams, LensGpu)>> = Mutex::new(None);
+/// 前に用意したレンズ（新しい順）。ビューポートは、操作中に下げた解像度と元の解像度を行き来するので、いくつか取っておく
+static CACHE: Mutex<Vec<(LensParams, LensGpu)>> = Mutex::new(Vec::new());
+const CACHE_N: usize = 8;
 
 /// レンズを用意する: 倍率を合わせ、絞り・ピント・射出瞳の範囲・明るさの正規化を求める
 pub fn prepare(p: &LensParams) -> Result<LensGpu> {
     // ゴーストの設定は用意する値に関係しないので、比べる前に除く
     let mut key = p.clone();
     key.spec.ghost = Ghost::default();
-    if let Ok(c) = CACHE.lock()
-        && let Some((k, v)) = c.as_ref()
-        && *k == key
+    // 粗くてよいときは、細かく用意したものがあればそれを使う
+    let fine = LensParams { draft: false, ..key.clone() };
+    if let Ok(mut c) = CACHE.lock()
+        && let Some(i) = c.iter().position(|e| e.0 == key || e.0 == fine)
     {
-        return Ok(v.clone());
+        c[..=i].rotate_right(1);
+        return Ok(c[0].1.clone());
     }
     let g = prepare_uncached(p)?;
     if let Ok(mut c) = CACHE.lock() {
-        *c = Some((key, g.clone()));
+        c.insert(0, (key, g.clone()));
+        c.truncate(CACHE_N);
     }
     Ok(g)
 }
@@ -586,10 +862,10 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         .collect();
     let mut lens = Lens::new(surf);
     lens.shape = p.shape;
-    let dispersion = p.spec.dispersion && lens.surf.iter().any(|x| x.inv_v > 0.0);
+    let dispersion = p.spec.dispersion && lens.surf.iter().any(|x| x.disp != [0.0; 2]);
     if !p.spec.dispersion {
         for x in &mut lens.surf {
-            x.inv_v = 0.0;
+            x.disp = [0.0; 2];
         }
     }
     let (efl, _) = lens.paraxial_focal().context("焦点距離が求まりません")?;
@@ -625,14 +901,43 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
     let rear = lens.rear();
     let z_rear = lens.z[rear];
     let ap_r = lens.surf[rear].ap;
-    let r_max = (p.film_extent[0] as f64).hypot(p.film_extent[1] as f64) * 1.001;
     let dz = z_film - z_rear;
-    // 範囲 [x0, y0, x1, y1] を n×n の格子で調べ、光が抜けた点の範囲を返す（バケツの中の 8 つのフィルムの点の合わせ）
-    let scan = |r0: f64, r1: f64, reg: [f64; 4], n: usize| -> Option<[f64; 4]> {
+    let pose = solve_pose(&lens, p, efl, fstop_eff, z_ep, z_film, &mut warnings);
+    let ext = [p.film_extent[0] as f64, p.film_extent[1] as f64];
+    // フィルムの上の点の、光軸からの距離 r とレンズ座標の z
+    let mut r_max = ext[0].hypot(ext[1]) * 1.001;
+    let mut zr = vec![[f64::INFINITY, f64::NEG_INFINITY]; PUPIL_N];
+    if let Some(po) = &pose {
+        let mut pts = Vec::new();
+        for f in &po.film {
+            for iy in 0..=48 {
+                for ix in 0..=48 {
+                    let c = [ext[0] * (ix as f64 / 24.0 - 1.0) + f[0], ext[1] * (iy as f64 / 24.0 - 1.0) + f[1], f[2]];
+                    let q = rot(po.a, c);
+                    pts.push((q[0].hypot(q[1]), q[2] + z_ep));
+                }
+            }
+        }
+        r_max = pts.iter().fold(0.0, |m: f64, q| m.max(q.0)) * 1.001;
+        for (r, z) in pts {
+            let b = r / r_max * PUPIL_N as f64;
+            for k in [b - 1.0, b, b + 1.0] {
+                let e = &mut zr[(k.max(0.0) as usize).min(PUPIL_N - 1)];
+                *e = [e[0].min(z), e[1].max(z)];
+            }
+        }
+    }
+    // 範囲を調べるときは絞りを丸くする（羽根の形は、フィルムの点の向きに回した範囲とは一緒に回らないため）
+    let mut wide = lens.clone();
+    wide.shape = StopShape::ROUND;
+    wide.stop_r = lens.stop_r * p.shape.inv_ratio.max(1.0) as f64;
+    // 範囲 [x0, y0, x1, y1] を n×n の格子で調べ、光が抜けた点の範囲を返す（バケツの中の 8 つ（粗いときは 3 つ）のフィルムの点の合わせ）
+    let nf = if p.draft { 3 } else { 8 };
+    let scan = |z_film: f64, r0: f64, r1: f64, reg: [f64; 4], n: usize| -> Option<[f64; 4]> {
         let mut bx = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let (cw, ch) = ((reg[2] - reg[0]) / n as f64, (reg[3] - reg[1]) / n as f64);
-        for k in 0..8 {
-            let fx = r0 + (r1 - r0) * (k as f64 + 0.5) / 8.0;
+        for k in 0..nf {
+            let fx = r0 + (r1 - r0) * (k as f64 + 0.5) / nf as f64;
             let o = [fx, 0.0, z_film];
             for iy in 0..n {
                 for ix in 0..n {
@@ -642,7 +947,7 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
                         continue;
                     }
                     let d = norm([x - fx, y, z_rear - z_film]);
-                    if lens.trace_back(o, d, rear, 587.6, true).is_some() {
+                    if wide.trace_back(o, d, rear, 587.6, true).is_some() {
                         bx = [bx[0].min(x), bx[1].min(y), bx[2].max(x), bx[3].max(y)];
                     }
                 }
@@ -651,36 +956,50 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         (bx[0] <= bx[2]).then_some(bx)
     };
     let full = [-ap_r, -ap_r, ap_r, ap_r];
+    let boxes = |z: f64, r0: f64, r1: f64| -> [f32; 4] {
+        // 粗い格子で探し（絞りを小さくして見つからなければ細かくして）、見つけた範囲の中を 2 回測り直して詰める
+        let n0 = if p.draft { 40 } else { 96 };
+        let (mut bx, mut cell) = match scan(z, r0, r1, full, n0) {
+            Some(bx) => (bx, 2.0 * ap_r / n0 as f64),
+            None => match scan(z, r0, r1, full, 384) {
+                Some(bx) => (bx, 2.0 * ap_r / 384.0),
+                None => return [0.0, 0.0, -1.0, -1.0],
+            },
+        };
+        for _ in 0..if p.draft { 1 } else { 2 } {
+            let reg = [bx[0] - 2.0 * cell, bx[1] - 2.0 * cell, bx[2] + 2.0 * cell, bx[3] + 2.0 * cell];
+            let n = if p.draft { 24 } else { 64 };
+            if let Some(b2) = scan(z, r0, r1, reg, n) {
+                bx = b2;
+                cell = (reg[2] - reg[0]).max(reg[3] - reg[1]) / n as f64;
+            }
+        }
+        // 格子の間と、分散で少しずれる分だけ広げる
+        let e = cell * 1.5 + 0.02 * (bx[2] - bx[0]).max(bx[3] - bx[1]);
+        [(bx[0] - e) as f32, (bx[1] - e) as f32, (bx[2] + e) as f32, (bx[3] + e) as f32]
+    };
     let pupil: Vec<[f32; 4]> = (0..PUPIL_N)
         .into_par_iter()
         .map(|b| {
             let r0 = r_max * b as f64 / PUPIL_N as f64;
             let r1 = r_max * (b + 1) as f64 / PUPIL_N as f64;
-            // 粗い格子で探し（絞りを小さくして見つからなければ細かくして）、見つけた範囲の中を 2 回測り直して詰める
-            let (mut bx, mut cell) = match scan(r0, r1, full, 96) {
-                Some(bx) => (bx, 2.0 * ap_r / 96.0),
-                None => match scan(r0, r1, full, 384) {
-                    Some(bx) => (bx, 2.0 * ap_r / 384.0),
-                    None => return [0.0, 0.0, -1.0, -1.0],
-                },
-            };
-            for _ in 0..2 {
-                let reg = [bx[0] - 2.0 * cell, bx[1] - 2.0 * cell, bx[2] + 2.0 * cell, bx[3] + 2.0 * cell];
-                let n = 64;
-                if let Some(b2) = scan(r0, r1, reg, n) {
-                    bx = b2;
-                    cell = (reg[2] - reg[0]).max(reg[3] - reg[1]) / n as f64;
-                }
+            if pose.is_none() || zr[b][0] > zr[b][1] {
+                return boxes(z_film, r0, r1);
             }
-            // 格子の間と、分散で少しずれる分だけ広げる
-            let e = cell * 1.5 + 0.02 * (bx[2] - bx[0]).max(bx[3] - bx[1]);
-            [(bx[0] - e) as f32, (bx[1] - e) as f32, (bx[2] + e) as f32, (bx[3] + e) as f32]
+            // 傾いた・動くフィルムでは、同じ r でも z が変わるので、両端の範囲を合わせる
+            let (p, q) = (boxes(zr[b][0], r0, r1), boxes(zr[b][1], r0, r1));
+            match (p[2] > p[0], q[2] > q[0]) {
+                (true, true) => [p[0].min(q[0]), p[1].min(q[1]), p[2].max(q[2]), p[3].max(q[3])],
+                (true, false) => p,
+                _ => q,
+            }
         })
         .collect();
 
     // 5. 明るさの正規化: 一様な明るさの空を見たとき、フィルムの中心の値が 1 になるように
     //    （1 サンプルの重み = cos⁴θ × 範囲の面積 / dz²。周辺減光はこの比として残る）
-    let b0 = pupil[0];
+    //    傾けたときも、まっすぐなレンズの中心を 1 とする
+    let b0 = if pose.is_some() { boxes(z_film, 0.0, 1e-9) } else { pupil[0] };
     if b0[2] <= b0[0] {
         bail!("レンズ「{}」はフィルムの中心に光が届きません", design.name);
     }
@@ -712,14 +1031,19 @@ fn prepare_uncached(p: &LensParams) -> Result<LensGpu> {
         .zip(&lens.z)
         .map(|(x, &z)| [z as f32, x.radius as f32, x.ap as f32, x.n as f32])
         .collect();
-    let inv_v = lens.surf.iter().map(|x| if dispersion { x.inv_v as f32 } else { 0.0 }).collect();
+    let disp = lens.surf.iter().map(|x| if dispersion { x.disp.map(|v| v as f32) } else { [0.0; 2] }).collect();
     Ok(LensGpu {
         surf: surf_gpu,
-        inv_v,
-        film: [p.film_half[0], p.film_half[1], r_max as f32, z_film as f32],
+        disp,
+        film: [p.film_half[0], p.film_half[1], r_max as f32, pose.as_ref().map_or(z_film, |q| q.film[0][2] + z_ep) as f32],
         info: [lens.surf.len() as f32, lens.stop_r as f32, z_rear as f32, (1.0 / c0) as f32],
         info2: [z_ep as f32, if dispersion { 1.0 } else { 0.0 }, 0.0, 0.0],
         pupil,
+        pose: pose.as_ref().map_or([[0.0; 4]; 2], |q| {
+            let [f0, f1] = q.film;
+            [[q.a[0], q.a[1], f0[0], f0[1]], [f1[2] + z_ep, f1[0], f1[1], 1.0]].map(|v| v.map(|x| x as f32))
+        }),
+        tilt_deg: pose.as_ref().map_or(0.0, |q| q.a[0].hypot(q.a[1]).asin().to_degrees()) as f32,
         fstop: fstop_eff as f32,
         efl: efl as f32,
         focus_shift: (z_film - z_par) as f32,
@@ -810,7 +1134,7 @@ pub fn ghost_reference(
         .map(|i| {
             let [z, r, ap, ior] = g.surf[i].map(|v| v as f64);
             let next = if i + 1 < m { g.surf[i + 1][0] as f64 } else { z };
-            Surface { radius: r, thick: next - z, n: ior, inv_v: 0.0, ap }
+            Surface { radius: r, thick: next - z, n: ior, disp: [0.0; 2], ap }
         })
         .collect();
     let mut lens = Lens::new(surf);
@@ -935,11 +1259,70 @@ mod tests {
 
     #[test]
     fn presets_parse_and_focus() {
-        for id in 1..=4 {
+        for (id, ..) in PRESETS {
             let d = preset(id).unwrap();
             let l = Lens::new(d.surf.clone());
             let (efl, _) = l.paraxial_focal().unwrap();
             assert!(efl > 0.005 && efl < 0.3, "{} {efl}", d.name);
+        }
+    }
+
+    #[test]
+    fn glass_matches_catalog() {
+        // カタログの nd・アッベ数になり、2 つの係数の式が 400〜700 nm で Sellmeier の式と合う
+        for (name, nd, v) in [("N-BK7", 1.51680, 64.17), ("N-SK16", 1.62041, 60.32), ("F2", 1.62004, 36.37), ("SF2", 1.64769, 33.85)] {
+            let [d, f, c, g] = LINES.map(|l| glass_index(name, l).unwrap());
+            assert!((d - nd).abs() < 1e-5 && ((d - 1.0) / (f - c) - v).abs() < 0.01, "{name}");
+            let co = disp_coef(f - c, g - f);
+            let ab = disp_from_abbe(nd, v);
+            for l in (400..=700).step_by(20) {
+                let want = glass_index(name, l as f64).unwrap();
+                assert!((ior_at(d, co, l as f64) - want).abs() < 2e-4, "{name} {l} {} {want}", ior_at(d, co, l as f64));
+                assert!((ior_at(d, ab, l as f64) - want).abs() < 4e-4, "{name} アッベ数から {l} {} {want}", ior_at(d, ab, l as f64));
+            }
+        }
+        // 段階 111 で足したガラス（分散の強いものは、2 つの係数の式の誤差も大きい）
+        for (name, nd, v) in [("N-LAK14", 1.69680, 55.41), ("N-LASF44", 1.80420, 46.50), ("N-LASF31A", 1.88300, 40.76), ("SF6", 1.80518, 25.43), ("SF57", 1.84666, 23.83)] {
+            let [d, f, c, g] = LINES.map(|l| glass_index(name, l).unwrap());
+            assert!((d - nd).abs() < 1e-5 && ((d - 1.0) / (f - c) - v).abs() < 0.01, "{name}");
+            let co = disp_coef(f - c, g - f);
+            for l in (400..=700).step_by(20) {
+                let want = glass_index(name, l as f64).unwrap();
+                assert!((ior_at(d, co, l as f64) - want).abs() < 2e-3, "{name} {l} {} {want}", ior_at(d, co, l as f64));
+            }
+        }
+    }
+
+    #[test]
+    fn planar_opens_to_f07() {
+        // 段階 111: F0.7 まで開く
+        let l = Lens::new(preset(9).unwrap().surf);
+        let (efl, _) = l.paraxial_focal().unwrap();
+        let (_, m) = l.entrance_pupil();
+        assert!((efl * 1e3 - 50.0).abs() < 0.1, "{}", efl * 1e3);
+        assert!((efl / (2.0 * l.stop_r * m) - 0.7).abs() < 0.01, "F{}", efl / (2.0 * l.stop_r * m));
+        // 1.5 m の点から瞳いっぱいに入れた光が、いちばんよい位置のフィルムで 0.12 mm 以内に集まる（映画のロウソクの場面の距離）
+        let (z_ep, _) = l.entrance_pupil();
+        let z_obj = z_ep - 1.5;
+        let (_, film) = l.image_of(z_obj).unwrap();
+        for h in [0.3, 0.6, 0.8, 0.95] {
+            let d = norm([0.0, h * efl / 1.4, 1.5]);
+            let (o, d) = l.trace_fwd([0.0, 0.0, z_obj], d, 587.5618, false).unwrap();
+            let y = o[1] + d[1] * (film - o[2]) / d[2];
+            assert!(y.abs() < 1.2e-4, "{h} {y}");
+        }
+    }
+
+    #[test]
+    fn designed_lenses_have_character() {
+        // 段階 108 の 3 本: 焦点距離と、瞳の縁の球面収差（正 = 過剰補正）
+        for (id, f, fno, sa) in [(6, 100.42, 2.8, 1.21), (7, 85.0, 2.0, -0.19), (8, 75.01, 4.0, -8.4)] {
+            let l = Lens::new(preset(id).unwrap().surf);
+            let (efl, zf) = l.paraxial_focal().unwrap();
+            assert!((efl * 1e3 - f).abs() < 0.02, "{id} {}", efl * 1e3);
+            let (o, d) = l.trace_fwd([0.0, efl / (2.0 * fno), -0.1], [0.0, 0.0, 1.0], 587.5618, false).unwrap();
+            let got = (o[2] - o[1] * d[2] / d[1] - zf) * 1e3;
+            assert!((got - sa).abs() < 0.15, "{id} {got}");
         }
     }
 

@@ -1217,12 +1217,20 @@ pub struct Camera {
     /// 本当の焦点距離（mm。set_viewport は lens_mm を 1 にするので、回折の画素の大きさはこれで求める）
     pub focal_mm: f32,
     pub focus_distance: f32,
+    /// ピントの合う面の傾き（段階 109。tan。[0] は右、[1] は上ほど遠くに合う）
+    pub focus_tilt: [f32; 2],
+    /// 露光中のピント送りの先の距離（0 = 送らない）と、はじめのピントに止めておく時間の割合
+    pub focus_pull: f32,
+    pub focus_hold: f32,
     /// 絞りの羽根の数（3 未満は円）
     pub blades: u32,
     /// 羽根の回転（ラジアン）
     pub blade_rotation: f32,
     /// 絞りの縦横比（1 より大きいと縦長のボケ）
     pub aperture_ratio: f32,
+    /// 描く範囲とカメラの枠の関係（段階 110。ビューポートはカメラの枠より広い・狭い範囲を映す）: 長い辺の半分の比と、
+    /// 中心のずれ（枠の長い辺の半分を 1 とする）。猫目ボケの強さを、枠の中の位置で決めるのに使う
+    pub frame: [f32; 3],
     /// レンズの設計データで描く（段階 21。None なら Cycles と同じ薄いレンズ）
     pub lens: Option<crate::lens::LensSpec>,
     /// 用意したレンズ（Scene::prepare_lens が解像度とあわせて作る）
@@ -1230,6 +1238,15 @@ pub struct Camera {
 }
 
 impl Camera {
+    /// アオリ・ピント送りの設定。使わない（被写界深度を切ってある・平行投影・どちらも 0）なら None
+    pub fn focus_fx(&self) -> Option<crate::lens::FocusFx> {
+        if self.ortho || self.aperture_radius <= 0.0 || self.focus_distance <= 0.0 {
+            return None;
+        }
+        let pull = (self.focus_pull > 0.0).then_some(self.focus_pull);
+        (self.focus_tilt != [0.0; 2] || pull.is_some()).then_some(crate::lens::FocusFx { tilt: self.focus_tilt, pull })
+    }
+
     /// カメラが無いときの仮の値（--view で上書きされる前提）
     pub fn default_view() -> Self {
         Camera {
@@ -1246,9 +1263,13 @@ impl Camera {
             fstop: 0.0,
             focal_mm: 50.0,
             focus_distance: 10.0,
+            focus_tilt: [0.0; 2],
+            focus_pull: 0.0,
+            focus_hold: 0.0,
             blades: 0,
             blade_rotation: 0.0,
             aperture_ratio: 1.0,
+            frame: [1.0, 0.0, 0.0],
             lens: None,
             lens_gpu: None,
         }
@@ -1269,6 +1290,44 @@ impl Camera {
             0.5 * sensor / self.lens_mm
         };
         if horizontal { (s, s * hf / wf, s) } else { (s * wf / hf, s, s) }
+    }
+
+    /// カメラのレンズ（段階 21）を、解像度とピント・絞りにあわせて用意し、警告を返す。
+    /// 用意できなければ警告して、Cycles と同じ薄いレンズで描く。draft: 粗く速く（LensParams::draft）
+    pub fn prepare_lens(&mut self, width: u32, height: u32, draft: bool) -> Vec<String> {
+        self.lens_gpu = None;
+        let Some(spec) = self.lens.clone() else { return Vec::new() };
+        if self.ortho {
+            return vec!["平行投影のカメラにはレンズを使えないので、そのまま描きます".into()];
+        }
+        let (w, h) = (width.max(1), height.max(1));
+        let (hw, hh, hmax) = self.half_extent(w, h);
+        let f = spec.focal_mm.max(1e-3) * 1e-3;
+        // シフトはフィルムの点を動かす（センサーを動かすのと同じ）ので、射出瞳の表はその分まで作る
+        let sx = (self.shift[0] * 2.0 * hmax / hw).abs();
+        let sy = (self.shift[1] * 2.0 * hmax / hh).abs();
+        let params = crate::lens::LensParams {
+            spec,
+            fstop: if self.aperture_radius > 0.0 { Some(f / (2.0 * self.aperture_radius)) } else { None },
+            focus: self.focus_distance,
+            fx: self.focus_fx().unwrap_or_default(),
+            shape: crate::lens::StopShape {
+                blades: if self.blades >= 3 { self.blades } else { 0 },
+                rotation: self.blade_rotation,
+                inv_ratio: 1.0 / self.aperture_ratio.max(1e-3),
+            },
+            film_half: [hw * f, hh * f],
+            film_extent: [hw * f * (1.0 + sx), hh * f * (1.0 + sy)],
+            draft,
+        };
+        match crate::lens::prepare(&params) {
+            Ok(g) => {
+                let warnings = g.warnings.clone();
+                self.lens_gpu = Some(std::sync::Arc::new(g));
+                warnings
+            }
+            Err(e) => vec![format!("レンズを用意できないので、薄いレンズで描きます（{e:#}）")],
+        }
     }
 
     /// Blender のビューポートの視点で置き換える。
@@ -1940,44 +1999,12 @@ impl Scene {
         self.warnings.push(msg.to_string());
     }
 
-    /// カメラのレンズ（段階 21）を、解像度とピント・絞りにあわせて用意する。カメラと解像度が決まった後に呼ぶ。
-    /// 用意できなければ警告して、Cycles と同じ薄いレンズで描く
+    /// カメラのレンズ（段階 21）を用意する（Camera::prepare_lens）。カメラと解像度が決まった後に呼ぶ
     pub fn prepare_lens(&mut self) {
-        let cam = &mut self.camera;
-        cam.lens_gpu = None;
-        let Some(spec) = cam.lens.clone() else { return };
-        if cam.ortho {
-            self.warnings.push("平行投影のカメラにはレンズを使えないので、そのまま描きます".into());
-            return;
-        }
-        let (w, h) = (self.settings.width.max(1), self.settings.height.max(1));
-        let (hw, hh, hmax) = cam.half_extent(w, h);
-        let f = spec.focal_mm.max(1e-3) * 1e-3;
-        // シフトはフィルムの点を動かす（センサーを動かすのと同じ）ので、射出瞳の表はその分まで作る
-        let sx = (cam.shift[0] * 2.0 * hmax / hw).abs();
-        let sy = (cam.shift[1] * 2.0 * hmax / hh).abs();
-        let params = crate::lens::LensParams {
-            spec,
-            fstop: if cam.aperture_radius > 0.0 { Some(f / (2.0 * cam.aperture_radius)) } else { None },
-            focus: cam.focus_distance,
-            shape: crate::lens::StopShape {
-                blades: if cam.blades >= 3 { cam.blades } else { 0 },
-                rotation: cam.blade_rotation,
-                inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3),
-            },
-            film_half: [hw * f, hh * f],
-            film_extent: [hw * f * (1.0 + sx), hh * f * (1.0 + sy)],
-        };
-        match crate::lens::prepare(&params) {
-            Ok(g) => {
-                for wmsg in &g.warnings {
-                    if !self.warnings.contains(wmsg) {
-                        self.warnings.push(wmsg.clone());
-                    }
-                }
-                cam.lens_gpu = Some(std::sync::Arc::new(g));
+        for w in self.camera.prepare_lens(self.settings.width, self.settings.height, false) {
+            if !self.warnings.contains(&w) {
+                self.warnings.push(w);
             }
-            Err(e) => self.warnings.push(format!("レンズを用意できないので、薄いレンズで描きます（{e:#}）")),
         }
     }
 }
@@ -2624,6 +2651,7 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
             }
         }
     }
+    let (focus_tilt, focus_pull, focus_hold) = read_focus_fx(&ca);
     Ok(Camera {
         ortho: ty == 1,
         world,
@@ -2638,12 +2666,42 @@ fn read_camera(ld: &mut Loader, ob: &View) -> Result<Camera> {
         fstop,
         focal_mm: lens,
         focus_distance,
+        focus_tilt,
+        focus_pull,
+        focus_hold,
         blades,
         blade_rotation,
         aperture_ratio,
         lens: if ty == 0 { read_lens(ld, &ca, lens) } else { None },
+        frame: [1.0, 0.0, 0.0],
         lens_gpu: None,
     })
+}
+
+/// カメラデータのアドオンの設定から、アオリ（傾きの tan）と露光中のピント送り（先の距離・止める割合）を読む（段階 109）
+fn read_focus_fx(ca: &View) -> ([f32; 2], f32, f32) {
+    let (mut on, mut ang, mut pull_on, mut to, mut hold) = (false, [0.0f64; 2], false, 3.0, 0.5);
+    if let Some(g) = idprop_group(ca, "blendrt") {
+        for p in idprop_children(&g) {
+            let v = idprop_number(&p);
+            match p.string("name").as_deref() {
+                Some("use_focus_tilt") => on = v.unwrap_or(0.0) != 0.0,
+                Some("focus_tilt_y") => ang[1] = v.unwrap_or(0.0),
+                Some("focus_tilt_x") => ang[0] = v.unwrap_or(0.0),
+                Some("use_focus_pull") => pull_on = v.unwrap_or(0.0) != 0.0,
+                Some("focus_pull_distance") => to = v.unwrap_or(to),
+                Some("focus_pull_hold") => hold = v.unwrap_or(hold),
+                _ => {}
+            }
+        }
+    }
+    let tilt = if on { ang.map(tilt_tan) } else { [0.0; 2] };
+    (tilt, if pull_on { to.max(1e-3) as f32 } else { 0.0 }, hold as f32)
+}
+
+/// ピントの合う面の傾き（ラジアン）→ tan（光軸と平行になる 90° の手前で止める）
+pub fn tilt_tan(a: f64) -> f32 {
+    a.clamp(-1.5533, 1.5533).tan() as f32
 }
 
 /// カメラデータのアドオンの設定（IDProperty "blendrt"）からレンズを読む（段階 21）

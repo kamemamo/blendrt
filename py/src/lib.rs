@@ -314,6 +314,25 @@ impl PyScene {
         })
     }
 
+    /// 描く範囲（ビューポート）とカメラの枠の投影行列（段階 110。猫目ボケを枠の中の位置で決める）。set_camera の後に呼ぶ
+    fn set_camera_frame(&self, view_proj: Vec<f32>, frame_proj: Vec<f32>) -> PyResult<()> {
+        let v = mat16(view_proj, "view_proj")?;
+        let f = mat16(frame_proj, "frame_proj")?;
+        self.with(|h| {
+            h.set_camera_frame(&v, &f);
+            Ok(())
+        })
+    }
+
+    /// アオリ（ピントの合う面の傾き。ラジアン、右・上）と露光中のピント送り（段階 109）
+    #[pyo3(signature = (tilt, pull=0.0, hold=0.0))]
+    fn set_focus_fx(&self, tilt: [f32; 2], pull: f32, hold: f32) -> PyResult<()> {
+        self.with(|h| {
+            h.set_focus_fx(tilt, pull, hold);
+            Ok(())
+        })
+    }
+
     /// カメラの絞りの形（羽根の数・回転（ラジアン）・縦横比）と、絞りの回折に使う F 値・焦点距離（mm）。
     /// set_camera の後に呼ぶ
     #[pyo3(signature = (blades=0, rotation=0.0, ratio=1.0, fstop=0.0, focal_mm=0.0))]
@@ -514,6 +533,8 @@ struct State {
     share: Option<Share>,
     /// 一日を一度に描く（段階 92）とき、Combined に入れる時刻の番号（0 から）
     day: Option<usize>,
+    /// 視点のカメラの警告（段階 110）
+    view_warnings: Vec<String>,
 }
 
 /// 何台かで分けて描いている途中の状態
@@ -605,7 +626,7 @@ impl PyRenderer {
                 } else {
                     None
                 };
-                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, day }, info))
+                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, day, view_warnings: Vec::new() }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -639,13 +660,34 @@ impl PyRenderer {
     }
 
     /// ビューポート用: 視点と大きさを変える。変わって累積をやり直したら True
-    fn set_view(&self, view_to_world: Vec<f32>, proj: Vec<f32>, clip_start: f32, width: u32, height: u32) -> PyResult<bool> {
+    /// camera: set_camera（視点は同じもの）と絞り・レンズを入れた Scene（段階 110。使い切り）。無ければボケのない視点
+    /// draft: 操作中。設計データのレンズを粗く速く用意する
+    #[pyo3(signature = (view_to_world, proj, clip_start, width, height, camera=None, draft=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_view(&self, py: Python<'_>, view_to_world: Vec<f32>, proj: Vec<f32>, clip_start: f32, width: u32, height: u32, camera: Option<&PyScene>, draft: bool) -> PyResult<bool> {
         let v = mat16(view_to_world, "view_to_world")?;
         let p = mat16(proj, "proj")?;
-        let mut cam = blendrt::scene::Camera::default_view();
-        let to_rows = |a: &[f32; 16]| std::array::from_fn::<[f32; 4], 4, _>(|r| std::array::from_fn(|c| a[r * 4 + c]));
-        cam.set_viewport(&to_rows(&v), &to_rows(&p), clip_start);
-        lock(&self.inner).r.set_view(&cam, width, height).map_err(err)
+        let host = camera.map(take_host).transpose()?;
+        py.detach(|| {
+            let (cam, warnings) = match host {
+                Some(h) => h.into_view_camera(width, height, draft),
+                None => {
+                    let mut cam = blendrt::scene::Camera::default_view();
+                    let to_rows = |a: &[f32; 16]| std::array::from_fn::<[f32; 4], 4, _>(|r| std::array::from_fn(|c| a[r * 4 + c]));
+                    cam.set_viewport(&to_rows(&v), &to_rows(&p), clip_start);
+                    (cam, Vec::new())
+                }
+            };
+            let mut g = lock(&self.inner);
+            g.view_warnings = warnings;
+            g.r.set_view(&cam, width, height)
+        })
+        .map_err(err)
+    }
+
+    /// 最後の set_view で渡したカメラの警告（レンズの明るさや傾きの限りなど）
+    fn view_warnings(&self) -> Vec<String> {
+        lock(&self.inner).view_warnings.clone()
     }
 
     /// 累積を捨てる

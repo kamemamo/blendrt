@@ -352,6 +352,36 @@ impl HostScene {
         }
     }
 
+    /// 描く範囲（ビューポート）とカメラの枠の関係（Camera::frame）を、2 つの投影行列（行優先）から決める。set_camera の後に呼ぶ
+    pub fn set_camera_frame(&mut self, view_proj: &[f32; 16], frame_proj: &[f32; 16]) {
+        if let Some(cam) = &mut self.camera
+            && !cam.ortho
+        {
+            // 長い辺の半分（tan）と、範囲の中心（tan）
+            let half = |p: &[f32; 16]| (1.0 / p[0]).max(1.0 / p[5]);
+            let mid = |p: &[f32; 16]| [p[2] / p[0], p[6] / p[5]];
+            let (m, a, b) = (half(frame_proj), mid(view_proj), mid(frame_proj));
+            cam.frame = [half(view_proj) / m, (a[0] - b[0]) / m, (a[1] - b[1]) / m];
+        }
+    }
+
+    /// ビューポートの視点のカメラ（段階 110）: カメラだけを取り出し、レンズを画像の大きさにあわせて用意する。警告も返す
+    pub fn into_view_camera(self, width: u32, height: u32, draft: bool) -> (Camera, Vec<String>) {
+        let mut cam = self.camera.unwrap_or_else(Camera::default_view);
+        let mut warnings = self.warnings;
+        warnings.extend(cam.prepare_lens(width, height, draft));
+        (cam, warnings)
+    }
+
+    /// アオリ（ピントの合う面の傾き。ラジアン、右・上）と露光中のピント送り（先の距離。0 = なし、止める時間の割合）。段階 109。set_camera の後に呼ぶ
+    pub fn set_focus_fx(&mut self, tilt: [f32; 2], pull: f32, hold: f32) {
+        if let Some(cam) = &mut self.camera {
+            cam.focus_tilt = tilt.map(|a| crate::scene::tilt_tan(a as f64));
+            cam.focus_pull = pull;
+            cam.focus_hold = hold;
+        }
+    }
+
     /// カメラのレンズ（段階 21）: kind 1〜4 は組み込み、5 は text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ
     pub fn set_lens(&mut self, kind: u32, text: &str, name: &str, dispersion: bool, focal_mm: f32, ghost: crate::lens::Ghost) {
         let design = match kind {

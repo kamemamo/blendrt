@@ -1666,15 +1666,44 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
             ("WIDE22", "広角 22mm", "広角レンズ（Nakamura）", 2),
             ("FISHEYE10", "魚眼 10mm", "魚眼レンズ（Muller）。強い樽型の歪み", 3),
             ("TELE250", "望遠 250mm", "望遠レンズ（Sigler）", 4),
-            ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率・有効径 [・アッベ数]、mm）", 5),
+            ("TRIPLET100", "トリプレット 100mm F2.8", "3 枚玉。後ろの玉ボケの縁が光る、泡のようなボケ", 6),
+            ("PETZVAL85", "ペッツバール型 85mm F2", "貼り合わせ 2 組。中央が鋭く、周辺のボケが渦を巻く（ぐるぐるボケ）", 7),
+            ("SOFT75", "単玉ソフト 75mm F4", "貼り合わせ 1 組（ベス単と同じ形）。芯のまわりに光がにじむ。F9 ほどまで絞ると、にじみが消える", 8),
+            ("PLANAR50", "プラナー型 50mm F0.7", "ロウソクの灯だけで撮るための、いちばん明るいレンズ。ピントの合う幅がごく薄い。画面の対角 27 mm まで写る（センサーの幅は 22 mm ほどに）", 9),
+            ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率かガラスの名前・有効径 [・アッベ数]、mm）", 5),
         ),
         default="NONE",
     )
     lens_file: StringProperty(name="ファイル", subtype="FILE_PATH", description="レンズの設計データのファイル")
+    # ---- アオリと露光中のピント送り（段階 109。名前は scene.rs の read_focus_fx と同じ） ----
+    use_focus_tilt: BoolProperty(
+        name="アオリ", default=False,
+        description="ピントの合う面を傾ける（ティルトレンズ）。ピントの距離の点を軸に回るので、そこにはピントが合ったまま",
+    )
+    focus_tilt_y: FloatProperty(
+        name="前後の傾き", default=math.radians(60.0), min=math.radians(-89.0), max=math.radians(89.0), subtype="ANGLE",
+        description="正なら画面の上ほど遠くにピントが合う（地面や机に沿わせると、手前から奥まで鋭くなる）。負なら逆で、ミニチュアのように写る",
+    )
+    focus_tilt_x: FloatProperty(
+        name="左右の傾き", default=0.0, min=math.radians(-89.0), max=math.radians(89.0), subtype="ANGLE",
+        description="正なら画面の右ほど遠くにピントが合う",
+    )
+    use_focus_pull: BoolProperty(
+        name="露光中のピント送り", default=False,
+        description="撮っている間にピントを動かす。鋭い芯のまわりに、柔らかいボケが重なる",
+    )
+    focus_pull_distance: FloatProperty(
+        name="送る先の距離", default=3.0, min=0.001, soft_max=100.0, subtype="DISTANCE",
+        description="露光の終わりにピントが合う距離（カメラから）",
+    )
+    focus_pull_hold: FloatProperty(
+        name="止める時間", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
+        description="はじめのピントに止めておく時間の割合。大きいほど芯がはっきり残る",
+    )
     lens_dispersion: BoolProperty(
         name="色収差",
         default=True,
-        description="アッベ数のあるガラスで波長ごとに曲げる（色のにじみが出る。小さな光源ではノイズが増える）",
+        description="分散の分かるガラスで波長ごとに曲げる（色のにじみが出る）",
     )
     # ---- ゴースト（段階 23） ----
     lens_ghosts: BoolProperty(
@@ -1961,7 +1990,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             vp.scene_dirty = True
 
         now = time.monotonic()
-        view = viewport_view(context, scene)
+        view = viewport_view(context, depsgraph)
         if view != vp.last_view:
             if vp.last_view is not None:
                 vp.last_change = now
@@ -1990,6 +2019,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 vp.scene_dirty = True
             vp.world_fx = wfx
         vp.scene_name = scene.name
+        vp.cam_fx = camera_settings(scene.camera)
         new_scene = None
         if vp.scene_dirty:
             vp.scene_dirty = False
@@ -1998,7 +2028,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 dw, dh = max(1, w * pct // 100), max(1, h * pct // 100)
                 new_scene = export.build_scene(
                     core, depsgraph, vp.tmpdir, rw, rh, settings.viewport_samples,
-                    with_camera=False, cache=vp.cache, dicing_view=view + (dw, dh))
+                    with_camera=False, cache=vp.cache, dicing_view=view[:3] + (dw, dh))
             except Exception as e:
                 vp.status = f"エラー: {e}"
                 new_scene = None
@@ -2043,15 +2073,39 @@ def world_settings(scene):
     return repr([w.name] + [tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v for v in vals])
 
 
-def viewport_view(context, scene):
-    """ビューポートの視点（視点→ワールド行列, 投影行列, ニアクリップ）を数の tuple にする"""
+def camera_settings(cam):
+    """カメラの blendrt の設定の値（world_settings と同じ、変わったかを見るため）"""
+    if cam is None or cam.type != "CAMERA":
+        return ""
+    b = cam.original.data.blendrt
+    vals = (getattr(b, p.identifier) for p in b.bl_rna.properties if p.identifier not in {"rna_type", "name"})
+    return repr([cam.name] + [tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v for v in vals])
+
+
+def viewport_view(context, depsgraph):
+    """ビューポートの視点（視点→ワールド行列, 投影行列, ニアクリップ, カメラの絞りとレンズ）を数の tuple にする。
+    絞りとレンズ（段階 110）はカメラから見ているときだけで、それ以外は None（Cycles と同じく、ボケなし）"""
     rv3d = context.region_data
     space = context.space_data
+    cam = space.camera if space.use_local_camera and space.camera else depsgraph.scene.camera
+    optics = None
     view_to_world = rv3d.view_matrix.inverted()
     proj = rv3d.window_matrix
     ortho = abs(proj[3][3] - 1.0) < 1e-6
-    if rv3d.view_perspective == "CAMERA" and scene.camera and scene.camera.type == "CAMERA":
-        clip_start = scene.camera.data.clip_start
+    if rv3d.view_perspective == "CAMERA" and cam and cam.type == "CAMERA":
+        cd = cam.evaluated_get(depsgraph).data
+        clip_start = cd.clip_start
+        focus_ob = cd.dof.focus_object
+        fpos = focus_ob.evaluated_get(depsgraph).matrix_world.translation if focus_ob is not None else None
+        # アドオンの設定は元のデータから読む（スクリプトで変えると、評価後のデータには届かない）
+        optics = export.camera_optics(cd, view_to_world, fpos, cam.original.data.blendrt)
+        # カメラの枠（猫目ボケは枠の中の位置で決まる。ビューポートは枠より広い・狭い範囲を映す）
+        r = depsgraph.scene.render
+        s = r.resolution_percentage / 100
+        frame = cam.evaluated_get(depsgraph).calc_matrix_camera(
+            depsgraph, x=max(1, int(r.resolution_x * s)), y=max(1, int(r.resolution_y * s)),
+            scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
+        optics += (tuple(export.flat(frame)),)
     else:
         clip_start = space.clip_start
         if ortho:
@@ -2059,7 +2113,7 @@ def viewport_view(context, scene):
             view_to_world = view_to_world.copy()
             back = view_to_world.col[2].xyz * (space.clip_end * 0.5)
             view_to_world.translation = view_to_world.translation + back
-    return (tuple(export.flat(view_to_world)), tuple(export.flat(proj)), float(clip_start))
+    return (tuple(export.flat(view_to_world)), tuple(export.flat(proj)), float(clip_start), optics)
 
 
 # 最後に視点やシーンが変わってから、この秒数は「操作中」として解像度を下げる
@@ -2081,6 +2135,7 @@ class ViewportSession:
         self.key = None
         self.fx = None  # 最後に見た blendrt の光の設定
         self.world_fx = None  # 最後に見た、ワールドの blendrt の設定
+        self.cam_fx = None  # 最後に見た、カメラの blendrt の設定
         self.scene_name = None  # 最後に描いたシーン
         self.renderer = None
         self.thread = None
@@ -2148,8 +2203,14 @@ class ViewportSession:
             r = self.renderer
             if r is None:
                 return
-            view_to_world, proj, clip = view
-            changed |= r.set_view(list(view_to_world), list(proj), clip, w, h)
+            view_to_world, proj, clip, optics = view
+            cam = None
+            if optics is not None:
+                cam = core.Scene()
+                export.apply_optics(cam, view_to_world, proj, clip, optics[:-1])
+                cam.set_camera_frame(list(proj), list(optics[-1]))
+            changed |= r.set_view(list(view_to_world), list(proj), clip, w, h, cam, draft=moving)
+            warn = "".join(f" / {t}" for t in r.view_warnings())
             if changed:
                 self.final_denoise = None
             done = r.samples_done()
@@ -2198,7 +2259,7 @@ class ViewportSession:
                 with self.lock:
                     self.pending = (w, h, np.ascontiguousarray(arr))
                 self.shown = (done, w, h)
-                self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if dn != "off" else "")
+                self.status = f"サンプル {done}/{target}" + ("（デノイズ済み）" if dn != "off" else "") + warn
                 self.needs_redraw = True
                 if last:
                     self.final_denoise = look
@@ -2238,7 +2299,8 @@ def _redraw_timer():
             s.needs_redraw = True
         # スクリプトで設定を変えたときは、再描画も届かないので、ここで気づいて描き直させる
         scene = bpy.data.scenes.get(s.scene_name) if s.scene_name else None
-        if scene is not None and (world_settings(scene) != s.world_fx or str(export.light_fx_settings(scene)) != s.fx):
+        if scene is not None and (world_settings(scene) != s.world_fx or str(export.light_fx_settings(scene)) != s.fx
+                                  or camera_settings(scene.camera) != s.cam_fx):
             s.needs_redraw = True
     if any(s.needs_redraw for s in list(_live_sessions)):
         for s in list(_live_sessions):
@@ -3944,6 +4006,37 @@ class WORLD_PT_blendrt_mist(BlendrtPanel, bpy.types.Panel):
         layout.prop(mist, "falloff", text="減衰")
 
 
+class DATA_PT_blendrt_camera_focus(BlendrtPanel, bpy.types.Panel):
+    bl_label = "ピントの工夫（Utsuroi）"
+    bl_context = "data"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.camera is not None and super().poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        cam = context.camera
+        st = cam.blendrt
+        if not cam.dof.use_dof or cam.type != "PERSP":
+            layout.label(text="透視投影で、被写界深度を入れたときに効きます", icon="INFO")
+        col = layout.column()
+        col.prop(st, "use_focus_tilt")
+        sub = col.column()
+        sub.active = st.use_focus_tilt
+        sub.prop(st, "focus_tilt_y")
+        sub.prop(st, "focus_tilt_x")
+        col.separator()
+        col.prop(st, "use_focus_pull")
+        sub = col.column()
+        sub.active = st.use_focus_pull
+        sub.prop(st, "focus_pull_distance")
+        sub.prop(st, "focus_pull_hold")
+
+
 class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
     bl_label = "レンズの設計（Utsuroi）"
     bl_context = "data"
@@ -3976,7 +4069,6 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
                 col.label(text="透視投影のカメラだけで使えます", icon="ERROR")
             else:
                 col.label(text="焦点距離・F 値・ピント・絞りの形はカメラの設定を使う", icon="INFO")
-                col.label(text="ビューポートは薄いレンズのまま（F12 で反映）")
 
 
 def draw_flame(layout, context, st):
@@ -4158,6 +4250,7 @@ classes = (
     WORLD_PT_blendrt_night,
     WORLD_PT_blendrt_volume,
     WORLD_PT_blendrt_mist,
+    DATA_PT_blendrt_camera_focus,
     DATA_PT_blendrt_camera_lens,
     DATA_PT_blendrt_light,
 )

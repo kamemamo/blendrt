@@ -359,22 +359,9 @@ def set_scene_camera(sc, depsgraph, width, height):
     cd = cam.data
     if cd.type == "PANO":
         sc.add_warning("パノラマカメラは未対応のため透視投影で描画します")
-    aperture, focus = 0.0, 10.0
-    dof = cd.dof
-    if dof.use_dof:
-        # Blender: 絞り半径 = 焦点距離 / (2 × F 値)（mm → m）
-        aperture = cd.lens * 1e-3 / (2.0 * max(dof.aperture_fstop, 1e-3))
-        focus = dof.focus_distance
-        if dof.focus_object is not None:
-            fpos = dof.focus_object.evaluated_get(depsgraph).matrix_world.translation
-            cpos = view_to_world.translation
-            fwd = -view_to_world.col[2].xyz.normalized()
-            focus = max((fpos - cpos).dot(fwd), 1e-3)
-    sc.set_camera(flat(view_to_world), flat(proj), cd.clip_start, aperture, focus)
-    # 絞りの形はいつも渡す（CLI と同じ。被写界深度を切っていれば薄いレンズでは使わない）。F 値と焦点距離は絞りの回折用
-    sc.set_aperture_shape(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio,
-                          fstop=dof.aperture_fstop, focal_mm=cd.lens)
-    set_camera_lens(sc, cd)
+    focus_ob = cd.dof.focus_object
+    fpos = focus_ob.evaluated_get(depsgraph).matrix_world.translation if focus_ob is not None else None
+    apply_optics(sc, flat(view_to_world), flat(proj), cd.clip_start, camera_optics(cd, view_to_world, fpos))
     return True
 
 
@@ -382,18 +369,59 @@ def set_scene_camera(sc, depsgraph, width, height):
 LENS_FILE = 5
 
 
-def set_camera_lens(sc, cd):
-    """カメラのレンズの設計データ（段階 21）を Scene に入れる"""
-    st = getattr(cd, "blendrt", None)
-    if st is None or st.lens_type == "NONE" or cd.type != "PERSP":
+def camera_optics(cd, view_to_world, focus_pos=None, st=None):
+    """カメラの絞り・ピント・レンズの設定を、数と文字だけの tuple にする（変わったかを比べられ、裏のスレッドにも渡せる）。
+    (絞りの半径, ピントの距離, 絞りの形, アオリとピント送り, レンズ)。focus_pos: ピントを合わせるオブジェクトの位置
+    st: アドオンの設定（無ければ cd のもの）"""
+    aperture, focus = 0.0, 10.0
+    dof = cd.dof
+    if dof.use_dof:
+        # Blender: 絞り半径 = 焦点距離 / (2 × F 値)（mm → m）
+        aperture = cd.lens * 1e-3 / (2.0 * max(dof.aperture_fstop, 1e-3))
+        focus = dof.focus_distance
+        if focus_pos is not None:
+            fwd = -view_to_world.col[2].xyz.normalized()
+            focus = max((focus_pos - view_to_world.translation).dot(fwd), 1e-3)
+    # 絞りの形はいつも渡す（CLI と同じ。被写界深度を切っていれば薄いレンズでは使わない）。F 値と焦点距離は絞りの回折用
+    shape = (dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio, dof.aperture_fstop, cd.lens)
+    st = st or getattr(cd, "blendrt", None)
+    # アオリと露光中のピント送り（段階 109）。被写界深度を切っていれば、レンダラー側で使わない
+    fx = None
+    if st is not None and (st.use_focus_tilt or st.use_focus_pull):
+        tilt = (st.focus_tilt_x, st.focus_tilt_y) if st.use_focus_tilt else (0.0, 0.0)
+        fx = (tilt, st.focus_pull_distance if st.use_focus_pull else 0.0, st.focus_pull_hold)
+    # レンズの設計データ（段階 21）。ファイルは、中身が変わったことが分かるように更新時刻も入れる
+    lens = None
+    if st is not None and st.lens_type != "NONE" and cd.type == "PERSP":
+        kind = st.bl_rna.properties["lens_type"].enum_items[st.lens_type].value
+        path, mtime = "", 0
+        if kind == LENS_FILE and st.lens_file:
+            path = bpy.path.abspath(st.lens_file)
+            try:
+                mtime = os.stat(path).st_mtime_ns
+            except OSError:
+                pass
+        coating = st.bl_rna.properties["lens_coating"].enum_items[st.lens_coating].value
+        lens = (kind, path, mtime, st.lens_dispersion, st.lens_ghost_rays if st.lens_ghosts else 0, coating,
+                st.lens_ghost_gain, st.lens_sensor_reflect)
+    return (aperture, focus, shape, fx, lens)
+
+
+def apply_optics(sc, view_to_world, proj, clip_start, optics):
+    """視点と camera_optics の設定を Scene に入れる（bpy は使わない）"""
+    aperture, focus, (blades, rotation, ratio, fstop, focal), fx, lens = optics
+    sc.set_camera(list(view_to_world), list(proj), clip_start, aperture, focus)
+    sc.set_aperture_shape(blades, rotation, ratio, fstop=fstop, focal_mm=focal)
+    if fx is not None:
+        sc.set_focus_fx(*fx)
+    if lens is None:
         return
-    kind = st.bl_rna.properties["lens_type"].enum_items[st.lens_type].value
+    kind, path, _, dispersion, ghost_rays, coating, gain, sensor = lens
     text, name = "", ""
     if kind == LENS_FILE:
-        if not st.lens_file:
+        if not path:
             sc.add_warning("レンズのファイルが指定されていないので、薄いレンズで描きます")
             return
-        path = bpy.path.abspath(st.lens_file)
         name = os.path.basename(path)
         try:
             with open(path, encoding="utf-8") as f:
@@ -401,10 +429,8 @@ def set_camera_lens(sc, cd):
         except OSError as e:
             sc.add_warning(f"レンズのファイル {path} を読めないので、薄いレンズで描きます（{e}）")
             return
-    coating = st.bl_rna.properties["lens_coating"].enum_items[st.lens_coating].value
-    sc.set_lens(kind, text, name, st.lens_dispersion, cd.lens,
-                ghost_rays=st.lens_ghost_rays if st.lens_ghosts else 0,
-                ghost_coating=coating, ghost_gain=st.lens_ghost_gain, ghost_sensor=st.lens_sensor_reflect)
+    sc.set_lens(kind, text, name, dispersion, focal,
+                ghost_rays=ghost_rays, ghost_coating=coating, ghost_gain=gain, ghost_sensor=sensor)
 
 
 def set_settings(sc, scene, width, height, samples):

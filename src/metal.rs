@@ -87,8 +87,10 @@ struct Uniforms {
     lens_info2: [f32; 4],
     /// 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
     lens_surf: [[f32; 4]; crate::lens::LENS_MAX],
-    /// 面ごとの 1/アッベ数（4 つずつ）
+    /// 面ごとの分散の係数 (b × 16, c × 1024) を半精度 2 つで（4 面ずつ）
     lens_iv: [[f32; 4]; crate::lens::LENS_MAX / 4],
+    /// アオリとピント送り（段階 109）: [0] レンズの傾き（軸 × sin）・フィルムの中心のずれ, [1] 送った先のフィルムの z・ずれ, 1 = 使う
+    lens_pose: [[f32; 4]; 2],
     /// フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
     lens_pupil: [[f32; 4]; crate::lens::PUPIL_N],
     /// コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
@@ -104,7 +106,7 @@ struct Uniforms {
     gh: [f32; 4],
     /// x 1 サンプルの光線の数（0 = 描かない）, y 光源の数, z カメラが指定した光線の数
     gh_i: [u32; 4],
-    /// x センサーの反射率（段階 24）
+    /// x センサーの反射率（段階 24）, yzw 猫目ボケに使う、描く範囲とカメラの枠の関係（Camera::frame）
     gh2: [f32; 4],
     /// 障子越しの光（段階 31）: x Translucent の面のセルの数（0 = 使わない）, y 1 = スペクトルで描く（段階 32）,
     /// z bit0 炎の光源がある, bit1 黒体のライトがある（段階 36）, w 1 回の呼び出しで続けて描くサンプルの数（段階 52）
@@ -992,6 +994,8 @@ pub struct Renderer {
     ghost: Option<GhostState>,
     /// 細氷のきらめき（段階 76）: 光源ごとの位置・大きさ（半径 m。サンは見かけの半径 rad）・種類（カメラが動いたら表を作り直す）
     kira_lights: Vec<[f32; 10]>,
+    /// ワールドの明るさの平均（ゴーストの光源を選ぶのに使う。視点が変わると選び直す）
+    gh_env: f32,
     /// ハロ（段階 78）の表（halo::table）。使う場面になって初めて作る
     halo_buf: Option<Buf>,
     /// 水滴の霧（段階 99）の表（kiri::table）と、それを作った水滴の大きさ・ばらつき
@@ -1215,6 +1219,13 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     u.cam_fwd = [fwd[0], fwd[1], fwd[2], if cam.ortho { 0.0 } else { cam.clip_start }];
     u.cam_shift = [shift[0], shift[1], if cam.ortho { 1.0 } else { 0.0 }, cam.aperture_radius];
     u.cam_focus = [cam.focus_distance, 0.0, 0.0, 0.0];
+    // アオリとピント送り（段階 109）
+    if let Some(fx) = cam.focus_fx() {
+        let d = cam.focus_distance;
+        u.cam_focus = [d, fx.pull.map_or(1.0 / d, |p| 1.0 / p), fx.tilt[0] / d, fx.tilt[1] / d];
+        u.cam_up[3] = 1.0;
+        u.cam_right[3] = if fx.pull.is_some() { 1.0 + cam.focus_hold.clamp(0.0, 1.0) } else { 0.0 };
+    }
     u.lens[0] = if cam.blades >= 3 { cam.blades as f32 } else { 0.0 };
     u.lens[1] = cam.blade_rotation;
     u.lens[2] = 1.0 / cam.aperture_ratio.max(1e-3);
@@ -1224,11 +1235,13 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         u.lens_film = g.film;
         u.lens_info = g.info;
         u.lens_info2 = g.info2;
+        u.lens_pose = g.pose;
         u.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
         u.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
-        for (i, (s, iv)) in g.surf.iter().zip(&g.inv_v).enumerate() {
+        for (i, (s, iv)) in g.surf.iter().zip(&g.disp).enumerate() {
             u.lens_surf[i] = *s;
-            u.lens_iv[i / 4][i % 4] = *iv;
+            // 2 つの係数を半精度で 1 つの float に詰める（Uniforms を 4 KB より大きくしないため）
+            u.lens_iv[i / 4][i % 4] = pack_half2(iv[0] * 16.0, iv[1] * 1024.0);
         }
         for (i, b) in g.pupil.iter().enumerate() {
             u.lens_pupil[i] = *b;
@@ -1237,7 +1250,7 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
     // ゴースト（段階 23）: 最初の面の前に、面を覆う円盤を置いてそこから光線を入れる
     u.gh = [0.0; 4];
     u.gh_i = [0; 4];
-    u.gh2 = [0.0; 4];
+    u.gh2 = [0.0, cam.frame[0], cam.frame[1], cam.frame[2]];
     if let (Some(g), Some(l)) = (cam.lens_gpu.as_deref().filter(|_| !cam.ortho), cam.lens.as_ref())
         && l.ghost.rays > 0
     {
@@ -1389,6 +1402,7 @@ impl Renderer {
             kira_lights: Vec::new(),
             halo_buf: None,
             kiri_buf: None,
+            gh_env: 0.0,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.hit_on = hits;
@@ -2049,9 +2063,7 @@ impl Renderer {
         u.ph_n = [0; 4];
         u.ph_b = [0.0; 4];
         // レンズのゴースト（段階 23）: 光線を出す光源
-        let gh_src = if u.gh_i[2] > 0 && u.lens_info[0] > 0.0 { ghost_sources(&glights[..nlights as usize], &u, env_average(sc, tex)) } else { Vec::new() };
-        u.gh_i[0] = if gh_src.is_empty() { 0 } else { u.gh_i[2] };
-        u.gh_i[1] = gh_src.len() as u32;
+        self.gh_env = env_average(sc, tex);
         // BLENDRT_GH_PAIR=a,b: 面 a と b で反射するゴーストだけを描く（確かめる用）
         u.gh_i[3] = std::env::var("BLENDRT_GH_PAIR")
             .ok()
@@ -2066,12 +2078,10 @@ impl Renderer {
             }
             // BLENDRT_PH_DEBUG: bit0 集めない, bit1 光源の光を落とさない（確かめる用）
             let dbg = std::env::var("BLENDRT_PH_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            // 空気と霧で散った光子を、カメラへじかにつなぐ（段階 106）。レンズの設計・平行投影・一日を一度に描くときは、
-            // これまでどおりカメラの道で数える。bit2 は、つながずにカメラの道で数える（確かめる用）
-            let air = u.kuuki[0] > 0.0 && u.lens_info[0] == 0.0 && u.cam_shift[2] < 0.5 && u.day[0] == 0 && dbg & 4 == 0 && self.width * self.height >= 3;
-            u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, air as u32];
+            u.ph_n = [p.targets.len() as u32, p.sources.len() as u32, dbg, 0];
             u.ph_b = p.bound;
         }
+        let gh_src = view_light(&mut u, &glights[..nlights as usize], self.gh_env, self.width * self.height);
 
         // --- 前回と同じなら何もしない ---
         let mut inst_keys: Vec<Vec<u8>> = ginsts
@@ -2107,6 +2117,19 @@ impl Renderer {
                 k.cam_fwd = [0.0; 4];
                 k.cam_shift = [0.0; 4];
                 k.cam_focus = [0.0; 4];
+                // カメラのレンズとボケ（段階 110）。w の猫目ボケだけは場面の設定
+                k.lens = [0.0, 0.0, 0.0, k.lens[3]];
+                k.lens_film = [0.0; 4];
+                k.lens_info = [0.0; 4];
+                k.lens_info2 = [0.0; 4];
+                k.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
+                k.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
+                k.lens_pose = [[0.0; 4]; 2];
+                k.lens_pupil = [[0.0; 4]; crate::lens::PUPIL_N];
+                k.gh = [0.0; 4];
+                k.gh_i = [0, 0, 0, k.gh_i[3]];
+                k.gh2 = [0.0; 4];
+                k.ph_n[3] = 0;
                 k.dims[0] = 0;
                 k.dims[1] = 0;
                 k.night[3][3] = 0.0;
@@ -2619,10 +2642,15 @@ impl Renderer {
         camera_uniforms(&mut u, cam, width, height);
         star_sigma(&mut u);
         kira_table(&mut u, &self.kira_lights);
+        let gh_src = match &self.frame {
+            Some(f) => view_light(&mut u, &f.glights[..self.uniforms.dims[3] as usize], self.gh_env, (width * height) as usize),
+            None => Vec::new(),
+        };
         let same_size = width as usize == self.width && height as usize == self.height;
         if same_size && bytes_of(std::slice::from_ref(&u)) == bytes_of(std::slice::from_ref(&self.uniforms)) {
             return Ok(false);
         }
+        self.ghost = if gh_src.is_empty() && u.ph_n[3] == 0 { None } else { Some(GhostState { sources: new_buffer(&self.device, &gh_src)?, acc: None }) };
         self.uniforms = u;
         if !same_size {
             self.acc = new_acc(&self.device, (width * height) as usize, self.data_passes(), self.uniforms.pass[2])?;
@@ -5087,6 +5115,20 @@ fn filter_wl_table(pow: &[f64; 7]) -> Vec<f32> {
     t
 }
 
+/// 2 つの値を半精度にして 1 つの float のビットに詰める（シェーダーの as_type<half2>。小さすぎる値は 0）
+fn pack_half2(a: f32, b: f32) -> f32 {
+    let h = |v: f32| -> u32 {
+        let bits = v.to_bits();
+        let e = ((bits >> 23) & 0xff) as i32 - 112;
+        if e <= 0 {
+            return 0;
+        }
+        let m = ((bits & 0x7f_ffff) + 0x1000) >> 13; // 四捨五入（桁上がりは指数に足される）
+        ((bits >> 16) & 0x8000) | ((((e.min(30) as u32) << 10) + m).min(0x7bff))
+    };
+    f32::from_bits(h(a) | h(b) << 16)
+}
+
 fn filter_table() -> Vec<f32> {
     const N: usize = 2048;
     let f = |x: f64| {
@@ -5469,6 +5511,18 @@ fn env_average(sc: &Scene, tex: &TexState) -> f32 {
     } else {
         world
     }
+}
+
+/// カメラとレンズで変わる光の設定（場面を載せるときと、視点を変えるときの両方で決める。段階 110）: ゴーストの光源（段階 23）と、
+/// 空気と霧で散った光子を、カメラへじかにつなぐか（段階 106）。レンズの設計・平行投影・一日を一度に描くときは、つながずに
+/// カメラの道で数える。BLENDRT_PH_DEBUG の bit2 も、つながない（確かめる用）
+fn view_light(u: &mut Uniforms, lights: &[GLight], env_l: f32, npx: usize) -> Vec<[f32; 4]> {
+    let gh = if u.gh_i[2] > 0 && u.lens_info[0] > 0.0 { ghost_sources(lights, u, env_l) } else { Vec::new() };
+    u.gh_i[0] = if gh.is_empty() { 0 } else { u.gh_i[2] };
+    u.gh_i[1] = gh.len() as u32;
+    let air = u.ph_i[0] > 0 && u.kuuki[0] > 0.0 && u.lens_info[0] == 0.0 && u.cam_shift[2] < 0.5 && u.day[0] == 0 && u.ph_n[2] & 4 == 0 && npx >= 3;
+    u.ph_n[3] = air as u32;
+    gh
 }
 
 /// レンズのゴースト（段階 23）の光線を出す光源 (ライトの番号, 選ぶ確率, 累積, 1 = ワールド)。カメラの位置での放射照度の

@@ -178,15 +178,15 @@ wire!(crate::scene::Light {
     name, kind, pos, dir, axis_u, axis_v, size_u, size_v, ellipse, strength, radius, spot_size, spot_blend, sun_angle, soft_falloff, temperature,
     akari, link
 });
-wire!(crate::lens::Surface { radius, thick, n, inv_v, ap });
+wire!(crate::lens::Surface { radius, thick, n, disp, ap });
 wire!(crate::lens::LensDesign { name, surf });
 wire!(crate::lens::Ghost { rays, coating, gain, sensor });
 wire!(crate::lens::LensSpec { design, dispersion, focal_mm, ghost });
 // 用意したレンズは、手伝う側が Scene::prepare で作る
 wire!(Camera {
-    ortho, world, lens_mm, sensor_x, sensor_y, sensor_fit, shift, ortho_scale, clip_start, aperture_radius, fstop, focal_mm, focus_distance, blades,
+    ortho, world, lens_mm, sensor_x, sensor_y, sensor_fit, shift, ortho_scale, clip_start, aperture_radius, fstop, focal_mm, focus_distance, focus_tilt, focus_pull, focus_hold, blades,
     blade_rotation, aperture_ratio, lens
-} skip { lens_gpu: None });
+} skip { lens_gpu: None, frame: [1.0, 0.0, 0.0] });
 wire!(LightFx {
     fog_density, fog_color, fog_anisotropy, fog_radius, cat_eye, dispersion, caustic_photons, caustic_radius, caustic_roughness, spectral, night_eye,
     night_blue, night_blur, time, frame_len, guide, bump_all, vol_march

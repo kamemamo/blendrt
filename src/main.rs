@@ -447,6 +447,9 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
             g.focus_shift * 1e3,
             if g.info2[1] > 0.0 { "、色収差あり" } else { "" }
         );
+        if g.tilt_deg > 0.0 {
+            println!("アオリ: レンズの傾き {:.1} 度", g.tilt_deg);
+        }
     }
     for w in &sc.warnings {
         eprintln!("警告: {w}");
