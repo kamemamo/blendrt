@@ -553,6 +553,7 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
         );
     }
     if args.part.is_some() || !args.merge.is_empty() {
+        r.planes(); // 描かずに足すだけのときも、面の数を決めておく
         let mut sum = r.part(key, warnings);
         if let Some((first, rest)) = args.merge.split_first() {
             // この Mac で読んだ場面と合うかも確かめるため、1 つも入っていない途中結果に足していく

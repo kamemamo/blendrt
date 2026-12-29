@@ -345,9 +345,9 @@ impl PyScene {
 
     /// カメラのレンズ（段階 21）: kind 0 なし, 1〜4 組み込み, 5 = text（pbrt の .dat と同じ形）。set_camera の後に呼ぶ。
     /// ghost_rays はゴースト（段階 23）の 1 サンプルごとの光線の数（0 = 描かない）、ghost_coating 0 なし / 1 単層 / 2 3 層、
-    /// ghost_sensor はセンサーの反射率（段階 24）
+    /// ghost_sensor はセンサーの反射率（段階 24）、onion は玉ねぎボケの強さ（段階 112）
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0, ghost_rays=0, ghost_coating=1, ghost_gain=1.0, ghost_sensor=0.0))]
+    #[pyo3(signature = (kind, text="", name="", dispersion=true, focal_mm=50.0, ghost_rays=0, ghost_coating=1, ghost_gain=1.0, ghost_sensor=0.0, onion=1.0))]
     fn set_lens(
         &self,
         kind: u32,
@@ -359,10 +359,11 @@ impl PyScene {
         ghost_coating: u32,
         ghost_gain: f32,
         ghost_sensor: f32,
+        onion: f32,
     ) -> PyResult<()> {
         self.with(|h| {
             let ghost = blendrt::lens::Ghost { rays: ghost_rays, coating: ghost_coating, gain: ghost_gain, sensor: ghost_sensor };
-            h.set_lens(kind, text, name, dispersion, focal_mm, ghost);
+            h.set_lens(kind, text, name, dispersion, focal_mm, ghost, onion);
             Ok(())
         })
     }
@@ -371,11 +372,12 @@ impl PyScene {
     /// コースティクスの光子（caustic_photons = 1 サンプルごとの光子の数。0 = 使わない）・スペクトルで描くか（spectral。段階 32）・
     /// 夜の目（段階 37。強さ・青み・ぼけ）・雨の波紋と炎のゆらぎの時刻（秒）・光の来る向きの学習（段階 43。学習した向きを選ぶ確率）・
     /// 1 フレームの長さ（秒。炎のゆらぎの露光時間に使う）・拡散の後でもバンプを計算するか（bump_all。段階 70）・
-    /// 場所で変わるボリュームをレイマーチングで描くか（vol_march。段階 81）
+    /// 場所で変わるボリュームをレイマーチングで描くか（vol_march。段階 81）・
+    /// 小さな灯のボケを灯の側から描くか（lamp_bokeh。段階 113）
     #[pyo3(signature = (fog_density=0.0, fog_color=[1.0, 1.0, 1.0], fog_anisotropy=0.0, fog_radius=100.0, cat_eye=0.0, dispersion=0.0,
                         caustic_photons=0, caustic_radius=1.0, caustic_roughness=0.1, spectral=false,
                         night_eye=0.0, night_blue=0.5, night_blur=1.0, time=0.0, guide=0.0, frame_len=0.0, bump_all=false,
-                        vol_march=false))]
+                        vol_march=false, lamp_bokeh=true))]
     #[allow(clippy::too_many_arguments)]
     fn set_light_fx(
         &self,
@@ -397,6 +399,7 @@ impl PyScene {
         frame_len: f32,
         bump_all: bool,
         vol_march: bool,
+        lamp_bokeh: bool,
     ) -> PyResult<()> {
         self.with(|h| {
             h.settings_mut().light_fx = blendrt::scene::LightFx {
@@ -418,6 +421,7 @@ impl PyScene {
                 frame_len,
                 bump_all,
                 vol_march,
+                no_lamp_bokeh: !lamp_bokeh,
             };
             Ok(())
         })

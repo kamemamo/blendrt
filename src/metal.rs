@@ -89,8 +89,12 @@ struct Uniforms {
     lens_surf: [[f32; 4]; crate::lens::LENS_MAX],
     /// 面ごとの分散の係数 (b × 16, c × 1024) を半精度 2 つで（4 面ずつ）
     lens_iv: [[f32; 4]; crate::lens::LENS_MAX / 4],
+    /// 面ごとの非球面の形（段階 112）: [0] (円錐定数, a4, a6, a8), [1] (a10〜a16), [2] (削り跡の傾き, 2π/輪の間隔, 0, 1 = 非球面)
+    lens_asph: [[[f32; 4]; 3]; crate::lens::LENS_MAX],
     /// アオリとピント送り（段階 109）: [0] レンズの傾き（軸 × sin）・フィルムの中心のずれ, [1] 送った先のフィルムの z・ずれ, 1 = 使う
     lens_pose: [[f32; 4]; 2],
+    /// 横と縦で違うレンズの表の範囲（段階 114。LensGpu::cell。0 = 丸いレンズ）
+    lens_cell: [f32; 4],
     /// フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
     lens_pupil: [[f32; 4]; crate::lens::PUPIL_N],
     /// コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
@@ -116,6 +120,8 @@ struct Uniforms {
     /// 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ
     eye: [f32; 4],
     gd: [f32; 4],
+    /// 灯のボケ（段階 113）: x 1 サンプルの光線の数（0 = 使わない）, y 灯の数, z 受け持ちの表の中の、炎の始まり, w 瞳の表の数
+    lb: [u32; 4],
     gd_i: [u32; 4],
     /// 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
     kouchu: [f32; 4],
@@ -534,9 +540,18 @@ const FC_PHASE: u64 = 1 << 41; // HG でない位相関数（段階 82）
 const FC_DAY: u64 = 1 << 42; // 一日を一度に描く（段階 92）
 const FC_KIRI: u64 = 1 << 43; // 水滴の霧（段階 99）
 const FC_MURA: u64 = 1 << 44; // 霧のむら（段階 100）
-const FC_COUNT: usize = 45;
+const FC_LB: u64 = 1 << 45; // 灯のボケ（段階 113）
+const FC_COUNT: usize = 46;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
-const _: () = assert!(FC_MURA == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+/// Uniforms をつなぐ。setBytes は 4 KB までと決まっているので、小さなバッファにする（使い終わるまでコマンドバッファが持つ）
+fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms) {
+    let n = std::mem::size_of::<Uniforms>();
+    let b = unsafe { enc.device().newBufferWithBytes_length_options(NonNull::from(u).cast(), n, MTLResourceOptions::StorageModeShared) };
+    let b = b.expect("定数のバッファを作れません");
+    unsafe { enc.setBuffer_offset_atIndex(Some(&b), 0, 0) };
+}
+
+const _: () = assert!(FC_LB == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -565,6 +580,9 @@ fn make_pipeline(
             "tl_probe_merged",
             "guide_build",
             "vol_majorant",
+            "lamp_prim",
+            "lamp_inst",
+            "lamp_merged",
         ][mode],
     );
     // 関数定数を使う関数は、値を 1 つも与えないとき（汎用の版）も constantValues つきで取り出す
@@ -977,6 +995,13 @@ pub struct Renderer {
     changed_at: Instant,
     /// コースティクスの光子（段階 22。使わなければ None）
     photon: Option<PhotonState>,
+    /// 灯のボケ（段階 113）: 場面の小さな灯、瞳の表、使わない設定、視点に合わせて作った（灯の表, 受け持ちの表）。
+    /// lamp_dirty: 場面か視点が変わったので、描く前に作り直す
+    lamps: Lamps,
+    lens_front: Vec<[f32; 4]>,
+    lamp_off: bool,
+    lamp_bufs: Option<(Buf, Buf)>,
+    lamp_dirty: bool,
     /// 光子を使わないときにつなぐ小さなバッファ
     ph_dummy: Buf,
     /// 向きの学習（段階 43）: 升目の鍵・積む表・選ぶ表（使うときに作る）
@@ -1236,12 +1261,22 @@ fn camera_uniforms(u: &mut Uniforms, cam: &Camera, width: u32, height: u32) {
         u.lens_info = g.info;
         u.lens_info2 = g.info2;
         u.lens_pose = g.pose;
+        u.lens_cell = g.cell;
         u.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
         u.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
         for (i, (s, iv)) in g.surf.iter().zip(&g.disp).enumerate() {
             u.lens_surf[i] = *s;
-            // 2 つの係数を半精度で 1 つの float に詰める（Uniforms を 4 KB より大きくしないため）
+            // 2 つの係数を半精度で 1 つの float に詰める
             u.lens_iv[i / 4][i % 4] = pack_half2(iv[0] * 16.0, iv[1] * 1024.0);
+        }
+        u.lens_asph = [[[0.0; 4]; 3]; crate::lens::LENS_MAX];
+        let onion = cam.lens.as_ref().map_or(1.0, |l| l.onion.max(0.0) as f64);
+        for (i, a) in g.asph.iter().enumerate() {
+            let Some(a) = a else { continue };
+            let v = a.a;
+            let kr = if a.turn[0] > 0.0 { 2.0 * std::f64::consts::PI / a.turn[0] } else { 0.0 };
+            // 深さ（山から谷まで）の半分 × 2π / 間隔 = 傾きの振幅
+            u.lens_asph[i] = [[a.k, v[0], v[1], v[2]], [v[3], v[4], v[5], v[6]], [0.5 * a.turn[1] * kr * onion, kr, a.cyl as u32 as f64, 1.0]].map(|r| r.map(|x| x as f32));
         }
         for (i, b) in g.pupil.iter().enumerate() {
             u.lens_pupil[i] = *b;
@@ -1391,6 +1426,11 @@ impl Renderer {
             last_job: None,
             changed_at: Instant::now(),
             photon: None,
+            lamps: Lamps::default(),
+            lens_front: Vec::new(),
+            lamp_off: true,
+            lamp_bufs: None,
+            lamp_dirty: true,
             ph_dummy,
             guide: None,
             ghost: None,
@@ -1405,6 +1445,7 @@ impl Renderer {
             gh_env: 0.0,
         };
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
+        r.set_lens_front(&sc.camera);
         r.hit_on = hits;
         r.set_scene(sc)?;
         Ok(r)
@@ -1486,6 +1527,9 @@ impl Renderer {
         }
         if u.eye[0] > 0.0 {
             f |= FC_ROD;
+        }
+        if u.lb[0] > 0 {
+            f |= FC_LB;
         }
         if u.gd[0] > 0.0 {
             f |= FC_GUIDE;
@@ -2124,12 +2168,15 @@ impl Renderer {
                 k.lens_info2 = [0.0; 4];
                 k.lens_surf = [[0.0; 4]; crate::lens::LENS_MAX];
                 k.lens_iv = [[0.0; 4]; crate::lens::LENS_MAX / 4];
+                k.lens_asph = [[[0.0; 4]; 3]; crate::lens::LENS_MAX];
                 k.lens_pose = [[0.0; 4]; 2];
+                k.lens_cell = [0.0; 4];
                 k.lens_pupil = [[0.0; 4]; crate::lens::PUPIL_N];
                 k.gh = [0.0; 4];
                 k.gh_i = [0, 0, 0, k.gh_i[3]];
                 k.gh2 = [0.0; 4];
                 k.ph_n[3] = 0;
+                k.lb = [sc.settings.light_fx.no_lamp_bokeh as u32, 0, 0, 0];
                 k.dims[0] = 0;
                 k.dims[1] = 0;
                 k.night[3][3] = 0.0;
@@ -2195,6 +2242,8 @@ impl Renderer {
         self.tex = Some(tex);
         let groups_changed = u.pass[2] != self.uniforms.pass[2];
         self.uniforms = u;
+        self.lamp_off = fx.no_lamp_bokeh;
+        self.lamp_dirty = true;
         if groups_changed {
             self.acc = new_acc(&self.device, self.width * self.height, self.data_passes(), u.pass[2])?;
         }
@@ -2320,6 +2369,50 @@ impl Renderer {
             self.filter = new_buffer(device, &ft)?;
             self.filter_data = ft;
         }
+        // 灯のボケ（段階 113）: 形状ごと（合わせた形状は元の物ごと）にまとめて覚えておく
+        let mut lamps = Lamps { n_emit: emit_pdf.len(), ..Default::default() };
+        if emit_list.len() <= LAMP_TRI_MAX {
+            let mut last = u32::MAX;
+            for (k, (v, e, _, face)) in emit_tri.iter().enumerate() {
+                let [ii, t] = emit_list[k];
+                let gi = &ginsts[ii as usize];
+                // 蛍などの光の点（デノイズで消さずに分けておくもの）は、カメラの側だけで数える
+                let ms = &slots[gi.info[1] as usize..(gi.info[1] + gi.info[2]) as usize];
+                let slot = gpu[gi.info[0] as usize].slots()[t as usize] as usize;
+                let mz = f32::from_bits(f.gmats[ms[slot.min(ms.len() - 1)] as usize].mix[2]);
+                if mz < 0.0 && mz > -19.5 {
+                    continue;
+                }
+                if last != ii {
+                    last = ii;
+                    lamps.groups.push(LampGroup::default());
+                }
+                let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+                lamps.groups.last_mut().unwrap().items.push(Lamp {
+                    index: k as u32,
+                    slot: gi.emit[0] + t,
+                    flame: false,
+                    p: std::array::from_fn(|i| (v[0][i] + v[1][i] + v[2][i]) / 3.0),
+                    n: mul(n, 0.5),
+                    area: emit_area[k],
+                    lum: luminance(*e).max(0.0),
+                    face: *face,
+                });
+            }
+        }
+        for (i, l) in f.glights.iter().enumerate().take(self.uniforms.dims[3] as usize) {
+            lamps.n_lights = i + 1;
+            if l.pos[3] == 4.0 {
+                // 炎: 横から見た大きさの、向きのない灯
+                let (h, r) = (l.dir[3], l.u[0]);
+                let area = 2.4 * h * r;
+                let i0 = std::f32::consts::PI * h * h * (l.strength[0] + l.strength[1] + l.strength[2]) / 3.0;
+                let item = Lamp { index: i as u32, slot: i as u32, flame: true, p: [l.pos[0], l.pos[1], l.pos[2]], n: [0.0; 3], area, lum: i0 / area, face: None };
+                lamps.groups.push(LampGroup { items: vec![item] });
+            }
+        }
+        self.lamps = lamps;
+        self.lamp_dirty = true;
         let total: f64 = emit_pow.iter().map(|&p| p as f64).sum();
         let mut emit_cdf = vec![0f32];
         let mut acc = 0f64;
@@ -2635,6 +2728,14 @@ impl Renderer {
         Ok(())
     }
 
+    fn set_lens_front(&mut self, cam: &Camera) {
+        let f = cam.lens_gpu.as_deref().map_or(&[][..], |g| &g.front[..]);
+        if self.lens_front != f {
+            self.lens_front = f.to_vec();
+            self.lamp_dirty = true;
+        }
+    }
+
     /// 視点と画像の大きさを変える（ビューポート用）。変わったら累積をやり直して true を返す
     pub fn set_view(&mut self, cam: &Camera, width: u32, height: u32) -> Result<bool> {
         let (width, height) = (width.max(1), height.max(1));
@@ -2646,12 +2747,14 @@ impl Renderer {
             Some(f) => view_light(&mut u, &f.glights[..self.uniforms.dims[3] as usize], self.gh_env, (width * height) as usize),
             None => Vec::new(),
         };
+        self.set_lens_front(cam);
         let same_size = width as usize == self.width && height as usize == self.height;
         if same_size && bytes_of(std::slice::from_ref(&u)) == bytes_of(std::slice::from_ref(&self.uniforms)) {
             return Ok(false);
         }
         self.ghost = if gh_src.is_empty() && u.ph_n[3] == 0 { None } else { Some(GhostState { sources: new_buffer(&self.device, &gh_src)?, acc: None }) };
         self.uniforms = u;
+        self.lamp_dirty = true;
         if !same_size {
             self.acc = new_acc(&self.device, (width * height) as usize, self.data_passes(), self.uniforms.pass[2])?;
             self.width = width as usize;
@@ -2677,6 +2780,7 @@ impl Renderer {
         self.uniforms.win[1] = y;
         self.uniforms.dims[0] = w;
         self.uniforms.dims[1] = h;
+        self.lamp_dirty = true;
         if w as usize != self.width || h as usize != self.height {
             self.acc = new_acc(&self.device, (w * h) as usize, self.data_passes(), self.uniforms.pass[2])?;
             self.width = w as usize;
@@ -2748,9 +2852,41 @@ impl Renderer {
         Ok(p)
     }
 
+    /// 灯のボケ（段階 113）: 今の場面と視点で、灯の表と受け持ちの割合を作る
+    fn lamp_prepare(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.lamp_dirty) {
+            return Ok(());
+        }
+        self.uniforms.lb = [0; 4];
+        self.lamp_bufs = None;
+        if self.lamp_off || std::env::var("BLENDRT_LAMP").is_ok_and(|v| v == "0") {
+            return Ok(());
+        }
+        let Some((rays, src, alpha)) = lamp_sources(&self.lamps, &self.uniforms, &self.lens_front) else { return Ok(()) };
+        let head = if self.uniforms.lens_info[0] > 0.0 { self.lens_front.len() } else { 0 };
+        self.uniforms.lb = [rays, (src.len() - head) as u32, self.lamps.n_emit as u32, head as u32];
+        if std::env::var_os("BLENDRT_VERBOSE").is_some() {
+            eprintln!("灯のボケ: 光線を出す灯 {}（三角形と炎の数。まとまり {} つから）・1 サンプルの光線 {rays}", src.len() - head, self.lamps.groups.len());
+        }
+        self.lamp_bufs = Some((new_buffer(&self.device, &src)?, new_buffer(&self.device, &alpha)?));
+        if self.ghost.is_none() {
+            // フィルムに足す入れ物は、ゴーストと同じものを使う
+            self.ghost = Some(GhostState { sources: new_buffer(&self.device, &[[0f32; 4]])?, acc: None });
+        }
+        Ok(())
+    }
+
+    /// 灯のボケを描くパイプライン（段階 113）
+    fn lamp_pipeline(&mut self) -> Result<Pipeline> {
+        self.side_pipeline(self.mode + 15)
+    }
+
     /// レンズのゴーストを描くパイプライン（今の版と機能。できるまで待つ）
     fn ghost_pipeline(&mut self) -> Result<Pipeline> {
-        let mode = self.mode + 6;
+        self.side_pipeline(self.mode + 6)
+    }
+
+    fn side_pipeline(&mut self, mode: usize) -> Result<Pipeline> {
         let feats = self.features();
         if let Some((_, _, p)) = self.spec.iter().find(|(m, f, _)| *m == mode && *f == feats) {
             return Ok(p.clone());
@@ -2786,7 +2922,7 @@ impl Renderer {
         let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
         enc.setComputePipelineState(&pipe);
         unsafe {
-            enc.setBytes_length_atIndex(NonNull::from(&self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            set_uniforms(&enc, &self.uniforms);
             enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
             enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
             enc.setBuffer_offset_atIndex(Some(&out), 0, 9);
@@ -2922,7 +3058,7 @@ impl Renderer {
     /// エンコーダに光子のバッファ（9 光子の表, 10 ハッシュの表, 11 的, 12 光源）と定数をつなぐ
     fn bind_photon(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms, map: Option<(&Buf, &Buf)>) {
         unsafe {
-            enc.setBytes_length_atIndex(NonNull::from(u).cast(), std::mem::size_of::<Uniforms>(), 0);
+            set_uniforms(enc, u);
             enc.setAccelerationStructure_atBufferIndex(self.accel.as_deref(), 1);
             enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
             let (m, h) = map.unwrap_or((&self.ph_dummy, &self.ph_dummy));
@@ -2964,7 +3100,7 @@ impl Renderer {
         let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
         enc.setComputePipelineState(&pipe);
         unsafe {
-            enc.setBytes_length_atIndex(NonNull::from(&self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            set_uniforms(&enc, &self.uniforms);
             enc.setBytes_length_atIndex(NonNull::from(&self.table).cast(), std::mem::size_of::<SceneTable>(), 2);
             enc.setBuffer_offset_atIndex(Some(&out), 0, 4);
         }
@@ -3159,6 +3295,7 @@ impl Renderer {
     pub fn render_more(&mut self, n: u32, mut progress: impl FnMut(u32)) -> Result<()> {
         const CHUNK: u32 = 8;
         self.poll_merge()?;
+        self.lamp_prepare()?;
         let pipeline = self.current_pipeline()?;
         // コースティクスの光子（段階 22）: サンプルごとに表を空にして光子を飛ばしてから描く
         let ph_pipes = if self.photon.is_some() {
@@ -3176,6 +3313,7 @@ impl Renderer {
         self.tl_prepare()?;
         // レンズのゴースト（段階 23）: サンプルごとに光源から光線を飛ばしてフィルムに足す
         let gh_pipe = if self.ghost.is_some() && self.uniforms.gh_i[0] > 0 { Some(self.ghost_pipeline()?) } else { None };
+        let lb_pipe = if self.lamp_bufs.is_some() { Some(self.lamp_pipeline()?) } else { None };
         let npx = self.width * self.height;
         let gh_bufs = match self.ghost.as_mut() {
             Some(g) => {
@@ -3223,6 +3361,7 @@ impl Renderer {
                     enc.setBuffer_offset_atIndex(Some(a), 0, 13);
                     enc.setBuffer_offset_atIndex(Some(src), 0, 14);
                 }
+                enc.setBuffer_offset_atIndex(Some(self.lamp_bufs.as_ref().map_or(&self.ph_dummy, |b| &b.1)), 0, 18);
             }
             let mut k = 0;
             while k < n {
@@ -3243,7 +3382,7 @@ impl Renderer {
                     // 最初に表を空にし、サンプルの数が 2 の累乗になるたびに、積んだ分から選ぶ表を作り直す
                     if i == 0 || (i.is_power_of_two() && i <= GUIDE_TRAIN) {
                         u.gd_i[3] = (i == 0) as u32;
-                        unsafe { enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0) };
+                        set_uniforms(&enc, &u);
                         enc.setComputePipelineState(gp);
                         enc.dispatchThreads_threadsPerThreadgroup(
                             MTLSize { width: GUIDE_SLOTS, height: 1, depth: 1 },
@@ -3261,9 +3400,7 @@ impl Renderer {
                     u.ph[1] = 0.5 / r;
                     u.ph[2] = 1.0 / (std::f32::consts::PI * r2);
                     u.ph_i = [ph.n, *mask, 1, ph.n];
-                    unsafe {
-                        enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
-                    }
+                    set_uniforms(&enc, &u);
                     enc.setComputePipelineState(cp);
                     enc.dispatchThreads_threadsPerThreadgroup(
                         MTLSize { width: *mask as usize + 2, height: 1, depth: 1 },
@@ -3276,9 +3413,7 @@ impl Renderer {
                     );
                     enc.setComputePipelineState(&pipeline);
                 } else {
-                    unsafe {
-                        enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
-                    }
+                    set_uniforms(&enc, &u);
                 }
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
                 if let Some(gp) = &gh_pipe {
@@ -3286,12 +3421,27 @@ impl Renderer {
                     for j in 0..m {
                         let mut u = u;
                         u.dims[2] += j;
-                        unsafe { enc.setBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0) };
+                        set_uniforms(&enc, &u);
                         enc.dispatchThreads_threadsPerThreadgroup(
                             MTLSize { width: u.gh_i[0] as usize, height: 1, depth: 1 },
                             MTLSize { width: 64, height: 1, depth: 1 },
                         );
                     }
+                    enc.setComputePipelineState(&pipeline);
+                }
+                if let (Some(lp), Some((src, _)), Some((_, gsrc))) = (&lb_pipe, &self.lamp_bufs, &gh_bufs) {
+                    enc.setComputePipelineState(lp);
+                    unsafe { enc.setBuffer_offset_atIndex(Some(src), 0, 14) };
+                    for j in 0..m {
+                        let mut u = u;
+                        u.dims[2] += j;
+                        set_uniforms(&enc, &u);
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            MTLSize { width: u.lb[0] as usize, height: 1, depth: 1 },
+                            MTLSize { width: 64, height: 1, depth: 1 },
+                        );
+                    }
+                    unsafe { enc.setBuffer_offset_atIndex(Some(gsrc), 0, 14) };
                     enc.setComputePipelineState(&pipeline);
                 }
             }
@@ -3342,7 +3492,11 @@ impl Renderer {
     }
 
     /// 途中結果に入る面の数
-    pub fn planes(&self) -> usize {
+    pub fn planes(&mut self) -> usize {
+        // 灯のボケ（段階 113）の面があるかは、灯の準備をして初めて決まる
+        if let Err(e) = self.lamp_prepare() {
+            eprintln!("灯のボケの準備に失敗: {e}");
+        }
         4 + self.ghost.is_some() as usize + self.data_planes() + self.uniforms.pass[2] as usize
     }
 
@@ -3870,7 +4024,7 @@ impl DispKit<'_> {
         enc.setComputePipelineState(pipe);
         let nn = n as u32;
         unsafe {
-            enc.setBytes_length_atIndex(NonNull::from(self.uniforms).cast(), std::mem::size_of::<Uniforms>(), 0);
+            set_uniforms(&enc, self.uniforms);
             enc.setBytes_length_atIndex(NonNull::from(&st).cast(), std::mem::size_of::<SceneTable>(), 2);
             enc.setBuffer_offset_atIndex(Some(&items), 0, 3);
             enc.setBuffer_offset_atIndex(Some(&nrm), 0, 4);
@@ -5586,6 +5740,163 @@ fn ghost_sources(lights: &[GLight], u: &Uniforms, env_l: f32) -> Vec<[f32; 4]> {
         })
         .collect()
 }
+
+/// 灯のボケ（段階 113）で調べる、発光する三角形の数の上限
+const LAMP_TRI_MAX: usize = 2_000_000;
+
+/// 灯 1 つ（発光する三角形か炎）
+#[derive(Clone)]
+struct Lamp {
+    /// emit_list か lights の番号
+    index: u32,
+    /// 受け持ちの表の番号（炎は、三角形の後ろに続けて置く）
+    slot: u32,
+    flame: bool,
+    p: V3,
+    /// 法線 × 面積（炎は 0）
+    n: V3,
+    area: f32,
+    lum: f32,
+    face: Option<V3>,
+}
+/// ひとまとまりの灯（形状 1 つ、炎 1 つ）
+#[derive(Default)]
+struct LampGroup {
+    items: Vec<Lamp>,
+}
+#[derive(Default)]
+struct Lamps {
+    groups: Vec<LampGroup>,
+    /// 受け持ちの表のうち三角形の分の長さと、その後ろに置くライトの数
+    n_emit: usize,
+    n_lights: usize,
+}
+
+/// 灯のボケ（段階 113）: 灯の側から光線を出す灯を選び、(1 サンプルの光線の数, 瞳の表 + 灯の表, 受け持ちの割合の表) を返す。
+/// 使わないほうがよい（ボケる小さな灯がない、霧の中など）なら None。
+///
+/// 受け持ちの割合 α は、灯の側とカメラの側が、同じ光の道を 1 サンプルで何本作るかの比 r から r² / (r² + 1) で決める。
+/// 灯ごとに 1 つの値なので、両方の側で同じ値を引け、瞳や波長による違いがあっても合計はいつも 1 になる
+fn lamp_sources(lamps: &Lamps, u: &Uniforms, front: &[[f32; 4]]) -> Option<(u32, Vec<[f32; 4]>, Vec<f32>)> {
+    use std::f32::consts::PI;
+    let design = u.lens_info[0] > 0.0;
+    let ortho = u.cam_shift[2] > 0.5;
+    if lamps.groups.is_empty() || ortho || (design && front.is_empty()) || (!design && u.cam_shift[3] <= 0.0) {
+        return None;
+    }
+    // ライトグループの面には分けて足せない。霧の前へ散る光（にじみ）と、物の形のボリュームは、カメラの道だけが扱える
+    if u.pass[2] > 0 || u.kiri[0] > 0.0 || u.vol[1] != 0 || u.day[0] != 0 || u.env[3] != 0 {
+        return None;
+    }
+    let len = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot3 = |a: V3, b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (hw, hh) = (len(u.cam_right), len(u.cam_up));
+    let full = [u.win[2] as f32, u.win[3] as f32];
+    let ap = if design { PI / 4.0 * (front[0][2] - front[0][0]) * (front[0][3] - front[0][1]) } else { PI * u.cam_shift[3] * u.cam_shift[3] };
+    let dia = (4.0 * ap / PI).sqrt();
+    let focus = u.cam_focus[0].max(1e-6);
+    let near = if design { u.lens_info2[3] } else { 0.0 };
+    // カメラの側が作る道の、光の広がり（面積 × 立体角）あたりの本数
+    let nc = if design { u.lens_info[3] / (4.0 * u.lens_film[0] * u.lens_film[1] / (full[0] * full[1])) } else { full[0] * full[1] / (4.0 * hw * hh * ap) };
+    // 描く窓（画面の割合）
+    let win = [u.win[0] as f32 / full[0], u.win[1] as f32 / full[1], (u.win[0] + u.dims[0]) as f32 / full[0], (u.win[1] + u.dims[1]) as f32 / full[1]];
+    let loose = if u.cam_up[3] > 0.0 || (design && u.lens_pose[1][3] > 0.0) { 0.4 } else { 0.12 };
+    // 灯ごとの、カメラに届く光（輝度 × 見かけの面積 / 距離²）。写らないものは 0
+    let flux = |l: &Lamp| -> (f32, f32, f32) {
+        let v: V3 = std::array::from_fn(|i| l.p[i] - u.cam_pos[i]);
+        let z = dot3(v, u.cam_fwd);
+        let d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if z <= 0.1 * d2.sqrt() || d2.sqrt() - l.area.sqrt() < near || !(l.lum > 0.0) {
+            return (0.0, 0.0, 0.0);
+        }
+        if l.face.is_some_and(|f| f[0] * v[0] + f[1] * v[1] + f[2] * v[2] >= 0.0) {
+            return (0.0, 0.0, 0.0);
+        }
+        let blur = dia * (1.0 / z - 1.0 / focus).abs() + l.area.sqrt() / z;
+        let sx = ((dot3(v, u.cam_right) / (hw * hw * z) - u.cam_shift[0]) + 1.0) * 0.5;
+        let sy = 1.0 - ((dot3(v, u.cam_up) / (hh * hh * z) - u.cam_shift[1]) + 1.0) * 0.5;
+        let (mx, my) = (loose + blur / hw, loose + blur / hh);
+        if sx < win[0] - mx || sx > win[2] + mx || sy < win[1] - my || sy > win[3] + my {
+            return (0.0, 0.0, 0.0);
+        }
+        let a = if l.flame { l.area } else { 0.5 * ((l.n[0] * v[0] + l.n[1] * v[1] + l.n[2] * v[2]).abs() / d2.sqrt()).max(0.02 * l.area) };
+        (l.lum * a / d2, a, z)
+    };
+    // まとまりごとに、ボケの円の大きさに比べて灯が小さいほど、多くの光線を割り当てる
+    let w: Vec<(f32, Vec<f32>)> = lamps
+        .groups
+        .iter()
+        .map(|g| {
+            let f: Vec<(f32, f32, f32)> = g.items.iter().map(flux).collect();
+            let (e, a) = f.iter().fold((0.0, 0.0), |s, x| (s.0 + x.0, s.1 + x.1));
+            if !(e > 0.0) {
+                return (0.0, Vec::new());
+            }
+            let z = f.iter().map(|x| x.2 * x.0).sum::<f32>() / e;
+            let blur = PI / 4.0 * (dia * (1.0 / z - 1.0 / focus)).powi(2);
+            let size = a / (z * z);
+            let px = (blur + size) * full[0] * full[1] / (4.0 * hw * hh);
+            // 画素ごとの相対的な粒が、暗い灯でも荒れすぎないように、光の量とボケの面積の間を取る
+            ((e * px).sqrt() * blur / (blur + size), f.iter().map(|x| x.0 / e).collect())
+        })
+        .collect();
+    let rays = (u.dims[0] * u.dims[1]) as f32 * LAMP_RAYS;
+    let mut alpha = vec![0f32; lamps.n_emit + lamps.n_lights.max(1)];
+    let mut on: Vec<bool> = w.iter().map(|g| g.0 > 0.0).collect();
+    // BLENDRT_LAMP=all: 灯の側だけで数える（確かめる用）
+    let all = std::env::var("BLENDRT_LAMP").is_ok_and(|v| v == "all");
+    // 受け持ちの割合を決める。カメラの側だけで足りる灯は外し、残りで割り当て直す
+    for pass in 0..2 {
+        let total: f64 = w.iter().zip(&on).filter(|x| *x.1).map(|x| x.0.0 as f64).sum();
+        if !(total > 0.0) {
+            return None;
+        }
+        let share = |g: usize, i: usize| w[g].0 as f64 / total * w[g].1[i] as f64;
+        let ratio = |g: usize, i: usize| {
+            let l = &lamps.groups[g].items[i];
+            let v: V3 = std::array::from_fn(|k| l.p[k] - u.cam_pos[k]);
+            let d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            let r = rays as f64 * share(g, i) * d2 as f64 / (l.area as f64 * ap as f64 * nc as f64);
+            if all { 1.0 } else { r * r / (r * r + 1.0) }
+        };
+        if pass == 0 {
+            for g in 0..w.len() {
+                if on[g] {
+                    let a: f64 = (0..w[g].1.len()).map(|i| ratio(g, i) * w[g].1[i] as f64).sum();
+                    on[g] = a > 0.3;
+                }
+            }
+            continue;
+        }
+        let mut src: Vec<[f32; 4]> = if design { front.to_vec() } else { Vec::new() };
+        let mut acc = 0f64;
+        let mut last = 0f32;
+        for g in 0..w.len() {
+            if !on[g] {
+                continue;
+            }
+            for (i, l) in lamps.groups[g].items.iter().enumerate() {
+                acc += share(g, i);
+                let c = (acc as f32).min(1.0);
+                if c > last {
+                    // 選ばれる確率は、丸めた後の累積の差（重みと必ず合う）
+                    src.push([f32::from_bits(l.index), c - last, c, l.flame as u32 as f32]);
+                    alpha[if l.flame { lamps.n_emit } else { 0 } + l.slot as usize] = ratio(g, i) as f32;
+                    last = c;
+                }
+            }
+        }
+        if let Some(s) = src.last_mut() {
+            s[1] += 1.0 - s[2];
+            s[2] = 1.0;
+        }
+        return Some((rays as u32, src, alpha));
+    }
+    None
+}
+
+/// 灯のボケの、1 サンプルの光線の数（画素の数に対する割合）
+const LAMP_RAYS: f32 = 0.25;
 
 /// 最初の半径の 2 乗: 置いた光子の広がり（各軸の 2〜98% の範囲の、大きい 2 辺の積）を面積とし、
 /// 半径の円に平均で PH_K 個入る大きさ

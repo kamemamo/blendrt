@@ -261,6 +261,11 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         name="色収差", description="画面の端で色が虹色にずれる量（波長ごとに像の大きさを変える）",
         default=0.0, min=0.0, soft_max=0.05, precision=3, step=0.1, subtype="FACTOR")
     vignette: FloatProperty(name="周辺減光", description="画面の端ほど暗くする", default=0.0, min=0.0, max=1.0, subtype="FACTOR")
+    use_lamp_bokeh: BoolProperty(
+        name="灯のボケを速くする",
+        default=True,
+        description="大きくボケる小さな灯やロウソクの炎を、灯の側からレンズを通して描き、粒を減らす。明るさは変わらない。水滴の霧の中、物の形のボリュームがあるとき、ライトグループを使うときは、自動で使わない",
+    )
     cat_eye: FloatProperty(
         name="猫目ボケ", description="画面の端のボケが鏡筒で欠けてレモン形になる強さ（カメラの被写界深度が有効なときだけ効く）",
         default=0.0, min=0.0, max=1.0, subtype="FACTOR")
@@ -1670,6 +1675,8 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
             ("PETZVAL85", "ペッツバール型 85mm F2", "貼り合わせ 2 組。中央が鋭く、周辺のボケが渦を巻く（ぐるぐるボケ）", 7),
             ("SOFT75", "単玉ソフト 75mm F4", "貼り合わせ 1 組（ベス単と同じ形）。芯のまわりに光がにじむ。F9 ほどまで絞ると、にじみが消える", 8),
             ("PLANAR50", "プラナー型 50mm F0.7", "ロウソクの灯だけで撮るための、いちばん明るいレンズ。ピントの合う幅がごく薄い。画面の対角 27 mm まで写る（センサーの幅は 22 mm ほどに）", 9),
+            ("ASPH50", "非球面 50mm F1.2", "非球面を 2 面使った標準レンズ。開放から鋭く、ボケの中に型の削り跡の輪（玉ねぎボケ）が出る", 10),
+            ("ANAMORPHIC50", "アナモルフィック 50mm F2（2 倍）", "横だけを縮めて写す、映画用のレンズ。ボケが縦長の楕円になり、ゴーストを入れると灯から横に光の筋が走る。横長の画面（2.39:1 など）に向く", 11),
             ("FILE", "ファイル", "pbrt の .dat と同じ形のファイル（曲率半径・間隔・屈折率かガラスの名前・有効径 [・アッベ数]、mm）", 5),
         ),
         default="NONE",
@@ -1699,6 +1706,10 @@ class BlendrtCameraSettings(bpy.types.PropertyGroup):
     focus_pull_hold: FloatProperty(
         name="止める時間", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
         description="はじめのピントに止めておく時間の割合。大きいほど芯がはっきり残る",
+    )
+    lens_onion: FloatProperty(
+        name="玉ねぎボケ", default=1.0, min=0.0, soft_max=4.0, max=100.0,
+        description="非球面の型の削り跡で、ボケの中に出る同心の輪の強さ（1 = 設計データの値、0 = 磨き上げた面で輪が出ない）。非球面のあるレンズだけに効く",
     )
     lens_dispersion: BoolProperty(
         name="色収差",
@@ -3733,6 +3744,7 @@ class RENDER_PT_blendrt_lens(BlendrtFxSubPanel, bpy.types.Panel):
         col.prop(b, "chromatic_aberration")
         col.prop(b, "vignette")
         col.prop(b, "cat_eye")
+        col.prop(b, "use_lamp_bokeh")
         col.prop(b, "dispersion")
 
 
@@ -4057,7 +4069,11 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
         if st.lens_type == "FILE":
             col.prop(st, "lens_file")
         if st.lens_type != "NONE":
+            if st.lens_type in {"ASPH50", "FILE"}:
+                col.prop(st, "lens_onion")
             col.prop(st, "lens_dispersion")
+            if st.lens_type == "ANAMORPHIC50" and (st.use_focus_tilt or st.use_focus_pull):
+                col.label(text="アオリとピント送りは、このレンズでは使えません", icon="ERROR")
             col.prop(st, "lens_ghosts")
             sub = col.column()
             sub.active = st.lens_ghosts

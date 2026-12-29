@@ -403,7 +403,7 @@ def camera_optics(cd, view_to_world, focus_pos=None, st=None):
                 pass
         coating = st.bl_rna.properties["lens_coating"].enum_items[st.lens_coating].value
         lens = (kind, path, mtime, st.lens_dispersion, st.lens_ghost_rays if st.lens_ghosts else 0, coating,
-                st.lens_ghost_gain, st.lens_sensor_reflect)
+                st.lens_ghost_gain, st.lens_sensor_reflect, st.lens_onion)
     return (aperture, focus, shape, fx, lens)
 
 
@@ -416,7 +416,7 @@ def apply_optics(sc, view_to_world, proj, clip_start, optics):
         sc.set_focus_fx(*fx)
     if lens is None:
         return
-    kind, path, _, dispersion, ghost_rays, coating, gain, sensor = lens
+    kind, path, _, dispersion, ghost_rays, coating, gain, sensor, onion = lens
     text, name = "", ""
     if kind == LENS_FILE:
         if not path:
@@ -430,7 +430,7 @@ def apply_optics(sc, view_to_world, proj, clip_start, optics):
             sc.add_warning(f"レンズのファイル {path} を読めないので、薄いレンズで描きます（{e}）")
             return
     sc.set_lens(kind, text, name, dispersion, focal,
-                ghost_rays=ghost_rays, ghost_coating=coating, ghost_gain=gain, ghost_sensor=sensor)
+                ghost_rays=ghost_rays, ghost_coating=coating, ghost_gain=gain, ghost_sensor=sensor, onion=onion)
 
 
 def set_settings(sc, scene, width, height, samples):
@@ -475,6 +475,7 @@ def light_fx_settings(scene):
         fog_anisotropy=b.fog_anisotropy,
         fog_radius=b.fog_radius,
         cat_eye=b.cat_eye,
+        lamp_bokeh=b.use_lamp_bokeh,   # 灯のボケ（段階 113）
         dispersion=b.dispersion,
         caustic_photons=b.caustic_photons if b.use_caustics else 0,
         caustic_radius=b.caustic_radius,

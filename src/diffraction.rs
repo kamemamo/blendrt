@@ -45,7 +45,8 @@ impl Aperture {
             fstop: cam.fstop,
             blades: if cam.blades >= 3 { cam.blades } else { 0 },
             rotation: cam.blade_rotation,
-            inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3),
+            // アナモルフィック（段階 114）では、横の瞳が圧縮の倍率だけ狭いので、光芒は横に伸びる
+            inv_ratio: 1.0 / cam.aperture_ratio.max(1e-3) / cam.lens_gpu.as_ref().map_or(1.0, |g| g.squeeze),
             pixel_mm,
         })
     }

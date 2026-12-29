@@ -1,7 +1,8 @@
 # 玉ボケの違いを見る場面（段階 108）: 手前の湯のみと、うしろの小さな灯（発光する球）の群れ。
 # 使い方: Blender --background --factory-startup --python scenes/make_bokeh_scene.py -- <出力.blend> <レンズの番号> <焦点距離> <F 値> [場面]
-#   レンズの番号: 0 薄いレンズ, 1 ダブルガウス, 6 トリプレット, 7 ペッツバール型, 8 単玉ソフト（アドオンの選択肢と同じ）
-#   場面: yoru（既定）, glass（確かめる用: 分散のあるガラスの球を足す）
+#   レンズの番号: 0 薄いレンズ, 1 ダブルガウス, 6 トリプレット, 7 ペッツバール型, 8 単玉ソフト, 10 非球面（アドオンの選択肢と同じ）
+#   場面: yoru（既定）, glass（確かめる用: 分散のあるガラスの球を足す）,
+#         tama（段階 112: 小さな灯をまばらに置き、ボケの中の模様を見る）
 # カメラの距離は焦点距離に比例させて、湯のみがいつも同じ大きさに写るようにする
 import math
 import random
@@ -74,11 +75,22 @@ ms = []
 for i, c in enumerate(cols):
     m = mat(f"hi{i}", Base_Color=(0, 0, 0, 1), Emission_Color=(*c, 1), Emission_Strength=90.0)
     ms.append(m)
+tama = mode == "tama"
+if tama:
+    s.view_settings.exposure = 1.0
+    for m in ms:
+        m.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = 700.0
+put = []
 for i in range(130):
     u, v = random.uniform(-1.05, 1.05), random.uniform(-0.25, 1.05)
     d = random.uniform(3.0, 9.0) * focal / 85
+    if tama:
+        # 画面の中で重ならないように、離れた所だけに置く
+        if any(math.hypot((u - p) * 1.5, v - q) < 0.36 for p, q in put) or (abs(u) < 0.34 and v < 0.28):
+            continue
+        put.append((u, v))
     x, z = u * d * 18 / focal, cam_z + v * d * 12 / focal
-    ball((x, cam_y + d, z), 0.0011 * d * 85 / focal, ms[min(int(random.random() ** 1.5 * 5), 4)])
+    ball((x, cam_y + d, z), 0.0011 * d * 85 / focal * (0.35 if tama else 1.0), ms[min(int(random.random() ** 1.5 * 5), 4)])
 
 ld = bpy.data.lights.new("K", "AREA")
 ld.energy, ld.size, ld.color = 6.0, 0.5, (1.0, 0.82, 0.62)

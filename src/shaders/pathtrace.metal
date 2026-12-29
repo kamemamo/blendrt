@@ -71,6 +71,7 @@ FEATURE(FC_PHASE, 41)  // HG でない位相関数（段階 82）
 FEATURE(FC_DAY, 42)    // 一日を一度に描く（段階 92）
 FEATURE(FC_KIRI, 43)   // 水滴の霧（段階 99）
 FEATURE(FC_MURA, 44)   // 霧のむら（段階 100）
+FEATURE(FC_LB, 45)     // 灯のボケ: 小さな灯から、レンズを通してフィルムへ光を飛ばす（段階 113）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -109,8 +110,11 @@ struct Uniforms {
     float4 lens_info2;   // x 入射瞳の z（カメラの位置）, y 1 = 波長を選ぶ（色収差）
     float4 lens_surf[24];  // 面ごとに (頂点の z, 曲率半径, 有効径の半径, d 線の屈折率)。絞りは半径 0・屈折率 0
     float4 lens_iv[6];     // 面ごとの分散の係数 (b × 16, c × 1024) を半精度 2 つで（4 面ずつ）
+    float4 lens_asph[72];  // 面ごとに 3 つの非球面の形（段階 112）: (円錐定数, a4, a6, a8), (a10〜a16), (削り跡の傾き, 2π/輪の間隔, 1 = 横だけに曲がった円柱面（段階 114）, 1 = 非球面か円柱面)。
+                           // a は有効径の縁での高さ（m）
     float4 lens_pose[2];   // アオリとピント送り（段階 109）: [0] xy レンズの傾き（軸 × sin）, zw フィルムの中心のずれ、
                            // [1] x 送った先のフィルムの z, yz そのときのずれ, w 1 = 使う
+    float4 lens_cell;      // 横と縦で違うレンズ（段階 114）の表の範囲: xy フィルムの 1/4 の広がり, zw 灯の向きの sin の広がり。0 = 丸いレンズ
     float4 lens_pupil[64]; // フィルムの中心からの距離ごとの射出瞳の範囲 (x0, y0, x1, y1)
     float4 ph;           // コースティクスの光子（段階 22）: x 集める半径 r, y 1/セルの大きさ（2r）, z 1/(πr²), w 半径の倍率
     uint4  ph_i;         // x 1 パスの光子の数（0 = 使わない）, y ハッシュの表の大きさ − 1, z 1 = 表に入れる, w 光子の表の容量
@@ -124,6 +128,7 @@ struct Uniforms {
     float4 night[8];     // 月夜の空（段階 37）: night.rs の Night::uniform
     float4 eye;          // 夜の目（段階 37）: x 強さ（0 = 使わない）, y 青み, z ぼけ（y, z は読むときに CPU で使う）
     float4 gd;           // 向きの学習（段階 43）: x 学習した向きを選ぶ確率（0 = 使わない）, y カメラからの距離に対する升目の大きさ, z 打ち切りの強さ, w 光源を調べる確率の強さ（段階 52）
+    uint4  lb;           // 灯のボケ（段階 113）: x 1 サンプルの光線の数（0 = 使わない）, y 灯の数, z 受け持ちの表の中の、炎の始まり, w 瞳の表の数
     uint4  gd_i;         // x 升目の表の大きさ − 1, y 1 = 学習する, z 1 = 学習した分布で選ぶ, w 1 = 表を空にする（guide_build）
     float4 kouchu;       // 光柱（段階 74）: x 板の面積 × 数（1/m。0 = なし）, y 傾きの標準偏差（rad）, z 層の下の高さ, w 層の上の高さ
     float4 kouchu2;      // x 板で返して道を続ける確率, y 数える距離の上限（m）, z 結晶のある所の割合（1 = 一様）, w むらの横の大きさ（m）
@@ -5935,6 +5940,71 @@ inline bool lens_in_stop(constant Uniforms& U, float2 q) {
     return sqrt(r2) * cos(m) <= cos(PI / n);
 }
 
+// 非球面の、頂点からの高さと傾き dz/dr（lens.rs の Asph::sag と同じ）。sf は面の (頂点の z, 曲率半径, 有効径の半径, 屈折率)
+inline float2 lens_sag(float4 sf, float4 a, float4 b, float r) {
+    float c = sf.y == 0.0f ? 0.0f : 1.0f / sf.y;
+    float rc = min(r, 1.05f * sf.z);
+    float s = sqrt(max(1.0f - (1.0f + a.x) * c * c * rc * rc, 1e-4f));
+    float q = rc / sf.z, q2 = q * q;
+    float z = q2 * q2 * (a.y + q2 * (a.z + q2 * (a.w + q2 * (b.x + q2 * (b.y + q2 * (b.z + q2 * b.w))))));
+    float g = q2 * q * (4.0f * a.y + q2 * (6.0f * a.z + q2 * (8.0f * a.w + q2 * (10.0f * b.x + q2 * (12.0f * b.y + q2 * (14.0f * b.z + q2 * 16.0f * b.w))))));
+    g = c * rc / s + g / sf.z;
+    return float2(c * rc * rc / (1.0f + s) + z + g * (r - rc), g);
+}
+
+// 型の削り跡の傾き（玉ねぎボケ）。同心の輪で、間隔と深さが少しずつ乱れるように、間隔の違う 3 つの波を重ねる。中心では 0
+inline float lens_turn(float4 t, float r) {
+    float x = t.y * r;
+    return t.x * min(x * 0.25f, 1.0f) * (0.6f * sin(x) + 0.35f * sin(0.618034f * x + 1.3f) + 0.3f * sin(1.324718f * x + 4.1f));
+}
+
+// 非球面の面 i との交点と、光線に向き合う法線（頂点の平面から始めるニュートン法。lens.rs の hit_asph と同じ）。有効径の外なら false
+inline bool lens_hit_asph(constant Uniforms& U, int i, float4 sf, float3 o, float3 d, thread float3& p, thread float3& nrm) {
+    float4 a = U.lens_asph[3 * i], b = U.lens_asph[3 * i + 1], c = U.lens_asph[3 * i + 2];
+    // 頂点の平面まで進めてから、短い距離で解く（桁落ちを避ける）
+    float t0 = (sf.x - o.z) / d.z;
+    float3 q = float3(o.xy + t0 * d.xy, 0.0f);
+    float2 m = float2(1.0f, 1.0f - c.z);   // 円柱面では、光軸からの距離を横だけで測る
+    float t = 0.0f, r = 0.0f, g = 0.0f, e = 0.0f;
+    for (int k = 0; k < 10; k++) {
+        p = q + t * d;
+        r = length(p.xy * m);
+        float2 h = lens_sag(sf, a, b, r);
+        g = r > 0.0f ? h.y / r : 0.0f;
+        e = (p.z - h.x) / (d.z - g * dot(p.xy * m, d.xy));
+        t -= e;
+        if (abs(e) < 1e-9f) break;
+    }
+    if (!(abs(e) < 1e-7f) || !(t0 + t > 0.0f)) return false;
+    p = q + t * d;
+    if (length(p.xy) > sf.z) return false;
+    r = length(p.xy * m);
+    if (r > 0.0f && c.x > 0.0f) g += lens_turn(c, r) / r;
+    nrm = normalize(float3(-g * p.xy * m, 1.0f));
+    if (dot(nrm, d) > 0.0f) nrm = -nrm;
+    p.z += sf.x;
+    return true;
+}
+// フィルムの点 pf の射出瞳の範囲と、表の座標からフィルムの座標へ移す向き cs。丸いレンズの表は +x 軸の上の点で作ってあるので回し、
+// 横と縦で違うレンズ（段階 114）の表は右上の 1/4 で作ってあるので折り返す
+inline float4 lens_pupil_at(constant Uniforms& U, float2 pf, thread float2& cs) {
+    if (U.lens_cell.x > 0.0f) {
+        cs = select(float2(1.0f), float2(-1.0f), pf < 0.0f);
+        uint2 c = min(uint2(abs(pf) / U.lens_cell.xy * 8.0f), 7u);
+        return U.lens_pupil[c.y * 8u + c.x];
+    }
+    float r = length(pf);
+    cs = r > 0.0f ? pf / r : float2(1.0f, 0.0f);
+    return U.lens_pupil[min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u)];
+}
+inline float2 lens_from_tab(constant Uniforms& U, float2 cs, float2 q) {
+    return U.lens_cell.x > 0.0f ? q * cs : float2(cs.x * q.x - cs.y * q.y, cs.y * q.x + cs.x * q.y);
+}
+inline float2 lens_to_tab(constant Uniforms& U, float2 cs, float2 q) {
+    return U.lens_cell.x > 0.0f ? q * cs : float2(cs.x * q.x + cs.y * q.y, cs.x * q.y - cs.y * q.x);
+}
+inline bool lens_is_asph(constant Uniforms& U, int i) { return U.lens_asph[3 * i + 2].w > 0.0f; }
+
 // フィルムの点 o から向き d（フィルム側からシーン側へ, d.z < 0）の光線を、後ろの面から順にたどる。
 // 有効径・絞りの外に出るか全反射したら false
 inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d, float lam) {
@@ -5943,7 +6013,9 @@ inline bool lens_trace(constant Uniforms& U, thread float3& o, thread float3& d,
         float4 sf = U.lens_surf[i];
         float R = sf.y, ap = sf.z;
         float3 p, nrm;
-        if (R == 0.0f) {
+        if (lens_is_asph(U, i)) {
+            if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
+        } else if (R == 0.0f) {
             float t = (sf.x - o.z) / d.z;
             if (!(t >= 0.0f)) return false;
             p = o + t * d;
@@ -5990,7 +6062,9 @@ inline bool lens_fwd(constant Uniforms& U, thread float3& o, thread float3& d, f
         float4 sf = U.lens_surf[i];
         float R = sf.y, ap = sf.z;
         float3 p, nrm;
-        if (R == 0.0f) {
+        if (lens_is_asph(U, i)) {
+            if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
+        } else if (R == 0.0f) {
             p = o + (sf.x - o.z) / d.z * d;
             if (sf.w == 0.0f) {
                 if (!lens_in_stop(U, p.xy / U.lens_info.y)) return false;
@@ -6077,10 +6151,9 @@ inline float2 lens_reweight(constant Uniforms& U, device const float* ftab, floa
     float2 px = float2(s.x + 1.0f, 1.0f - s.y) * 0.5f * res;
     float f = filter_pdf(ftab, (px - pc) / U.clampv.z);
     if (!(f > 0.0f)) return 0.0f;
-    float r = length(fq.xy);
-    float4 bx = U.lens_pupil[min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u)];
-    float2 cs = r > 0.0f ? fq.xy / r : float2(1.0f, 0.0f);
-    float2 q = float2(cs.x * pl.x + cs.y * pl.y, cs.x * pl.y - cs.y * pl.x);
+    float2 cs;
+    float4 bx = lens_pupil_at(U, fq.xy, cs);
+    float2 q = lens_to_tab(U, cs, pl);
     if (any(q < bx.xy) || any(q > bx.zw)) return 0.0f;
     float dz = fq.z - U.lens_info.z;
     float c2 = d.z * d.z;
@@ -10530,7 +10603,7 @@ inline void render_impl(
     device const uint* ph_heads,
     device atomic_uint* gd_keys,
     device atomic_float* gd_acc,
-    device const float* gd_cdf)
+    device const float* gd_cdf, device const float* lb_a)
 {
     // dims は描く窓の大きさ。カメラと乱数は全体（win.zw）の画素で決める（ボーダー描画でも同じ絵になる）
     uint WW = U.dims.x, WH = U.dims.y;
@@ -10761,18 +10834,15 @@ inline void render_impl(
                     fq = lens_from_cam(U, float3(pf + fa.xy, fa.z));
                     pf = fq.xy;
                 }
-                float r = length(pf);
-                uint b = min(uint(r / U.lens_film.z * float(LENS_PUPIL_N)), LENS_PUPIL_N - 1u);
-                float4 bx = U.lens_pupil[b];
+                float2 cs;
+                float4 bx = lens_pupil_at(U, pf, cs);
                 if (U.lens_info2.y > 0.0f) lam_cam = wl_on ? wl.lam.x : 380.0f + 340.0f * sp.next().x;
                 if (!(bx.z > bx.x)) {
                     blocked = true;
                     ro = U.cam_pos.xyz; rd = U.cam_fwd.xyz;
                 } else {
-                    // 表は +x 軸の上のフィルムの点で作ってあるので、フィルムの点の向きに回す
                     float2 q = mix(bx.xy, bx.zw, ul);
-                    float2 cs = r > 0.0f ? pf / r : float2(1.0f, 0.0f);
-                    float2 pl = float2(cs.x * q.x - cs.y * q.y, cs.y * q.x + cs.x * q.y);
+                    float2 pl = lens_from_tab(U, cs, q);
                     float3 o = fq;
                     float3 d = normalize(float3(pl, U.lens_info.z) - o);
                     // 放射照度の重み: cos⁴θ × 範囲の面積 / 距離²（中心の画素で 1 になるよう正規化）
@@ -11008,6 +11078,7 @@ inline void render_impl(
                 }
                 if (fl.x <= 0.0f) continue;
                 float w = 1.0f;
+                if (FC_LB && U.lb.x > 0u && bounce == 0u && !mis && Lt.pos.w == 4.0f) w = 1.0f - lb_a[U.lb.z + i];
                 if (mis && prev_nee) {
                     float pl = fl.y * n_light_inv;
                     if (lt_l) pl = Lt.ext.x != 0xffffffffu ? fl.y * lt_pdf(S, Lt.ext.x, prev_p, prev_n, prev_recv) : 0.0f;
@@ -11673,6 +11744,11 @@ inline void render_impl(
             // 当たった面を光源としてサンプルしていなければ（Emission Sampling）、MIS をかけずにそのまま数える
             uint e_sides = (uint(gm.tex1.w) >> 3) & 3u;
             bool e_mis = (e_sides & (dot(rd, h.ng) > 0.0f ? 2u : 1u)) != 0u;
+            // 灯のボケ（段階 113）: カメラからじかに見えた灯は、灯の側から飛ばす光線の受け持ち分を除いて数える
+            if (FC_LB && U.lb.x > 0u && bounce == 0u && prev_pdf <= 0.0f && e_mis) {
+                uint eb = S.insts[h.inst].emit.x;
+                if (eb != 0xffffffffu) w = 1.0f - lb_a[eb + h.tri];
+            }
             if (prev_pdf > 0.0f && e_mis) {
                 // 光源サンプリングと同じ選び方の pdf（立体角か面積か）× 三角形を選ぶ確率
                 device const GInstance& HI = S.insts[h.inst];
@@ -12167,9 +12243,10 @@ kernel void render_prim(
     device const uint* ph_heads [[buffer(10)]],
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
-    device const float* gd_cdf [[buffer(17)]])
+    device const float* gd_cdf [[buffer(17)]],
+    device const float* lb_a [[buffer(18)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
 }
 
 // インスタンス AS をたどる
@@ -12188,9 +12265,10 @@ kernel void render_inst(
     device const uint* ph_heads [[buffer(10)]],
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
-    device const float* gd_cdf [[buffer(17)]])
+    device const float* gd_cdf [[buffer(17)]],
+    device const float* lb_a [[buffer(18)]])
 {
-    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
+    render_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
 }
 
 // 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
@@ -12210,9 +12288,10 @@ kernel void render_merged(
     device const uint* ph_heads [[buffer(10)]],
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
-    device const float* gd_cdf [[buffer(17)]])
+    device const float* gd_cdf [[buffer(17)]],
+    device const float* lb_a [[buffer(18)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
 }
 
 // ---------------------------------------------------------------------------
@@ -12998,7 +13077,9 @@ inline bool lens_step(constant Uniforms& U, int i, thread float3& o, thread floa
     float4 sf = U.lens_surf[i];
     float R = sf.y, ap = sf.z;
     float3 p, nrm;
-    if (R == 0.0f) {
+    if (lens_is_asph(U, i)) {
+        if (!lens_hit_asph(U, i, sf, o, d, p, nrm)) return false;
+    } else if (R == 0.0f) {
         if (d.z == 0.0f) return false;
         float t = (sf.x - o.z) / d.z;
         if (!(t > 0.0f)) return false;
@@ -13227,6 +13308,244 @@ kernel void ghost_merged(uint id [[thread_position_in_grid]], constant Uniforms&
                          primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
                          device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]]) {
     ghost_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, acc, src);
+}
+
+// ---------------------------------------------------------------------------
+// 灯のボケ（段階 113）: 大きくボケる小さな灯は、カメラの光線がめったに当たらず、粒になる。そこで、灯の側から光線を出し、
+// レンズを通してフィルムへ届いた画素に足す。灯（発光する三角形・炎）ごとに受け持ちの割合 α を決めておき（metal.rs の lamp_sources）、
+// ここで α、カメラの光線がじかに当たったときに 1 − α を数えるので、二重にも不足にもならない。
+// src: 先頭の U.lb.w 個は瞳の表（灯の見える向きの sin で引く、入射瞳の平面での範囲。灯の向きを +x に回した座標）、
+// 続いて灯（x 番号（uint のビット）, y 選ぶ確率, z 累積, w 0 = 三角形, 1 = 炎）
+// ---------------------------------------------------------------------------
+template <typename Accel, typename Isect, bool Inst>
+inline void lamp_impl(uint id, constant Uniforms& U, Accel accel, constant Scene& S, device atomic_float* acc,
+                      device const float4* src, device const float* lb_a) {
+    if (id >= U.lb.x) return;
+    Sampler sp;
+    sp.pixel_seed = hash_u(id * 0x9e3779b1u + 0x3c6ef372u);
+    sp.index = U.dims.z;
+    sp.dim = 0;
+    device const float4* tab = src;
+    src += U.lb.w;
+    float2 us = sp.next();
+    uint lo = 0, hi = U.lb.y - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (us.x < src[mid].z) hi = mid; else lo = mid + 1u;
+    }
+    float4 sk = src[lo];
+    uint k = as_type<uint>(sk.x);
+    float2 u1 = sp.next(), uq = sp.next(), uf = sp.next(), uw = sp.next();
+    bool wl_on = FC_SPEC && U.tl.y != 0u;
+    Wl wl = wl_none();
+    if (wl_on) wl = wl_make(uw.x, S.filter_tab + 256);
+
+    float3 Rv = normalize(U.cam_right.xyz), Uv = normalize(U.cam_up.xyz), F = U.cam_fwd.xyz;
+    float3 C = U.cam_pos.xyz;
+    // 灯の上の点 y。gy: 向きによらない分の重み（÷ 点を選んだ確率）, ny: 面の法線（炎は 0）
+    float3 y, ny = 0.0f;
+    float gy = 1.0f / (sk.y * float(U.lb.x)), alpha;
+    TriSample ts;
+    ts.inst = 0u;
+    ts.tri = 0u;
+    if (sk.w == 0.0f) {
+        uint2 et = S.emit_list[k];
+        device const GInstance& EI = S.insts[et.x];
+        device const GMesh& EM = S.meshes[EI.info.x];
+        uint t = et.y;
+        float3 q0 = xf_point<Inst>(EI, float3(EM.pos[3 * t]));
+        float3 q1 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 1]));
+        float3 q2 = xf_point<Inst>(EI, float3(EM.pos[3 * t + 2]));
+        float3 N = cross(q1 - q0, q2 - q0);
+        float ln = length(N);
+        if (!(ln > 0.0f)) return;
+        float a = sqrt(u1.x), bu = a * (1.0f - u1.y), bv = a * u1.y, b0 = 1.0f - bu - bv;
+        y = q0 * b0 + q1 * bu + q2 * bv;
+        ny = N / ln;
+        ts.area = 0.5f * ln;
+        ts.inst = et.x;
+        ts.tri = t;
+        ts.pdf = 1.0f;
+        ts.b = float2(bu, bv);
+        ts.uvl = EM.uv[3 * t] * b0 + EM.uv[3 * t + 1] * bu + EM.uv[3 * t + 2] * bv;
+        gy *= ts.area;
+        alpha = lb_a[EI.emit.x + t];
+    } else {
+        y = flame_point(S.lights[k], u1);
+        alpha = lb_a[U.lb.z + k];
+    }
+    if (!(alpha > 0.0f)) return;
+
+    // レンズの上の点（ワールド）と、そこを通る光線
+    bool design = FC_LENS && U.lens_info.x > 0.0f;
+    float tm = U.cam_right.w > 0.0f ? focus_time(U, sp.next().x) : 0.0f;
+    float3 yc = float3(dot(y - C, Rv), dot(y - C, Uv), -dot(y - C, F));   // カメラ座標（z はフィルム側）
+    float3 yl = 0.0f, ql = 0.0f, qw;
+    float2 ap = 0.0f;
+    float g;   // レンズの上の点を選んだ分の重み
+    if (design) {
+        yl = lens_from_cam(U, yc);
+        float3 v = yl - float3(0.0f, 0.0f, U.lens_info2.x);
+        float rv = length(v.xy), sn = rv / length(v);
+        if (!(sn < U.lens_info2.z) || v.z >= 0.0f) return;
+        uint bi = min(uint(sn / U.lens_info2.z * float(U.lb.w)), U.lb.w - 1u);
+        float2 cs = rv > 0.0f ? v.xy / rv : float2(1.0f, 0.0f);
+        if (U.lens_cell.x > 0.0f) {
+            float2 e = abs(v.xy) / (length(v) * U.lens_cell.zw);
+            if (any(e >= 1.0f)) return;
+            bi = uint(e.y * 6.0f) * 8u + uint(e.x * 8.0f);
+            cs = select(float2(1.0f), float2(-1.0f), v.xy < 0.0f);
+        }
+        float4 bx = tab[bi];
+        if (!(bx.z > bx.x)) return;
+        ql = float3(lens_from_tab(U, cs, mix(bx.xy, bx.zw, uq)), U.lens_info2.x);
+        float3 qc = lens_to_cam(U, ql);
+        qw = C + Rv * qc.x + Uv * qc.y - F * qc.z;
+        g = (bx.z - bx.x) * (bx.w - bx.y);
+    } else {
+        ap = (U.lens.x >= 3.0f || U.lens.z != 1.0f) ? sample_aperture(U, uq) : sample_disk(uq);
+        qw = C + (Rv * ap.x + Uv * ap.y) * U.cam_shift.w;
+        g = 1.0f;
+    }
+    float3 wi = y - qw;
+    float dist = length(wi);
+    if (!(dist > 0.0f)) return;
+    wi /= dist;
+    float cc = dot(wi, F);
+    if (!(cc > 1e-4f)) return;
+    if (sk.w == 0.0f) {
+        // Emission Sampling が片面だけの灯は、その面が見えているときだけ（反対の面は、カメラの側がすべて数える）
+        device const GInstance& EI = S.insts[ts.inst];
+        uint sides = (uint(S.mats[tri_material(S, EI, S.meshes[EI.info.x], ts.tri)].tex1.w) >> 3) & 3u;
+        if (sides != 3u) {
+            float3 Nf = (Inst && (EI.info.w & 1u) != 0u) ? -ny : ny;
+            if ((sides & (dot(Nf, wi) > 0.0f ? 2u : 1u)) == 0u) return;
+        }
+        gy *= abs(dot(ny, wi));
+    }
+    gy /= dist * dist;
+
+    float2 full = float2(U.win.zw);
+    // 影の光線は、カメラの光線と同じ所（ニアクリップの先）から始める
+    // 霧や空気は、カメラの側と同じく、レンズの前（tf）から数える
+    float t0 = U.cam_fwd.w / cc, tf = 0.0f;
+    int2 ip[4];
+    float3 wt[4];
+    uint nk = 1u;
+    bool any_ok = false;
+    float apx = 4.0f / (full.x * full.y);
+    if (design) {
+        // 波長ごとに屈折が違うので、等しい間隔の 4 本（スペクトルで描くときは、このパスの 3 本）を別々に通す
+        bool disp = U.lens_info2.y > 0.0f;
+        nk = disp ? (wl_on ? 3u : 4u) : 1u;
+        float3 dl = normalize(ql - yl);
+        float cl = dl.z;
+        float3 os = ql + dl * ((U.lens_surf[0].x - ql.z) / cl);
+        tf = dot(ql - os, dl);
+        t0 += tf;
+        g *= cl * U.lens_info.w / (apx * U.lens_film.x * U.lens_film.y);
+        for (uint i = 0u; i < nk; i++) {
+            ip[i] = -1;
+            wt[i] = 0.0f;
+            float lam = !disp ? 0.0f : wl_on ? wl.lam[i] : 380.0f + 85.0f * (float(i) + uw.x);
+            float3 o = os - dl * 0.01f, d = dl;
+            if (!lens_fwd(U, o, d, lam) || !(d.z > 0.0f)) continue;
+            float3 fq;
+            float2 pf = lens_posed(U) ? lens_film_hit(U, o, d, tm, fq) : o.xy + d.xy * ((U.lens_film.w - o.z) / d.z);
+            float2 s = -pf / U.lens_film.xy - U.cam_shift.xy;
+            float2 px = float2(s.x + 1.0f, 1.0f - s.y) * 0.5f * full;
+            float wf = 1.0f;
+            ip[i] = int2(ph_pixel(px.x, U.clampv.z, uf.x, wf), ph_pixel(px.y, U.clampv.z, uf.y, wf)) - int2(U.win.xy);
+            if (!(wf > 0.0f) || any(ip[i] < 0) || any(ip[i] >= int2(U.dims.xy))) continue;
+            wt[i] = wf * (!disp ? float3(1.0f) : wl_on ? float3(i == 0u, i == 1u, i == 2u) : spectral_weight(lam) * 0.25f);
+            any_ok = true;
+        }
+    } else {
+        // 薄いレンズ: ピントの面での位置から画素を求める（ph_to_camera と同じ）
+        float2 l2 = ap * U.cam_shift.w;
+        float2 st = float2(dot(wi, Rv), dot(wi, Uv)) / cc;
+        float jt = 1.0f;
+        if (U.cam_up.w > 0.0f) {
+            float2 r2 = st + l2 * focus_inv(U, 0.0f, tm);
+            jt = 1.0f + dot(U.cam_focus.zw, l2);
+            if (!(jt > 1e-3f)) return;
+            st = r2 - l2 * (dot(U.cam_focus.zw, r2) / jt);
+        } else {
+            st += l2 / U.cam_focus.x;
+        }
+        float hw = length(U.cam_right.xyz), hh = length(U.cam_up.xyz);
+        float2 px = (float2(st.x / hw - U.cam_shift.x, U.cam_shift.y - st.y / hh) + 1.0f) * 0.5f * full;
+        float wf = 1.0f;
+        ip[0] = int2(ph_pixel(px.x, U.clampv.z, uf.x, wf), ph_pixel(px.y, U.clampv.z, uf.y, wf)) - int2(U.win.xy);
+        if (!(wf > 0.0f) || any(ip[0] < 0) || any(ip[0] >= int2(U.dims.xy))) return;
+        if (U.lens.w > 0.0f) {
+            float2 ndc = float2(px.x / full.x * 2.0f - 1.0f, 1.0f - px.y / full.y * 2.0f) * float2(hw, hh) / max(hw, hh);
+            ndc = ndc * U.gh2.y + U.gh2.zw;
+            if (length(ap - ndc * U.lens.w) > 1.0f) return;
+        }
+        wt[0] = wf;
+        g /= apx * hw * hh * cc * cc * cc * jt;
+        any_ok = true;
+    }
+    if (!any_ok || !(dist > t0)) return;
+
+    VolStack vs;
+    vs.n = 0u;
+    vs.thit = U.misc.x;
+    vs.ku = 0.0f;
+    vs.kf = 0.0f;
+    vs.seed = hash_combine(sp.pixel_seed, sp.index);
+    if (FC_KUUKI && U.kuuki.x > 0.0f) {
+        float3 sr, sa;
+        vs.ku = kuuki_sig(U, kuuki_lam(wl_on, wl.lam), sr, sa);
+    }
+    float3 vis = shadow_geo<Accel, Isect, Inst>(S, U, accel, org_free(qw + wi * t0), wi, sk.w == 0.0f ? dist - t0 : (dist - t0) * 0.9999f, vs,
+                                                uint2(0xffffffffu), sk.w == 0.0f ? uint2(ts.inst, ts.tri) : uint2(0xffffffffu));
+    if (!(max3(vis) > 0.0f)) return;
+    float3 of = qw + wi * tf;
+    float df = dist - tf;
+    if (FC_FOG && U.fog.x > 0.0f) vis *= fog_tr(U, of, wi, df);
+    if (FC_KUUKI && max3(vs.ku) > 0.0f) vis *= kuuki_tr(U, vs.ku, vs.kf, of, wi, df, vs.seed);
+    if (FC_KOUCHU && U.kouchu5.w > 0.0f) vis *= kouchu_tr(U, of, wi, 0.0f, df);
+    if (FC_KEMURI) vis *= exp(-smoke_tau(S, of, wi, 0.0f, df));
+    if (!(max3(vis) > 0.0f)) return;
+    float3 le;
+    if (sk.w == 0.0f) {
+        PathInfo pi;
+        pi.path = 1u; pi.ray_length = dist; pi.depth = 0u; pi.trans_depth = 0u; pi.foot = 0.0f;
+        ts.wi = wi;
+        ts.dist = dist;
+        le = emit_tri_wl<Inst>(S, U, ts, pi, wl_on, wl);
+    } else {
+        GLight Lt = S.lights[k];
+        le = wl_light(wl_on, wl, Lt.ext.zw, flame_intensity(Lt));
+    }
+    le *= vis * (alpha * gy * g);
+    for (uint i = 0u; i < nk; i++) {
+        if (!(max3(abs(wt[i])) > 0.0f)) continue;
+        float3 v = le * wt[i];
+        if (wl_on) v = wl.dn * v;
+        if (!all(isfinite(v))) continue;
+        uint j = (uint(ip[i].y) * U.dims.x + uint(ip[i].x)) * 4u;
+        atomic_fetch_add_explicit(&acc[j], v.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acc[j + 1u], v.y, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acc[j + 2u], v.z, memory_order_relaxed);
+    }
+}
+kernel void lamp_prim(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                      primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                      device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]], device const float* lb_a [[buffer(18)]]) {
+    lamp_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(id, U, accel, S, acc, src, lb_a);
+}
+kernel void lamp_inst(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                      instance_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                      device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]], device const float* lb_a [[buffer(18)]]) {
+    lamp_impl<instance_acceleration_structure, intersector<triangle_data, instancing>, true>(id, U, accel, S, acc, src, lb_a);
+}
+kernel void lamp_merged(uint id [[thread_position_in_grid]], constant Uniforms& U [[buffer(0)]],
+                      primitive_acceleration_structure accel [[buffer(1)]], constant Scene& S [[buffer(2)]],
+                      device atomic_float* acc [[buffer(13)]], device const float4* src [[buffer(14)]], device const float* lb_a [[buffer(18)]]) {
+    lamp_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(id, U, accel, S, acc, src, lb_a);
 }
 
 // ---------------------------------------------------------------------------

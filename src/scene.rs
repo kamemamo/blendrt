@@ -1783,6 +1783,8 @@ pub struct LightFx {
     pub cat_eye: f32,
     /// すべてのガラス・透過に足す分散（アッベ数の逆数。マテリアルの Dispersion に足す）
     pub dispersion: f32,
+    /// 灯のボケ（段階 113）: 小さな灯のボケを、灯の側からレンズを通して描かない（ふつうは自動で使う）
+    pub no_lamp_bokeh: bool,
     /// コースティクスの光子（段階 22）: 1 サンプルごとに飛ばす光子の数（0 = 使わない）
     pub caustic_photons: u32,
     /// 光子を集める半径の倍率（自動で決めた半径に掛ける。0 は 1 と同じ）
@@ -2177,6 +2179,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
                 (Some("caustic_photons"), Some(v)) => n = v,
                 (Some("caustic_radius"), Some(v)) => r = v,
                 (Some("caustic_roughness"), Some(v)) => rough = v,
+                (Some("use_lamp_bokeh"), Some(v)) => light_fx.no_lamp_bokeh = v == 0.0,
                 (Some("use_guide"), Some(v)) => guide_on = v != 0.0,
                 (Some("guide"), Some(v)) => guide = v as f32,
                 (Some("guide_mode"), Some(v)) => guide_mode = v,
@@ -2713,10 +2716,12 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
     // ゴースト（段階 23）: use_ghosts が入っていなければ描かない
     let mut ghost = crate::lens::Ghost::default();
     let mut ghost_on = false;
+    let mut onion = 1.0;
     let mut ghost_rays = crate::lens::GHOST_RAYS_DEFAULT;
     for p in idprop_children(&g) {
         match p.string("name").as_deref() {
             Some("lens_type") => kind = idprop_number(&p).unwrap_or(0.0) as u32,
+            Some("lens_onion") => onion = idprop_number(&p).unwrap_or(1.0) as f32,
             Some("lens_dispersion") => dispersion = idprop_number(&p).unwrap_or(1.0) != 0.0,
             Some("lens_ghosts") => ghost_on = idprop_number(&p).unwrap_or(0.0) != 0.0,
             Some("lens_ghost_rays") => ghost_rays = idprop_number(&p).unwrap_or(ghost_rays as f64).max(0.0) as u32,
@@ -2759,7 +2764,7 @@ fn read_lens(ld: &mut Loader, ca: &View, focal_mm: f32) -> Option<crate::lens::L
         k => crate::lens::preset(k)?,
     };
     ghost.rays = if ghost_on { ghost_rays } else { 0 };
-    Some(crate::lens::LensSpec { design, dispersion, focal_mm, ghost })
+    Some(crate::lens::LensSpec { design, dispersion, focal_mm, ghost, onion })
 }
 
 fn read_light(ld: &mut Loader, ob: &View, m: &M4) -> Option<Light> {
