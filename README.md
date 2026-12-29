@@ -965,6 +965,7 @@ src/
   denoise.rs              OIDN（dlopen）と À-Trous
   post.rs                 表示変換（AgX / Standard / PBR Neutral）と PNG/EXR 保存
   part.rs                 途中結果（段階 86）: 分けて描いたサンプルの和の保存・読み込み・足し合わせ
+  update.rs               手伝う Mac の blendrt を、描いている Mac と同じ版に自動で入れ替える（段階 118）
   share.rs                何台かで分けて描く（段階 86・87）: サンプルの番号の配り方、手伝う Mac とのやり取り、合言葉
   wire.rs                 アドオンの場面をバイト列にして、手伝う Mac へ送る（段階 87）
   day.rs                  一日を一度に描く（段階 92）: 時刻ごとの太陽と空を場面に入れる
@@ -3291,7 +3292,13 @@ blendrt scene.blend --share -o out.png
   store-credentials blendrt` で App 用パスワードを登録しておく。Apple に送るのは `blendrt` だけ）。合言葉が入っているので、自分の Mac にだけ渡します。
 - **合言葉**: 初めての `--share` で作り、`~/Library/Application Support/blendrt/share_key` にしまいます。お互いに合言葉を知っているかを、合言葉を送らずに
   確かめます（SHA-256 の HMAC）。**通信は暗号にしない**ので、場面と絵はネットワークの中で見えます。家の中か Thunderbolt の直結だけで使ってください。
-- 同じ版どうしだけで分けます（`build.rs` がソースから作る印を比べる）。ソースを直してビルドしたら、手伝う Mac の `blendrt` も入れ替えます。
+- 同じ版どうしだけで分けます（`build.rs` がソースから作る印を比べる）。
+- **手伝う Mac は自動で新しくなる**（段階 118、`src/update.rs`）: 一式を渡すのは初めの 1 回だけです。描く Mac で Utsuroi を新しくしたら `./addon/tetsudai.sh` を動かしておくと、
+  次に描くとき、版の違う手伝う Mac へ署名済みの `blendrt`（約 9 MB）を送ります。手伝う Mac は自分のファイルを入れ替えて動き直し、同じ絵の手伝いに加わります。CLI でも F12 でも同じです。
+  - 受け入れるのは、合言葉を確かめた相手から届き、今動いている `blendrt` と同じ開発元（Team ID）の Developer ID の署名があるものだけです。動かしてみて、版の印が合うことも見ます。
+    だめなときは今の版をそのまま残し、理由を両方の Mac に出します。
+  - 送る `blendrt` は `~/Library/Application Support/blendrt/haifu/` に、版の印を名前にしてしまってあります。今の版の分がなければ送らず、版が違うと知らせます。
+  - 段階 117 までの `blendrt` には受け取る機能がないので、1 回だけ手で入れ替えます。
 - .blend の外のファイル（画像・レンズの設計・Mesh Cache）は、描く Mac が読んだものを場面と一緒に送ります（段階 87）。手伝う Mac の側のファイルは見ません。
 - `--merge`・`--hits` とは一緒に使えません。
 

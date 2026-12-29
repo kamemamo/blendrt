@@ -310,6 +310,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--worker" => a.worker = Some(it.next().context("--worker の後に、描いている Mac の名前かアドレス")?),
             "--port" => a.port = it.next().context("--port の後に番号")?.parse()?,
             "--merge" => a.merge.push(it.next().context("--merge の後にファイル名")?.into()),
+            // 版の印（手伝う Mac の自動の入れ替えと addon/tetsudai.sh が使う。段階 118）
+            "--build-key" => {
+                println!("{}", share::build_key());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -846,13 +851,18 @@ fn load_file_task(t: share::FileTask) -> Result<(metal::Renderer, u64, usize)> {
 fn worker(host: &str, port: u16) -> Result<()> {
     use std::net::ToSocketAddrs as _;
     let key = std::env::var("BLENDRT_SHARE_KEY").context("合言葉を環境変数 BLENDRT_SHARE_KEY で渡してください（--share が表示します）")?;
+    let exe = blendrt::update::current()?;
     // 手伝っている間は眠らせない
     let _awake = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn();
     println!("{host} が描き始めるのを待っています（Ctrl+C で止める）");
     loop {
         let addrs: Vec<_> = (host, port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
         let t = Instant::now();
-        let wait = match share::work(&addrs, key.trim(), |job| {
+        let install = |body: &[u8], build: u64| {
+            println!("描いている Mac と版が違うので、新しい blendrt に入れ替えます（{:.1} MB）", body.len() as f64 / 1e6);
+            blendrt::update::install(&exe, body, build)
+        };
+        let wait = match share::work(&addrs, key.trim(), install, |job| {
             println!("場面を受け取りました（{:.1} MB、{:.2} 秒）", job.body.len() as f64 / 1e6, t.elapsed().as_secs_f64());
             load_job(job)
         }) {
@@ -860,6 +870,11 @@ fn worker(host: &str, port: u16) -> Result<()> {
             Ok(share::Worked::Nothing) => 2,
             Ok(share::Worked::Done(n)) => {
                 println!("{n} サンプルを描いて返しました（{:.2} 秒）", t.elapsed().as_secs_f64());
+                1
+            }
+            Ok(share::Worked::Updated) => {
+                println!("入れ替えました。新しい版で動き直します");
+                blendrt::update::restart(&exe)?;
                 1
             }
             Err(e) => {

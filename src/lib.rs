@@ -36,6 +36,7 @@ pub mod yu;
 pub mod scene;
 #[cfg(unix)]
 pub mod share;
+pub mod update;
 pub mod sky;
 mod sky_hosek_data;
 pub mod twilight;
