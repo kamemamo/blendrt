@@ -1,7 +1,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[cfg(target_os = "macos")]
 use blendrt::metal;
-use blendrt::{blend, denoise, part, post, scene};
+use blendrt::{blend, denoise, noise, part, post, scene};
 #[cfg(target_os = "macos")]
 use blendrt::share;
 
@@ -25,6 +25,8 @@ struct Args {
     raw: Option<PathBuf>,
     /// 物ごとに当たった回数の表（段階 71）
     hits: Option<PathBuf>,
+    /// 画素ごとのノイズの大きさ（段階 125）
+    noise: Option<PathBuf>,
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     guide: Option<f32>,
@@ -191,6 +193,9 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --raw <file>       リニア画像を float32 RGBA の生データで保存（上の行から）
       --hits <file.csv>  物ごとに、光線が当たった回数・影の光線を遮った回数・実行したノードの命令の数を数えて
                          CSV に書き、名前の頭（数字の前まで）でまとめた表を出す（数えると描くのは遅くなる）
+      --noise <file.exr> 画素ごとのノイズの大きさを測る。EXR の R = 輝度の平均の標準誤差、G = 明るさに対する相対誤差
+                         （とても暗い所は下限の明るさで割る）、B = 平均の輝度。同じ名前の .png に相対誤差の色分け
+                         （対数で 0.1% 黒 〜 1% 紫 〜 10% 橙 〜 100% 淡い黄）を書き、要約を表示する
       --start <n>        描き始めるサンプルの番号（既定 0）。1 枚の絵のサンプルを何台かで分けて描くときに使う
       --part <file>      平均にする前の途中結果だけを保存する（デノイズも PNG もしない）
       --merge <file>     描かずに、--part で保存した途中結果を足して仕上げる（何度でも指定できる）
@@ -219,6 +224,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         view: None,
         raw: None,
         hits: None,
+        noise: None,
         caustics: None,
         caustic_radius: None,
         guide: None,
@@ -270,6 +276,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--view" => a.view = Some(parse_view(&it.next().context("--view の後に数値")?)?),
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
             "--hits" => a.hits = Some(it.next().context("--hits の後にファイル名")?.into()),
+            "--noise" => a.noise = Some(it.next().context("--noise の後にファイル名（.exr）")?.into()),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--time" => a.time = Some(it.next().context("--time の後に秒")?.parse()?),
             "--guide" => a.guide = Some(it.next().context("--guide の後に確率")?.parse()?),
@@ -361,6 +368,15 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     }
     if a.no_png && a.exr.is_none() && a.raw.is_none() && !a.info {
         bail!("--no-png のときは --exr か --raw で出力先を指定してください");
+    }
+    if a.noise.is_some() && (a.share || a.part.is_some() || !a.merge.is_empty() || a.day.is_some()) {
+        bail!("--noise は、--share・--part・--merge・--day とは一緒に使えません（途中結果にはノイズの記録が入らないため）");
+    }
+    if a.noise.is_some() && std::env::var_os("BLENDRT_DEBUG").is_some() {
+        bail!("--noise は、環境変数 BLENDRT_DEBUG とは一緒に使えません（同じ場所に別の値を記録するため）");
+    }
+    if a.noise.as_ref().is_some_and(|p| p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("exr"))) {
+        bail!("--noise のファイル名は .exr にしてください（色分けの絵を、同じ名前の .png に書きます）");
     }
     if a.day.is_some() && (a.hour.is_some() || a.share || a.part.is_some() || !a.merge.is_empty() || a.hits.is_some() || a.raw.is_some() || a.diffraction.is_some()) {
         bail!("--day は、--hour・--share・--part・--merge・--hits・--raw・--diffraction とは一緒に使えません");
@@ -599,7 +615,7 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 #[cfg(target_os = "macos")]
 fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Result<()> {
     let t0 = Instant::now();
-    let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some())?;
+    let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some(), args.noise.is_some())?;
     if args.merge.is_empty() {
         r.prepare()?;
     }
@@ -667,6 +683,19 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
     let out = r.read();
     if let Some(path) = &args.hits {
         write_hits(path, &r.hit_stats())?;
+    }
+    if let Some(path) = &args.noise {
+        // デノイズと効果をかける前の、描いたままの値で測る
+        let (w, h) = (sc.settings.width, sc.settings.height);
+        let map = noise::map(&r.noise(), &out.color, sc.settings.exposure);
+        post::save_exr(path, w as usize, h as usize, &map)?;
+        let png = path.with_extension("png");
+        image::save_buffer(&png, &noise::heat(&map), w, h, image::ExtendedColorType::Rgb8)?;
+        println!("{}", noise::summary(&map));
+        if r.has_splats() {
+            eprintln!("警告: カメラの道とは別に足す光（ゴースト・灯のボケなど）のノイズは、--noise の値に入っていません");
+        }
+        println!("ノイズの大きさ: {}、{}", path.display(), png.display());
     }
 
     if std::env::var("BLENDRT_DEBUG").is_ok() {
@@ -865,7 +894,7 @@ fn load_file_task(t: share::FileTask) -> Result<(metal::Renderer, u64, usize)> {
     let got = load();
     let _ = std::fs::remove_file(&path);
     let (sc, key, _) = got?;
-    Ok((metal::Renderer::new_opts(&sc, true, false)?, key, sc.warnings.len()))
+    Ok((metal::Renderer::new_opts(&sc, true, false, false)?, key, sc.warnings.len()))
 }
 
 /// 描いている Mac を手伝い続ける（段階 86。Ctrl+C で止める）

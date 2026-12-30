@@ -91,6 +91,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `--pl <degrees>` | Compute polarization and put a polarizing filter on the lens. 0 removes reflections from water and floors. Other angles can darken a blue Sky Texture sky |
 | `--night-eye <x>` | How the eye sees in the dark (0 to 1) |
 | `--day <start> <end> <n>` | Render up to 16 times of day in one run |
+| `--noise <file.exr>` | Measure the noise of each pixel. Prints a summary, and writes an EXR and a color-coded PNG |
 | `--share`, `--worker <host>` | Split one image across several Macs |
 
 Options whose default is not listed here generally follow what is saved in the `.blend` file.
