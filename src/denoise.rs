@@ -81,6 +81,7 @@ mod oidn {
     //! ライブラリとデバイスは 1 回だけ作って使い回す。フィルタも画像の大きさごとに作って取っておく
     //! （作り直すと 0.1 秒ほどかかる。ビューポートは途中の絵も毎回デノイズし、操作中と止めたあとで大きさが変わる）
     use anyhow::{bail, Context, Result};
+    use rayon::prelude::*;
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::Mutex;
 
@@ -89,6 +90,19 @@ mod oidn {
     type Buf = *mut c_void;
 
     const FORMAT_FLOAT3: i32 = 3;
+
+    /// OIDN は負の値を 0 とみなす。ロウソクの炎や単色に近い光は sRGB の色域の外にあり、青などが負になるので、
+    /// そのまま渡すと色が変わる（燭台の場面では壁が桃色に寄り、炎の緑が 25% 明るくなった）。
+    /// そこで、広い色域（Rec.2020）の値に移してから渡し、結果を戻す。アルベドも同じ色域に移す。
+    /// 白は動かず、係数の行ごとの和は 1（灰色と、桿体の明るさのような 3 つとも同じ値は変わらない）
+    pub(super) const TO_WIDE: [[f32; 3]; 3] =
+        [[0.627_403_9, 0.329_283_03, 0.043_313_066], [0.069_097_29, 0.919_540_4, 0.011_362_316], [0.016_391_44, 0.088_013_31, 0.895_595_25]];
+    pub(super) const FROM_WIDE: [[f32; 3]; 3] =
+        [[1.660_491, -0.587_641_1, -0.072_849_86], [-0.124_550_47, 1.132_899_9, -0.008_349_422], [-0.018_150_763, -0.100_578_9, 1.118_729_7]];
+
+    pub(super) fn mul(m: &[[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+        m.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2])
+    }
     /// 取っておくフィルタの数（大きさの種類）
     const MAX_FILTERS: usize = 3;
 
@@ -256,21 +270,19 @@ mod oidn {
             (s.filt, s.bufs)
         };
         let a = &st.api;
-        let pack = |src: &[[f32; 4]]| -> Vec<f32> { src.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() };
-        for (src, b) in [(&*color, bufs[0]), (albedo, bufs[1]), (normal, bufs[2])] {
-            let v = pack(src);
+        let pack = |src: &[[f32; 4]], wide: bool| -> Vec<[f32; 3]> {
+            src.par_iter().map(|p| [p[0], p[1], p[2]]).map(|c| if wide { mul(&TO_WIDE, c) } else { c }).collect()
+        };
+        for (src, b, wide) in [(&*color, bufs[0], true), (albedo, bufs[1], true), (normal, bufs[2], false)] {
+            let v = pack(src, wide);
             unsafe { (a.write_buffer)(b, 0, bytes, v.as_ptr() as *const c_void) };
         }
         unsafe { (a.execute)(filt) };
         st.check()?;
-        let mut out = vec![0f32; n * 3];
+        let mut out = vec![[0f32; 3]; n];
         unsafe { (a.read_buffer)(bufs[3], 0, bytes, out.as_mut_ptr() as *mut c_void) };
         st.check()?;
-        for (i, p) in color.iter_mut().enumerate() {
-            p[0] = out[i * 3];
-            p[1] = out[i * 3 + 1];
-            p[2] = out[i * 3 + 2];
-        }
+        color.par_iter_mut().zip(&out).for_each(|(p, o)| p[..3].copy_from_slice(&mul(&FROM_WIDE, *o)));
         Ok(())
     }
 
@@ -356,5 +368,36 @@ fn atrous(w: usize, h: usize, color: &mut [[f32; 4]], albedo: &[[f32; 4]], norma
         c[0] = l[0] * (a[0] + eps);
         c[1] = l[1] * (a[1] + eps);
         c[2] = l[2] * (a[2] + eps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 色域を移して戻すと元に戻る。白は動かない
+    #[test]
+    fn wide_gamut_round_trip() {
+        for c in [[1.0f32, 1.0, 1.0], [0.2, 0.7, 0.05], [1.0, 0.3, -0.06]] {
+            let b = oidn::mul(&oidn::FROM_WIDE, oidn::mul(&oidn::TO_WIDE, c));
+            assert!((0..3).all(|k| (b[k] - c[k]).abs() < 1e-6), "{c:?} -> {b:?}");
+        }
+        assert!(oidn::mul(&oidn::TO_WIDE, [1.0; 3]).iter().all(|v| (v - 1.0).abs() < 1e-6));
+    }
+
+    /// 一様な色は、sRGB の色域の外（青が負のロウソクの色）でも、デノイズで変わらない（OIDN のある環境だけ）
+    #[test]
+    fn keeps_out_of_gamut_color() {
+        let (w, h) = (128, 128);
+        let normal = vec![[0.0, 0.0, 1.0, 0.0]; w * h];
+        let albedo = vec![[0.6, 0.6, 0.6, 1.0]; w * h];
+        for c in [[1.0f32, 0.3, -0.06], [0.5, 0.5, 0.5]] {
+            let mut color = vec![[c[0], c[1], c[2], 1.0]; w * h];
+            if run("oidn", w, h, &mut color, &albedo, &normal).is_err() {
+                return;
+            }
+            let m: [f32; 3] = std::array::from_fn(|k| color.iter().map(|p| p[k]).sum::<f32>() / (w * h) as f32);
+            assert!((0..3).all(|k| (m[k] - c[k]).abs() < 0.02), "{c:?} -> {m:?}");
+        }
     }
 }
