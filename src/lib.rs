@@ -29,6 +29,7 @@ pub mod motion;
 pub mod kama;
 pub mod karakami;
 pub mod night;
+pub mod noise;
 pub mod part;
 pub mod post;
 pub mod raden;

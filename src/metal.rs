@@ -569,7 +569,8 @@ const FC_KIRI: u64 = 1 << 43; // 水滴の霧（段階 99）
 const FC_MURA: u64 = 1 << 44; // 霧のむら（段階 100）
 const FC_LB: u64 = 1 << 45; // 灯のボケ（段階 113）
 const FC_POL: u64 = 1 << 46; // 偏光（段階 121）
-const FC_COUNT: usize = 47;
+const FC_NOISE: u64 = 1 << 47; // 画素ごとのノイズの大きさを測る（--noise）
+const FC_COUNT: usize = 48;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 /// Uniforms をつなぐ。setBytes は 4 KB までと決まっているので、小さなバッファにする（使い終わるまでコマンドバッファが持つ）
 fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms) {
@@ -579,7 +580,7 @@ fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms
     unsafe { enc.setBuffer_offset_atIndex(Some(&b), 0, 0) };
 }
 
-const _: () = assert!(FC_POL == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+const _: () = assert!(FC_NOISE == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -1006,6 +1007,8 @@ pub struct Renderer {
     hit_on: bool,
     hit_names: Vec<String>,
     hit_buf: Option<Buf>,
+    /// 画素ごとのノイズの大きさを測る（CLI の --noise）。法線の累積の w に、輝度の二乗の和が入る
+    noise_on: bool,
     last: Option<Snapshot>,
     /// 置かれている三角形の数
     triangles: usize,
@@ -1402,11 +1405,12 @@ impl Renderer {
     /// wait_spec: 使わない機能を消したパイプラインができるのを待つ（最終レンダリング）。
     /// false（ビューポート）なら、機能が変わったときは、できるまで機能を多く含む版で描く
     pub fn new_with(sc: &Scene, wait_spec: bool) -> Result<Self> {
-        Self::new_opts(sc, wait_spec, false)
+        Self::new_opts(sc, wait_spec, false, false)
     }
 
     /// hits: 物ごとに当たった回数を数える（段階 71。CLI の --hits。hit_stats で読む）
-    pub fn new_opts(sc: &Scene, wait_spec: bool, hits: bool) -> Result<Self> {
+    /// noise: 画素ごとのノイズの大きさを測る（CLI の --noise。noise で読む）
+    pub fn new_opts(sc: &Scene, wait_spec: bool, hits: bool, noise: bool) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("Metal デバイスがありません")?;
         if !device.supportsRaytracing() {
             bail!("この GPU は Metal のレイトレーシングに対応していません");
@@ -1470,6 +1474,7 @@ impl Renderer {
             hit_on: false,
             hit_names: Vec::new(),
             hit_buf: None,
+            noise_on: false,
             last: None,
             triangles: 0,
             uniforms: Uniforms::default(),
@@ -1509,6 +1514,7 @@ impl Renderer {
         camera_uniforms(&mut r.uniforms, &sc.camera, st.width, st.height);
         r.set_lens_front(&sc.camera);
         r.hit_on = hits;
+        r.noise_on = noise;
         r.set_scene(sc)?;
         Ok(r)
     }
@@ -1595,6 +1601,9 @@ impl Renderer {
         }
         if u.pol[0] > 0.0 {
             f |= FC_POL;
+        }
+        if u.misc[3] & 16 != 0 {
+            f |= FC_NOISE;
         }
         if u.gd[0] > 0.0 {
             f |= FC_GUIDE;
@@ -2016,7 +2025,7 @@ impl Renderer {
         // ボリューム（段階 8）。影の光線はボリュームの境界やボリュームの中を通るので、アルファと同じ遅い経路にする
         let obj_volumes = sc.materials.iter().any(|m| m.volume.is_some());
         let world_volume = w.volume.is_some();
-        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2 | (st.light_fx.vol_march as u32) << 3];
+        u.misc = [st.transparent_bounces, (w.env_tex + 1).max(0) as u32, 0, (any_alpha || obj_volumes || world_volume) as u32 | (st.light_fx.bump_all as u32) << 1 | (self.hit_on as u32) << 2 | (st.light_fx.vol_march as u32) << 3 | (self.noise_on as u32) << 4];
         match &w.volume {
             Some(v) => {
                 u.vol_ws = [v.scatter[0].max(0.0), v.scatter[1].max(0.0), v.scatter[2].max(0.0), v.anisotropy.clamp(-0.999, 0.999)];
@@ -3726,7 +3735,30 @@ impl Renderer {
             let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
             if aux.iter().any(|a| a[3] != 0.0) { aux.iter().zip(cnt).map(|(a, n)| a[3] / n[3].max(1.0)).collect() } else { Vec::new() }
         };
-        Output { rod, color, albedo: read(&self.acc[1]), normal: read(&self.acc[2]), keep }
+        let mut normal = read(&self.acc[2]);
+        if self.noise_on {
+            // 法線の w は輝度の二乗の和なので、サンプルの数は色から取る
+            let view = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], npx) };
+            normal = view(&self.acc[2]).iter().zip(view(&self.acc[0])).map(|(v, c)| [v[0], v[1], v[2], c[3]].map(|x| x / c[3].max(1.0))).collect();
+        }
+        Output { rod, color, albedo: read(&self.acc[1]), normal, keep }
+    }
+
+    /// 画素ごとの、輝度の平均の標準誤差（new_opts の noise を頼んだときだけ。頼んでいなければ空）。
+    /// サンプルどうしが独立だとみなした値なので、実際の誤差より大きめに出る（サンプル列が低食い違い列のため）。
+    /// 別に足すゴーストと灯のボケのノイズは入らない
+    pub fn noise(&self) -> Vec<f32> {
+        if !self.noise_on {
+            return Vec::new();
+        }
+        let npx = self.width * self.height;
+        let view = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], npx) };
+        view(&self.acc[0]).iter().zip(view(&self.acc[2])).map(|(c, v)| crate::noise::std_error(c, v[3])).collect()
+    }
+
+    /// カメラの道とは別に足す光（ゴースト・灯のボケ・空気で散った光子）がある
+    pub fn has_splats(&self) -> bool {
+        self.ghost.is_some() || self.lamp_bufs.is_some()
     }
 
     /// 今の累積から F12 用のパスを読む

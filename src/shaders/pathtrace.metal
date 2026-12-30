@@ -124,6 +124,7 @@ FEATURE(FC_KIRI, 43)   // 水滴の霧（段階 99）
 FEATURE(FC_MURA, 44)   // 霧のむら（段階 100）
 FEATURE(FC_LB, 45)     // 灯のボケ: 小さな灯から、レンズを通してフィルムへ光を飛ばす（段階 113）
 FEATURE(FC_POL, 46)    // 偏光（段階 121）
+FEATURE(FC_NOISE, 47)  // 画素ごとのノイズの大きさを測る（CLI の --noise）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -138,7 +139,7 @@ struct Uniforms {
     float4 cam_focus;    // x フォーカス距離, y ピント送りの先の距離の逆数, zw ピント面の傾き（tan ÷ フォーカス距離。段階 109）
     uint4  dims;         // x 幅, y 高さ, z サンプル番号, w ライト数
     uint4  bounces;      // x 全体, y 拡散, z 光沢, w 透過
-    uint4  misc;         // x 透明バウンス, y 環境テクスチャ+1, z 発光三角形数, w フラグ(bit0 アルファあり, bit1 拡散の後もバンプ, bit2 当たった回数, bit3 ボリュームをレイマーチングで)
+    uint4  misc;         // x 透明バウンス, y 環境テクスチャ+1, z 発光三角形数, w フラグ(bit0 アルファあり, bit1 拡散の後もバンプ, bit2 当たった回数, bit3 ボリュームをレイマーチングで, bit4 ノイズの大きさを測る)
     float4 world;        // rgb ワールド色×強さ, w 環境の Z 回転
     float4 clampv;       // x 直接光クランプ, y 間接光クランプ（どちらも RGB の和の上限 = 設定の 3 倍）, z フィルタ幅, w 1/Filter Glossy（0 = 無効）
     uint4  env;          // x 重点マップ幅, y 高さ, z 重点マップあり
@@ -11382,7 +11383,10 @@ inline void render_impl(
                     acc_albedo[pix] += float4(float(term == 1), float(term == 2), float(term == 6), 1.0f);
                     acc_normal[pix] += float4(float(term == 3 || term == 4 || term == 5), float(term == 9), float(term == 7 || term == 8), 1.0f);
                 } else {
-                    acc_normal[pix] += float4(aov_normal, 1.0f);
+                    // --noise: 法線の w（ふだんはサンプルの数。色の w と同じ値）に、輝度の二乗を足す
+                    float nw = 1.0f;
+                    if (FC_NOISE && (U.misc.w & 16u) != 0u) nw = sqr(luminance(L));
+                    acc_normal[pix] += float4(aov_normal, nw);
                 }
                 if (++ks >= ns) return;
             }
