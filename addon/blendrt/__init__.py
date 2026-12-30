@@ -73,6 +73,28 @@ def preferences():
     return a.preferences if a else None
 
 
+class RENDER_OT_blendrt_deyes_install(bpy.types.Operator):
+    bl_idname = "render.blendrt_deyes_install"
+    bl_label = "DEYES の重みを入れる"
+    bl_description = "Hugging Face の vv1233/DEYES から自分でダウンロードした deyes_default.pt を選ぶ。中身を確かめてから、Utsuroi の置き場所に写す"
+
+    filepath: StringProperty(subtype="FILE_PATH")
+    filter_glob: StringProperty(default="*.pt", options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        try:
+            to = core.deyes_install(bpy.path.abspath(self.filepath))
+        except Exception as e:
+            self.report({"ERROR"}, f"Utsuroi: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"DEYES の重みを入れました（{to}）")
+        return {"FINISHED"}
+
+
 class RENDER_OT_blendrt_worker_command(bpy.types.Operator):
     bl_idname = "render.blendrt_worker_command"
     bl_label = "手伝う Mac で打つコマンドをコピー"
@@ -200,6 +222,7 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         items=[
             ("auto", "自動", "OIDN があれば OIDN、無ければ À-Trous"),
             ("oidn", "OIDN", "Intel Open Image Denoise（Blender 同梱のものを使う）"),
+            ("deyes", "DEYES", "F12 の仕上げ用。OIDN より時間がかかるが、多くの場面で細部がよく残る。重みのファイルが要る。レンダープレビューでは OIDN になる"),
             ("atrous", "À-Trous", "Utsuroi 内蔵の簡易デノイザー"),
             ("off", "なし", "デノイズしない"),
         ],
@@ -1974,6 +1997,12 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             alpha_threshold=view_layer.pass_alpha_threshold,
         )
 
+        # 描き終えてから困らないよう、先に確かめる
+        denoise = b.denoise
+        if denoise == "deyes" and (why := core.deyes_problem()):
+            self.report({"WARNING"}, f"Utsuroi: OIDN でデノイズします。{why}")
+            denoise = "auto"
+
         progress = self._progress = _Progress(self, r, w, h, view_layer.name, scene.render.film_transparent)
         self._paint(r, spp, share, progress)
         t3 = time.perf_counter()
@@ -1982,7 +2011,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
 
         self.update_stats("Utsuroi", "デノイズ中")
         r.set_post(**post_settings(scene))
-        passes = r.read_passes(scene.blendrt.denoise)
+        passes = r.read_passes(denoise)
         # ライトグループ: RGBA → RGB にして Combined_<名前> に
         for lg, buf in zip(view_layer.lightgroups, passes.pop("Lightgroups", [])):
             passes[f"Combined_{lg.name}"] = np.frombuffer(buf, np.float32).reshape(-1, 4)[:, :3].tobytes()
@@ -2434,6 +2463,9 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         else:
             col.label(text="Cycles アドオンが無効なので既定値（1024）で描きます", icon="INFO")
         col.prop(scene.blendrt, "denoise")
+        if scene.blendrt.denoise == "deyes" and core is not None and core.deyes_problem():
+            col.label(text="重みのファイルがないので OIDN になります", icon="ERROR")
+            col.operator("render.blendrt_deyes_install", icon="FILE_FOLDER")
         if cycles is not None and hasattr(cycles, "use_light_tree"):
             # 光源を重要度の木で選ぶ（Cycles と同じ設定）
             col.prop(cycles, "use_light_tree", text="ライトツリー")
@@ -4451,6 +4483,7 @@ def remove_compat():
 # ---------------------------------------------------------------------------
 
 classes = (
+    RENDER_OT_blendrt_deyes_install,
     pinto.VIEW3D_OT_blendrt_focus,
     BlendrtPreferences,
     BlendrtSceneSettings,

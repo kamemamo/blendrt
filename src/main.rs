@@ -150,7 +150,8 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
   -o, --output <file>    出力 PNG（既定: render.png）
   -s, --samples <n>      サンプル数（既定: .blend の Cycles 設定。未設定なら 4096 → 上限 1024）
       --scale <pct>      解像度の倍率（%）。例: --scale 50
-      --denoise <mode>   auto | oidn | atrous | off（既定: auto = OIDN があれば OIDN）
+      --denoise <mode>   auto | oidn | fast | deyes | atrous | off（既定: auto = OIDN があれば OIDN。fast = 速い OIDN。
+                         deyes = 重いがきれい。重みのファイルが要る）
       --exr <file>       トーンマップ前のリニア画像も保存（.exr）
       --info             シーンの中身を表示するだけ（レンダリングしない）
       --scene <name>     描画するシーンの名前（既定: ファイル内の最初のシーン）
@@ -357,6 +358,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     if !have_input {
         bail!("{USAGE}");
     }
+    denoise::check(&a.denoise)?;
     if a.share && (!a.merge.is_empty() || a.hits.is_some()) {
         bail!("--share は --merge・--hits とは一緒に使えません");
     }
@@ -720,13 +722,14 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
     let w = sc.settings.width as usize;
     let h = sc.settings.height as usize;
     let mut color = out.color;
-    let (used, keep_f) = denoise::run_keep(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?;
+    let guide = denoise::Guide::fine(&args.denoise, w, h, &out.albedo, &out.normal, r.denoise_view());
+    let (used, keep_f) = denoise::run_keep(&args.denoise, w, h, &mut color, &guide, &out.keep)?;
     if let Some(u) = used {
         println!("デノイズ: {u}（{:.2} 秒）", t2.elapsed().as_secs_f64());
     }
     let eye = r.night_eye();
     let t3 = Instant::now();
-    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &out.albedo, &out.normal, &out.rod, &keep_f, eye, |color| {
+    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &guide, &out.rod, &keep_f, eye, |color| {
         if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
             let t = Instant::now();
             match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {
@@ -772,8 +775,9 @@ fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, ar
     let t = Instant::now();
     let (w, h) = (sc.settings.width as usize, sc.settings.height as usize);
     let p = r.read_passes();
+    let guide = denoise::Guide::fine(&args.denoise, w, h, &p.albedo, &p.denoise_normal, r.denoise_view());
     for (hour, mut color) in day.hours.iter().zip(p.day_images()) {
-        denoise::run_keep(&args.denoise, w, h, &mut color, &p.albedo, &p.denoise_normal, &[])?;
+        denoise::run_keep(&args.denoise, w, h, &mut color, &guide, &[])?;
         r.film().develop(w, &mut color);
         let name = |f: &std::path::Path| {
             let s = |x: Option<&std::ffi::OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();

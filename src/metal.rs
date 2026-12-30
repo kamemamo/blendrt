@@ -2965,6 +2965,13 @@ impl Renderer {
         self.samples_done
     }
 
+    /// デノイズ（DEYES）に渡す、カメラの向き（前・右・上）とサンプル数
+    pub fn denoise_view(&self) -> crate::denoise::View {
+        let v = |a: [f32; 4]| normalize([a[0], a[1], a[2]]);
+        let u = &self.uniforms;
+        crate::denoise::View { axes: [v(u.cam_fwd), v(u.cam_right), v(u.cam_up)], spp: self.samples_done() as f32 }
+    }
+
     pub fn size(&self) -> (usize, usize) {
         (self.width, self.height)
     }

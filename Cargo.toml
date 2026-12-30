@@ -18,6 +18,7 @@ members = [".", "py"]
 [dependencies]
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "exr", "hdr", "tga", "bmp"] }
+half = "2"
 libloading = "0.8"
 rayon = "1"
 zstd = "0.13"

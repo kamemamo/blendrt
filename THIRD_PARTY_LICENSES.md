@@ -40,6 +40,7 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 | `src/shaders/pathtrace.metal`（F82・導体・薄膜のフレネル、GGX の多重散乱の補正） | Cycles の `kernel/closure/bsdf_util.h`・`bsdf_microfacet.h`（Open Shading Language から） | 2009-2010 Sony Pictures Imageworks Inc., et al. / 2011-2022 Blender Foundation | BSD-3-Clause |
 | `src/shaders/pathtrace.metal`（`shift_cos_in`） | Cycles の `kernel/closure/bsdf.h`（Appleseed から） | (c) 2019 Francois Beaune, The appleseedhq Organization | MIT |
 | `src/shaders/pathtrace.metal`（Oren-Nayar・空・光源・サブサーフェス・影の境目・AO・ベベル） | Cycles の `kernel/closure/bsdf.h`・`bsdf_oren_nayar.h`・`bssrdf.h`、`kernel/svm/sky.h`・`ao.h`・`bevel.h`、`kernel/light/point.h`・`spot.h` ほか、`kernel/integrator/subsurface_random_walk.h`・`subsurface_disk.h` ほか | 2011-2022 Blender Foundation | Apache-2.0 |
+| `src/deyes.rs`（ネットワークの形と、重みを絵に当てる計算） | [DEYES](https://github.com/vibe007/DEYES) の `deyes/network.py`・`backbone.py`・`buffers.py`・`temporal.py`・`pyramid.py`。このうち `pyramid.py` は [NPPD](https://github.com/balintio/nppd) から | 2026 The DEYES authors / 2024 Martin Bálint | Apache-2.0 |
 | `src/post.rs`（AgX の近似） | [Minimal AgX Implementation](https://iolite-engine.com/blog_posts/minimal_agx_implementation)（元の値は Troy Sobotka の [AgX](https://github.com/sobotka/AgX)） | (c) 2024 Missing Deadlines (Benjamin Wrensch) | MIT |
 | `src/post.rs`（PBR Neutral） | [KhronosGroup/ToneMapping](https://github.com/KhronosGroup/ToneMapping) の `PBR_Neutral/pbrNeutral.glsl` | 元のファイルに表示なし（The Khronos Group のリポジトリ） | Apache-2.0 |
 
@@ -80,9 +81,11 @@ Blender（GPL-2.0-or-later）と Cycles（主に Apache-2.0）のコードを移
 
 ## 4. 同梱しないもの
 
-次は、使う人の Blender に入っているものを動かすときに読むだけで、配る物には入りません。
+次は、使う人の Mac（多くは Blender の中）にあるものを動かすときに読むだけで、配る物には入りません。
 
 - Open Image Denoise（Intel、Apache-2.0）
+- DEYES の重み `deyes_default.pt`（DINOv3 License）。Blender にも入っていないので、使う人が自分でダウンロードして置く。
+  `src/data/deyes_default.txt` は、そのファイルの中の位置と形だけを書いた表で、重みの値は入っていない
 - Blender の AgX の表（OpenColorIO の設定の LUT）
 - macOS のフレームワーク（Metal など）
 

@@ -8,6 +8,8 @@ pub mod blend;
 pub mod day;
 pub mod bsdf_tables;
 pub mod denoise;
+#[cfg(target_os = "macos")]
+pub mod deyes;
 pub mod diffraction;
 pub mod displace;
 pub mod effects;

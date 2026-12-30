@@ -60,6 +60,9 @@ There are more pictures in the [Japanese README](README.md) and in [`docs/`](doc
 - Rust 1.85 or later.
 - Blender is optional for the command line. If it is installed, Utsuroi uses the OIDN library and AgX tables that ship with it.
   Without it, a built-in À-Trous denoiser and an AgX approximation are used instead.
+- Optional: the weights of the [DEYES](https://github.com/vibe007/DEYES) denoiser. They are not included. Download `deyes_default.pt` (215 MB) from
+  [Hugging Face](https://huggingface.co/vv1233/DEYES) and put it in `~/Library/Application Support/blendrt/`, or pick the file in the add-on. The weights are under the DINOv3 License, which has its own restrictions.
+  DEYES runs on the GPU of your Mac, without PyTorch, and is used for final renders only.
 - Blender is needed to build and use the add-on. Development and testing are done on Blender 5.3.
 
 ## Command line
@@ -78,7 +81,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `-o, --output <file>` | Output PNG (default `render.png`) |
 | `-s, --samples <n>` | Samples per pixel (default: the Cycles setting in the file) |
 | `--size <w> <h>`, `--scale <pct>` | Output size in pixels, or as a percentage |
-| `--denoise <mode>` | `auto`, `oidn`, `atrous` or `off` |
+| `--denoise <mode>` | `auto`, `oidn`, `fast`, `deyes`, `atrous` or `off`. `auto` and `oidn` clean the albedo and normal guides first for a better result; `fast` skips that step. `deyes` is slower and usually keeps more detail, but needs a weights file (see Requirements) |
 | `--exr <file>`, `--raw <file>` | Also save the linear image, before the view transform |
 | `--no-png` | Do not write a PNG (use with `--exr` or `--raw`) |
 | `--scene <name>` | Which scene to render (default: the first one in the file) |

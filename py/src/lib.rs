@@ -904,19 +904,20 @@ impl PyRenderer {
     /// 一日を一度に描いたときは、Day に時刻ごとの RGBA（デノイズと効果をかけたもの）が並び、Combined はその 1 つ
     #[pyo3(signature = (denoise="auto"))]
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let (p, days) = py
+        let p_days = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, mut days, w, h, post, eye, show, film) = {
+                let (mut p, mut days, w, h, post, eye, show, film, view) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
                     let (p, days) = g.passes();
-                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day, g.r.film())
+                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day, g.r.film(), g.r.denoise_view())
                 };
+                let guide = denoise::Guide::fine(denoise, w, h, &p.albedo, &p.denoise_normal, view);
                 if let Some(show) = show {
                     for c in &mut days {
                         if denoise != "off" {
                             let alpha: Vec<f32> = c.iter().map(|c| c[3]).collect();
-                            denoise::run_keep(denoise, w, h, c, &p.albedo, &p.denoise_normal, &[])?;
+                            denoise::run_keep(denoise, w, h, c, &guide, &[])?;
                             c.iter_mut().zip(alpha).for_each(|(c, a)| c[3] = a);
                         }
                         blendrt::effects::apply(w, h, c, &post);
@@ -929,18 +930,23 @@ impl PyRenderer {
                 if denoise != "off" {
                     // アルファはデノイズしない（色は乗算済みのまま）
                     let alpha: Vec<f32> = p.combined.iter().map(|c| c[3]).collect();
-                    keep_f = denoise::run_keep(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.keep)?.1;
+                    keep_f = denoise::run_keep(denoise, w, h, &mut p.combined, &guide, &p.keep)?.1;
                     for (c, a) in p.combined.iter_mut().zip(alpha) {
                         c[3] = a;
                     }
                 }
-                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &p.albedo, &p.denoise_normal, &p.rod, &keep_f, eye, |c| {
+                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &guide, &p.rod, &keep_f, eye, |c| {
                     blendrt::effects::apply(w, h, c, &post)
                 })?;
                 film.develop(w, &mut p.combined);
                 Ok((p, days))
             })
-            .map_err(err)?;
+            .map_err(err);
+        if denoise == "deyes" {
+            // Blender を開いたままにしても、GPU のメモリーをふさがないように手放す
+            blendrt::deyes::release();
+        }
+        let (p, days) = p_days?;
         fn to_bytes<const N: usize>(v: &[[f32; N]]) -> Vec<u8> {
             v.iter().flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes())).collect()
         }
@@ -1028,18 +1034,32 @@ impl PyRenderer {
             }
             (g.r.read(), w, h, g.post_fx(), g.r.night_eye(), g.r.film())
         };
+        // ビューポートでは、手がかりを先にきれいにせず、速く出す
+        let guide = denoise::Guide::raw(&out.albedo, &out.normal);
         let mut color = out.color;
         let mut keep_f = Vec::new();
         if mode != "off" {
-            keep_f = denoise::run_keep(mode, w, h, &mut color, &out.albedo, &out.normal, &out.keep)?.1;
+            keep_f = denoise::run_keep(mode, w, h, &mut color, &guide, &out.keep)?.1;
         }
-        blendrt::effects::with_night_eye(mode, w, h, &mut color, &out.albedo, &out.normal, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
+        blendrt::effects::with_night_eye(mode, w, h, &mut color, &guide, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
         film.develop(w, &mut color);
         Ok(color)
     }
 }
 
 /// 窯の焼き上がりの説明（段階 50）。値の順はアドオンの _kama_text と同じ
+/// デノイズの DEYES が使えないわけ（使えるなら None）
+#[pyfunction]
+fn deyes_problem() -> Option<String> {
+    blendrt::deyes::check().err().map(|e| format!("{e:#}"))
+}
+
+/// ダウンロードした DEYES の重みを、確かめてから置き場所に写す。返すのは置いた場所
+#[pyfunction]
+fn deyes_install(py: Python<'_>, path: std::path::PathBuf) -> PyResult<std::path::PathBuf> {
+    py.detach(|| blendrt::deyes::install(&path)).map_err(err)
+}
+
 #[pyfunction]
 fn kama_report(base: u32, v: [f32; 13], thick: f32) -> Vec<String> {
     let [fe, cu, co, temp, hold, cool, flame, dir, uneven, ash, body, spot, spot_size] = v;
@@ -1062,6 +1082,8 @@ fn worker_command() -> PyResult<String> {
 
 #[pymodule]
 fn blendrt_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(deyes_problem, m)?)?;
+    m.add_function(wrap_pyfunction!(deyes_install, m)?)?;
     m.add_function(wrap_pyfunction!(kama_report, m)?)?;
     m.add_function(wrap_pyfunction!(worker_command, m)?)?;
     m.add_function(wrap_pyfunction!(sun_moon, m)?)?;
