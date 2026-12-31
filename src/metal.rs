@@ -68,7 +68,7 @@ struct Uniforms {
     vol_we: [f32; 4],
     /// x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり
     vol: [u32; 4],
-    /// ライトツリー（段階 9）: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）,
+    /// ライトツリー（段階 9）: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ, bit8〜 比べる候補の数（段階 128））,
     /// z 先頭に並べたサンの数（bit0 のとき）, w 作るときの指定（bit0 点・スポット・エリアも入れる, bit2 ライトツリーを使う）
     lt: [u32; 4],
     /// Sky Texture のワールド（段階 19）: Sky::p の 32 個
@@ -570,7 +570,8 @@ const FC_MURA: u64 = 1 << 44; // 霧のむら（段階 100）
 const FC_LB: u64 = 1 << 45; // 灯のボケ（段階 113）
 const FC_POL: u64 = 1 << 46; // 偏光（段階 121）
 const FC_NOISE: u64 = 1 << 47; // 画素ごとのノイズの大きさを測る（--noise）
-const FC_COUNT: usize = 48;
+const FC_RIS: u64 = 1 << 48; // ライトツリーで選んだ候補を何個か比べる（段階 128）
+const FC_COUNT: usize = 49;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 /// Uniforms をつなぐ。setBytes は 4 KB までと決まっているので、小さなバッファにする（使い終わるまでコマンドバッファが持つ）
 fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms) {
@@ -580,7 +581,21 @@ fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms
     unsafe { enc.setBuffer_offset_atIndex(Some(&b), 0, 0) };
 }
 
-const _: () = assert!(FC_NOISE == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+const _: () = assert!(FC_RIS == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+
+/// ライトツリーで選ぶ光源の候補の数（段階 128）。点・スポット・エリアのライトを木で選ぶとき（9 個以上）だけ比べる。
+/// 候補を増やすとノイズは減るが、木をたどり直すぶん遅くなる。空気の中の光（霧・ボリューム・光柱など）を計算する場面は
+/// 1 サンプルが重く、増やした分が目立たないので多くする。BLENDRT_RIS=n で変える（1 = 比べない。確かめる用）
+fn light_candidates(lt_flags: u32, air: bool) -> u32 {
+    if let Some(n) = std::env::var("BLENDRT_RIS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        return n.clamp(1, 64);
+    }
+    match (lt_flags & 1 != 0, air) {
+        (false, _) => 1,
+        (true, false) => 3,
+        (true, true) => 8,
+    }
+}
 
 /// カーネルのパイプラインを作る。feats が None なら関数定数を与えない汎用の版（すべての機能が使える）、
 /// Some なら使わない機能のコードを消した版
@@ -1535,6 +1550,9 @@ impl Renderer {
         let mut f = self.frame.as_ref().map_or(FC_ALL, |f| f.mat_feats);
         if u.lt[0] > 0 {
             f |= FC_LT;
+        }
+        if u.lt[1] >> 8 > 1 {
+            f |= FC_RIS;
         }
         if u.lt[3] & 8 != 0 {
             f |= FC_LINKS;
@@ -2743,7 +2761,10 @@ impl Renderer {
         self.tl_probed = tl.n == 0;
         self.tl_areas = tl.areas;
         self.uniforms.lt[0] = n_nodes;
-        self.uniforms.lt[1] = lt_flags;
+        let u = &self.uniforms;
+        // 霧・ボリュームのほか、光柱・ハロ（kouchu）と空気の散乱（kuuki）も、1 サンプルごとに空気の中の光を計算する
+        let air = u.fog[0] > 0.0 || u.vol[1] != 0 || u.vol_wa[3] > 0.0 || u.kouchu[0] > 0.0 || u.kouchu3[0] > 0.0 || u.kuuki[0] > 0.0;
+        self.uniforms.lt[1] = lt_flags | (light_candidates(lt_flags, air) << 8);
         self.merged_in_use = in_use;
         self.n_loose = n_loose;
         // ビューポート: 使わない機能を消したパイプラインを、描き始めるまでに裏で作っておく。

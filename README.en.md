@@ -163,6 +163,7 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 ### Shared with Cycles
 - Principled BSDF: Oren–Nayar diffuse, GGX with multiple-scattering compensation, F82 metal, glass, coat, sheen, thin film, anisotropy, and three subsurface methods
 - Point, spot, sun and area lights, emissive meshes, HDRI, all four Sky Texture models, light tree, light and shadow linking, light groups
+- With nine or more lights, several light candidates are compared (including the surface's material) before the shadow ray is traced, which reduces noise in night scenes with many lamps
 - Homogeneous and procedural volumes, with the five Cycles phase functions
 - Procedural and image textures, bump, normal maps, ambient occlusion, bevel, displacement and adaptive subdivision
 - Motion blur for moving, rotating, scaling and deforming objects and for camera movement

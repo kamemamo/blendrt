@@ -125,6 +125,7 @@ FEATURE(FC_MURA, 44)   // 霧のむら（段階 100）
 FEATURE(FC_LB, 45)     // 灯のボケ: 小さな灯から、レンズを通してフィルムへ光を飛ばす（段階 113）
 FEATURE(FC_POL, 46)    // 偏光（段階 121）
 FEATURE(FC_NOISE, 47)  // 画素ごとのノイズの大きさを測る（CLI の --noise）
+FEATURE(FC_RIS, 48)    // ライトツリーで選んだ候補を何個か比べる（段階 128）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
 // ---------------------------------------------------------------------------
@@ -153,7 +154,7 @@ struct Uniforms {
     float4 vol_wa;       // rgb 吸収係数, w 1 = ワールドのボリュームあり
     float4 vol_we;       // rgb 発光, w AO ノードの既定の距離（ワールドの AO の Distance）
     uint4  vol;          // x ボリュームの散乱の上限（Volume Bounces）, y 1 = オブジェクトのボリュームあり, z 1 = 発光するボリュームあり, w ロシアンルーレットをしない回数 + 1（Cycles と同じ。下位 16 ビット 反射, 上位 透明）
-    uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ）, z 先頭のサンの数
+    uint4  lt;           // ライトツリー: x 節の数（0 = なし）, y フラグ（bit0 点・スポット・エリアを木で選ぶ, bit1 発光三角形を木で選ぶ, bit8〜 比べる候補の数（段階 128））, z 先頭のサンの数
     float4 sky[8];       // Sky Texture のワールド: sky.rs の Sky::p
     uint4  skyi;         // x 種類 + 1（0 = 空でない）, y 表のテクスチャ番号（-1 = なし）, z 1 = 波長ごとの空の表（S.sky_spec）あり, w 1 = 月夜の空（段階 37）
     float4 bg_sun;       // ワールドの太陽（sun guiding）: xyz 向き, w 円盤の半径（0 = 使わない）
@@ -9086,6 +9087,36 @@ inline bool lt_pick(constant Scene& S, float3 P, float3 N, bool trans, uint recv
     return ep.pdf > 0.0f && isfinite(ep.pdf);
 }
 
+// 光源の候補選び（段階 128。Talbot ほか 2005 の Resampled Importance Sampling を、1 巡のリザーバーで行う）:
+// ライトツリーは質感を見ずに、位置・向き・明るさだけで 1 つ選ぶ。候補を n 個選び、影のほかをすべて掛けた明るさ w に
+// 比例して 1 つ残すと、影の光線は 1 本のまま、届いても暗い光源に使う無駄が減る。残した候補の値に Σw / (w n) を掛ける。
+// 候補ごとの MIS の重みは 1 つだけ選ぶときと同じなので、平均は変わらない。影の光線に要る分だけを持つ
+struct LightPick {
+    float3 c;        // 影のほかをすべて掛けた値
+    packed_float3 wi;
+    float  dist, w, sum, u;
+    uint2  sm, tgt;
+    uint   lg;
+    void init(float r) { w = 0.0f; sum = 0.0f; u = r; }
+    void add(thread const EmitPick& ep, float3 v, float k) {
+        if (!(k > 0.0f) || !isfinite(k)) return;
+        sum += k;
+        float q = k / sum;
+        if (u < q) {
+            u = u / q;
+            c = v; w = k; wi = ep.wi; dist = ep.dist; sm = ep.sm; tgt = ep.tgt; lg = ep.lg;
+        } else {
+            u = (u - q) / (1.0f - q);
+        }
+        u = clamp(u, 0.0f, 0.99999994f);
+    }
+    float3 value(uint n) const { return c * (sum / (w * float(n))); }
+};
+inline uint ris_n(constant Uniforms& U) { return FC_RIS ? U.lt.y >> 8 : 0u; }
+// k 番目の候補の乱数。木を選ぶ数は n 等分した区間から 1 つずつ、光源の上の点は黄金比（2 次元）でずらす
+inline float2 ris_us(float2 us, uint k, uint n) { return float2((us.x + float(k)) / float(n), 0.0f); }
+inline float2 ris_ul(float2 ul, uint k) { return fract(ul + float(k) * float2(0.7548777f, 0.5698403f)); }
+
 // ---------------------------------------------------------------------------
 // 光柱（段階 74）: 地面の近くに水平にそろって浮かぶ、板の形の氷の結晶（ダイヤモンドダスト）の層。板の上下の面が鏡になり、
 // 灯の光を返して、灯の上と下に光の柱が立つ。板の向きは、鉛直からの傾き θ がレイリー分布（標準偏差 σ）。
@@ -10111,7 +10142,26 @@ __attribute__((noinline)) float3 medium_inscatter(constant Scene& S, constant Un
         float2 us = sp.next();
         float2 ul = sp.next();
         EmitPick ep;
-        if (lt_pick<Inst>(S, p, float3(0.0f), true, 64u, us, ul, ep TM_ARG(vs.tm))) {
+        uint nr = ris_n(U);
+        if (nr > 1u) {
+            // 候補を比べて 1 つに絞る（段階 128）
+            LightPick lp;
+            lp.init(us.y);
+            for (uint k = 0; k < nr; k++) {
+                if (!lt_pick<Inst>(S, p, float3(0.0f), true, 64u, ris_us(us, k, nr), ris_ul(ul, k), ep TM_ARG(vs.tm))) continue;
+                float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
+                float3 v = phase_eval(g, dot(rd, ep.wi)) * le / ep.pdf;
+                lp.add(ep, v, dot(abs(v), float3(1.0f)));
+            }
+            if (lp.w > 0.0f) {
+                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), lp.wi, lp.dist, vs, lp.sm, lp.tgt);
+                if (max3(vis) > 0.0f) {
+                    float3 ce = lp.value(nr) * vis;
+                    c += ce;
+                    if (FC_LG && lg.n > 0u) lg.add_s(lp.lg, ce, wl_on, wl);
+                }
+            }
+        } else if (lt_pick<Inst>(S, p, float3(0.0f), true, 64u, us, ul, ep TM_ARG(vs.tm))) {
             float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, org_free(p), ep.wi, ep.dist, vs, ep.sm, ep.tgt);
             if (max3(vis) > 0.0f) {
                 float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
@@ -12598,7 +12648,37 @@ inline void render_impl(
                     bool tr = two_sided;
                     EmitPick ep;
                     float gq = gl_on ? gd_nee(U, gd_cdf, gslot, 2u, thr, gd_I) : 1.0f;
-                    if (!(gq < 1.0f && fract(ugl + 0.2360680f) >= gq) && lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep TM_ARG(vs.tm)) &&
+                    uint nr = ris_n(U);
+                    if (nr > 1u) {
+                        // 候補を比べて 1 つに絞る（段階 128）
+                        if (!(gq < 1.0f && fract(ugl + 0.2360680f) >= gq)) {
+                            LightPick lp;
+                            lp.init(us.y);
+                            for (uint k = 0; k < nr; k++) {
+                                if (!lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, ris_us(us, k, nr), ris_ul(ul, k), ep TM_ARG(vs.tm)) ||
+                                    (ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) || (!ep.tri && ph_drop)) continue;
+                                float pb;
+                                float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
+                                if (!(max3(f) > 0.0f)) continue;
+                                pb = gd_mix(gd_cdf, gslot, gg, ep.wi, pb);
+                                float3 le = ep.tri ? emit_tri_wl<Inst>(S, U, ep.ts, pi, wl_on, wl) : wl_light(wl_on, wl, ep.bb, ep.Le);
+                                float mw = ep.delta || !all(ep.sm == 0xffffffffu) ? 1.0f : power_heuristic(ep.pdf, pb);
+                                float3 c = f * le * mw / ep.pdf;
+                                lp.add(ep, c, dot(abs(thr * c), float3(1.0f)));
+                            }
+                            if (lp.w > 0.0f) {
+                                float3 wi = lp.wi;
+                                RayOrg o = shadow_org<Inst>(S, h, bc, term.x, wi, p_out, p_in);
+                                float3 vis = shadow<Accel, Isect, Inst>(S, U, accel, o, wi, lp.dist, dot(wi, bc.ng) > 0.0f ? vs : vs_in, lp.sm, lp.tgt);
+                                if (max3(vis) > 0.0f) {
+                                    float3 cc = clamp_wl(thr * lp.value(nr) * vis, limit, wl_on, wl) / gq;
+                                    if (FC_GUIDE && gl_add) gd_nee_add(gd_acc, gslot, 2u, thr, cc, gq);
+                                    L += cc;
+                                    if (lg_on) lgo.add(lp.lg, wl_o(wl_on, wl, cc));
+                                }
+                            }
+                        }
+                    } else if (!(gq < 1.0f && fract(ugl + 0.2360680f) >= gq) && lt_pick<Inst>(S, h.p, tr ? float3(0.0f) : bc.n, tr, recv, us, ul, ep TM_ARG(vs.tm)) &&
                         !(ep.tri && ep.ts.inst == h.inst && ep.ts.tri == h.tri) && (ep.tri || !ph_drop)) {
                         float pb;
                         float3 f = bsdf_eval(bc, sf, wo, ep.wi, pb);
