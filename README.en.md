@@ -174,7 +174,7 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 - **Nature and seasons**: snow, wet ground and puddles, autumn leaves, cherry blossoms, hydrangeas, fireflies and fireworks
 - **Skies and air**: moonlight with 9,096 stars, twilight, air clarity from temperature and humidity, fog, light pillars and ice halos
 - **Light sources**: candle and oil flames that flicker, and the spectra of real lamp types (sodium, mercury, fluorescent, LED)
-- **Lenses**: 15 built-in lens designs traced surface by surface, with aberrations, vignetting, dispersion and ghosts. Other designs can be loaded from pbrt-style `.dat` files
+- **Lenses**: 15 built-in lens designs traced surface by surface, with aberrations, vignetting, dispersion and ghosts. If the sensor is larger than the image circle of a built-in lens, the panel warns you and offers a button that shrinks the sensor to fit. Other designs can be loaded from pbrt-style `.dat` files
 - **Film**: models of Kodachrome 64, Ektachrome 100D, Velvia 50, Provia 100F and the Eastman 5254 motion picture negative. They are approximations, not official profiles
 - **Rendering methods**: spectral rendering, photon-mapped caustics, path guiding, sampling of light through paper screens, and polarization
 

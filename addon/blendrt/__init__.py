@@ -4341,6 +4341,10 @@ class DATA_PT_blendrt_camera_lens(BlendrtPanel, bpy.types.Panel):
         if st.lens_type == "FILE":
             col.prop(st, "lens_file")
         if st.lens_type != "NONE":
+            fit = pinto.fitted_sensor(cam, context.scene.render) if cam.type == "PERSP" else None
+            if fit:
+                col.label(text=f"外側が黒くなる（対角 {pinto.image_circle(cam):.3g} mm まで）", icon="ERROR")
+                col.operator("camera.blendrt_fit_sensor", text=f"センサーを {fit:g} mm に合わせる", icon="CAMERA_DATA")
             if st.lens_type in {"ASPH50", "FILE"}:
                 col.prop(st, "lens_onion")
             col.prop(st, "lens_dispersion")
@@ -4487,6 +4491,7 @@ def remove_compat():
 classes = (
     RENDER_OT_blendrt_deyes_install,
     pinto.VIEW3D_OT_blendrt_focus,
+    pinto.CAMERA_OT_blendrt_fit_sensor,
     BlendrtPreferences,
     BlendrtSceneSettings,
     BlendrtMaterialSettings,
