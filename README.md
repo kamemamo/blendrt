@@ -332,11 +332,11 @@ blendrt <scene.blend> [-o out.png] [オプション]
 できあがった zip は、[リリースのページ](https://github.com/kamemamo/blendrt/releases/latest)にあります。ソースから作るときは、次のコマンドです。
 
 ```
-./addon/build.sh        # Rust をビルドして dist/blendrt-0.2.0.zip を作る
+./addon/build.sh        # Rust をビルドして dist/blendrt-0.2.1.zip を作る
 ```
 
 Blender の「編集 → プリファレンス → エクステンション → ▼ → ディスクからインストール」で
-`blendrt-0.2.0.zip` を選び、レンダープロパティのレンダーエンジンを **Utsuroi** にします。
+`blendrt-0.2.1.zip` を選び、レンダープロパティのレンダーエンジンを **Utsuroi** にします。
 
 仕組み: Rust の blendrt を Python モジュール **`blendrt_core`**（PyO3、abi3）にして
 Blender の中で動かします。

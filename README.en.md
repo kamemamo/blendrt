@@ -110,10 +110,10 @@ Options whose default is not listed here generally follow what is saved in the `
 
 ## Blender add-on
 
-Download `blendrt-0.2.0.zip` from the [releases page](https://github.com/kamemamo/blendrt/releases/latest), or build it yourself:
+Download `blendrt-0.2.1.zip` from the [releases page](https://github.com/kamemamo/blendrt/releases/latest), or build it yourself:
 
 ```bash
-./addon/build.sh        # builds dist/blendrt-0.2.0.zip
+./addon/build.sh        # builds dist/blendrt-0.2.1.zip
 ```
 
 1. In Blender, open **Edit > Preferences > Get Extensions**, open the menu at the top right, choose **Install from Disk**, and pick the zip.
