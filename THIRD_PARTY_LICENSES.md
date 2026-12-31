@@ -152,7 +152,26 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Apache License 2.0
 
-Blender Foundation・Blender Authors（Cycles と空）、Morten S. Mikkelsen（MikkTSpace）、The Khronos Group（PBR Neutral）。
+Blender Foundation・Blender Authors（Cycles と空）、Morten S. Mikkelsen（MikkTSpace）、The Khronos Group（PBR Neutral）、
+The DEYES authors・Martin Bálint（DEYES）。
+
+DEYES の `NOTICE` のうち、`src/deyes.rs` に関係する所を写します。`src/deyes.rs` は、DEYES の Python のコードを Rust と MPSGraph で書き直し、
+一部を変えたものです（変えた所は、ファイルの先頭の注釈にあります）。
+
+```text
+DEYES
+Copyright 2026 The DEYES authors
+
+The DEYES source code is licensed under the Apache License, Version 2.0 (LICENSE).
+
+This product includes software derived from the following third-party works, both
+licensed under the Apache License, Version 2.0 (copy in LICENSE):
+
+2. Neural Partitioning Pyramids for Denoising Monte Carlo Renderings (NPPD), https://github.com/balintio/nppd,
+   Copyright 2024 Martin Bálint
+   Modified for DEYES:
+     deyes/pyramid.py          from src/partitioning_pyramid.py
+```
 
 ```text
                                  Apache License
