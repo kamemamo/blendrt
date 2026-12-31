@@ -2457,11 +2457,14 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         layout.use_property_decorate = False
         scene = context.scene
         cycles = getattr(scene, "cycles", None)
-        col = layout.column()
+        # F12 用とレンダープレビュー用を、名前だけで見分けられるようにする（欄が狭いので、切れない長さで）
+        if cycles is None:
+            layout.label(text="Cycles アドオンが無効なので既定値（1024）で描きます", icon="INFO")
+        col = layout.column(align=True)
         if cycles is not None:
-            col.prop(cycles, "samples", text="サンプル数")
-        else:
-            col.label(text="Cycles アドオンが無効なので既定値（1024）で描きます", icon="INFO")
+            col.prop(cycles, "samples", text="サンプル数 F12")
+        col.prop(scene.blendrt, "viewport_samples", text="プレビュー")
+        col = layout.column()
         col.prop(scene.blendrt, "denoise")
         if scene.blendrt.denoise == "deyes" and core is not None and core.deyes_problem():
             col.label(text="重みのファイルがないので OIDN になります", icon="ERROR")
@@ -2469,10 +2472,9 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         if cycles is not None and hasattr(cycles, "use_light_tree"):
             # 光源を重要度の木で選ぶ（Cycles と同じ設定）
             col.prop(cycles, "use_light_tree", text="ライトツリー")
-        col = layout.column(heading="ビューポート")
-        col.prop(scene.blendrt, "viewport_samples", text="サンプル数")
-        col.prop(scene.blendrt, "viewport_resolution", text="解像度")
-        col.prop(scene.blendrt, "navigation_resolution", text="操作中")
+        col = layout.column()
+        col.prop(scene.blendrt, "viewport_resolution", text="プレビュー解像度")
+        col.prop(scene.blendrt, "navigation_resolution", text="操作中の解像度")
 
 
 class RENDER_PT_blendrt_light_paths(BlendrtPanel, bpy.types.Panel):
