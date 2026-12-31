@@ -2,20 +2,32 @@
 
 [日本語](README.md) | **English**
 
-**Utsuroi** (うつろい, "gradual change", as of light or seasons) is a path tracer for Apple Silicon Macs. It reads Blender `.blend` files
-**directly in Rust, without running Blender**, and renders them with **Metal hardware ray tracing**. It also works inside Blender as a render engine add-on.
+**Utsuroi** (うつろい, "gradual change", as of light or seasons) is a renderer for the light of Japan: morning sun through paper screens, the flame of a paper lantern, moonlight.
+It runs on Apple Silicon Macs and works inside Blender as a render engine add-on, for final renders (F12) and the rendered viewport.
 
-Light units, BSDFs, color management (AgX) and denoising (OIDN) follow Cycles, so most scenes come out looking nearly the same as in Cycles.
-On top of that, it adds things Cycles does not have: washi paper, tatami, lacquer, gold leaf, paper lanterns, moonlit skies, snow, real lens designs, film stocks and more.
+It computes materials such as washi paper, tatami, lacquer and gold leaf, and fog, snow and moonlit skies, from how light behaves.
+Lens models based on real designs and the colors of film stocks let you shoot a scene the way you would with a camera.
 
-> **Names.** "Utsuroi" is the name shown in Blender. The command, the files and the saved settings are still called `blendrt`, so that older `.blend` files keep working.
+For the final image, you can choose between two denoisers: OIDN, and the AI denoiser DEYES. DEYES takes longer, but keeps fine detail such as the thin bars of a paper screen or the weave of tatami
+(you download its weights file separately). Denoising runs entirely on your Mac, and no image is sent over the internet. Night scenes with many lamps also start out with less noise before denoising.
+
+Under the hood, Utsuroi is a path tracer written in Rust, using Metal hardware ray tracing. It reads `.blend` files directly, so it can also render from the command line without opening Blender.
+Light units, materials and color handling started out matched to Cycles, so many scenes made for Cycles render as they are.
+
+![A shoin room lit by morning sun through paper screens](docs/shoin.png)
+
+Denoising at 16 samples per pixel (enlarged). From left: no denoising, OIDN, DEYES, and a 768-sample reference. DEYES keeps the bars of the paper screen better; OIDN is closer to the reference on the fine colors of the mother-of-pearl flowers.
+
+![From left: no denoising, OIDN, DEYES, reference](docs/deyes.png)
+
+The add-on is on the [releases page](https://github.com/kamemamo/blendrt/releases/latest). To use the command line:
 
 ```bash
 cargo build --release
 ./target/release/blendrt scenes/test.blend -o render.png -s 256
 ```
 
-![Left: Utsuroi. Right: Cycles](docs/compare.png)
+> **Names.** "Utsuroi" is the name shown in Blender. The command, the files and the saved settings are still called `blendrt`, so that older `.blend` files keep working.
 
 This page is an overview. The [Japanese README](README.md) is the full document, with the design notes, formulas, measurements and known differences for every feature.
 The [manual](https://kamemamo.github.io/blendrt/) shows what each add-on setting does, with pictures. It is in Japanese only.
@@ -24,9 +36,7 @@ The [manual](https://kamemamo.github.io/blendrt/) shows what each add-on setting
 
 The main test scene is a *shoin*, a traditional reception room, loosely based on a room in the Katsura Imperial Villa in Kyoto.
 
-**Morning.** The only light is sunlight coming through the paper screens (*shōji*).
-
-![A shoin room lit by morning sun through paper screens](docs/shoin.png)
+**Morning.** The picture at the top of this page. The only light is sunlight coming through the paper screens (*shōji*).
 
 **Night.** One oil lamp in a paper lantern (a 0.5 cd flame) and the moon outside, at real-world brightness.
 
@@ -181,6 +191,8 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 Some material settings are based on measurements or published models. Others were chosen by eye. The Japanese README says which is which for each feature.
 
 ## Speed
+
+![Left: Utsuroi. Right: Cycles](docs/compare.png)
 
 Measured on an M3 Max with macOS 27 and Blender 5.3. Times include loading, denoising and saving. The Cycles time is a second render in the same session, on the GPU.
 
