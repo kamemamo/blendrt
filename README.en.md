@@ -110,15 +110,16 @@ Options whose default is not listed here generally follow what is saved in the `
 
 ## Blender add-on
 
+Download `blendrt-0.2.0.zip` from the [releases page](https://github.com/kamemamo/blendrt/releases/latest), or build it yourself:
+
 ```bash
-./addon/build.sh        # builds dist/blendrt-0.1.0.zip
+./addon/build.sh        # builds dist/blendrt-0.2.0.zip
 ```
 
 1. In Blender, open **Edit > Preferences > Get Extensions**, open the menu at the top right, choose **Install from Disk**, and pick the zip.
 2. In the render properties, set the render engine to **Utsuroi**.
 
 Then use F12, animation rendering (Ctrl+F12) and the Rendered viewport as usual.
-Building from source is recommended: the zip on the releases page is an early version and lacks many of the features described here.
 
 - **Geometry, lights and cameras** come from Blender after evaluation, so modifiers, geometry nodes, curves, text and animation all work.
 - **Materials and the world** are read by the same node code as the command line.

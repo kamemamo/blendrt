@@ -328,12 +328,14 @@ blendrt <scene.blend> [-o out.png] [オプション]
 3D ビューのシェーディングを「レンダー」にすると、ビューポートにも blendrt の絵が出ます。
 設定を 1 つずつ調べたいときは、[マニュアル](https://kamemamo.github.io/blendrt/)を見てください。
 
+できあがった zip は、[リリースのページ](https://github.com/kamemamo/blendrt/releases/latest)にあります。ソースから作るときは、次のコマンドです。
+
 ```
-./addon/build.sh        # Rust をビルドして dist/blendrt-0.1.0.zip を作る
+./addon/build.sh        # Rust をビルドして dist/blendrt-0.2.0.zip を作る
 ```
 
 Blender の「編集 → プリファレンス → エクステンション → ▼ → ディスクからインストール」で
-`dist/blendrt-0.1.0.zip` を選び、レンダープロパティのレンダーエンジンを **blendrt** にします。
+`blendrt-0.2.0.zip` を選び、レンダープロパティのレンダーエンジンを **Utsuroi** にします。
 
 仕組み: Rust の blendrt を Python モジュール **`blendrt_core`**（PyO3、abi3）にして
 Blender の中で動かします。
