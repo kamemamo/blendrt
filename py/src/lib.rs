@@ -17,7 +17,7 @@
 use blendrt::host::{AdaptiveData, HostScene, MeshData};
 use blendrt::scene::AdaptiveSpec;
 use blendrt::scene::{LightKind, LightShape, MaterialLib};
-use blendrt::{denoise, part, post, share};
+use blendrt::{adaptive, denoise, part, post, share};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -597,6 +597,8 @@ struct State {
     window: Option<[u32; 4]>,
     film: Option<blendrt::metal::Film>,
     share: Option<Share>,
+    /// きれいになった所から止めて描いている途中の状態（段階 129）
+    early: Option<adaptive::Adaptive>,
     /// 一日を一度に描く（段階 92）とき、Combined に入れる時刻の番号（0 から）
     day: Option<usize>,
     /// 視点のカメラの警告（段階 110）
@@ -692,7 +694,7 @@ impl PyRenderer {
                 } else {
                     None
                 };
-                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, day, view_warnings: Vec::new() }, info))
+                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, early: None, day, view_warnings: Vec::new() }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -767,6 +769,31 @@ impl PyRenderer {
             let mut g = lock(&self.inner);
             g.r.render_more(n, |_| {})?;
             Ok(g.r.samples_done())
+        })
+        .map_err(err)
+    }
+
+    /// きれいになった所から止めながら、多くて spp サンプル描き始める（段階 129）。limit は許す差（0〜255 の明るさで）、
+    /// denoise は仕上げのデノイズ、exposure は表示の露出（EV）
+    fn start_adaptive(&self, spp: u32, limit: f32, denoise: &str, exposure: f32) {
+        let mut g = lock(&self.inner);
+        g.r.reset();
+        let a = adaptive::Adaptive::new(&mut g.r, 0, spp, limit, denoise, exposure);
+        g.early = Some(a);
+    }
+
+    /// 多くて n サンプル描き、(描いたサンプルの数, まだ描いている所の割合, 1 サンプルの秒, 終わったときの説明) を返す
+    fn adaptive_step(&self, py: Python<'_>, n: u32) -> PyResult<(u32, f32, f64, Option<String>)> {
+        py.detach(|| {
+            let mut g = lock(&self.inner);
+            let State { r, early, .. } = &mut *g;
+            let a = early.as_mut().ok_or_else(|| anyhow::anyhow!("start_adaptive を呼んでいません"))?;
+            let s = a.step(r, n)?;
+            let text = s.end.then(|| a.summary());
+            if s.end {
+                *early = None;
+            }
+            Ok((s.done, s.left, s.per_sample, text))
         })
         .map_err(err)
     }

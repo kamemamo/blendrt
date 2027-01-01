@@ -105,6 +105,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `--night-eye <x>` | How the eye sees in the dark (0 to 1) |
 | `--day <start> <end> <n>` | Render up to 16 times of day in one run |
 | `--noise <file.exr>` | Measure the noise of each pixel. Prints a summary, and writes an EXR and a color-coded PNG |
+| `--adaptive <x>` | Stop early where the image is already clean, and keep sampling the rest. `x` is the allowed difference on a 0–255 scale (start with 1; lower is cleaner and slower). `-s` becomes the upper limit. Cannot be combined with `--share` or `--day` |
 | `--share`, `--worker <host>` | Split one image across several Macs |
 
 Options whose default is not listed here generally follow what is saved in the `.blend` file.
@@ -134,6 +135,7 @@ Then use F12, animation rendering (Ctrl+F12) and the Rendered viewport as usual.
 - **Geometry, lights and cameras** come from Blender after evaluation, so modifiers, geometry nodes, curves, text and animation all work.
 - **Materials and the world** are read by the same node code as the command line.
 - **Cycles settings** are reused where they exist: samples, bounces, clamping, light tree, motion blur, light linking and so on.
+- **Early stopping** (off by default) ends sampling where the denoised image has settled. At equal error it was about 2.2 times faster in a daylight room and 1.6 times faster on a lacquer box, but gave no gain in a night scene with many small lights.
 - **Passes**: combined, depth, mist, position, normal, UV, object and material index, denoising data and light groups. Transparent film and render borders work too.
 
 ### Panel names
@@ -153,6 +155,7 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 | | 夜の目 | Night vision of the eye |
 | | コースティクス（光子） | Caustics (photons) |
 | Render | モーションブラー | Motion blur |
+| Render > サンプリング (Sampling) | 早く止める | Early stopping |
 | Render > サンプリング (Sampling) | 光の来る向きの学習 | Path guiding |
 | | 一日を一度に描く | Several times of day in one render |
 | | ほかの Mac と分けて描く | Share the render with other Macs |

@@ -2,6 +2,8 @@
 //! CLI（main.rs）と Blender アドオン用の Python モジュール（py/）から使う。
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
+pub mod adaptive;
 pub mod ame;
 pub mod honoo;
 pub mod blend;

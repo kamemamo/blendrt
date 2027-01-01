@@ -27,6 +27,7 @@ struct Args {
     hits: Option<PathBuf>,
     /// 画素ごとのノイズの大きさ（段階 125）
     noise: Option<PathBuf>,
+    adaptive: Option<f32>,
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     guide: Option<f32>,
@@ -197,6 +198,8 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --noise <file.exr> 画素ごとのノイズの大きさを測る。EXR の R = 輝度の平均の標準誤差、G = 明るさに対する相対誤差
                          （とても暗い所は下限の明るさで割る）、B = 平均の輝度。同じ名前の .png に相対誤差の色分け
                          （対数で 0.1% 黒 〜 1% 紫 〜 10% 橙 〜 100% 淡い黄）を書き、要約を表示する
+      --adaptive <x>     きれいになった所から描くのを止める。x は許す差（0〜255 の明るさで。目安 1。小さいほどきれいで遅い）。
+                         -s の数が上限になる。32 サンプルより多いときに効く
       --start <n>        描き始めるサンプルの番号（既定 0）。1 枚の絵のサンプルを何台かで分けて描くときに使う
       --part <file>      平均にする前の途中結果だけを保存する（デノイズも PNG もしない）
       --merge <file>     描かずに、--part で保存した途中結果を足して仕上げる（何度でも指定できる）
@@ -226,6 +229,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         raw: None,
         hits: None,
         noise: None,
+        adaptive: None,
         caustics: None,
         caustic_radius: None,
         guide: None,
@@ -278,6 +282,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
             "--hits" => a.hits = Some(it.next().context("--hits の後にファイル名")?.into()),
             "--noise" => a.noise = Some(it.next().context("--noise の後にファイル名（.exr）")?.into()),
+            "--adaptive" => a.adaptive = Some(it.next().context("--adaptive の後に許す差（目安 1）")?.parse()?),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--time" => a.time = Some(it.next().context("--time の後に秒")?.parse()?),
             "--guide" => a.guide = Some(it.next().context("--guide の後に確率")?.parse()?),
@@ -373,6 +378,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     }
     if a.noise.is_some() && (a.share || a.part.is_some() || !a.merge.is_empty() || a.day.is_some()) {
         bail!("--noise は、--share・--part・--merge・--day とは一緒に使えません（途中結果にはノイズの記録が入らないため）");
+    }
+    if a.adaptive.is_some() && (a.share || a.part.is_some() || !a.merge.is_empty() || a.day.is_some()) {
+        bail!("--adaptive は、--share・--part・--merge・--day とは一緒に使えません");
+    }
+    if a.adaptive.is_some_and(|x| !(x > 0.0)) {
+        bail!("--adaptive の値は 0 より大きくしてください（目安 1）");
     }
     if a.noise.is_some() && std::env::var_os("BLENDRT_DEBUG").is_some() {
         bail!("--noise は、環境変数 BLENDRT_DEBUG とは一緒に使えません（同じ場所に別の値を記録するため）");
@@ -618,6 +629,8 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Result<()> {
     let t0 = Instant::now();
     let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some(), args.noise.is_some())?;
+    let start = args.start.unwrap_or(0);
+    let mut early = args.adaptive.map(|x| blendrt::adaptive::Adaptive::new(&mut r, start, sc.settings.samples, x, &args.denoise, sc.settings.exposure));
     if args.merge.is_empty() {
         r.prepare()?;
     }
@@ -636,8 +649,15 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
                 eprint!("\r  サンプル {done}/{total}");
             }
         };
-        let start = args.start.unwrap_or(0);
-        if args.share {
+        if let Some(a) = &mut early {
+            loop {
+                let s = a.step(&mut r, 32)?;
+                show(if s.end { total } else { s.done }, true);
+                if s.end {
+                    break;
+                }
+            }
+        } else if args.share {
             share_render(&mut r, args, files, start, total, (sc.settings.width, sc.settings.height, key, warnings), |done| show(done, true))?;
         } else {
             r.render_range(start, total, |done| show(done, done == total))?;
@@ -649,8 +669,11 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
         println!(
             "レンダリング: {:.2} 秒（{:.1} M サンプル/秒）",
             t_render.as_secs_f64(),
-            (sc.settings.width as f64 * sc.settings.height as f64 * sc.settings.samples as f64) / t_render.as_secs_f64() / 1e6
+            (sc.settings.width as f64 * sc.settings.height as f64 * early.as_ref().map_or(total as f64, |a| a.mean())) / t_render.as_secs_f64() / 1e6
         );
+        if let Some(a) = &early {
+            println!("{}", a.summary());
+        }
     }
     if args.part.is_some() || !args.merge.is_empty() {
         r.planes(); // 描かずに足すだけのときも、面の数を決めておく

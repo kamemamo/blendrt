@@ -228,6 +228,23 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         ],
         default="auto",
     )
+    adaptive: BoolProperty(
+        name="きれいな所を早く止める",
+        description="F12 で、きれいになった所から描くのを止めて、ノイズの残る所だけを描き続ける。サンプル数が上限になる。"
+                    "30 サンプルほどまでは全部を描く。デノイズで細部がぼける場面では、得にならないことがある",
+        default=False,
+    )
+    adaptive_limit: FloatProperty(
+        name="許す差",
+        description="描くのを止めてよいと見なす誤差の見積もり（0〜255 の明るさで）。小さいほどきれいで、時間がかかる",
+        default=1.0,
+        min=0.05,
+        soft_min=0.3,
+        soft_max=3.0,
+        max=50.0,
+        precision=2,
+        step=10,
+    )
     viewport_samples: IntProperty(
         name="ビューポートのサンプル数",
         description="レンダープレビューで描くサンプル数",
@@ -2004,7 +2021,8 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
             denoise = "auto"
 
         progress = self._progress = _Progress(self, r, w, h, view_layer.name, scene.render.film_transparent)
-        self._paint(r, spp, share, progress)
+        early = (b.adaptive_limit, denoise, scene.view_settings.exposure) if b.adaptive and not hours else None
+        self._paint(r, spp, share, progress, early)
         t3 = time.perf_counter()
         if self.test_break():
             return
@@ -2039,8 +2057,8 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         print(f"Utsuroi: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
               f"GPU 準備 {t2 - t1:.2f} 秒, 描画 {t3 - t2:.2f} 秒, デノイズと保存 {t4 - t3:.2f} 秒")
 
-    def _paint(self, r, spp, share, progress):
-        """spp サンプル描く（途中でやめたら戻るだけ）"""
+    def _paint(self, r, spp, share, progress, early=None):
+        """spp サンプル描く（途中でやめたら戻るだけ）。early: きれいになった所から止めるときの (許す差, デノイズ, 露出)"""
         if share:
             try:
                 r.start_share(spp)
@@ -2053,6 +2071,19 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                     return
             finally:
                 r.stop_share()
+        elif early is not None:
+            r.start_adaptive(spp, *early)
+            n = 1
+            while not self.test_break():
+                done, left, per_sample, text = r.adaptive_step(n)
+                if text is not None:
+                    print(f"Utsuroi: {text}")
+                    return
+                n = max(1, min(int(CHUNK_SEC / max(per_sample, 1e-6)), 64))
+                self.update_progress(done / spp)
+                self.update_stats("Utsuroi", f"サンプル {done}/{spp}" + (f"（残り {left:.0%} の所）" if left < 1.0 else ""))
+                progress.show()
+            return
         done = spp if share else 0
         per_sample = None
         while done < spp:
@@ -2464,6 +2495,17 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         if cycles is not None:
             col.prop(cycles, "samples", text="サンプル数 F12")
         col.prop(scene.blendrt, "viewport_samples", text="プレビュー")
+        col = layout.column(heading="早く止める")
+        row = col.row()
+        row.prop(scene.blendrt, "adaptive", text="")
+        sub = row.row()
+        sub.active = scene.blendrt.adaptive
+        sub.prop(scene.blendrt, "adaptive_limit", text="許す差")
+        if scene.blendrt.adaptive:
+            if day_hours(scene.blendrt):
+                col.label(text="一日を一度に描くときは効きません", icon="INFO")
+            elif preferences() is not None and preferences().share:
+                col.label(text="ほかの Mac と分けて描くときは効きません", icon="INFO")
         col = layout.column()
         col.prop(scene.blendrt, "denoise")
         if scene.blendrt.denoise == "deyes" and core is not None and core.deyes_problem():

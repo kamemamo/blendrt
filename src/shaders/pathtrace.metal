@@ -125,6 +125,7 @@ FEATURE(FC_MURA, 44)   // 霧のむら（段階 100）
 FEATURE(FC_LB, 45)     // 灯のボケ: 小さな灯から、レンズを通してフィルムへ光を飛ばす（段階 113）
 FEATURE(FC_POL, 46)    // 偏光（段階 121）
 FEATURE(FC_NOISE, 47)  // 画素ごとのノイズの大きさを測る（CLI の --noise）
+FEATURE(FC_ADAPT, 49)  // きれいになった升目を飛ばす（段階 129）
 FEATURE(FC_RIS, 48)    // ライトツリーで選んだ候補を何個か比べる（段階 128）
 FEATURE(FC_GUIDE, 29)  // 光の来る向きの学習（段階 43）
 
@@ -11239,10 +11240,16 @@ inline void render_impl(
     device const uint* ph_heads,
     device atomic_uint* gd_keys,
     device atomic_float* gd_acc,
-    device const float* gd_cdf, device const float* lb_a)
+    device const float* gd_cdf, device const float* lb_a, device const uint* act)
 {
     // dims は描く窓の大きさ。カメラと乱数は全体（win.zw）の画素で決める（ボーダー描画でも同じ絵になる）
     uint WW = U.dims.x, WH = U.dims.y;
+    if (FC_ADAPT && act[0] > 0u) {   // まだ描く 8×8 の升目だけが詰めてある。升目の番号 → 画素
+        uint ti = (gid.y >> 3) * act[1] + (gid.x >> 3);
+        if (ti >= act[0]) return;
+        uint tc = act[2u + ti];
+        gid = uint2(tc & 0xffffu, tc >> 16) * 8u + (gid & 7u);
+    }
     if (gid.x >= WW || gid.y >= WH) return;
     uint pix = gid.y * WW + gid.x;
     LgOut lgo = {acc_lg, WW * WH, pix, U.pass.z, float3(0.0f), 0.0f};   // ライトグループのパス
@@ -12943,9 +12950,10 @@ kernel void render_prim(
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
     device const float* gd_cdf [[buffer(17)]],
-    device const float* lb_a [[buffer(18)]])
+    device const float* lb_a [[buffer(18)]],
+    device const uint* act [[buffer(19)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, false>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a, act);
 }
 #endif
 
@@ -12966,9 +12974,10 @@ kernel void render_inst(
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
     device const float* gd_cdf [[buffer(17)]],
-    device const float* lb_a [[buffer(18)]])
+    device const float* lb_a [[buffer(18)]],
+    device const uint* act [[buffer(19)]])
 {
-    render_impl<INST_ACCEL, intersector<INST_TAGS>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
+    render_impl<INST_ACCEL, intersector<INST_TAGS>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a, act);
 }
 
 // 止まっているオブジェクトをすべて合わせた形状 1 つのとき: 合わせた BLAS を直接たどり、
@@ -12990,9 +12999,10 @@ kernel void render_merged(
     device atomic_uint* gd_keys [[buffer(15)]],
     device atomic_float* gd_acc [[buffer(16)]],
     device const float* gd_cdf [[buffer(17)]],
-    device const float* lb_a [[buffer(18)]])
+    device const float* lb_a [[buffer(18)]],
+    device const uint* act [[buffer(19)]])
 {
-    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a);
+    render_impl<primitive_acceleration_structure, intersector<triangle_data>, true>(gid, U, accel, S, acc_color, acc_albedo, acc_normal, acc_aux, acc_data, acc_lg, ph_map, ph_heads, gd_keys, gd_acc, gd_cdf, lb_a, act);
 }
 #endif
 

@@ -571,7 +571,8 @@ const FC_LB: u64 = 1 << 45; // 灯のボケ（段階 113）
 const FC_POL: u64 = 1 << 46; // 偏光（段階 121）
 const FC_NOISE: u64 = 1 << 47; // 画素ごとのノイズの大きさを測る（--noise）
 const FC_RIS: u64 = 1 << 48; // ライトツリーで選んだ候補を何個か比べる（段階 128）
-const FC_COUNT: usize = 49;
+const FC_ADAPT: u64 = 1 << 49; // きれいになった升目を飛ばす（段階 129）
+const FC_COUNT: usize = 50;
 const FC_ALL: u64 = (1 << FC_COUNT) - 1;
 /// Uniforms をつなぐ。setBytes は 4 KB までと決まっているので、小さなバッファにする（使い終わるまでコマンドバッファが持つ）
 fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms) {
@@ -581,7 +582,7 @@ fn set_uniforms(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, u: &Uniforms
     unsafe { enc.setBuffer_offset_atIndex(Some(&b), 0, 0) };
 }
 
-const _: () = assert!(FC_RIS == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
+const _: () = assert!(FC_ADAPT == 1 << (FC_COUNT - 1), "FC_COUNT は、いちばん大きい FC_* の番号 + 1 にする");
 
 /// ライトツリーで選ぶ光源の候補の数（段階 128）。点・スポット・エリアのライトを木で選ぶとき（9 個以上）だけ比べる。
 /// 候補を増やすとノイズは減るが、木をたどり直すぶん遅くなる。空気の中の光（霧・ボリューム・光柱など）を計算する場面は
@@ -1024,6 +1025,9 @@ pub struct Renderer {
     hit_buf: Option<Buf>,
     /// 画素ごとのノイズの大きさを測る（CLI の --noise）。法線の累積の w に、輝度の二乗の和が入る
     noise_on: bool,
+    /// きれいになった升目を飛ばす（段階 129）か。act はまだ描く升目の表（数、並べる列の数、升目の x | y << 16 …）と、その数。なければ全部描く
+    adapt_on: bool,
+    act: Option<(Buf, usize)>,
     last: Option<Snapshot>,
     /// 置かれている三角形の数
     triangles: usize,
@@ -1490,6 +1494,8 @@ impl Renderer {
             hit_names: Vec::new(),
             hit_buf: None,
             noise_on: false,
+            adapt_on: false,
+            act: None,
             last: None,
             triangles: 0,
             uniforms: Uniforms::default(),
@@ -1644,6 +1650,9 @@ impl Renderer {
         }
         if u.day[0] != 0 {
             f |= FC_DAY;
+        }
+        if self.adapt_on {
+            f |= FC_ADAPT;
         }
         f
     }
@@ -2980,6 +2989,7 @@ impl Renderer {
         self.samples_done = 0;
         self.sample_start = 0;
         self.ranges.clear();
+        self.act = None;
     }
 
     pub fn samples_done(&self) -> u32 {
@@ -2990,7 +3000,17 @@ impl Renderer {
     pub fn denoise_view(&self) -> crate::denoise::View {
         let v = |a: [f32; 4]| normalize([a[0], a[1], a[2]]);
         let u = &self.uniforms;
-        crate::denoise::View { axes: [v(u.cam_fwd), v(u.cam_right), v(u.cam_up)], spp: self.samples_done() as f32 }
+        crate::denoise::View { axes: [v(u.cam_fwd), v(u.cam_right), v(u.cam_up)], spp: self.mean_samples() }
+    }
+
+    /// 画素あたりのサンプルの平均
+    fn mean_samples(&self) -> f32 {
+        if self.act.is_none() {
+            return self.samples_done as f32;
+        }
+        let n = self.width * self.height;
+        let c = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], n) };
+        (c.iter().map(|c| c[3] as f64).sum::<f64>() / n.max(1) as f64) as f32
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -3509,7 +3529,13 @@ impl Renderer {
         let base = self.samples_done;
         let spp = n;
         let tg = MTLSize { width: 8, height: 8, depth: 1 };
-        let grid = MTLSize { width: self.width, height: self.height, depth: 1 };
+        let grid = match &self.act {
+            Some((_, n)) => {
+                let c = act_columns(*n);
+                MTLSize { width: 8 * c, height: 8 * n.div_ceil(c), depth: 1 }
+            }
+            None => MTLSize { width: self.width, height: self.height, depth: 1 },
+        };
         let mut pending: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
         let mut s = 0;
         while s < spp {
@@ -3530,6 +3556,7 @@ impl Renderer {
                     enc.setBuffer_offset_atIndex(Some(src), 0, 14);
                 }
                 enc.setBuffer_offset_atIndex(Some(self.lamp_bufs.as_ref().map_or(&self.ph_dummy, |b| &b.1)), 0, 18);
+                enc.setBuffer_offset_atIndex(Some(self.act.as_ref().map_or(&self.ph_dummy, |b| &b.0)), 0, 19);
             }
             let mut k = 0;
             while k < n {
@@ -3722,6 +3749,47 @@ impl Renderer {
         Ok(())
     }
 
+    /// きれいになった升目を飛ばす版のシェーダーを使うか（段階 129）。描き始める前に決める
+    pub fn set_adaptive(&mut self, on: bool) {
+        self.adapt_on = on;
+        self.act = None;
+    }
+
+    /// このあとは、渡した 8×8 の升目（x, y）だけを描く（段階 129。reset で全部に戻る）
+    pub fn set_active(&mut self, tiles: &[(u32, u32)]) -> Result<()> {
+        anyhow::ensure!(self.adapt_on, "set_adaptive を呼んでいません");
+        let mut v = vec![tiles.len() as u32, act_columns(tiles.len()) as u32];
+        v.extend(tiles.iter().map(|t| t.0 | t.1 << 16));
+        self.act = Some((new_buffer(&self.device, &v)?, tiles.len()));
+        Ok(())
+    }
+
+    /// 今の累積の和（段階 129）。色には、別に足す光（ゴースト・灯のボケなど）も入れる。全部のサンプルを描いた画素でだけ正しい
+    pub fn sums(&self) -> crate::adaptive::Sums {
+        let npx = self.width * self.height;
+        let view = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 4], npx) };
+        let mut color = view(&self.acc[0]).to_vec();
+        if let Some(g) = self.ghost.as_ref().and_then(|g| g.acc.as_ref()) {
+            let gh = view(g);
+            let near = self.near_splat(gh);
+            color.iter_mut().zip(gh).for_each(|(c, v)| (0..3).for_each(|k| c[k] += v[k] + near[k]));
+        }
+        let aux = view(&self.acc[3]);
+        let keep = if aux.iter().any(|a| a[3] != 0.0) { aux.iter().map(|a| a[3]).collect() } else { Vec::new() };
+        (color, keep)
+    }
+
+    /// デノイズの手がかり（アルベドと法線の平均）
+    pub fn guides(&self) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let out = self.read();
+        (out.albedo, out.normal)
+    }
+
+    /// カメラのすぐそばの空気で散った光子の光（段階 106）は、先頭の 3 つの画素の 4 つめの値にあり、どの画素にも同じに足す
+    fn near_splat(&self, gh: &[[f32; 4]]) -> [f32; 3] {
+        std::array::from_fn(|k| if self.uniforms.ph_n[3] != 0 { gh[k][3] } else { 0.0 })
+    }
+
     /// 今の累積の平均（色・アルベド・法線）を読む
     pub fn read(&self) -> Output {
         let npx = self.width * self.height;
@@ -3742,20 +3810,19 @@ impl Renderer {
             let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
             rod = aux.iter().zip(cnt).map(|(a, n)| a[2] / n[3].max(1.0)).collect();
         }
-        // レンズのゴースト（段階 23）は別に足してあるので、同じサンプルの数で割って足す
+        // レンズのゴースト（段階 23）は画素とは別に足してあるので、描いたサンプルの数で割って足す（早く止めた画素でも同じ。段階 129）
         if let Some(g) = self.ghost.as_ref().and_then(|g| g.acc.as_ref()) {
-            let cnt = unsafe { std::slice::from_raw_parts(self.acc[0].contents().as_ptr() as *const [f32; 4], npx) };
             let gh = unsafe { std::slice::from_raw_parts(g.contents().as_ptr() as *const [f32; 4], npx) };
-            // カメラのすぐそばの空気で散った光子の光（段階 106）は、先頭の 3 つの画素の 4 つめの値にあり、どの画素にも同じに足す
-            let near: [f32; 3] = std::array::from_fn(|k| if self.uniforms.ph_n[3] != 0 { gh[k][3] } else { 0.0 });
-            for ((c, v), n) in color.iter_mut().zip(gh).zip(cnt) {
-                let inv = 1.0 / n[3].max(1.0);
+            let near = self.near_splat(gh);
+            let n = self.samples_done.max(1) as f32;
+            let inv = 1.0 / n;
+            for (c, v) in color.iter_mut().zip(gh) {
                 for k in 0..3 {
                     c[k] += (v[k] + near[k]) * inv;
                 }
             }
-            for (r, (v, n)) in rod.iter_mut().zip(gh.iter().zip(cnt)) {
-                *r += (0..3).map(|k| (v[k] + near[k]) * crate::effects::ROD_RGB[k]).sum::<f32>() / n[3].max(1.0);
+            for (r, v) in rod.iter_mut().zip(gh) {
+                *r += (0..3).map(|k| (v[k] + near[k]) * crate::effects::ROD_RGB[k]).sum::<f32>() / n;
             }
         }
         let keep = {
@@ -3847,6 +3914,11 @@ impl Renderer {
         }
         p
     }
+}
+
+/// 残った升目を、ほぼ正方形に並べるときの列の数
+fn act_columns(n: usize) -> usize {
+    ((n as f64).sqrt().ceil() as usize).max(1)
 }
 
 fn check_cb(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
