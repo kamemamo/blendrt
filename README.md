@@ -20,7 +20,7 @@ Apple Silicon の Mac で動き、Blender のアドオンとして、F12 とレ�
 
 ![左から、デノイズなし、OIDN、DEYES、正解。上は昼の書院の障子、下は螺鈿の箱](docs/deyes.png)
 
-**[マニュアル](https://kamemamo.github.io/blendrt/)**: アドオンの全 334 項目の設定を、値を変えて描いた絵と一緒にまとめています（段階 128）。
+**[マニュアル](https://kamemamo.github.io/blendrt/)**: アドオンの全 337 項目の設定を、値を変えて描いた絵と一緒にまとめています（段階 130）。
 
 アドオンの zip は[リリースのページ](https://github.com/kamemamo/blendrt/releases/latest)にあり、入れ方は「[Blender のアドオンとして使う](#blender-のアドオンとして使う)」に書いてあります。コマンドラインで使うときは、次のようにします。
 
@@ -350,11 +350,11 @@ blendrt <scene.blend> [-o out.png] [オプション]
 できあがった zip は、[リリースのページ](https://github.com/kamemamo/blendrt/releases/latest)にあります。ソースから作るときは、次のコマンドです。
 
 ```
-./addon/build.sh        # Rust をビルドして dist/blendrt-0.2.2.zip を作る
+./addon/build.sh        # Rust をビルドして dist/blendrt-0.2.3.zip を作る
 ```
 
 Blender の「編集 → プリファレンス → エクステンション → ▼ → ディスクからインストール」で
-`blendrt-0.2.2.zip` を選び、レンダープロパティのレンダーエンジンを **Utsuroi** にします。
+`blendrt-0.2.3.zip` を選び、レンダープロパティのレンダーエンジンを **Utsuroi** にします。
 
 仕組み: Rust の blendrt を Python モジュール **`blendrt_core`**（PyO3、abi3）にして
 Blender の中で動かします。
