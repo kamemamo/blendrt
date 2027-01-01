@@ -1896,6 +1896,8 @@ pub struct Settings {
     pub world_lightgroup: u32,
     /// シャッターの開き方の表（段階 122。motion::shutter_table。空 = 露光の間ずっと同じだけ開いている）
     pub shutter: Vec<f32>,
+    /// 縦横 2 倍で描いて縮める（段階 130。double::setup）。width・height・samples は、描くときの値になっている
+    pub double: bool,
 }
 
 /// 1 つの形状（ローカル座標）。tri_material はマテリアルスロットの番号
@@ -2349,6 +2351,7 @@ pub fn load(f: &BlendFile, scene_name: Option<&str>) -> Result<Scene> {
         }
     }
     let mut settings = Settings {
+        double: false,
         light_fx,
         width,
         height,

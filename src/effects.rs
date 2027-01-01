@@ -132,20 +132,29 @@ fn gauss(w: usize, h: usize, px: &[[f32; 3]], sigma: f32) -> Vec<[f32; 3]> {
     transpose(h, w, &pass(h, &a))
 }
 
-/// 夜の目の仕上げ: 桿体の明るさをデノイズし、between（回折・ブルームなど）で色に足された分も入れてから、夜の目をかける
+/// 夜の目の仕上げ: 桿体の明るさをデノイズし、between（回折・ブルームなど）で色に足された分も入れてから、夜の目をかける。
+/// double（段階 130）なら、w × h は 2 倍の大きさで、デノイズの後に color を縮めてから効果をかける（夜の目がなくても）
 #[allow(clippy::too_many_arguments)]
 pub fn with_night_eye(
     denoise: &str,
     w: usize,
     h: usize,
-    color: &mut [[f32; 4]],
+    double: bool,
+    color: &mut Vec<[f32; 4]>,
     guide: &crate::denoise::Guide,
     rod: &[f32],
     keep: &[f32],
     eye: Option<NightEye>,
     between: impl FnOnce(&mut [[f32; 4]]),
 ) -> anyhow::Result<()> {
-    let Some(eye) = eye.filter(|_| rod.len() == color.len()) else {
+    let halve = |c: &mut Vec<[f32; 4]>| {
+        #[cfg(target_os = "macos")]
+        if double {
+            *c = crate::double::halve(w, h, c);
+        }
+    };
+    let Some(mut eye) = eye.filter(|_| rod.len() == color.len()) else {
+        halve(color);
         between(color);
         return Ok(());
     };
@@ -155,6 +164,13 @@ pub fn with_night_eye(
     crate::denoise::run(denoise, w, h, &mut r, guide)?;
     for (i, (r, &v)) in r.iter_mut().zip(rod).enumerate() {
         r[1] += v * f(i);
+    }
+    let (mut w, mut h) = (w, h);
+    if double {
+        halve(&mut r);
+        halve(color);
+        (w, h) = (w / 2, h / 2);
+        eye.px_per_deg *= 0.5;
     }
     let sum = |c: &[f32; 4]| c[0] * ROD_RGB[0] + c[1] * ROD_RGB[1] + c[2] * ROD_RGB[2];
     let before: Vec<f32> = color.iter().map(sum).collect();

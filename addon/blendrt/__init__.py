@@ -245,6 +245,13 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
         precision=2,
         step=10,
     )
+    double: BoolProperty(
+        name="2 倍で描いて縮める",
+        description="F12 で、縦横 2 倍の大きさでサンプルを 1/4 にして描き、デノイズしてから元の大きさに縮める。"
+                    "細い線や模様が残りやすい。時間は 1 割ほど増えることがあり、メモリも多く使う（1920×1080 で約 2 倍）。"
+                    "サンプル数が少なく、ノイズの多い場面には向かない",
+        default=False,
+    )
     viewport_samples: IntProperty(
         name="ビューポートのサンプル数",
         description="レンダープレビューで描くサンプル数",
@@ -1989,6 +1996,10 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 mo.restore()
         scene, view_layer = depsgraph.scene, depsgraph.view_layer
         b = scene.blendrt
+        # 2 倍で描いて縮める（段階 130）: レンダラーの 1 サンプルが、仕上がりの画素の 4 サンプル分になる
+        unit = 4 if b.double else 1
+        if b.double:
+            sc.set_double()
         t1 = time.perf_counter()
         self.update_stats("Utsuroi", "GPU に載せています")
         # 複製が多すぎなければワールド座標に展開して速く描く
@@ -2022,7 +2033,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
 
         progress = self._progress = _Progress(self, r, w, h, view_layer.name, scene.render.film_transparent)
         early = (b.adaptive_limit, denoise, scene.view_settings.exposure) if b.adaptive and not hours else None
-        self._paint(r, spp, share, progress, early)
+        self._paint(r, -(-spp // unit), share, progress, early, unit)
         t3 = time.perf_counter()
         if self.test_break():
             return
@@ -2057,8 +2068,9 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         print(f"Utsuroi: {r.triangle_count()} 三角形, {r.device_name()} / 集める {t1 - t0:.2f} 秒, "
               f"GPU 準備 {t2 - t1:.2f} 秒, 描画 {t3 - t2:.2f} 秒, デノイズと保存 {t4 - t3:.2f} 秒")
 
-    def _paint(self, r, spp, share, progress, early=None):
-        """spp サンプル描く（途中でやめたら戻るだけ）。early: きれいになった所から止めるときの (許す差, デノイズ, 露出)"""
+    def _paint(self, r, spp, share, progress, early=None, unit=1):
+        """spp サンプル描く（途中でやめたら戻るだけ）。early: きれいになった所から止めるときの (許す差, デノイズ, 露出)。
+        unit: 1 サンプルが、仕上がりの画素の何サンプル分か（表示に使う）"""
         if share:
             try:
                 r.start_share(spp)
@@ -2067,7 +2079,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 self.report({"WARNING"}, f"Utsuroi: この Mac だけで描きます: {e}")
         if share:
             try:
-                if not self._render_shared(r, spp, progress):
+                if not self._render_shared(r, spp, progress, unit):
                     return
             finally:
                 r.stop_share()
@@ -2081,7 +2093,7 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                     return
                 n = max(1, min(int(CHUNK_SEC / max(per_sample, 1e-6)), 64))
                 self.update_progress(done / spp)
-                self.update_stats("Utsuroi", f"サンプル {done}/{spp}" + (f"（残り {left:.0%} の所）" if left < 1.0 else ""))
+                self.update_stats("Utsuroi", f"サンプル {done * unit}/{spp * unit}" + (f"（残り {left:.0%} の所）" if left < 1.0 else ""))
                 progress.show()
             return
         done = spp if share else 0
@@ -2091,11 +2103,11 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 return
             done, per_sample = render_chunk(r, done, spp, per_sample)
             self.update_progress(done / spp)
-            self.update_stats("Utsuroi", f"サンプル {done}/{spp}")
+            self.update_stats("Utsuroi", f"サンプル {done * unit}/{spp * unit}")
             if done < spp:
                 progress.show()
 
-    def _render_shared(self, r, spp, progress):
+    def _render_shared(self, r, spp, progress, unit=1):
         """手伝いに来た Mac と分けて描く（段階 87）。途中でやめたら False"""
         end = False
         mine = 0
@@ -2108,10 +2120,10 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
                 if bad:
                     self.report({"WARNING"}, f"Utsuroi: {text}")
             self.update_progress(min(done / spp, 1.0))
-            self.update_stats("Utsuroi", f"サンプル {done}/{spp}（" + (f"手伝う Mac {helpers} 台" if helpers else "手伝いを待っています") + "）")
+            self.update_stats("Utsuroi", f"サンプル {done * unit}/{spp * unit}（" + (f"手伝う Mac {helpers} 台" if helpers else "手伝いを待っています") + "）")
             if mine and not end:
                 progress.show()  # この Mac の分だけの絵（手伝いの分は、最後に入る）
-        print(f"Utsuroi: この Mac {mine} サンプル、手伝い {spp - mine} サンプル")
+        print(f"Utsuroi: この Mac {mine * unit} サンプル、手伝い {(spp - mine) * unit} サンプル")
         return True
 
     # ---- ビューポート（レンダープレビュー） ----
@@ -2511,6 +2523,7 @@ class RENDER_PT_blendrt_sampling(BlendrtPanel, bpy.types.Panel):
         if scene.blendrt.denoise == "deyes" and core is not None and core.deyes_problem():
             col.label(text="重みのファイルがないので OIDN になります", icon="ERROR")
             col.operator("render.blendrt_deyes_install", icon="FILE_FOLDER")
+        col.prop(scene.blendrt, "double")
         if cycles is not None and hasattr(cycles, "use_light_tree"):
             # 光源を重要度の木で選ぶ（Cycles と同じ設定）
             col.prop(cycles, "use_light_tree", text="ライトツリー")

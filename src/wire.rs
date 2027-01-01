@@ -196,7 +196,7 @@ wire!(LightFx {
 wire!(Settings {
     light_fx, width, height, samples, max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces, transparent_bounces, min_light_bounces,
     min_transparent_bounces, volume_bounces, volume_step_rate, use_light_tree, clamp_direct, clamp_indirect, filter_width, filter_glossy,
-    view_transform, look, exposure, gamma, white_balance, lightgroups, world_lightgroup, shutter
+    view_transform, look, exposure, gamma, white_balance, lightgroups, world_lightgroup, shutter, double
 });
 #[cfg(target_os = "macos")]
 wire!(crate::metal::Film { transparent, data_passes, mist_start, mist_depth, mist_falloff, alpha_threshold });

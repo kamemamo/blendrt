@@ -106,6 +106,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `--day <start> <end> <n>` | Render up to 16 times of day in one run |
 | `--noise <file.exr>` | Measure the noise of each pixel. Prints a summary, and writes an EXR and a color-coded PNG |
 | `--adaptive <x>` | Stop early where the image is already clean, and keep sampling the rest. `x` is the allowed difference on a 0–255 scale (start with 1; lower is cleaner and slower). `-s` becomes the upper limit. Cannot be combined with `--share` or `--day` |
+| `--double` | Render at twice the width and height with a quarter of the samples, denoise, then scale down. Keeps thin lines and patterns better in fairly clean scenes; can be worse in noisy scenes at low sample counts. May take about 10% longer and uses more memory (about 2× at 1920×1080). Cannot be combined with `--noise`. |
 | `--share`, `--worker <host>` | Split one image across several Macs |
 
 Options whose default is not listed here generally follow what is saved in the `.blend` file.
@@ -156,6 +157,7 @@ The panels that Utsuroi adds are **in Japanese only**. These are the main ones. 
 | | コースティクス（光子） | Caustics (photons) |
 | Render | モーションブラー | Motion blur |
 | Render > サンプリング (Sampling) | 早く止める | Early stopping |
+| Render > サンプリング (Sampling) | 2 倍で描いて縮める | Render at 2× and scale down |
 | Render > サンプリング (Sampling) | 光の来る向きの学習 | Path guiding |
 | | 一日を一度に描く | Several times of day in one render |
 | | ほかの Mac と分けて描く | Share the render with other Macs |

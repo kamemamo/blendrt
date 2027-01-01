@@ -28,6 +28,7 @@ struct Args {
     /// 画素ごとのノイズの大きさ（段階 125）
     noise: Option<PathBuf>,
     adaptive: Option<f32>,
+    double: bool,
     caustics: Option<u32>,
     caustic_radius: Option<f32>,
     guide: Option<f32>,
@@ -76,15 +77,16 @@ impl Args {
                 view,
                 (self.caustics, self.caustic_radius, self.guide, self.time, self.ghosts),
                 (self.spectral, self.rgb, self.vol_march, self.night_eye, self.film),
-                (self.polar, self.polar_off)
+                (self.polar, self.polar_off, self.double)
             )
         )
     }
 }
 
 impl Args {
-    /// 手伝う Mac に渡す引数（段階 86）。絵の値を決めるものだけで、image_key が同じになるように作る
+    /// 手伝う Mac に渡す引数（段階 86）。絵の値を決めるものだけで、image_key が同じになるように作る。w × h は描いている大きさ
     fn image_args(&self, w: u32, h: u32) -> Vec<String> {
+        let (w, h) = if self.double { (w / 2, h / 2) } else { (w, h) };
         let mut v: Vec<String> = vec!["--size".into(), w.to_string(), h.to_string()];
         let mut put = |k: &str, x: Option<String>| {
             if let Some(x) = x {
@@ -108,7 +110,7 @@ impl Args {
                 n.join(",")
             }),
         );
-        for (k, on) in [("--spectral", self.spectral), ("--rgb", self.rgb), ("--vol-march", self.vol_march), ("--polar", self.polar == Some(None))] {
+        for (k, on) in [("--spectral", self.spectral), ("--rgb", self.rgb), ("--vol-march", self.vol_march), ("--polar", self.polar == Some(None)), ("--double", self.double)] {
             if on {
                 v.push(k.into());
             }
@@ -200,6 +202,8 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
                          （対数で 0.1% 黒 〜 1% 紫 〜 10% 橙 〜 100% 淡い黄）を書き、要約を表示する
       --adaptive <x>     きれいになった所から描くのを止める。x は許す差（0〜255 の明るさで。目安 1。小さいほどきれいで遅い）。
                          -s の数が上限になる。32 サンプルより多いときに効く
+      --double           縦横 2 倍の大きさでサンプルを 1/4 にして描き、デノイズしてから縮める。細い線や模様が残りやすい
+                         （時間は 1 割ほど増えることがある。メモリも多く使う。段階 130。7 章）
       --start <n>        描き始めるサンプルの番号（既定 0）。1 枚の絵のサンプルを何台かで分けて描くときに使う
       --part <file>      平均にする前の途中結果だけを保存する（デノイズも PNG もしない）
       --merge <file>     描かずに、--part で保存した途中結果を足して仕上げる（何度でも指定できる）
@@ -230,6 +234,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
         hits: None,
         noise: None,
         adaptive: None,
+        double: false,
         caustics: None,
         caustic_radius: None,
         guide: None,
@@ -282,6 +287,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--raw" => a.raw = Some(it.next().context("--raw の後にファイル名")?.into()),
             "--hits" => a.hits = Some(it.next().context("--hits の後にファイル名")?.into()),
             "--noise" => a.noise = Some(it.next().context("--noise の後にファイル名（.exr）")?.into()),
+            "--double" => a.double = true,
             "--adaptive" => a.adaptive = Some(it.next().context("--adaptive の後に許す差（目安 1）")?.parse()?),
             "--caustics" => a.caustics = Some(it.next().context("--caustics の後に光子の数")?.parse()?),
             "--time" => a.time = Some(it.next().context("--time の後に秒")?.parse()?),
@@ -381,6 +387,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
     }
     if a.adaptive.is_some() && (a.share || a.part.is_some() || !a.merge.is_empty() || a.day.is_some()) {
         bail!("--adaptive は、--share・--part・--merge・--day とは一緒に使えません");
+    }
+    if a.double && a.noise.is_some() {
+        bail!("--double は、--noise とは一緒に使えません");
+    }
+    if a.double && (a.start.unwrap_or(0) % 4 != 0 || a.part.is_some() && a.spp.is_none_or(|n| n % 4 != 0)) {
+        bail!("--double で分けて描くときは、--start と -s を 4 の倍数で指定してください");
     }
     if a.adaptive.is_some_and(|x| !(x > 0.0)) {
         bail!("--adaptive の値は 0 より大きくしてください（目安 1）");
@@ -543,6 +555,10 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
             None => sc.set_day(&when, &hours)?,
         }
     }
+    if args.double {
+        #[cfg(target_os = "macos")]
+        blendrt::double::setup(&mut sc.settings, &mut sc.camera);
+    }
     sc.prepare();
     print_summary(&sc, t_load.as_secs_f64());
     if let (Some(l), Some(g)) = (&sc.camera.lens, &sc.camera.lens_gpu) {
@@ -597,6 +613,9 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
         s.view_transform,
         if s.look.is_empty() || s.look == "None" { String::new() } else { format!(" / {}", s.look) }
     );
+    if s.double {
+        println!("2 倍で描いて縮める: 上の大きさとサンプル数で描き、{}x{} にする", s.width / 2, s.height / 2);
+    }
     if let Some(n) = sc.world.sky.as_ref().and_then(|s| s.night.as_ref()) {
         let i = &n.info;
         println!(
@@ -629,8 +648,8 @@ fn print_summary(sc: &scene::Scene, load_s: f64) {
 fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Result<()> {
     let t0 = Instant::now();
     let mut r = metal::Renderer::new_opts(sc, true, args.hits.is_some(), args.noise.is_some())?;
-    let start = args.start.unwrap_or(0);
-    let mut early = args.adaptive.map(|x| blendrt::adaptive::Adaptive::new(&mut r, start, sc.settings.samples, x, &args.denoise, sc.settings.exposure));
+    let start = args.start.unwrap_or(0) / if args.double { blendrt::double::SAMPLES } else { 1 };
+    let mut early = args.adaptive.map(|x| blendrt::adaptive::Adaptive::new(&mut r, start, sc.settings.samples, x, &args.denoise, sc.settings.exposure, sc.settings.double));
     if args.merge.is_empty() {
         r.prepare()?;
     }
@@ -745,6 +764,8 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
     let w = sc.settings.width as usize;
     let h = sc.settings.height as usize;
     let mut color = out.color;
+    // 2 倍で描いたときは、デノイズの後に縮める。効果と保存は縮めた大きさ
+    let (fw, fh) = if sc.settings.double { (w / 2, h / 2) } else { (w, h) };
     let guide = denoise::Guide::fine(&args.denoise, w, h, &out.albedo, &out.normal, r.denoise_view());
     let (used, keep_f) = denoise::run_keep(&args.denoise, w, h, &mut color, &guide, &out.keep)?;
     if let Some(u) = used {
@@ -752,12 +773,12 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
     }
     let eye = r.night_eye();
     let t3 = Instant::now();
-    blendrt::effects::with_night_eye(&args.denoise, w, h, &mut color, &guide, &out.rod, &keep_f, eye, |color| {
+    blendrt::effects::with_night_eye(&args.denoise, w, h, sc.settings.double, &mut color, &guide, &out.rod, &keep_f, eye, |color| {
         if let Some(g) = args.diffraction.filter(|&g| g > 0.0) {
             let t = Instant::now();
-            match blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height) {
+            match blendrt::diffraction::Aperture::from_camera(&sc.camera, fw as u32, fh as u32) {
                 Some(ap) => {
-                    blendrt::diffraction::apply(w, h, color, &ap, g);
+                    blendrt::diffraction::apply(fw, fh, color, &ap, g);
                     let shape = if ap.blades >= 3 { format!("羽根 {} 枚", ap.blades) } else { "円".into() };
                     println!("絞りの回折: F{} {shape}、画素 {:.1} µm（{:.2} 秒）", ap.fstop, ap.pixel_mm * 1e3, t.elapsed().as_secs_f64());
                 }
@@ -766,26 +787,26 @@ fn render(sc: &scene::Scene, args: &Args, key: u64, files: blend::Files) -> Resu
         }
     })?;
     if let Some(e) = eye {
-        println!("夜の目: 強さ {}、青み {}、ぼけ {}、{:.1} 画素/度（{:.2} 秒）", e.strength, e.blue, e.blur, e.px_per_deg, t3.elapsed().as_secs_f64());
+        println!("夜の目: 強さ {}、青み {}、ぼけ {}、{:.1} 画素/度（{:.2} 秒）", e.strength, e.blue, e.blur, e.px_per_deg * fw as f32 / w as f32, t3.elapsed().as_secs_f64());
     }
     let film = r.film();
     if film.id > 0 {
         let t = Instant::now();
-        film.develop(w, &mut color);
+        film.develop(fw, &mut color);
         let glass = if film.kelvin == film.made_for() { "フィルターなし".into() } else { format!("{:.0} K の光に合わせるフィルター", film.kelvin) };
         let more = [(film.push, "増感"), (film.grain, "粒子"), (film.lowcon, "ローコントラスト")];
         let more: String = more.iter().filter(|m| m.0 > 0.0).map(|(v, n)| format!("、{n} {v}")).collect();
         println!("フィルム: {}、露出 {:+} EV、{glass}{more}（{:.2} 秒）", film.name(), film.ev, t.elapsed().as_secs_f64());
     }
     if let Some(p) = &args.exr {
-        post::save_exr(p, w, h, &color)?;
+        post::save_exr(p, fw, fh, &color)?;
         println!("リニア画像: {}", p.display());
     }
     if let Some(p) = &args.raw {
         post::save_raw(p, &color)?;
     }
     if !args.no_png {
-        post::save_png(&args.output, w, h, &color, &sc.settings)?;
+        post::save_png(&args.output, fw, fh, &color, &sc.settings)?;
         println!("保存: {}", args.output.display());
     }
     println!("合計 {:.2} 秒", t0.elapsed().as_secs_f64());
@@ -801,6 +822,12 @@ fn write_day(r: &metal::Renderer, day: &blendrt::day::Day, sc: &scene::Scene, ar
     let guide = denoise::Guide::fine(&args.denoise, w, h, &p.albedo, &p.denoise_normal, r.denoise_view());
     for (hour, mut color) in day.hours.iter().zip(p.day_images()) {
         denoise::run_keep(&args.denoise, w, h, &mut color, &guide, &[])?;
+        let (w, h) = if sc.settings.double {
+            color = blendrt::double::halve(w, h, &color);
+            (w / 2, h / 2)
+        } else {
+            (w, h)
+        };
         r.film().develop(w, &mut color);
         let name = |f: &std::path::Path| {
             let s = |x: Option<&std::ffi::OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();

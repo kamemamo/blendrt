@@ -17,7 +17,7 @@
 use blendrt::host::{AdaptiveData, HostScene, MeshData};
 use blendrt::scene::AdaptiveSpec;
 use blendrt::scene::{LightKind, LightShape, MaterialLib};
-use blendrt::{adaptive, denoise, part, post, share};
+use blendrt::{adaptive, denoise, double, part, post, share};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -535,6 +535,14 @@ impl PyScene {
         })
     }
 
+    /// 縦横 2 倍の大きさで、サンプルを 1/4 にして描き、デノイズしてから縮める（段階 130）。ほかの設定を全部入れてから呼ぶ
+    fn set_double(&self) -> PyResult<()> {
+        self.with(|h| {
+            h.set_double();
+            Ok(())
+        })
+    }
+
     /// ライトグループのパスを作る: count はグループの数、world はワールドのグループ（0 = なし、1 から）
     #[pyo3(signature = (count, world=0))]
     fn set_lightgroups(&self, count: u32, world: u32) -> PyResult<()> {
@@ -599,6 +607,8 @@ struct State {
     share: Option<Share>,
     /// きれいになった所から止めて描いている途中の状態（段階 129）
     early: Option<adaptive::Adaptive>,
+    /// 縦横 2 倍で描いて縮める（段階 130）。size・窓・読む絵は、縮めた大きさ
+    double: bool,
     /// 一日を一度に描く（段階 92）とき、Combined に入れる時刻の番号（0 から）
     day: Option<usize>,
     /// 視点のカメラの警告（段階 110）
@@ -619,6 +629,12 @@ struct Share {
 unsafe impl Send for State {}
 
 impl State {
+    /// 仕上がりの大きさ
+    fn out_size(&self) -> (usize, usize) {
+        let (w, h) = self.r.size();
+        if self.double { (w / 2, h / 2) } else { (w, h) }
+    }
+
     /// 読むときの効果（回折の絞りはカメラから）
     fn post_fx(&self) -> blendrt::effects::PostFx {
         blendrt::effects::PostFx { aperture: self.aperture, ..self.post }
@@ -689,12 +705,13 @@ impl PyRenderer {
                 // F12 は使わない機能を消したパイプラインができるのを待ち、ビューポートは待たずに描き始める
                 let r = blendrt::metal::Renderer::new_with(&sc, flatten)?;
                 let info = Info { warnings: sc.warnings.clone(), triangles: r.triangle_count() };
+                let k = if sc.settings.double { 2 } else { 1 };
                 let aperture = if flatten {
-                    blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width, sc.settings.height)
+                    blendrt::diffraction::Aperture::from_camera(&sc.camera, sc.settings.width / k, sc.settings.height / k)
                 } else {
                     None
                 };
-                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, early: None, day, view_warnings: Vec::new() }, info))
+                Ok((State { r, lib, post: Default::default(), aperture, scene: bytes, window: None, film: None, share: None, early: None, double: sc.settings.double, day, view_warnings: Vec::new() }, info))
             })
             .map_err(err)?;
         let device = state.r.device_name();
@@ -778,7 +795,8 @@ impl PyRenderer {
     fn start_adaptive(&self, spp: u32, limit: f32, denoise: &str, exposure: f32) {
         let mut g = lock(&self.inner);
         g.r.reset();
-        let a = adaptive::Adaptive::new(&mut g.r, 0, spp, limit, denoise, exposure);
+        let double = g.double;
+        let a = adaptive::Adaptive::new(&mut g.r, 0, spp, limit, denoise, exposure, double);
         g.early = Some(a);
     }
 
@@ -804,7 +822,7 @@ impl PyRenderer {
 
     /// 画像の大きさ (幅, 高さ)
     fn size(&self) -> (usize, usize) {
-        lock(&self.inner).r.size()
+        lock(&self.inner).out_size()
     }
 
     /// 今の累積をリニアの float32 RGBA（上の行から）で返す。denoise は auto / oidn / atrous / off
@@ -820,7 +838,7 @@ impl PyRenderer {
     fn save_exr(&self, py: Python<'_>, path: PathBuf, denoise: &str) -> PyResult<()> {
         py.detach(|| -> anyhow::Result<()> {
             let color = self.read_color(denoise)?;
-            let (w, h) = lock(&self.inner).r.size();
+            let (w, h) = lock(&self.inner).out_size();
             post::save_exr(&path, w, h, &color)
         })
         .map_err(err)
@@ -829,6 +847,7 @@ impl PyRenderer {
     /// 全体の画像のうち、左上 (x, y)（上の行から数える）から w × h だけを描く（ボーダー描画）。累積はやり直す
     fn set_window(&self, x: u32, y: u32, w: u32, h: u32) -> PyResult<()> {
         let mut g = lock(&self.inner);
+        let [x, y, w, h] = [x, y, w, h].map(|v| if g.double { 2 * v } else { v });
         g.window = Some([x, y, w, h]);
         g.r.set_window(x, y, w, h).map_err(err)
     }
@@ -933,13 +952,16 @@ impl PyRenderer {
     fn read_passes<'py>(&self, py: Python<'py>, denoise: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let p_days = py
             .detach(|| -> anyhow::Result<_> {
-                let (mut p, mut days, w, h, post, eye, show, film, view) = {
+                let (mut p, mut days, w, h, post, eye, show, film, view, dbl) = {
                     let g = lock(&self.inner);
                     let (w, h) = g.r.size();
                     let (p, days) = g.passes();
-                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day, g.r.film(), g.r.denoise_view())
+                    (p, days, w, h, g.post_fx(), g.r.night_eye(), g.day, g.r.film(), g.r.denoise_view(), g.double)
                 };
-                let guide = denoise::Guide::fine(denoise, w, h, &p.albedo, &p.denoise_normal, view);
+                let ow = if dbl { w / 2 } else { w };
+                let oh = if dbl { h / 2 } else { h };
+                let (albedo, normal) = (std::mem::take(&mut p.albedo), std::mem::take(&mut p.denoise_normal));
+                let guide = denoise::Guide::fine(denoise, w, h, &albedo, &normal, view);
                 if let Some(show) = show {
                     for c in &mut days {
                         if denoise != "off" {
@@ -947,10 +969,18 @@ impl PyRenderer {
                             denoise::run_keep(denoise, w, h, c, &guide, &[])?;
                             c.iter_mut().zip(alpha).for_each(|(c, a)| c[3] = a);
                         }
-                        blendrt::effects::apply(w, h, c, &post);
-                        film.develop(w, c);
+                        if dbl {
+                            *c = double::halve(w, h, c);
+                        }
+                        blendrt::effects::apply(ow, oh, c, &post);
+                        film.develop(ow, c);
                     }
                     p.combined = days[show].clone();
+                    drop(guide);
+                    (p.albedo, p.denoise_normal) = (albedo, normal);
+                    if dbl {
+                        double::halve_passes(w, h, &mut p);
+                    }
                     return Ok((p, days));
                 }
                 let mut keep_f = Vec::new();
@@ -962,10 +992,15 @@ impl PyRenderer {
                         c[3] = a;
                     }
                 }
-                blendrt::effects::with_night_eye(denoise, w, h, &mut p.combined, &guide, &p.rod, &keep_f, eye, |c| {
-                    blendrt::effects::apply(w, h, c, &post)
+                blendrt::effects::with_night_eye(denoise, w, h, dbl, &mut p.combined, &guide, &p.rod, &keep_f, eye, |c| {
+                    blendrt::effects::apply(ow, oh, c, &post)
                 })?;
-                film.develop(w, &mut p.combined);
+                film.develop(ow, &mut p.combined);
+                drop(guide);
+                (p.albedo, p.denoise_normal) = (albedo, normal);
+                if dbl {
+                    double::halve_passes(w, h, &mut p);
+                }
                 Ok((p, days))
             })
             .map_err(err);
@@ -1050,17 +1085,21 @@ impl PyRenderer {
 
 impl PyRenderer {
     fn read_color(&self, mode: &str) -> anyhow::Result<Vec<[f32; 4]>> {
-        let (out, w, h, post, eye, film) = {
+        let (out, w, h, post, eye, film, dbl) = {
             let g = lock(&self.inner);
             let (w, h) = g.r.size();
             if g.day.is_some() {
                 // 途中の絵（F12）用。デノイズと効果はかけない
                 let mut c = g.passes().0.combined;
-                g.r.film().develop(w, &mut c);
+                if g.double {
+                    c = double::halve(w, h, &c);
+                }
+                g.r.film().develop(g.out_size().0, &mut c);
                 return Ok(c);
             }
-            (g.r.read(), w, h, g.post_fx(), g.r.night_eye(), g.r.film())
+            (g.r.read(), w, h, g.post_fx(), g.r.night_eye(), g.r.film(), g.double)
         };
+        let (ow, oh) = if dbl { (w / 2, h / 2) } else { (w, h) };
         // ビューポートでは、手がかりを先にきれいにせず、速く出す
         let guide = denoise::Guide::raw(&out.albedo, &out.normal);
         let mut color = out.color;
@@ -1068,8 +1107,8 @@ impl PyRenderer {
         if mode != "off" {
             keep_f = denoise::run_keep(mode, w, h, &mut color, &guide, &out.keep)?.1;
         }
-        blendrt::effects::with_night_eye(mode, w, h, &mut color, &guide, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(w, h, c, &post))?;
-        film.develop(w, &mut color);
+        blendrt::effects::with_night_eye(mode, w, h, dbl, &mut color, &guide, &out.rod, &keep_f, eye, |c| blendrt::effects::apply(ow, oh, c, &post))?;
+        film.develop(ow, &mut color);
         Ok(color)
     }
 }

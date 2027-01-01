@@ -1028,6 +1028,8 @@ pub struct Renderer {
     /// きれいになった升目を飛ばす（段階 129）か。act はまだ描く升目の表（数、並べる列の数、升目の x | y << 16 …）と、その数。なければ全部描く
     adapt_on: bool,
     act: Option<(Buf, usize)>,
+    /// 続けて GPU に渡すサンプルの数。2 倍の大きさで描くとき（段階 130）は、画素が 4 倍になるので減らす
+    chunk: u32,
     last: Option<Snapshot>,
     /// 置かれている三角形の数
     triangles: usize,
@@ -1496,6 +1498,7 @@ impl Renderer {
             noise_on: false,
             adapt_on: false,
             act: None,
+            chunk: if st.double { 2 } else { u32::MAX },
             last: None,
             triangles: 0,
             uniforms: Uniforms::default(),
@@ -3539,7 +3542,7 @@ impl Renderer {
         let mut pending: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
         let mut s = 0;
         while s < spp {
-            let n = CHUNK.min(spp - s);
+            let n = CHUNK.min(self.chunk).min(spp - s);
             let cb = self.queue.commandBuffer().context("コマンドバッファを作れません")?;
             let enc = cb.computeCommandEncoder().context("エンコーダを作れません")?;
             enc.setComputePipelineState(&pipeline);

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 /// 升目の大きさ（GPU に渡す組と同じ）
 pub const TILE: usize = 8;
-/// 初めて比べるサンプルの数
+/// 初めて比べるサンプルの数（2 倍の大きさで描くときは、画素が 4 倍あるので 1/4）
 const FIRST: u32 = 32;
 
 /// ある時点までのサンプルの和: 色（w はサンプルの数。ゴーストなど別に足す光も含む）と、デノイズしない明るい点の明るさ
@@ -27,6 +27,9 @@ pub struct Adaptive {
     gain: f32,
     /// 比べるときのデノイズ
     mode: &'static str,
+    /// 縦横 2 倍で描いて縮める（段階 130）。縮めた絵で比べる
+    double: bool,
+    first: u32,
     size: (usize, usize),
     /// まだ描いている升目
     on: Vec<bool>,
@@ -53,8 +56,8 @@ pub struct Step {
 }
 
 impl Adaptive {
-    /// start 番から、多くて total サンプル描く。denoise は仕上げのデノイズ、ev は表示の露出。シェーダーを用意する前に呼ぶ
-    pub fn new(r: &mut Renderer, start: u32, total: u32, limit: f32, denoise: &str, ev: f32) -> Self {
+    /// start 番から、多くて total サンプル描く。denoise は仕上げのデノイズ、ev は表示の露出、double は 2 倍で描いて縮めるか。シェーダーを用意する前に呼ぶ
+    pub fn new(r: &mut Renderer, start: u32, total: u32, limit: f32, denoise: &str, ev: f32, double: bool) -> Self {
         let size = r.size();
         let n = size.0.div_ceil(TILE) * size.1.div_ceil(TILE);
         let film = r.film();
@@ -64,6 +67,8 @@ impl Adaptive {
             total,
             limit,
             gain: (if film.id > 0 { ev + film.ev } else { ev }).exp2(),
+            double,
+            first: if double { FIRST / crate::double::SAMPLES } else { FIRST },
             mode: match denoise {
                 "off" | "none" => "off",
                 "atrous" => "atrous",
@@ -85,7 +90,7 @@ impl Adaptive {
     pub fn step(&mut self, r: &mut Renderer, n: u32) -> Result<Step> {
         let mut per_sample = 0.0;
         if self.done < self.total && self.left > 0 {
-            let stop = if self.done < FIRST / 2 { FIRST / 2 } else { (self.done + 1).next_power_of_two() };
+            let stop = if self.done < self.first / 2 { self.first / 2 } else { (self.done + 1).next_power_of_two() };
             let n = n.max(1).min(stop - self.done).min(self.total - self.done);
             let t = Instant::now();
             r.render_range(self.start.wrapping_add(self.done), n, |_| {})?;
@@ -105,7 +110,7 @@ impl Adaptive {
     /// 前の区切りからのサンプルと、それまでのサンプルを比べる
     fn look(&mut self, r: &mut Renderer) -> Result<()> {
         // 上限まで届く前にもう比べないなら、写しを作らない
-        if self.done < FIRST && self.total <= FIRST {
+        if self.done < self.first && self.total <= self.first {
             return Ok(());
         }
         let now = r.sums();
@@ -146,7 +151,12 @@ impl Adaptive {
                 self.mode = "atrous";
                 return self.look(r);
             }
-            let keep = select(w, h, self.gain, self.limit, &a.0, &b.0);
+            let keep = if self.double {
+                let (a, b) = (crate::double::halve(w, h, &a.0), crate::double::halve(w, h, &b.0));
+                select(w / 2, h / 2, TILE / 2, self.gain, self.limit, &a, &b)
+            } else {
+                select(w, h, TILE, self.gain, self.limit, &a.0, &b.0)
+            };
             self.on.iter_mut().zip(keep).for_each(|(o, k)| *o &= k);
             let act: Vec<(u32, u32)> = (0..self.on.len()).filter(|&i| self.on[i]).map(|i| ((i % tw) as u32, (i / tw) as u32)).collect();
             self.left = act.len();
@@ -156,17 +166,18 @@ impl Adaptive {
         Ok(())
     }
 
-    /// 画素あたりのサンプルの平均
+    /// 描いた画素あたりのサンプルの平均
     pub fn mean(&self) -> f64 {
         self.mean
     }
 
-    /// 結果の説明
+    /// 結果の説明（サンプルの数は、仕上がりの画素あたり）
     pub fn summary(&self) -> String {
+        let k = if self.double { crate::double::SAMPLES } else { 1 };
         format!(
             "早く止める: 平均 {:.0} サンプル（上限 {}）、最後まで描いた所 {:.0}%、比べる時間 {:.2} 秒",
-            self.mean,
-            self.total,
+            self.mean * k as f64,
+            self.total * k,
             self.left as f64 / self.on.len() as f64 * 100.0,
             self.judge
         )
@@ -181,13 +192,13 @@ fn tone(c: f32, gain: f32) -> f32 {
 }
 
 /// 2 枚の絵の差から、升目ごとにまだ描くかを決める。2 枚の平均の誤差は差の半分なので、差の二乗の 1/4 を、まわりの 9 個の升目でならす
-fn select(w: usize, h: usize, gain: f32, limit: f32, a: &[[f32; 4]], b: &[[f32; 4]]) -> Vec<bool> {
-    let (tw, th) = (w.div_ceil(TILE), h.div_ceil(TILE));
+fn select(w: usize, h: usize, tile: usize, gain: f32, limit: f32, a: &[[f32; 4]], b: &[[f32; 4]]) -> Vec<bool> {
+    let (tw, th) = (w.div_ceil(tile), h.div_ceil(tile));
     let e: Vec<(f64, f64)> = (0..tw * th)
         .into_par_iter()
         .map(|t| {
-            let (x0, y0) = (t % tw * TILE, t / tw * TILE);
-            let (x1, y1) = ((x0 + TILE).min(w), (y0 + TILE).min(h));
+            let (x0, y0) = (t % tw * tile, t / tw * tile);
+            let (x1, y1) = ((x0 + tile).min(w), (y0 + tile).min(h));
             let mut s = 0.0;
             for i in (y0..y1).flat_map(|y| (x0..x1).map(move |x| y * w + x)) {
                 s += (0..3).map(|k| (tone(a[i][k], gain) - tone(b[i][k], gain)).powi(2)).sum::<f32>() as f64 / 12.0;
@@ -222,12 +233,12 @@ mod tests {
         let a = vec![[0.2f32, 0.2, 0.2, 1.0]; w * h];
         let mut b = a.clone();
         b[9 * w + 9] = [5.0, 5.0, 5.0, 1.0]; // 升目 (1, 1)
-        let on = select(w, h, 1.0, 1.0, &a, &b);
+        let on = select(w, h, TILE, 1.0, 1.0, &a, &b);
         let want: Vec<bool> = (0..18).map(|t| t % 6 <= 2).collect();
         assert_eq!(on, want);
-        assert!(select(w, h, 1.0, 1.0, &a, &a).iter().all(|&x| !x));
+        assert!(select(w, h, TILE, 1.0, 1.0, &a, &a).iter().all(|&x| !x));
         b[0][0] = f32::INFINITY;
-        assert!(select(w, h, 1.0, 1e9, &a, &b)[0]);
+        assert!(select(w, h, TILE, 1.0, 1e9, &a, &b)[0]);
     }
 
     /// 明るさの差が一様なら、誤差の見積もりはその半分
@@ -235,7 +246,7 @@ mod tests {
     fn limit_is_half_of_difference() {
         let (a, b) = (vec![[0.2f32, 0.2, 0.2, 1.0]; 64], vec![[0.25f32, 0.25, 0.25, 1.0]; 64]);
         let d = (tone(0.25, 2.0) - tone(0.2, 2.0)) / 2.0;
-        assert!(select(8, 8, 2.0, d * 0.99, &a, &b)[0]);
-        assert!(!select(8, 8, 2.0, d * 1.01, &a, &b)[0]);
+        assert!(select(8, 8, TILE, 2.0, d * 0.99, &a, &b)[0]);
+        assert!(!select(8, 8, TILE, 2.0, d * 1.01, &a, &b)[0]);
     }
 }

@@ -141,6 +141,7 @@ impl HostScene {
             links: Vec::new(),
             camera: None,
             settings: Settings {
+                double: false,
                 light_fx: Default::default(),
                 width: 1920,
                 height: 1080,
@@ -203,6 +204,16 @@ impl HostScene {
             h.lib = Some(load_material_lib(&f, s.world.as_deref()));
         }
         Ok(h)
+    }
+
+    /// 縦横 2 倍で描いて縮める（段階 130）。設定とカメラを入れ終えてから呼ぶ。適応的な細分化の細かさは、仕上がりの大きさで決める
+    #[cfg(target_os = "macos")]
+    pub fn set_double(&mut self) {
+        let Some(cam) = self.camera.as_mut().filter(|_| !self.settings.double) else { return };
+        if self.dicing_view.is_none() {
+            self.dicing_view = Some((cam.clone(), self.settings.width, self.settings.height));
+        }
+        crate::double::setup(&mut self.settings, cam);
     }
 
     pub fn settings_mut(&mut self) -> &mut Settings {
@@ -612,6 +623,7 @@ impl HostScene {
                 ..lib.world.clone()
             },
             settings: Settings {
+                double: st.double,
                 light_fx: st.light_fx,
                 width: st.width,
                 height: st.height,

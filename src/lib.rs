@@ -14,6 +14,8 @@ pub mod denoise;
 pub mod deyes;
 pub mod diffraction;
 pub mod displace;
+#[cfg(target_os = "macos")]
+pub mod double;
 pub mod effects;
 pub mod film;
 mod film_data;
