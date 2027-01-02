@@ -3963,6 +3963,24 @@ class RENDER_OT_blendrt_film_view(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RENDER_OT_blendrt_film_light(bpy.types.Operator):
+    bl_idname = "render.blendrt_film_light"
+    bl_label = "合わせる光を決める"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kelvin: FloatProperty(name="合わせる光", default=6500.0, min=1000.0, max=20000.0, options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.kelvin > 5000.0:
+            return "「合わせる光」を 6500 にする。太陽や空の光で照らした場面用。電球用の 5254 型でも、青くならずに写る"
+        return "「合わせる光」を 3200 にする。電球の光で照らした場面用。5254 型では、これがフィルターなし"
+
+    def execute(self, context):
+        context.scene.blendrt.film_kelvin = self.kelvin
+        return {"FINISHED"}
+
+
 def sky_source(world):
     """空を照らしているもの（太陽か月）の向き。Sky Texture がなければ None（向きの決め方は sky.rs・night.rs と同じ）"""
     nt = world.node_tree if world else None
@@ -4072,6 +4090,10 @@ class RENDER_PT_blendrt_positive(BlendrtFxSubPanel, bpy.types.Panel):
             return
         col.prop(b, "film_ev")
         col.prop(b, "film_kelvin")
+        # 5254 型は電球用なので、昼の場面では替えないと青く写る。数字を知らなくても替えられるように、ボタンを並べる
+        row = col.row(align=True)
+        for text, k in (("昼の光", 6500.0), ("電球", 3200.0)):
+            row.operator("render.blendrt_film_light", text=text, depress=abs(b.film_kelvin - k) < 0.5).kelvin = k
         if b.film == "EK5254":
             col.prop(b, "film_push")
         else:
@@ -4573,6 +4595,7 @@ classes = (
     RENDER_PT_blendrt_lens,
     RENDER_PT_blendrt_spectral,
     RENDER_OT_blendrt_film_view,
+    RENDER_OT_blendrt_film_light,
     RENDER_OT_blendrt_pl_sky,
     RENDER_PT_blendrt_polar,
     RENDER_PT_blendrt_positive,
