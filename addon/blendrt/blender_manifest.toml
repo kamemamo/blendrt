@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blendrt"
-version = "0.2.4"
+version = "0.2.5"
 name = "Utsuroi"
 tagline = "日本の部屋の光を描く、Metal のパストレーサー"
 maintainer = "blendrt"
