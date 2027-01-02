@@ -514,6 +514,8 @@ fn load_scene(args: &Args, given: Option<blend::Files>) -> Result<(scene::Scene,
         if f.id > 0 {
             // 調子はフィルムが決めるので、AgX などを重ねない
             (sc.settings.view_transform, sc.settings.look) = ("Standard".into(), "None".into());
+            // 「合わせる光」と二重に補正すると、白く飛ぶはずの灯が水色になる
+            sc.settings.white_balance = None;
         }
     }
     if args.polar_off {

@@ -352,7 +352,7 @@ class BlendrtSceneSettings(bpy.types.PropertyGroup):
     # ---- フィルム（段階 115・116） ----
     film: EnumProperty(
         name="フィルム", description="フィルムで撮ったように描く。フィルムの 3 つの層の感度・特性曲線・色素の吸収から、"
-        "感光・現像・発色を計算する。調子はフィルムが決めるので、色管理のビュー変換は「標準」にする",
+        "感光・現像・発色を計算する。調子はフィルムが決めるので、色管理のビュー変換は「標準」にし、ホワイトバランスは切る",
         # 番号は .blend に残る値（src/film.rs の STOCKS の順）
         items=[("NONE", "なし", "フィルムを使わない", 0),
                ("K64", "コダクローム 64 型", "締まった黒と深い赤", 1),
@@ -3952,14 +3952,17 @@ class RENDER_PT_blendrt_spectral(BlendrtFxSubPanel, bpy.types.Panel):
 
 class RENDER_OT_blendrt_film_view(bpy.types.Operator):
     bl_idname = "render.blendrt_film_view"
-    bl_label = "ビュー変換を「標準」にする"
-    bl_description = "フィルムの調子に AgX などの調子が重ならないように、色管理のビュー変換を Standard、ルックをなしにする"
+    bl_label = "色管理をフィルムに合わせる"
+    bl_description = ("フィルムの調子や色補正に、色管理の分が重ならないようにする。ビュー変換を「標準」（Standard）、ルックをなしにし、"
+                      "ホワイトバランスを切る。露出は変えない")
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         v = context.scene.view_settings
         v.view_transform = "Standard"
         v.look = "None"
+        if hasattr(v, "use_white_balance"):   # Blender 4.3 から
+            v.use_white_balance = False
         return {"FINISHED"}
 
 
@@ -4101,8 +4104,14 @@ class RENDER_PT_blendrt_positive(BlendrtFxSubPanel, bpy.types.Panel):
         col.prop(b, "film_grain")
         col.prop(b, "film_lowcon")
         v = bpy.context.scene.view_settings
-        if v.view_transform != "Standard" or v.look not in {"None", ""}:
+        tone = v.view_transform != "Standard" or v.look not in {"None", ""}
+        # 「合わせる光」と二重に補正すると、白く飛ぶはずの灯が水色になる
+        white = getattr(v, "use_white_balance", False)
+        if tone:
             col.label(text="ビュー変換の調子が重なります", icon="ERROR")
+        if white:
+            col.label(text="ホワイトバランスが重なります", icon="ERROR")
+        if tone or white:
             col.operator("render.blendrt_film_view")
         if not b.use_spectral:
             col.label(text="「スペクトル」も使うと、灯や素材の色が正確に写ります", icon="INFO")
