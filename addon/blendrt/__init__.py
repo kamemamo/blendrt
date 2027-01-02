@@ -2117,13 +2117,13 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
         while not end:
             if self.test_break():
                 return False
-            done, mine, helpers, end, notes = r.share_step(progress.step(mine))
+            done, mine, helpers, way, end, notes = r.share_step(progress.step(mine))
             for text, bad in notes:
                 print(f"Utsuroi: {text}")
                 if bad:
                     self.report({"WARNING"}, f"Utsuroi: {text}")
             self.update_progress(min(done / spp, 1.0))
-            self.update_stats("Utsuroi", f"サンプル {done * unit}/{spp * unit}（" + (f"手伝う Mac {helpers} 台" if helpers else "手伝いを待っています") + "）")
+            self.update_stats("Utsuroi", f"サンプル {done * unit}/{spp * unit}（" + (f"手伝う Mac {helpers} 台、{way}" if helpers else "手伝いを待っています") + "）")
             if mine and not end:
                 progress.show()  # この Mac の分だけの絵（手伝いの分は、最後に入る）
         print(f"Utsuroi: この Mac {mine * unit} サンプル、手伝い {(spp - mine) * unit} サンプル")

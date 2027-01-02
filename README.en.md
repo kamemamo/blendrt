@@ -108,6 +108,7 @@ The most useful options are below. `blendrt --help` prints all of them, in Japan
 | `--adaptive <x>` | Stop early where the image is already clean, and keep sampling the rest. `x` is the allowed difference on a 0–255 scale (start with 1; lower is cleaner and slower). `-s` becomes the upper limit. Cannot be combined with `--share` or `--day` |
 | `--double` | Render at twice the width and height with a quarter of the samples, denoise, then scale down. Keeps thin lines and patterns better in fairly clean scenes; can be worse in noisy scenes at low sample counts. May take about 10% longer and uses more memory (about 2× at 1920×1080). Cannot be combined with `--noise`. |
 | `--share`, `--worker <host>` | Split one image across several Macs |
+| `--version` | Version number and build key. Macs that render together need the same build key |
 
 Options whose default is not listed here generally follow what is saved in the `.blend` file.
 
@@ -221,6 +222,7 @@ blendrt scene.blend --share -o out.png
 ```
 
 Samples are handed out according to each Mac's speed, and helpers can join or drop out at any time. All Macs need the same version of `blendrt`.
+Helpers try Thunderbolt first, then wired Ethernet, USB and Wi-Fi, and both sides show which one is in use.
 **The traffic is not encrypted**, so use this only on a home network you trust or over a direct Thunderbolt connection.
 
 ## Limitations

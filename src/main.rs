@@ -143,6 +143,9 @@ fn parse_view(s: &str) -> Result<View> {
     Ok(View { view_to_world: m(0), proj: m(16), clip_start: v[32] })
 }
 
+/// 版の番号
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const USAGE: &str = "\
 blendrt — .blend を Metal レイトレーシングでレンダリングする Cycles 風パストレーサー
 
@@ -213,6 +216,7 @@ blendrt — .blend を Metal レイトレーシングでレンダリングする
       --worker <相手>    描いている Mac（名前かアドレス。例: mymac.local）を手伝う。止めるまで、絵が変わっても手伝い続ける。
                          合言葉（--share が初めに作って表示する）を環境変数 BLENDRT_SHARE_KEY で渡す
       --port <n>         --share と --worker の使うポート（既定 47600）
+  -V, --version          版の番号と、版の印（手伝う Mac と比べるもの）
   -h, --help             このヘルプ
 ";
 
@@ -345,6 +349,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--port" => a.port = it.next().context("--port の後に番号")?.parse()?,
             "--merge" => a.merge.push(it.next().context("--merge の後にファイル名")?.into()),
             // 版の印（手伝う Mac の自動の入れ替えと addon/tetsudai.sh が使う。段階 118）
+            "--version" | "-V" => {
+                println!("Utsuroi {VERSION}（版の印 {}）", blendrt::share::build_key());
+                std::process::exit(0);
+            }
             "--build-key" => {
                 println!("{}", share::build_key());
                 std::process::exit(0);
@@ -961,6 +969,7 @@ fn worker(host: &str, port: u16) -> Result<()> {
     let exe = blendrt::update::current()?;
     // 手伝っている間は眠らせない
     let _awake = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-w", &std::process::id().to_string()]).spawn();
+    println!("Utsuroi {VERSION}（版の印 {}）", share::build_key());
     println!("{host} が描き始めるのを待っています（Ctrl+C で止める）");
     loop {
         let addrs: Vec<_> = (host, port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
@@ -969,14 +978,14 @@ fn worker(host: &str, port: u16) -> Result<()> {
             println!("描いている Mac と版が違うので、新しい blendrt に入れ替えます（{:.1} MB）", body.len() as f64 / 1e6);
             blendrt::update::install(&exe, body, build)
         };
-        let wait = match share::work(&addrs, key.trim(), install, |job| {
-            println!("場面を受け取りました（{:.1} MB、{:.2} 秒）", job.body.len() as f64 / 1e6, t.elapsed().as_secs_f64());
+        let wait = match share::work(&addrs, key.trim(), install, |job, way| {
+            println!("場面を受け取りました（{}、{:.1} MB、{:.2} 秒）", way.name(), job.body.len() as f64 / 1e6, t.elapsed().as_secs_f64());
             load_job(job)
         }) {
             Ok(share::Worked::NoHost) => 1,
             Ok(share::Worked::Nothing) => 2,
             Ok(share::Worked::Done(n)) => {
-                println!("{n} サンプルを描いて返しました（{:.2} 秒）", t.elapsed().as_secs_f64());
+                println!("Utsuroi {VERSION}: {n} サンプルを描いて返しました（{:.2} 秒）", t.elapsed().as_secs_f64());
                 1
             }
             Ok(share::Worked::Updated) => {

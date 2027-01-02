@@ -30,6 +30,8 @@ pub mod maki;
 pub mod math;
 #[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(unix)]
+pub mod michi;
 pub mod mikktspace;
 pub mod motion;
 pub mod kama;

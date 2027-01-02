@@ -4,6 +4,7 @@
 //! 描き、最後に累積（part::Part）を 1 回だけ返す。途中で切れた Mac に渡した番号は、ほかの Mac が描き直す。
 //! 通信は暗号にしないので、家の中のネットワークや Thunderbolt の直結で使う。
 use crate::blend::Files;
+use crate::michi::{self, Michi};
 use crate::part::Part;
 use crate::wire::{Rd, Wire};
 use anyhow::{Context, Result, bail, ensure};
@@ -314,8 +315,9 @@ struct Pool {
     sum: Option<Part>,
     refused: HashSet<IpAddr>,
     notes: Vec<Note>,
-    /// 今つながっている、手伝う Mac の数
+    /// 今つながっている、手伝う Mac の数と、それぞれの道
     helpers: u32,
+    michi: Vec<Michi>,
     /// もう新しい Mac を受け付けない
     closed: bool,
     /// 途中でやめた。手伝う Mac との接続を切る
@@ -457,6 +459,7 @@ impl Host {
             refused: HashSet::new(),
             notes: Vec::new(),
             helpers: 0,
+            michi: Vec::new(),
             closed: false,
             cancelled: false,
         };
@@ -518,6 +521,14 @@ impl Host {
         self.sh.lock().helpers
     }
 
+    /// 今つながっている、手伝う Mac の道（「Thunderbolt・Wi-Fi」のように、速い順に種類ごとに 1 回）
+    pub fn michi(&self) -> String {
+        let mut v = self.sh.lock().michi.clone();
+        v.sort();
+        v.dedup();
+        v.iter().map(|m| m.name()).collect::<Vec<_>>().join("・")
+    }
+
     /// 配る側が描けた数を入れ、全部の Mac の合計を返す
     pub fn progress(&self, mine: u32) -> u32 {
         let p = self.sh.lock();
@@ -545,6 +556,7 @@ fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
         sh.lock().notes.push(Note { text: format!("{name} の接続を断りました: {e:#}"), bad: true });
         return;
     }
+    let way = s.local_addr().map_or(Michi::Unknown, |a| michi::of(&a));
     let who = {
         let mut p = sh.lock();
         if p.refused.contains(&ip) || p.remaining() == 0 {
@@ -556,7 +568,8 @@ fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
         p.done.push(Arc::default());
         p.back.push(0.0);
         p.helpers += 1;
-        p.notes.push(Note { text: format!("{name} が手伝いに来ました"), bad: false });
+        p.michi.push(way);
+        p.notes.push(Note { text: format!("{name} が手伝いに来ました（{}）", way.name()), bad: false });
         p.rates.len() - 1
     };
     let mut granted: Vec<(u32, u32)> = Vec::new();
@@ -565,6 +578,9 @@ fn serve(sh: &Shared, mut s: TcpStream, ip: IpAddr) {
     let mut p = sh.lock();
     p.rates[who] = None;
     p.helpers -= 1;
+    if let Some(i) = p.michi.iter().position(|&m| m == way) {
+        p.michi.swap_remove(i);
+    }
     let n: u32 = granted.iter().map(|r| r.1).sum();
     if !granted.is_empty() {
         p.waiting -= 1;
@@ -712,16 +728,30 @@ fn renew(s: &TcpStream, build: u64, install: impl FnOnce(&[u8], u64) -> Result<(
     Ok(Worked::Updated)
 }
 
-/// 1 つの絵を手伝う。相手が待ち受けていなければすぐ戻る。版が違えば、もらった blendrt を install に渡す
+/// 描いている Mac へ、速い道から順につなぐ。断られたら、相手はいるがまだ描いていないので、ほかの道は試さずに戻る。
+/// 続けて試すと、断られるのに 1 つ 0.2〜1 秒かかる間に描画が始まって、遅い道につながってしまう
+fn reach(addrs: &[std::net::SocketAddr]) -> Option<TcpStream> {
+    for a in michi::sort(addrs) {
+        match TcpStream::connect_timeout(&a, Duration::from_secs(2)) {
+            Ok(s) => return Some(s),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return None,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// 1 つの絵を手伝う。相手が待ち受けていなければすぐ戻る。速い道から順につなぐ。版が違えば、もらった blendrt を install に渡す
 pub fn work<P: Painter>(
     addrs: &[std::net::SocketAddr],
     key: &str,
     install: impl FnOnce(&[u8], u64) -> Result<()>,
-    load: impl FnOnce(Job) -> Result<P>,
+    load: impl FnOnce(Job, Michi) -> Result<P>,
 ) -> Result<Worked> {
-    let Some(mut s) = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok()) else {
+    let Some(mut s) = reach(addrs) else {
         return Ok(Worked::NoHost);
     };
+    let way = michi::of(&s.local_addr()?);
     setup(&s)?;
     handshake(&mut s, key, false)?;
     let (kind, b) = recv(&s, u64::MAX)?;
@@ -750,7 +780,7 @@ pub fn work<P: Painter>(
         });
         let res = (|| {
             put(PROBE, &[&vec![0x5a; PROBE_BYTES]])?;
-            let mut p = match load(job) {
+            let mut p = match load(job, way) {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = put(FAIL, &[format!("{e:#}").as_bytes()]);
@@ -807,6 +837,7 @@ mod tests {
             refused: HashSet::new(),
             notes: Vec::new(),
             helpers: 0,
+            michi: Vec::new(),
             closed: false,
             cancelled: false,
         }
@@ -885,7 +916,7 @@ mod tests {
             .map(|&(ms, f)| {
                 let key = key.to_string();
                 std::thread::spawn(move || {
-                    let r = work(&addr, &key, |_, _| panic!(), |j| {
+                    let r = work(&addr, &key, |_, _| panic!(), |j, _| {
                         assert_eq!(j, job());
                         Ok(Fake::new(ms, f))
                     });
@@ -926,7 +957,7 @@ mod tests {
         let h = Host::start(0, "himitsu", job(), 0, 4000, (2, 1, 9, 0), 4).unwrap();
         let port = h.port;
         let addr = [std::net::SocketAddr::from(([127, 0, 0, 1], port))];
-        let t = std::thread::spawn(move || work(&addr, "himitsu", |_, _| panic!(), |_| Ok(Fake::new(5, usize::MAX))).is_err());
+        let t = std::thread::spawn(move || work(&addr, "himitsu", |_, _| panic!(), |_, _| Ok(Fake::new(5, usize::MAX))).is_err());
         let mut last = None;
         for _ in 0..3 {
             let Step::Paint(_, n) = h.step(last, Duration::ZERO) else { panic!() };
@@ -935,11 +966,23 @@ mod tests {
             last = Some((n, 0.005 * n as f64));
         }
         assert_eq!(h.helpers(), 1);
+        assert_eq!(h.michi(), "この Mac の中");
         drop(h);
         let t0 = Instant::now();
         Host::start(port, "himitsu", job(), 0, 1, (2, 1, 9, 0), 4).unwrap();
         assert!(t.join().unwrap());
         assert!(t0.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn refused_route_ends_the_round() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = l.local_addr().unwrap();
+        // だれも待ち受けていない番号
+        let shut = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(reach(&[shut, open]).is_none());
+        assert!(reach(&[open, shut]).is_some());
+        assert!(reach(&[]).is_none());
     }
 
     #[test]
@@ -972,7 +1015,7 @@ mod tests {
                     ensure!(ok, "わざと失敗");
                     Ok(())
                 },
-                |_| -> Result<Fake> { panic!() },
+                |_, _| -> Result<Fake> { panic!() },
             );
             assert_eq!(matches!(r, Ok(Worked::Updated)), ok);
             while h.helpers() > 0 {

@@ -890,10 +890,10 @@ impl PyRenderer {
         .map_err(err)
     }
 
-    /// 自分の分を n サンプルまで描き、(全部の Mac で描けた数, この Mac が描いた数, 手伝っている Mac の数, 終わったか,
-    /// 知らせ [(文, うまくいかなかったか)]) を返す。
+    /// 自分の分を n サンプルまで描き、(全部の Mac で描けた数, この Mac が描いた数, 手伝っている Mac の数,
+    /// その道（「Thunderbolt」など）, 終わったか, 知らせ [(文, うまくいかなかったか)]) を返す。
     /// 自分の分が済めば、手伝う Mac を 0.1 秒だけ待って戻る。終わったときには、手伝った分も累積に入っている
-    fn share_step(&self, py: Python<'_>, n: u32) -> PyResult<(u32, u32, u32, bool, Vec<(String, bool)>)> {
+    fn share_step(&self, py: Python<'_>, n: u32) -> PyResult<(u32, u32, u32, String, bool, Vec<(String, bool)>)> {
         py.detach(|| {
             let mut g = lock(&self.inner);
             let State { r, share, .. } = &mut *g;
@@ -919,7 +919,7 @@ impl PyRenderer {
                 s.now = (s.now.0 + k, s.now.1 - k);
             }
             let mine = r.samples_done();
-            let (all, helpers) = (s.host.progress(mine), s.host.helpers());
+            let (all, helpers, way) = (s.host.progress(mine), s.host.helpers(), s.host.michi());
             let notes = s.host.notes().into_iter().map(|n| (n.text, n.bad)).collect();
             if end {
                 let s = share.take().unwrap();
@@ -930,7 +930,7 @@ impl PyRenderer {
                 }
                 anyhow::ensure!(r.samples_done() == s.spp, "サンプルが足りません（{} / {}）", r.samples_done(), s.spp);
             }
-            Ok((all, mine, helpers, end, notes))
+            Ok((all, mine, helpers, way, end, notes))
         })
         .map_err(err)
     }
