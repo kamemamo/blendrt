@@ -1923,6 +1923,9 @@ class BlendrtRenderEngine(bpy.types.RenderEngine):
     bl_use_preview = False
     # マテリアルプレビュー表示は EEVEE で代用する（「レンダー」表示は view_draw で自前に描く）
     bl_use_eevee_viewport = True
+    # Blender 標準のシェーダーノードを使う。既定は True（独自のノード）で、そのままだと
+    # シェーダーエディターが選べず、「Shading」の画面も選んだマテリアルに切り替わらない
+    bl_use_shading_nodes_custom = False
 
     # ---- F12 ----
 
